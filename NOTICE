@@ -38,9 +38,9 @@ Moved from mlx-serve (MIT), unchanged but for their imports:
     and src/kernels/moe/gather_qmm_nax*.metal), whose oMLX parts are listed
     below under oMLX.
   * groups/nax_bf16/kernels/nax_bf16_row_exact_qmv_core.qkh.hpp: the M=1 Q8-G64 4-row-per-simdgroup
-    exact mat-vec path (`r1_rps4` single and group4) ports `rq_load`, `rq_qdot`, `rq_rowdot`, and
-    the launch schedule from `src/kernels/qmm/rowqmv_header.metal` and `rowqmv_qmv.metal`
-    (Copyright (c) 2026 David Dalcu, MIT License).
+    exact mat-vec path (`r1_rps4` single and group4) ports `rq_load`, `rq_qdot`, and `rq_rowdot`
+    (per-simdgroup math, MLX `qmv_fast` grid) from `src/kernels/qmm/rowqmv_header.metal` and
+    `rowqmv_qmv.metal` (Copyright (c) 2026 David Dalcu, MIT License).
 groups/gemm_gather/ ports the four tests/ref/v1/ entries to kernel graphs.
 
 --------------------------------------------------------------------------------

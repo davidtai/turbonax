@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 AND MIT
 // Portions adapted from Apple MLX quantized.h (6-bit/8-bit load_vector / qdot / qmv_fast_impl),
 // Copyright © 2023-2026 Apple Inc. (MIT License, see LICENSE-MIT).
-// M=1 Q8-G64 4-row-per-simdgroup exact path (`r1_rps4` single and group4) ported verbatim from
-// mlx-serve `src/kernels/qmm/rowqmv_header.metal` and `rowqmv_qmv.metal`,
+// M=1 Q8-G64 4-row-per-simdgroup exact path (`r1_rps4` single and group4) ports per-simdgroup
+// math (`rq_load`, `rq_qdot`, `rq_rowdot`) from mlx-serve `src/kernels/qmm/rowqmv_header.metal`
+// and `rowqmv_qmv.metal` on the MLX `qmv_fast` grid (`(32, 2, 1)`),
 // Copyright (c) 2026 David Dalcu (MIT License, see LICENSE-MIT and NOTICE).
 // Composable Row-Exact Affine Quantized Mat-Vec Core (`RowExactAffineQmvCore`) and Hooks.
 //

@@ -1054,3 +1054,345 @@ test "gpu-fn-const-parity: live Metal 0-ULP parity, fail-closed refusal, and zer
         try expectBitsEqual(u16, out_base.hostSlice(u16).?, out_fc.hostSlice(u16).?);
     }
 }
+
+fn fillNearCancelX(dst: []u16, k_dim: usize) void {
+    // Near-canceling activations:
+    // - Inside each 8-element lane chunk: x[0]=+16, x[1]=-16 (with w[0]=w[1]=250 -> +4000 - 4000 = 0),
+    //   and x[2..7] = ±2^-13 (below the 2^-11 ULP of 4000 so reversing xt0..xt7 -> xt7..xt0 changes rounding).
+    // - Second half of K (k >= k_dim/2) cancels the first half on odd chunks with slight perturbation.
+    const pos16 = f32ToBf16(16.0);
+    const neg16 = f32ToBf16(-16.0);
+    const tiny_pos = f32ToBf16(1.0 / 8192.0); // 2^-13
+    const tiny_neg = f32ToBf16(-1.0 / 8192.0);
+    const half_k = k_dim / 2;
+    var chunk: usize = 0;
+    while (chunk * 8 < k_dim) : (chunk += 1) {
+        const base = chunk * 8;
+        const second_half = base >= half_k;
+        const flip = second_half and ((chunk & 1) == 1);
+        dst[base + 0] = if (flip) neg16 else pos16;
+        dst[base + 1] = if (flip) pos16 else neg16;
+        for (2..8) |j| {
+            const odd_lane = ((chunk + j) & 1) == 1;
+            const use_neg = if (flip) !odd_lane else odd_lane;
+            dst[base + j] = if (use_neg) tiny_neg else tiny_pos;
+        }
+        if (second_half and ((chunk & 7) == 0)) {
+            dst[base + 2] = tiny_pos;
+        }
+    }
+}
+
+fn fillNearCancelW(dst: []u32, n_dim: usize, k_dim: usize, seed: u64) void {
+    const words_per_row = k_dim / 4;
+    var state = seed *% 0x9E3779B97F4A7C15 +% 19;
+    for (0..n_dim) |r| {
+        const row_base = r * words_per_row;
+        var c: usize = 0;
+        while (c < words_per_row) : (c += 2) {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            // Bytes 0,1 = 250 so xt0*w0 + xt1*w1 = +4000 - 4000 = 0 in forward order;
+            // Bytes 2..7 = row/chunk-varying odd values in [1..15] for small non-zero residual.
+            const b2: u32 = @intCast(((state >> 0) & 7) * 2 + 1);
+            const b3: u32 = @intCast(((state >> 3) & 7) * 2 + 1);
+            const b4: u32 = @intCast(((state >> 6) & 7) * 2 + 1);
+            const b5: u32 = @intCast(((state >> 9) & 7) * 2 + 1);
+            const b6: u32 = @intCast(((state >> 12) & 7) * 2 + 1);
+            const b7: u32 = @intCast(((state >> 15) & 7) * 2 + 1);
+            dst[row_base + c + 0] = 250 | (250 << 8) | (b2 << 16) | (b3 << 24);
+            dst[row_base + c + 1] = b4 | (b5 << 8) | (b6 << 16) | (b7 << 24);
+        }
+    }
+}
+
+fn replaceUniqueAlloc(allocator: std.mem.Allocator, src: []const u8, needle: []const u8, replacement: []const u8) ![]u8 {
+    const first = std.mem.indexOf(u8, src, needle) orelse return error.MutantNeedleNotFound;
+    if (std.mem.indexOfPos(u8, src, first + needle.len, needle) != null) return error.MutantNeedleNotUnique;
+    const out = try allocator.alloc(u8, src.len - needle.len + replacement.len);
+    @memcpy(out[0..first], src[0..first]);
+    @memcpy(out[first .. first + replacement.len], replacement);
+    @memcpy(out[first + replacement.len ..], src[first + needle.len ..]);
+    return out;
+}
+
+const MutantRps4Arg = enum(u8) { x_in, w_q, scales, biases, y_out };
+const MutantRps4Route = enum(u8) { metal };
+const MutantRps4Dims = struct { n: u32, k: u32 };
+
+fn validateMutantRps4(
+    facts: *const qs.op_contract.Facts(MutantRps4Arg),
+    _: void,
+) qs.op_contract.Error!qs.op_contract.Need(MutantRps4Arg, MutantRps4Dims) {
+    const xf = facts.get(.x_in) orelse return error.InvalidShape;
+    const wf = facts.get(.w_q) orelse return error.InvalidShape;
+    const n: u32 = @intCast(wf.shape[0]);
+    const k: u32 = @intCast(xf.shape[1]);
+    return .{
+        .dims = .{ .n = n, .k = k },
+        .elems = .init(.{
+            .x_in = k,
+            .w_q = @as(u64, n) * (k / 4),
+            .scales = @as(u64, n) * (k / 64),
+            .biases = @as(u64, n) * (k / 64),
+            .y_out = n,
+        }),
+    };
+}
+
+test "gpu-fn-const-parity: r1_rps4 M=1 0-ULP vs stock MLX affine_qmv_fast on all 4 served shapes (near-canceling) + value mutant" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(128 * 1024 * 1024);
+    defer arena.deinit();
+
+    const fmt: nax_bf16.AffineFormat = .{ .bits = 8, .group_size = 64 };
+    const K: u32 = 2048;
+
+    // 1. Both served Single M=1 shapes (GDN joined 12352x2048, QSA joined 9856x2048) vs stock MLX affine_qmv_fast.
+    for ([_]struct { n: u32, seed: u64 }{
+        .{ .n = 12352, .seed = 9001 },
+        .{ .n = 9856, .seed = 9002 },
+    }) |sh| {
+        try arena.reset();
+        const x = try arena.allocTensor(&.{ 1, K }, .bfloat16);
+        const wq = try arena.allocTensor(&.{ sh.n, K / 4 }, .uint32);
+        const sc = try arena.allocTensor(&.{ sh.n, K / 64 }, .bfloat16);
+        const bi = try arena.allocTensor(&.{ sh.n, K / 64 }, .bfloat16);
+        const y_ref = try arena.allocTensor(&.{ 1, sh.n }, .bfloat16);
+        const y_rt = try arena.allocTensor(&.{ 1, sh.n }, .bfloat16);
+        const y_fc = try arena.allocTensor(&.{ 1, sh.n }, .bfloat16);
+        fillNearCancelX(x.hostSlice(u16).?, K);
+        fillNearCancelW(wq.hostSlice(u32).?, sh.n, K, sh.seed);
+        fillBf16Range(sc.hostSlice(u16).?, sh.seed + 1, 0.5, 1.5);
+        fillBf16(bi.hostSlice(u16).?, sh.seed + 2, 0.02);
+
+        // Reference: stock MLX affine_qmv_fast.
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc, fmt, x, wq, sc, bi, y_ref, null);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        // Fail-closed before prewarm.
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try std.testing.expectError(
+                qs.Error.PipelineNotPrepared,
+                nax_bf16.encodeQ8G64Fc(ctx.dev, &ctx.pipelines, &enc, .{ .x_in = x, .w_q = wq, .scales = sc, .biases = bi, .y_out = y_fc }),
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        // Runtime r1_rps4 vs stock MLX.
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            const r = try nax_bf16.row_exact_qmv.encodeQ8G64(ctx.dev, &ctx.pipelines, &enc, .{ .x_in = x, .w_q = wq, .scales = sc, .biases = bi, .y_out = y_rt });
+            try std.testing.expectEqual([3]u32{ 1, sh.n / 8, 1 }, r.grid);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try expectBitsEqual(u16, y_ref.hostSlice(u16).?, y_rt.hostSlice(u16).?);
+
+        // FC-specialized r1_rps4 vs stock MLX + rt_jit == 0.
+        const count_before = ctx.pipelines.count();
+        _ = try nax_bf16.prewarmQ8G64Fc(ctx.dev, &ctx.pipelines, 1, sh.n, K);
+        try std.testing.expectEqual(count_before + 1, ctx.pipelines.count());
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            const r = try nax_bf16.encodeQ8G64Fc(ctx.dev, &ctx.pipelines, &enc, .{ .x_in = x, .w_q = wq, .scales = sc, .biases = bi, .y_out = y_fc });
+            try std.testing.expectEqual([3]u32{ 1, sh.n / 8, 1 }, r.grid);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try std.testing.expectEqual(count_before + 1, ctx.pipelines.count());
+        try expectBitsEqual(u16, y_ref.hostSlice(u16).?, y_fc.hostSlice(u16).?);
+
+        // Self-proving value mutant on 9856x2048: reversing xt0..xt7 -> xt7..xt0 in msv_rq_qdot8
+        // MUST turn the parity check RED against stock MLX affine_qmv_fast.
+        if (sh.n == 9856) {
+            const orig_bundle = comptime blk: {
+                for (nax_bf16.row_exact_qmv.allServedBundles()) |b| {
+                    if (std.mem.endsWith(u8, std.mem.sliceTo(b.fn_name_z, 0), "row_exact_q8_g64_r1_rps4_bf16")) {
+                        break :blk b;
+                    }
+                }
+                @compileError("missing row_exact_q8_g64_r1_rps4_bf16 bundle");
+            };
+            const fwd_needle =
+                "        accum += xt0 * w[0];\n" ++
+                "        accum += xt1 * w[1];\n" ++
+                "        accum += xt2 * w[2];\n" ++
+                "        accum += xt3 * w[3];\n" ++
+                "        accum += xt4 * w[4];\n" ++
+                "        accum += xt5 * w[5];\n" ++
+                "        accum += xt6 * w[6];\n" ++
+                "        accum += xt7 * w[7];";
+            const rev_repl =
+                "        accum += xt7 * w[7];\n" ++
+                "        accum += xt6 * w[6];\n" ++
+                "        accum += xt5 * w[5];\n" ++
+                "        accum += xt4 * w[4];\n" ++
+                "        accum += xt3 * w[3];\n" ++
+                "        accum += xt2 * w[2];\n" ++
+                "        accum += xt1 * w[1];\n" ++
+                "        accum += xt0 * w[0];";
+            const mut_msl = try replaceUniqueAlloc(alloc, orig_bundle.msl_source.?, fwd_needle, rev_repl);
+            defer alloc.free(mut_msl);
+
+            var mut_cache = qs.PipelineCache.init(alloc);
+            defer mut_cache.deinit();
+            const mut_pso = try mut_cache.getOrCompileLangFc(
+                ctx.dev,
+                .msl,
+                mut_msl,
+                orig_bundle.fn_name_z,
+                orig_bundle.math_mode,
+                &.none,
+            );
+
+            const y_mut = try arena.allocTensor(&.{ 1, sh.n }, .bfloat16);
+            @memset(y_mut.hostSlice(u16).?, 0);
+
+            const root = nax_bf16.row_exact_qmv_graphs.graph_q8_g64_r1_rps4_bf16.single;
+            const abi = comptime fusion.params.deriveRootAbiLayout(root, .metal);
+            const ro_bf16: qs.op_contract.ArgContract(MutantRps4Route) = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null };
+            const ro_u32: qs.op_contract.ArgContract(MutantRps4Route) = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null };
+            const wo_bf16: qs.op_contract.ArgContract(MutantRps4Route) = .{ .role = .buffer_wo, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null };
+            const mut_contract: qs.op_contract.OpContract(MutantRps4Arg, MutantRps4Route, void, MutantRps4Dims) = .{
+                .args = .init(.{ .x_in = ro_bf16, .w_q = ro_u32, .scales = ro_bf16, .biases = ro_bf16, .y_out = wo_bf16 }),
+                .kernels = .init(.{ .metal = &.{orig_bundle.fn_name_z} }),
+                .dims = validateMutantRps4,
+            };
+            const mf: qs.op_contract.Facts(MutantRps4Arg) = .init(.{
+                .x_in = x.facts(),
+                .w_q = wq.facts(),
+                .scales = sc.facts(),
+                .biases = bi.facts(),
+                .y_out = y_mut.facts(),
+            });
+            const mv = try qs.op_contract.validate(&mut_contract, .metal, &mf, {});
+            const mp: nax_bf16.row_exact_qmv.RowExactSingleParams = .{ .m_dim = 1, .n_dim = sh.n, .k_dim = K };
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                try enc.bindPipeline(mv.ticket(), mut_pso);
+                try enc.setValue(nax_bf16.row_exact_qmv.RowExactSingleParams, &mp, abi.params_buffer_index);
+                inline for (abi.buffers) |b| {
+                    if (std.mem.eql(u8, b.name, "x_in")) try enc.setTensorReadOnly(x, b.index)
+                    else if (std.mem.eql(u8, b.name, "w_q")) try enc.setTensorReadOnly(wq, b.index)
+                    else if (std.mem.eql(u8, b.name, "scales")) try enc.setTensorReadOnly(sc, b.index)
+                    else if (std.mem.eql(u8, b.name, "biases")) try enc.setTensorReadOnly(bi, b.index)
+                    else if (std.mem.eql(u8, b.name, "y_out")) try enc.setTensor(y_mut, b.index);
+                }
+                try enc.launchThreadgroups(mv.ticket(), .{ 1, sh.n / 8, 1 }, .{ 32, 2, 1 });
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+
+            const ref_s = y_ref.hostSlice(u16).?;
+            const mut_s = y_mut.hostSlice(u16).?;
+            var diffs: usize = 0;
+            for (ref_s, mut_s) |a, b| {
+                if (a != b) diffs += 1;
+            }
+            std.debug.print("[R1-RPS4-MUTANT-RED] reversed xt7..xt0 qdot8 differs on {d}/{d} outputs vs stock MLX affine_qmv_fast\n", .{ diffs, sh.n });
+            try std.testing.expect(diffs > 0);
+        }
+    }
+
+    // 2. Both served Group4 M=1 shapes (GDN [8192,4096,32,32]x2048, QSA [8192,512,512,640]x2048) vs 4x stock MLX affine_qmv_fast.
+    for ([_]struct { ns: [4]u32, seed: u64 }{
+        .{ .ns = .{ 8192, 4096, 32, 32 }, .seed = 9101 },
+        .{ .ns = .{ 8192, 512, 512, 640 }, .seed = 9102 },
+    }) |g4| {
+        try arena.reset();
+        const x = try arena.allocTensor(&.{ 1, K }, .bfloat16);
+        fillNearCancelX(x.hostSlice(u16).?, K);
+
+        var ws: [4]qs.Tensor = undefined;
+        var ss: [4]qs.Tensor = undefined;
+        var bs: [4]qs.Tensor = undefined;
+        var y_refs: [4]qs.Tensor = undefined;
+        var y_rts: [4]qs.Tensor = undefined;
+        var y_fcs: [4]qs.Tensor = undefined;
+        var total_tiles: u32 = 0;
+        for (0..4) |p| {
+            const np = g4.ns[p];
+            total_tiles += (np + 7) / 8;
+            ws[p] = try arena.allocTensor(&.{ np, K / 4 }, .uint32);
+            ss[p] = try arena.allocTensor(&.{ np, K / 64 }, .bfloat16);
+            bs[p] = try arena.allocTensor(&.{ np, K / 64 }, .bfloat16);
+            y_refs[p] = try arena.allocTensor(&.{ 1, np }, .bfloat16);
+            y_rts[p] = try arena.allocTensor(&.{ 1, np }, .bfloat16);
+            y_fcs[p] = try arena.allocTensor(&.{ 1, np }, .bfloat16);
+            fillNearCancelW(ws[p].hostSlice(u32).?, np, K, g4.seed + p * 17);
+            fillBf16Range(ss[p].hostSlice(u16).?, g4.seed + p * 17 + 1, 0.5, 1.5);
+            fillBf16(bs[p].hostSlice(u16).?, g4.seed + p * 17 + 2, 0.02);
+        }
+
+        // Reference: 4x stock MLX affine_qmv_fast.
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            for (0..4) |p| {
+                _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc, fmt, x, ws[p], ss[p], bs[p], y_refs[p], null);
+            }
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        const rt_spec: nax_bf16.row_exact_qmv.Group4Spec = .{
+            .x_in = x,
+            .m0 = .{ .w_q = ws[0], .scales = ss[0], .biases = bs[0] },
+            .m1 = .{ .w_q = ws[1], .scales = ss[1], .biases = bs[1] },
+            .m2 = .{ .w_q = ws[2], .scales = ss[2], .biases = bs[2] },
+            .m3 = .{ .w_q = ws[3], .scales = ss[3], .biases = bs[3] },
+            .y0 = y_rts[0],
+            .y1 = y_rts[1],
+            .y2 = y_rts[2],
+            .y3 = y_rts[3],
+        };
+        var fc_spec = rt_spec;
+        fc_spec.y0 = y_fcs[0];
+        fc_spec.y1 = y_fcs[1];
+        fc_spec.y2 = y_fcs[2];
+        fc_spec.y3 = y_fcs[3];
+
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            const r = try nax_bf16.row_exact_qmv.encodeGroup4Q8G64(ctx.dev, &ctx.pipelines, &enc, rt_spec);
+            try std.testing.expectEqual([3]u32{ 1, total_tiles, 1 }, r.grid);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        for (0..4) |p| try expectBitsEqual(u16, y_refs[p].hostSlice(u16).?, y_rts[p].hostSlice(u16).?);
+
+        const count_before = ctx.pipelines.count();
+        _ = try nax_bf16.prewarmGroup4Q8G64M1Fc(ctx.dev, &ctx.pipelines, K, g4.ns[0], g4.ns[1], g4.ns[2], g4.ns[3]);
+        try std.testing.expectEqual(count_before + 1, ctx.pipelines.count());
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            const r = try nax_bf16.encodeGroup4Q8G64Fc(ctx.dev, &ctx.pipelines, &enc, fc_spec);
+            try std.testing.expectEqual([3]u32{ 1, total_tiles, 1 }, r.grid);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try std.testing.expectEqual(count_before + 1, ctx.pipelines.count());
+        for (0..4) |p| try expectBitsEqual(u16, y_refs[p].hostSlice(u16).?, y_fcs[p].hostSlice(u16).?);
+    }
+
+    std.debug.print(
+        "[R1-RPS4-PARITY] PASS all 4 served M=1 shapes (12352x2048, 9856x2048, group4 GDN/QSA) 0-ULP vs stock MLX affine_qmv_fast + RED mutant verified\n",
+        .{},
+    );
+}
