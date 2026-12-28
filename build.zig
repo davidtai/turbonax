@@ -1927,6 +1927,8 @@ pub fn build(b: *std.Build) void {
         .filters = &.{"gpu-hint4l-moe-decode-parity:"},
     });
     gpu_hybrid_moe_compile_step.dependOn(&hint4l_moe_decode_parity_test.step);
+    const gpu_hint4l_moe_decode_compile_step = b.step("gpu-hint4l-moe-decode-compile", "Compile the HINT4L MoE step against v1 GPU parity gate without running");
+    gpu_hint4l_moe_decode_compile_step.dependOn(&hint4l_moe_decode_parity_test.step);
     const gpu_hint4l_moe_decode_parity_step = b.step("gpu-hint4l-moe-decode-parity", "Compare the served HINT4L MoE step on 1 to 16 rows with v1's kernels bit for bit");
     const run_hint4l_moe_decode_parity = b.addRunArtifact(hint4l_moe_decode_parity_test);
     run_hint4l_moe_decode_parity.has_side_effects = true;
