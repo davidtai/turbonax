@@ -719,6 +719,22 @@ pub fn build(b: *std.Build) void {
     v2_step.dependOn(&run_fc_pipeline_audit_test.step);
     step.dependOn(&run_fc_pipeline_audit_test.step);
 
+    const run_gate_audit_test = b.addRunArtifact(addStrictTest(b, .{
+        .name = "turbonax-gate-audit-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gate_audit_test.zig"),
+            .target = host_target,
+            .optimize = optimize,
+        }),
+    }));
+    run_gate_audit_test.setCwd(b.path("."));
+    run_gate_audit_test.addFileInput(b.path("build.zig"));
+    addTrackedFileInputs(b, run_gate_audit_test, collectTrackedDirFiles(b, "tests"), &.{".zig"});
+    const gate_audit_step = b.step("gate-audit-test", "Refuse test binaries without a strict runner and tests that pass without a measurement");
+    gate_audit_step.dependOn(&run_gate_audit_test.step);
+    v2_step.dependOn(&run_gate_audit_test.step);
+    step.dependOn(&run_gate_audit_test.step);
+
     const pkg_d_refusal_parity_mod = b.createModule(.{
         .root_source_file = b.path("tests/pkg_d_refusal_parity_test.zig"),
         .target = target,
@@ -1568,7 +1584,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
         },
     });
-    const generic_gemv_parity_test = b.addTest(.{
+    const generic_gemv_parity_test = addStrictTest(b, .{
         .name = "turbonax-generic-gemv-parity",
         .root_module = generic_gemv_parity_mod,
         .filters = v2_filters,

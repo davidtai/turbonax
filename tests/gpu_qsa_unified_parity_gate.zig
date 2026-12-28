@@ -182,10 +182,7 @@ fn expectBitsExactF32(label: []const u8, expected: []const f32, actual: []const 
 // ── 1. QsaDecodeMergeGateCore 0-ULP Parity vs Existing 2-Dispatch Paths ──────
 
 test "gpu-qsa-unified-parity: QsaDecodeMergeGateCore 0-ULP vs QsaDecodeMerge + GateMul (bf16, rot, M=1..16) + Rule 1" {
-    var ctx = qs.Context.init(std.testing.allocator) catch |err| {
-        if (err == error.DeviceUnavailable) return;
-        return err;
-    };
+    var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
     var arena = try ctx.createArena(128 * 1024 * 1024);
@@ -247,10 +244,7 @@ test "gpu-qsa-unified-parity: QsaDecodeMergeGateCore 0-ULP vs QsaDecodeMerge + G
 // ── 2. AttnGateEpilogueUnifiedCore 0-ULP Parity vs Standalone Cores ──────────
 
 test "gpu-qsa-unified-parity: AttnGateEpilogueUnifiedCore 0-ULP vs standalone bf16/rot cores" {
-    var ctx = qs.Context.init(std.testing.allocator) catch |err| {
-        if (err == error.DeviceUnavailable) return;
-        return err;
-    };
+    var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
     var arena = try ctx.createArena(64 * 1024 * 1024);
@@ -368,10 +362,7 @@ fn encodeMainDenseSdpa(
 // ── 3. Unified Split-K Dense SDPA 0-ULP Parity vs oQ4e + ops.sdpa + Rule 1 + Tree Masks ──
 
 test "gpu-qsa-unified-parity: Unified Split-K Dense SDPA 0-ULP vs oQ4e, M=1..16 sliced, Rule 1, and sep_cand DFlash2 trees" {
-    var ctx = qs.Context.init(std.testing.allocator) catch |err| {
-        if (err == error.DeviceUnavailable) return;
-        return err;
-    };
+    var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
     var arena = try ctx.createArena(256 * 1024 * 1024);
@@ -843,10 +834,7 @@ test "gpu-qsa-unified-parity: Unified Split-K Dense SDPA 0-ULP vs oQ4e, M=1..16 
 // ── 3b. F2 Gate: Branching Tree M=8 (`sep_cand`) vs Plain M=1 Compacted-Branch Sequential Decode (0 ULP) ──
 
 test "gpu-qsa-unified-parity: F2 branching tree M=8 (sep_cand) vs plain M=1 compacted-branch sequential decode at 0 ULP" {
-    var ctx = qs.Context.init(std.testing.allocator) catch |err| {
-        if (err == error.DeviceUnavailable) return;
-        return err;
-    };
+    var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
     var arena = try ctx.createArena(128 * 1024 * 1024);
@@ -1029,10 +1017,7 @@ test "gpu-qsa-unified-parity: F2 branching tree M=8 (sep_cand) vs plain M=1 comp
 // ── 4. QsaAttnPrepJoinedDirectKvCore 0-ULP Parity vs QsaAttnPrepJoinedCore (N2) ──
 
 test "gpu-qsa-unified-parity: QsaAttnPrepJoinedDirectKvCore 0-ULP vs QsaAttnPrepJoinedCore (kraw_idxq)" {
-    var ctx = qs.Context.init(std.testing.allocator) catch |err| {
-        if (err == error.DeviceUnavailable) return;
-        return err;
-    };
+    var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
     var arena = try ctx.createArena(64 * 1024 * 1024);
@@ -1117,10 +1102,7 @@ test "gpu-qsa-unified-parity: QsaAttnPrepJoinedDirectKvCore 0-ULP vs QsaAttnPrep
 // ── 5. QsaPoolKPrepWithTailCore 0-ULP GPU Parity vs Main's Served Chain (B2) ──
 
 test "gpu-qsa-unified-parity: QsaPoolKPrepWithTailCore in-place tail & k_pool parity across t_len/k_commit" {
-    var ctx = qs.Context.init(std.testing.allocator) catch |err| {
-        if (err == error.DeviceUnavailable) return;
-        return err;
-    };
+    var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
     var arena = try ctx.createArena(16 * 1024 * 1024);
@@ -1316,10 +1298,7 @@ test "gpu-qsa-unified-parity: QsaPoolKPrepWithTailCore in-place tail & k_pool pa
 // ── 6. Canceling-Sum Reduction-Order Round (0 ULP across MergeGate, GateEpi, DenseSDPA, PoolK) ──
 
 test "gpu-qsa-unified-parity: canceling-sum reduction-order round (0 ULP across MergeGate, GateEpi, DenseSDPA, PoolK)" {
-    var ctx = qs.Context.init(std.testing.allocator) catch |err| {
-        if (err == error.DeviceUnavailable) return;
-        return err;
-    };
+    var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
     var arena = try ctx.createArena(192 * 1024 * 1024);

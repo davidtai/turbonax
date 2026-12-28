@@ -437,7 +437,7 @@ test "qsa-1m: tiled encodeScoreI8 (q_row_off>0) + encodeSelectPacked 0-ULP parit
     const testing = std.testing;
     var ctx = try qs.Context.init(testing.allocator);
     defer ctx.deinit();
-    if (!ctx.dev.info.supportsNax()) return;
+    if (!ctx.dev.info.supportsNax()) return error.SkipZigTest;
 
     // Part A: Tiled (q_row_off=0, 128) vs Untiled (q_row_off=0, rows=256) at nb=16384 -> 0-ULP bit-exact!
     {
@@ -867,7 +867,7 @@ test "qsa-1m: encodeQsaScore BF16 at nb=262144 and KvStats+KvPrep256+Prefill >25
 
     // Part B: `encodeKvStatsPart` + `encodeKvStatsMerge` + `encodeKvPrep256` + `encodePrefillNaxI8Paired`
     // at `k_len = 262,152` (`nb = 65,538 > 65,536`, proving >256K block IDs in KV quant + NAX prefill!).
-    if (!ctx.dev.info.supportsNax()) return;
+    if (!ctx.dev.info.supportsNax()) return error.SkipZigTest;
     {
         const k_len: u32 = 262_152;
         const offset: i32 = 262_144;
