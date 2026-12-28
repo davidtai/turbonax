@@ -213,7 +213,7 @@ const STATE_TRUNCATED: harness.MutantPatch = .{
 fn verifyGdn(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Arena, tl: u32, topology: Topology, fill: Fill, with_mutants: bool) !void {
     try arena.reset();
     const tl_i: i32 = @intCast(tl);
-    const seed = @as(u64, tl) * 1000 + @as(u64, @intFromEnum(topology)) * 100 + @as(u64, @intFromEnum(fill)) * 50;
+    const seed = @as(u64, tl) * 1000 + @as(u64, @backingInt(topology)) * 100 + @as(u64, @backingInt(fill)) * 50;
 
     const qkvz = try arena.allocTensor(&.{ 1, tl_i, QKVZ }, .bfloat16);
     const x_in = try arena.allocTensor(&.{ 1, tl_i, X_DIM }, .bfloat16);
@@ -281,7 +281,7 @@ fn verifyGdn(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Arena, t
 
     const names = [_][]const u8{ "x_rot", "pk", "pv", "pg", "conv_in", "conv_out", "state_out" };
     const shapes = [_][]const i32{
-        &.{ tl_i, ROW },         &.{ tl_i, HEADS_KV, HEAD }, &.{ tl_i, HEADS_V, HEAD },        &.{ tl_i, HEADS_V, 2 },
+        &.{ tl_i, ROW },             &.{ tl_i, HEADS_KV, HEAD }, &.{ tl_i, HEADS_V, HEAD },    &.{ tl_i, HEADS_V, 2 },
         &.{ 1, 3 + tl_i, CONV_DIM }, &.{ 1, 3, CONV_DIM },       &.{ 1, HEADS_V, HEAD, HEAD },
     };
     const dtypes = [_]qs.DType{ .bfloat16, .float32, .float32, .float32, .bfloat16, .bfloat16, .bfloat16 };
@@ -301,8 +301,8 @@ fn verifyGdn(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Arena, t
     const pairs = pair_buf[0..n_outs];
 
     const v1_ins = [_]qs.Tensor{
-        qkvz,    a_in,    b_in,                       conv_state,                 state_in, conv_w, a_log,
-        dt_bias, try view(q_scale, 0, &.{}), try view(k_scale, 0, &.{}), parents, qkvz,   norm_w,
+        qkvz,    a_in,                       b_in,                       conv_state, state_in, conv_w, a_log,
+        dt_bias, try view(q_scale, 0, &.{}), try view(k_scale, 0, &.{}), parents,    qkvz,     norm_w,
     };
     var v1 = try V1Kernel.init(allocator, ctx, .{
         .name = if (is_linear) "tnx_gdn_verify_1disp_strided_final" else "tnx_gdn_verify_1disp_strided",
@@ -520,7 +520,7 @@ fn verifyMergeGate(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Ar
     try arena.reset();
     const m_i: i32 = @intCast(m);
     const ns_i: i32 = @intCast(ns);
-    const seed = @as(u64, m) * 1000 + ns * 10 + @intFromEnum(fill);
+    const seed = @as(u64, m) * 1000 + ns * 10 + @backingInt(fill);
     // qwen4 reads the gate from the joined projection, or from Q's own when the pack has no joined one.
     const q_stride: u32 = if (m % 2 == 1) qsa.qsa_unified.JOINED_Q_STRIDE else qsa.qsa_unified.STANDALONE_Q_STRIDE;
 
@@ -662,7 +662,7 @@ fn verifyMergeGate(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Ar
         [_]u32{ q_stride, ATTN_ROW },
         [_][]const harness.MutantExpectation{ &.{ order, truncated, gate_rounded }, &.{ order, truncated, gate_ignored } },
     ) |pair, spec, stride, mutants| {
-        const bundle = qsa.qsa_unified.MERGE_GATE_BUNDLES[@intFromEnum(spec.epilogue)];
+        const bundle = qsa.qsa_unified.MERGE_GATE_BUNDLES[@backingInt(spec.epilogue)];
         const fc = try qsa.qsa_unified.makeDecodeMergeGateFnConstants(stride, spec.gate_mode, ns);
         try harness.runGpuMutantSuiteWithFc(
             MergeServed,
