@@ -130,9 +130,10 @@ test "gpu-fn-const-parity: comptime contract for specialized vs runtime-kept gra
     try std.testing.expect(comptime fusion.params.hasFnConst(r1, "n_dim"));
     try std.testing.expect(comptime fusion.params.hasFnConst(r1, "k_dim"));
 
-    // Rank 3: Single Q8 specializes (n_dim, k_dim); Group4 specializes M=1 ONLY (r2/r4 kept runtime); Q6 kept runtime.
+    // Rank 3: Single Q8 specializes (n_dim, k_dim); Group4 specializes M=1 ONLY (r2..r8 kept runtime); Q6 kept runtime.
     inline for (.{
         nax_bf16.row_exact_qmv_graphs.graph_q8_g64_r1_rps1_bf16.single,
+        nax_bf16.row_exact_qmv_graphs.graph_q8_g64_r1_rps4_bf16.single,
         nax_bf16.row_exact_qmv_graphs.graph_q8_g64_r2_rps2_bf16.single,
         nax_bf16.row_exact_qmv_graphs.graph_q8_g64_r4_rps2_bf16.single,
         nax_bf16.row_exact_qmv_graphs.graph_q8_g64_r5_rps2_bf16.single,
@@ -144,11 +145,15 @@ test "gpu-fn-const-parity: comptime contract for specialized vs runtime-kept gra
         try std.testing.expect(comptime fusion.params.hasFnConst(r, "n_dim"));
         try std.testing.expect(comptime fusion.params.hasFnConst(r, "k_dim"));
     }
-    const g4_m1 = nax_bf16.row_exact_qmv_graphs.graph_group4_q8_g64_r1_rps2_bf16.single;
-    try std.testing.expect(!comptime fusion.params.hasFnConst(g4_m1, "m_dim"));
-    try std.testing.expect(comptime fusion.params.hasFnConst(g4_m1, "k_dim"));
-    try std.testing.expect(comptime fusion.params.hasFnConst(g4_m1, "n0_dim"));
-    try std.testing.expect(comptime fusion.params.hasFnConst(g4_m1, "n3_dim"));
+    inline for (.{
+        nax_bf16.row_exact_qmv_graphs.graph_group4_q8_g64_r1_rps2_bf16.single,
+        nax_bf16.row_exact_qmv_graphs.graph_group4_q8_g64_r1_rps4_bf16.single,
+    }) |g4_m1| {
+        try std.testing.expect(!comptime fusion.params.hasFnConst(g4_m1, "m_dim"));
+        try std.testing.expect(comptime fusion.params.hasFnConst(g4_m1, "k_dim"));
+        try std.testing.expect(comptime fusion.params.hasFnConst(g4_m1, "n0_dim"));
+        try std.testing.expect(comptime fusion.params.hasFnConst(g4_m1, "n3_dim"));
+    }
     try std.testing.expect(!comptime fusion.params.hasFnConst(nax_bf16.row_exact_qmv_graphs.graph_group4_q8_g64_r2_rps4_bf16.single, "k_dim"));
     try std.testing.expect(!comptime fusion.params.hasFnConst(nax_bf16.row_exact_qmv_graphs.graph_group4_q8_g64_r4_rps4_bf16.single, "k_dim"));
     try std.testing.expect(!comptime fusion.params.hasFnConst(nax_bf16.row_exact_qmv_graphs.graph_q6_g64_r1_rps4_f32.single, "n_dim"));
@@ -367,14 +372,67 @@ test "gpu-fn-const-parity: live Metal 0-ULP parity, fail-closed refusal, and zer
         try expectBitsEqual(u16, y_base.hostSlice(u16).?, y_fc.hostSlice(u16).?);
     }
 
-    // ── Rank 3b: RowExactAffineQmvCore Group4 Q8-G64 M=1 only ──
+    // ── Rank 3a-rps4: RowExactAffineQmvCore Single Q8-G64 M=1 r1_rps4 (joined QSA 9856x2048) ──
     {
         try arena.reset();
+        const N: u32 = 9856;
         const K: u32 = 2048;
-        const n0: u32 = 512;
-        const n1: u32 = 256;
-        const n2: u32 = 64;
-        const n3: u32 = 32;
+        const x = try arena.allocTensor(&.{ 1, K }, .bfloat16);
+        const wq = try arena.allocTensor(&.{ N, K / 4 }, .uint32);
+        const sc = try arena.allocTensor(&.{ N, K / 64 }, .bfloat16);
+        const bi = try arena.allocTensor(&.{ N, K / 64 }, .bfloat16);
+        const y_base = try arena.allocTensor(&.{ 1, N }, .bfloat16);
+        const y_fc = try arena.allocTensor(&.{ 1, N }, .bfloat16);
+        fillBf16(x.hostSlice(u16).?, 750, 0.35);
+        fillU32(wq.hostSlice(u32).?, 751);
+        fillBf16Range(sc.hostSlice(u16).?, 752, 0.002, 0.02);
+        fillBf16(bi.hostSlice(u16).?, 753, 0.05);
+
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try std.testing.expectError(
+                qs.Error.PipelineNotPrepared,
+                nax_bf16.encodeQ8G64Fc(ctx.dev, &ctx.pipelines, &enc, .{ .x_in = x, .w_q = wq, .scales = sc, .biases = bi, .y_out = y_fc }),
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            const r = try nax_bf16.row_exact_qmv.encodeQ8G64(ctx.dev, &ctx.pipelines, &enc, .{ .x_in = x, .w_q = wq, .scales = sc, .biases = bi, .y_out = y_base });
+            try std.testing.expectEqual([3]u32{ 1, N / 8, 1 }, r.grid);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const count_after_base = ctx.pipelines.count();
+        _ = try nax_bf16.prewarmQ8G64Fc(ctx.dev, &ctx.pipelines, 1, N, K);
+        try std.testing.expectEqual(count_after_base + 1, ctx.pipelines.count());
+
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            const r = try nax_bf16.encodeQ8G64Fc(ctx.dev, &ctx.pipelines, &enc, .{ .x_in = x, .w_q = wq, .scales = sc, .biases = bi, .y_out = y_fc });
+            try std.testing.expectEqual([3]u32{ 1, N / 8, 1 }, r.grid);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try std.testing.expectEqual(count_after_base + 1, ctx.pipelines.count());
+        try expectBitsEqual(u16, y_base.hostSlice(u16).?, y_fc.hostSlice(u16).?);
+    }
+
+    // ── Rank 3b: RowExactAffineQmvCore Group4 Q8-G64 M=1 (r1_rps2 unmeasured + r1_rps4 QSA) ──
+    for ([_]struct { n0: u32, n1: u32, n2: u32, n3: u32, rps: u32 }{
+        .{ .n0 = 512, .n1 = 256, .n2 = 64, .n3 = 32, .rps = 2 },
+        .{ .n0 = 8192, .n1 = 512, .n2 = 512, .n3 = 640, .rps = 4 },
+    }) |g4_case| {
+        try arena.reset();
+        const K: u32 = 2048;
+        const n0: u32 = g4_case.n0;
+        const n1: u32 = g4_case.n1;
+        const n2: u32 = g4_case.n2;
+        const n3: u32 = g4_case.n3;
         const x = try arena.allocTensor(&.{ 1, K }, .bfloat16);
         const w0 = try arena.allocTensor(&.{ n0, K / 4 }, .uint32);
         const s0 = try arena.allocTensor(&.{ n0, K / 64 }, .bfloat16);
@@ -430,10 +488,16 @@ test "gpu-fn-const-parity: live Metal 0-ULP parity, fail-closed refusal, and zer
             enc.end();
             _ = try cb.commitAndWait();
         }
+        const want_tiles = (n0 + 2 * g4_case.rps - 1) / (2 * g4_case.rps) +
+            (n1 + 2 * g4_case.rps - 1) / (2 * g4_case.rps) +
+            (n2 + 2 * g4_case.rps - 1) / (2 * g4_case.rps) +
+            (n3 + 2 * g4_case.rps - 1) / (2 * g4_case.rps);
+        const want_grid: [3]u32 = if (g4_case.rps == 4) .{ 1, want_tiles, 1 } else .{ 1, 1, want_tiles };
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            _ = try nax_bf16.row_exact_qmv.encodeGroup4Q8G64(ctx.dev, &ctx.pipelines, &enc, g4_base_spec);
+            const r = try nax_bf16.row_exact_qmv.encodeGroup4Q8G64(ctx.dev, &ctx.pipelines, &enc, g4_base_spec);
+            try std.testing.expectEqual(want_grid, r.grid);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -444,7 +508,8 @@ test "gpu-fn-const-parity: live Metal 0-ULP parity, fail-closed refusal, and zer
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            _ = try nax_bf16.encodeGroup4Q8G64Fc(ctx.dev, &ctx.pipelines, &enc, g4_fc_spec);
+            const r = try nax_bf16.encodeGroup4Q8G64Fc(ctx.dev, &ctx.pipelines, &enc, g4_fc_spec);
+            try std.testing.expectEqual(want_grid, r.grid);
             enc.end();
             _ = try cb.commitAndWait();
         }

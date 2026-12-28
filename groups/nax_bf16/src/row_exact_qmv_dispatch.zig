@@ -78,6 +78,7 @@ pub fn allServedBundles() []const qs.KernelBundle {
     const S = struct {
         const list = [_]qs.KernelBundle{
             .{ .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_math_mode },
+            .{ .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r1_rps4_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_q8_g64_r1_rps4_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_q8_g64_r1_rps4_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r2_rps2_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_q8_g64_r2_rps2_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_q8_g64_r2_rps2_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r5_rps2_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_q8_g64_r5_rps2_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_q8_g64_r5_rps2_bf16_metal_math_mode },
@@ -85,6 +86,7 @@ pub fn allServedBundles() []const qs.KernelBundle {
             .{ .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r7_rps2_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_q8_g64_r7_rps2_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_q8_g64_r7_rps2_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r8_rps2_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_q8_g64_r8_rps2_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_q8_g64_r8_rps2_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16_metal_math_mode },
+            .{ .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps4_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps4_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps4_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r2_rps4_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r2_rps4_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r2_rps4_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_m4_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_m4_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_m4_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16_metal_math_mode },
@@ -171,6 +173,7 @@ const SINGLE_Q8_CONTRACT: op_contract.OpContract(SingleArg, Route, void, SingleD
     }),
     .kernels = .init(.{ .metal = &.{
         gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_fn,
+        gen.nax_bf16_row_exact_q8_g64_r1_rps4_bf16_metal_fn,
         gen.nax_bf16_row_exact_q8_g64_r2_rps2_bf16_metal_fn,
         gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_fn,
         gen.nax_bf16_row_exact_q8_g64_r5_rps2_bf16_metal_fn,
@@ -217,6 +220,7 @@ pub fn buildQ8G64FnConstants(n_dim: u32, k_dim: u32) qs.Error!qs.FnConstants {
     comptime {
         const roots = [_]fusion.tree.Root{
             rq.graph_q8_g64_r1_rps1_bf16.single,
+            rq.graph_q8_g64_r1_rps4_bf16.single,
             rq.graph_q8_g64_r2_rps2_bf16.single,
             rq.graph_q8_g64_r4_rps2_bf16.single,
             rq.graph_q8_g64_r5_rps2_bf16.single,
@@ -267,6 +271,34 @@ pub const Q8G64_KERNEL_ROWS = blk: {
     break :blk rows[0..rows.len].*;
 };
 
+/// Single owner for the M=1 single-matrix Q8-G64 column-tile width (`RPS in {1, 4}`) used by BOTH
+/// load-time `prewarmQ8G64Fc` and runtime `encodeQ8G64` / `encodeQ8G64Fc` (no second table).
+/// `4` selects the verbatim `mlx-serve` 4-row-per-simdgroup exact kernel (`r1_rps4`) for shapes
+/// proven faster on M5 Ultra cold DRAM (joined GDN input `12352x2048`: `-5.1%`, joined QSA
+/// `q/k/v/idx` `9856x2048`: `-7.0%`); output projections (`2048x4096`: `+6.6%..+8.5%`) and
+/// unmeasured shapes keep `1` (`r1_rps1`).
+pub fn q8SingleM1Rps(n_dim: u32, k_dim: u32) u32 {
+    if ((n_dim == 12352 or n_dim == 9856) and k_dim == 2048) {
+        return 4;
+    }
+    return 1;
+}
+
+/// Single owner for the M=1 Group4 Q8-G64 column-tile width (`RPS in {2, 4}`) used by BOTH
+/// load-time `prewarmGroup4Q8G64M1Fc` and runtime `encodeGroup4Q8G64` / `encodeGroup4Q8G64Fc`
+/// (no second table). `4` selects the verbatim `mlx-serve` 4-row-per-simdgroup exact kernel
+/// (`group4 r1_rps4`) for shapes proven faster on M5 Ultra cold DRAM (GDN input `-3.9%`,
+/// QSA `q/k/v/idx` `-4.6%`); unmeasured shapes keep `2` (`group4 r1_rps2`).
+pub fn q8Group4M1Rps(k_dim: u32, n0: u32, n1: u32, n2: u32, n3: u32) u32 {
+    if (k_dim == 2048 and
+        ((n0 == 8192 and n1 == 4096 and n2 == 32 and n3 == 32) or
+            (n0 == 8192 and n1 == 512 and n2 == 512 and n3 == 640)))
+    {
+        return 4;
+    }
+    return 2;
+}
+
 /// Pre-compiles and caches the `(n_dim, k_dim)`-specialized single Q8-G64 Metal pipeline for
 /// `m_rows` at model load so `encodeQ8G64Fc` binds via `requireAndBindSpecialized` with zero
 /// request-time compilation.
@@ -282,7 +314,11 @@ pub fn prewarmQ8G64Fc(
         return error.UnsupportedShape;
     }
     const bundle: qs.KernelBundle = switch (kernelRowsForM(.q8_single, m_rows)) {
-        1 => .{
+        1 => if (q8SingleM1Rps(n_dim, k_dim) == 4) .{
+            .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r1_rps4_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_q8_g64_r1_rps4_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_q8_g64_r1_rps4_bf16_metal_math_mode,
+        } else .{
             .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_msl,
             .math_mode = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_math_mode,
@@ -337,7 +373,11 @@ fn launchSingle(
     spec: SingleSpec,
 ) DispatchError!DispatchResult {
     const p: RowExactSingleParams = .{ .m_dim = v.dims.m, .n_dim = v.dims.n, .k_dim = v.dims.k };
-    const grid: [3]u32 = .{ 1, ceilDiv(v.dims.m, rows_per_tg), ceilDiv(v.dims.n, 2 * rps) };
+    const tiles_n = ceilDiv(v.dims.n, 2 * rps);
+    const grid: [3]u32 = if (comptime rows_per_tg == 1 and rps == 4 and fusion.params.hasFnConst(root, "n_dim"))
+        .{ 1, tiles_n, 1 }
+    else
+        .{ 1, ceilDiv(v.dims.m, rows_per_tg), tiles_n };
     const tg: [3]u32 = .{ 32, 2, 1 };
     const pso = if (comptime require_fc and fusion.params.hasFnConst(root, "n_dim")) blk: {
         const fc = try buildQ8G64FnConstants(v.dims.n, v.dims.k);
@@ -374,11 +414,18 @@ fn encodeQ8G64Impl(
     });
     const v = try op_contract.validate(&SINGLE_Q8_CONTRACT, .metal, &facts, {});
     return switch (kernelRowsForM(.q8_single, v.dims.m)) {
-        1 => launchSingle(rq.graph_q8_g64_r1_rps1_bf16.single, 1, 1, require_fc, .{
-            .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_fn,
-            .msl_source = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_msl,
-            .math_mode = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_math_mode,
-        }, dev, cache, enc, v, spec),
+        1 => if (q8SingleM1Rps(v.dims.n, v.dims.k) == 4)
+            launchSingle(rq.graph_q8_g64_r1_rps4_bf16.single, 1, 4, require_fc, .{
+                .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r1_rps4_bf16_metal_fn,
+                .msl_source = gen.nax_bf16_row_exact_q8_g64_r1_rps4_bf16_metal_msl,
+                .math_mode = gen.nax_bf16_row_exact_q8_g64_r1_rps4_bf16_metal_math_mode,
+            }, dev, cache, enc, v, spec)
+        else
+            launchSingle(rq.graph_q8_g64_r1_rps1_bf16.single, 1, 1, require_fc, .{
+                .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_fn,
+                .msl_source = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_msl,
+                .math_mode = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_math_mode,
+            }, dev, cache, enc, v, spec),
         2 => launchSingle(rq.graph_q8_g64_r2_rps2_bf16.single, 2, 2, require_fc, .{
             .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r2_rps2_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_q8_g64_r2_rps2_bf16_metal_msl,
@@ -664,6 +711,7 @@ const GROUP4_Q8_CONTRACT: op_contract.OpContract(Group4Arg, Route, void, Group4D
     }),
     .kernels = .init(.{ .metal = &.{
         gen.nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16_metal_fn,
+        gen.nax_bf16_row_exact_group4_q8_g64_r1_rps4_bf16_metal_fn,
         gen.nax_bf16_row_exact_group4_q8_g64_r2_rps4_bf16_metal_fn,
         gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_m4_bf16_metal_fn,
         gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16_metal_fn,
@@ -678,8 +726,22 @@ const GROUP4_Q8_CONTRACT: op_contract.OpContract(Group4Arg, Route, void, Group4D
 pub fn buildGroup4M1FnConstants(k_dim: u32, n0: u32, n1: u32, n2: u32, n3: u32) qs.Error!qs.FnConstants {
     const root = rq.graph_group4_q8_g64_r1_rps2_bf16.single;
     comptime {
-        if (fusion.params.hasFnConst(root, "m_dim")) {
-            @compileError("RowExactAffineQmvCore Group4 must never mark m_dim as a function constant");
+        const m1_roots = [_]fusion.tree.Root{
+            rq.graph_group4_q8_g64_r1_rps2_bf16.single,
+            rq.graph_group4_q8_g64_r1_rps4_bf16.single,
+        };
+        for (m1_roots) |mr| {
+            if (fusion.params.hasFnConst(mr, "m_dim")) {
+                @compileError("RowExactAffineQmvCore Group4 must never mark m_dim as a function constant");
+            }
+            if (fusion.params.fnConstSlot(mr, "k_dim") != 0 or
+                fusion.params.fnConstSlot(mr, "n0_dim") != 1 or
+                fusion.params.fnConstSlot(mr, "n1_dim") != 2 or
+                fusion.params.fnConstSlot(mr, "n2_dim") != 3 or
+                fusion.params.fnConstSlot(mr, "n3_dim") != 4)
+            {
+                @compileError("RowExactAffineQmvCore Group4 M=1 fn_const_params slot mismatch");
+            }
         }
         const rt_roots = [_]fusion.tree.Root{
             rq.graph_group4_q8_g64_r2_rps4_bf16.single,
@@ -719,7 +781,11 @@ pub fn prewarmGroup4Q8G64M1Fc(
     if (k_dim == 0 or (k_dim % 256) != 0 or n0 == 0 or n1 == 0 or n2 == 0 or n3 == 0) {
         return error.UnsupportedShape;
     }
-    const bundle: qs.KernelBundle = .{
+    const bundle: qs.KernelBundle = if (q8Group4M1Rps(k_dim, n0, n1, n2, n3) == 4) .{
+        .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps4_bf16_metal_fn,
+        .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps4_bf16_metal_msl,
+        .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps4_bf16_metal_math_mode,
+    } else .{
         .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16_metal_fn,
         .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16_metal_msl,
         .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16_metal_math_mode,
@@ -751,7 +817,10 @@ fn launchGroup4(
         .n3_dim = v.dims.n3,
     };
     const tiles = ceilDiv(v.dims.n0, 2 * rps) + ceilDiv(v.dims.n1, 2 * rps) + ceilDiv(v.dims.n2, 2 * rps) + ceilDiv(v.dims.n3, 2 * rps);
-    const grid: [3]u32 = .{ 1, ceilDiv(v.dims.m, rows_per_tg), tiles };
+    const grid: [3]u32 = if (comptime rows_per_tg == 1 and rps == 4)
+        .{ 1, tiles, 1 }
+    else
+        .{ 1, ceilDiv(v.dims.m, rows_per_tg), tiles };
     const tg: [3]u32 = .{ 32, 2, 1 };
     const pso = if (comptime require_fc and fusion.params.hasFnConst(root, "k_dim")) blk: {
         const fc = try buildGroup4M1FnConstants(v.dims.k, v.dims.n0, v.dims.n1, v.dims.n2, v.dims.n3);
@@ -813,6 +882,13 @@ fn encodeGroup4Q8G64Impl(
     const v = try op_contract.validate(&GROUP4_Q8_CONTRACT, .metal, &facts, {});
     const m = v.dims.m;
     if (m == 1) {
+        if (q8Group4M1Rps(v.dims.k, v.dims.n0, v.dims.n1, v.dims.n2, v.dims.n3) == 4) {
+            return launchGroup4(rq.graph_group4_q8_g64_r1_rps4_bf16.single, 1, 4, require_fc, .{
+                .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps4_bf16_metal_fn,
+                .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps4_bf16_metal_msl,
+                .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps4_bf16_metal_math_mode,
+            }, dev, cache, enc, v, spec);
+        }
         return launchGroup4(rq.graph_group4_q8_g64_r1_rps2_bf16.single, 1, 2, require_fc, .{
             .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16_metal_msl,
@@ -873,8 +949,9 @@ pub fn encodeGroup4Q8G64(
 }
 
 /// Fail-closed request-path dispatch for Group4 Q8-G64: at `M == 1` requires the prewarmed
-/// `(k_dim, n0..n3)`-specialized `r1_rps2` pipeline (`Error.PipelineNotPrepared` if missing;
-/// never falls back); at `M >= 2` uses runtime-kept `r2_rps4`/`r4_rps4` per M5 Ultra proof.
+/// `(k_dim, n0..n3)`-specialized `r1_rps4` / `r1_rps2` pipeline selected by `q8Group4M1Rps`
+/// (`Error.PipelineNotPrepared` if missing; never falls back); at `M >= 2` uses runtime-kept
+/// `r2_rps4`/`r4_rps4`/`r5..r8_rps2` per M5 Ultra proof.
 pub fn encodeGroup4Q8G64Fc(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -1043,4 +1120,21 @@ test "row_exact_qmv: fail-closed byte_offset alignment validation" {
             try std.testing.expectError(error.InvalidShape, op_contract.validate(&GROUP4_Q8_CONTRACT, .metal, &f, {}));
         }
     }
+}
+
+test "row_exact_qmv: single-owner M=1 Q8-G64 RPS selector pins served vs unserved shapes" {
+    try std.testing.expectEqual(@as(u32, 4), q8SingleM1Rps(12352, 2048));
+    try std.testing.expectEqual(@as(u32, 4), q8SingleM1Rps(9856, 2048));
+    // Output projections (2048x4096: +6.6%..+8.5% on M5 Ultra) and unmeasured shapes stay on r1_rps1.
+    try std.testing.expectEqual(@as(u32, 1), q8SingleM1Rps(2048, 4096));
+    try std.testing.expectEqual(@as(u32, 1), q8SingleM1Rps(10240, 2048));
+    try std.testing.expectEqual(@as(u32, 1), q8SingleM1Rps(2048, 2048));
+    try std.testing.expectEqual(@as(u32, 1), q8SingleM1Rps(4096, 2048));
+    try std.testing.expectEqual(@as(u32, 1), q8SingleM1Rps(13, 256));
+
+    try std.testing.expectEqual(@as(u32, 4), q8Group4M1Rps(2048, 8192, 4096, 32, 32));
+    try std.testing.expectEqual(@as(u32, 4), q8Group4M1Rps(2048, 8192, 512, 512, 640));
+    // Unmeasured Group4 shapes stay on r1_rps2.
+    try std.testing.expectEqual(@as(u32, 2), q8Group4M1Rps(2048, 512, 256, 64, 32));
+    try std.testing.expectEqual(@as(u32, 2), q8Group4M1Rps(4096, 8192, 4096, 32, 32));
 }

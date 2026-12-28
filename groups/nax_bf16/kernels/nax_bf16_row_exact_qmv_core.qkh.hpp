@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 AND MIT
 // Portions adapted from Apple MLX quantized.h (6-bit/8-bit load_vector / qdot / qmv_fast_impl),
 // Copyright © 2023-2026 Apple Inc. (MIT License, see LICENSE-MIT).
+// M=1 Q8-G64 4-row-per-simdgroup exact path (`r1_rps4` single and group4) ported verbatim from
+// mlx-serve `src/kernels/qmm/rowqmv_header.metal` and `rowqmv_qmv.metal`,
+// Copyright (c) 2026 David Dalcu (MIT License, see LICENSE-MIT and NOTICE).
 // Composable Row-Exact Affine Quantized Mat-Vec Core (`RowExactAffineQmvCore`) and Hooks.
 //
 // Produces bit-identical outputs to single-row affine `qmv_fast` for every row `m` in `1..16`
@@ -42,12 +45,14 @@ struct QsRowExactW12 {
 };
 #endif
 
-template <int kBitsVal, int kRowsVal, int kRpsVal, bool kIsGroup4, bool kVecBodyVal = true>
+template <int kBitsVal, int kRowsVal, int kRpsVal, bool kIsGroup4, bool kVecBodyVal = true, bool kMsvRps4Val = false>
 struct RowExactQmvTraits {
     static_assert(kBitsVal == 6 || kBitsVal == 8, "RowExactAffineQmvCore supports 6-bit and 8-bit G64");
     static_assert(kRowsVal >= 1 && kRowsVal <= 8, "RowExactAffineQmvCore requires ROWS in 1..8");
     static_assert(kRpsVal == 1 || kRpsVal == 2 || kRpsVal == 4, "RowExactAffineQmvCore requires RPS in {1, 2, 4}");
     static_assert(kRowsVal * kRpsVal <= 16, "RowExactAffineQmvCore register envelope ROWS * RPS <= 16");
+    static_assert(!kMsvRps4Val || (kBitsVal == 8 && kRowsVal == 1 && kRpsVal == 4),
+                  "kMsvRps4Val requires Q8, ROWS == 1, RPS == 4");
 
     QS_STATIC_CONSTEXPR int kBits = kBitsVal;
     QS_STATIC_CONSTEXPR int kGs = 64;
@@ -61,6 +66,7 @@ struct RowExactQmvTraits {
     QS_STATIC_CONSTEXPR int kRps = kRpsVal;
     QS_STATIC_CONSTEXPR bool is_group4 = kIsGroup4;
     QS_STATIC_CONSTEXPR bool kVecBody = kVecBodyVal;
+    QS_STATIC_CONSTEXPR bool kMsvRps4 = kMsvRps4Val;
 
     QS_STATIC_CONSTEXPR qs_u32 kRpsShift = (kRpsVal == 1) ? 0u : ((kRpsVal == 2) ? 1u : 2u);
     QS_STATIC_CONSTEXPR qs_u32 kTileNShift = kRpsShift + 1u;
@@ -254,6 +260,13 @@ struct RowExactQmvTraits {
     };
 
 QS_DEF_ROW_EXACT_SINGLE_LOADER(RowExactQ8G64R1Rps1Loader, 8, 1, 1, true)
+struct RowExactQ8G64R1Rps4Loader {
+    typedef RowExactQmvTraits<8, 1, 4, false, false, true> Traits;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_in[ctx.col_idx];
+    }
+};
 QS_DEF_ROW_EXACT_SINGLE_LOADER(RowExactQ8G64R2Rps2Loader, 8, 2, 2, true)
 QS_DEF_ROW_EXACT_SINGLE_LOADER(RowExactQ8G64R4Rps2Loader, 8, 4, 2, true)
 QS_DEF_ROW_EXACT_SINGLE_LOADER(RowExactQ8G64R5Rps2Loader, 8, 5, 2, true)
@@ -292,6 +305,13 @@ QS_DEF_ROW_EXACT_SINGLE_LOADER(RowExactQ6G64R8Rps2Loader, 6, 8, 2, true)
 // the K-loop); M>=5 uses the single-tile vectorized body (`r5..r8_rps2` reads weights ONCE for
 // M=5..8 with `ROWS * RPS <= 16` and zero stack spills).
 QS_DEF_ROW_EXACT_GROUP4_LOADER(RowExactGroup4Q8G64R1Rps2Loader, 8, 1, 2, false)
+struct RowExactGroup4Q8G64R1Rps4Loader {
+    typedef RowExactQmvTraits<8, 1, 4, true, false, true> Traits;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_in[ctx.col_idx];
+    }
+};
 QS_DEF_ROW_EXACT_GROUP4_LOADER(RowExactGroup4Q8G64R2Rps4Loader, 8, 2, 4, false)
 QS_DEF_ROW_EXACT_GROUP4_LOADER(RowExactGroup4Q8G64R4Rps4M4Loader, 8, 4, 4, false)
 QS_DEF_ROW_EXACT_GROUP4_LOADER(RowExactGroup4Q8G64R4Rps4Loader, 8, 4, 4, true)
@@ -1008,6 +1028,124 @@ struct RowExactAffineQmvCore {
             }
         }
     }
+    // Verbatim port of mlx-serve `src/kernels/qmm/rowqmv_header.metal` + `rowqmv_qmv.metal`
+    // (Copyright (c) 2026 David Dalcu, MIT License) for Q8-G64, M=1, RPS=4, `.mlx_safe` exact math.
+    // Scalar SSA form (zero C arrays / zero LLVM AIR stack allocas); `kb` and `kg` constant-fold
+    // when `k_dim` is specialized via Metal function constant.
+    static QS_DEVICE QS_FORCEINLINE float msv_rq_load8(
+        const device bfloat* x,
+        thread float& xt0, thread float& xt1, thread float& xt2, thread float& xt3,
+        thread float& xt4, thread float& xt5, thread float& xt6, thread float& xt7
+    ) {
+        float sum = 0.0f;
+        xt0 = float(x[0]); sum += xt0;
+        xt1 = float(x[1]); sum += xt1;
+        xt2 = float(x[2]); sum += xt2;
+        xt3 = float(x[3]); sum += xt3;
+        xt4 = float(x[4]); sum += xt4;
+        xt5 = float(x[5]); sum += xt5;
+        xt6 = float(x[6]); sum += xt6;
+        xt7 = float(x[7]); sum += xt7;
+        return sum;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE float msv_rq_qdot8(
+        const device uint8_t* w,
+        float xt0, float xt1, float xt2, float xt3,
+        float xt4, float xt5, float xt6, float xt7,
+        float scale,
+        float bias,
+        float sum
+    ) {
+        float accum = 0.0f;
+        accum += xt0 * w[0];
+        accum += xt1 * w[1];
+        accum += xt2 * w[2];
+        accum += xt3 * w[3];
+        accum += xt4 * w[4];
+        accum += xt5 * w[5];
+        accum += xt6 * w[6];
+        accum += xt7 * w[7];
+        return scale * accum + sum * bias;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void run_tile_msv_rps4_q8(
+        const device bfloat* x,
+        const device uint32_t* w_u32,
+        const device bfloat* scales,
+        const device bfloat* biases,
+        device bfloat* y_ptr,
+        uint n_out,
+        uint k_dim,
+        uint tile,
+        uint simd_gid,
+        uint simd_lid
+    ) {
+        constexpr uint VPL = 8u;
+        constexpr uint BPL = 8u;
+        constexpr uint BLOCK = 256u; // 32 * VPL
+        const uint row0 = (tile * 2u + simd_gid) * 4u;
+        if (row0 >= n_out) {
+            return;
+        }
+        const uint kb = k_dim;
+        const uint kg = k_dim >> 6;
+        const device uint8_t* w = reinterpret_cast<const device uint8_t*>(w_u32) +
+            size_t(row0) * size_t(kb) + size_t(simd_lid * BPL);
+        const device bfloat* sc = scales + size_t(row0) * size_t(kg) + size_t(simd_lid >> 3);
+        const device bfloat* bi = biases + size_t(row0) * size_t(kg) + size_t(simd_lid >> 3);
+        const device bfloat* xp = x + size_t(simd_lid * VPL);
+
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+        if (((n_out & 3u) == 0u) || (row0 + 3u < n_out)) {
+            for (uint k0 = 0u; k0 < k_dim; k0 += BLOCK) {
+                float xt0, xt1, xt2, xt3, xt4, xt5, xt6, xt7;
+                const float sum = msv_rq_load8(xp, xt0, xt1, xt2, xt3, xt4, xt5, xt6, xt7);
+                a0 += msv_rq_qdot8(w + 0u * kb, xt0, xt1, xt2, xt3, xt4, xt5, xt6, xt7, float(sc[0u * kg]), float(bi[0u * kg]), sum);
+                a1 += msv_rq_qdot8(w + 1u * kb, xt0, xt1, xt2, xt3, xt4, xt5, xt6, xt7, float(sc[1u * kg]), float(bi[1u * kg]), sum);
+                a2 += msv_rq_qdot8(w + 2u * kb, xt0, xt1, xt2, xt3, xt4, xt5, xt6, xt7, float(sc[2u * kg]), float(bi[2u * kg]), sum);
+                a3 += msv_rq_qdot8(w + 3u * kb, xt0, xt1, xt2, xt3, xt4, xt5, xt6, xt7, float(sc[3u * kg]), float(bi[3u * kg]), sum);
+                w += 32u * BPL;
+                sc += BLOCK >> 6;
+                bi += BLOCK >> 6;
+                xp += BLOCK;
+            }
+            a0 = metal::simd_sum(a0);
+            a1 = metal::simd_sum(a1);
+            a2 = metal::simd_sum(a2);
+            a3 = metal::simd_sum(a3);
+            if (simd_lid == 0u) {
+                y_ptr[row0 + 0u] = bfloat(a0);
+                y_ptr[row0 + 1u] = bfloat(a1);
+                y_ptr[row0 + 2u] = bfloat(a2);
+                y_ptr[row0 + 3u] = bfloat(a3);
+            }
+        } else {
+            const uint rem = n_out - row0;
+            const uint o1 = (rem > 1u) ? 1u : 0u;
+            const uint o2 = (rem > 2u) ? 2u : 0u;
+            for (uint k0 = 0u; k0 < k_dim; k0 += BLOCK) {
+                float xt0, xt1, xt2, xt3, xt4, xt5, xt6, xt7;
+                const float sum = msv_rq_load8(xp, xt0, xt1, xt2, xt3, xt4, xt5, xt6, xt7);
+                a0 += msv_rq_qdot8(w, xt0, xt1, xt2, xt3, xt4, xt5, xt6, xt7, float(sc[0]), float(bi[0]), sum);
+                a1 += msv_rq_qdot8(w + o1 * kb, xt0, xt1, xt2, xt3, xt4, xt5, xt6, xt7, float(sc[o1 * kg]), float(bi[o1 * kg]), sum);
+                a2 += msv_rq_qdot8(w + o2 * kb, xt0, xt1, xt2, xt3, xt4, xt5, xt6, xt7, float(sc[o2 * kg]), float(bi[o2 * kg]), sum);
+                w += 32u * BPL;
+                sc += BLOCK >> 6;
+                bi += BLOCK >> 6;
+                xp += BLOCK;
+            }
+            a0 = metal::simd_sum(a0);
+            a1 = metal::simd_sum(a1);
+            a2 = metal::simd_sum(a2);
+            if (simd_lid == 0u) {
+                y_ptr[row0] = bfloat(a0);
+                if (rem > 1u) y_ptr[row0 + 1u] = bfloat(a1);
+                if (rem > 2u) y_ptr[row0 + 2u] = bfloat(a2);
+            }
+        }
+    }
 #endif
 
     template <typename Binding, typename Bindings, typename Params>
@@ -1019,6 +1157,69 @@ struct RowExactAffineQmvCore {
 #if defined(__METAL_VERSION__)
         typedef typename Binding::in_t::Traits Traits;
         typedef typename Binding::store_t StoreT;
+        if constexpr (Traits::kMsvRps4) {
+            const uint tile = QS_BLOCK_IDX_Y();
+            const uint sg = QS_HW_WARP_ID();
+            const uint lane = QS_HW_LANE_ID();
+            const uint k_dim = p.qs__op_k_dim;
+            const device bfloat* x = reinterpret_cast<const device bfloat*>(b.qs__op_x_in);
+            if constexpr (!Traits::is_group4) {
+                run_tile_msv_rps4_q8(
+                    x,
+                    reinterpret_cast<const device uint32_t*>(b.qs__op_w_q),
+                    reinterpret_cast<const device bfloat*>(b.qs__op_scales),
+                    reinterpret_cast<const device bfloat*>(b.qs__op_biases),
+                    reinterpret_cast<device bfloat*>(b.qs__op_y_out),
+                    p.qs__op_n_dim, k_dim, tile, sg, lane
+                );
+            } else {
+                const uint n0 = p.qs__op_n0_dim;
+                const uint n1 = p.qs__op_n1_dim;
+                const uint n2 = p.qs__op_n2_dim;
+                const uint n3 = p.qs__op_n3_dim;
+                const uint t0 = (n0 + 7u) >> 3;
+                const uint t1 = (n1 + 7u) >> 3;
+                const uint t2 = (n2 + 7u) >> 3;
+                if (tile < t0) {
+                    run_tile_msv_rps4_q8(
+                        x,
+                        reinterpret_cast<const device uint32_t*>(b.qs__op_w0),
+                        reinterpret_cast<const device bfloat*>(b.qs__op_s0),
+                        reinterpret_cast<const device bfloat*>(b.qs__op_b0),
+                        reinterpret_cast<device bfloat*>(b.qs__op_y0),
+                        n0, k_dim, tile, sg, lane
+                    );
+                } else if (tile < t0 + t1) {
+                    run_tile_msv_rps4_q8(
+                        x,
+                        reinterpret_cast<const device uint32_t*>(b.qs__op_w1),
+                        reinterpret_cast<const device bfloat*>(b.qs__op_s1),
+                        reinterpret_cast<const device bfloat*>(b.qs__op_b1),
+                        reinterpret_cast<device bfloat*>(b.qs__op_y1),
+                        n1, k_dim, tile - t0, sg, lane
+                    );
+                } else if (tile < t0 + t1 + t2) {
+                    run_tile_msv_rps4_q8(
+                        x,
+                        reinterpret_cast<const device uint32_t*>(b.qs__op_w2),
+                        reinterpret_cast<const device bfloat*>(b.qs__op_s2),
+                        reinterpret_cast<const device bfloat*>(b.qs__op_b2),
+                        reinterpret_cast<device bfloat*>(b.qs__op_y2),
+                        n2, k_dim, tile - t0 - t1, sg, lane
+                    );
+                } else {
+                    run_tile_msv_rps4_q8(
+                        x,
+                        reinterpret_cast<const device uint32_t*>(b.qs__op_w3),
+                        reinterpret_cast<const device bfloat*>(b.qs__op_s3),
+                        reinterpret_cast<const device bfloat*>(b.qs__op_b3),
+                        reinterpret_cast<device bfloat*>(b.qs__op_y3),
+                        n3, k_dim, tile - t0 - t1 - t2, sg, lane
+                    );
+                }
+            }
+            return;
+        }
         if constexpr (!Traits::kVecBody) {
             constexpr int kRows = Traits::kRows;
             constexpr int kRps = Traits::kRps;
