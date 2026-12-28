@@ -170,14 +170,42 @@ fn isHint4(pack: moe_u.Pack) bool {
     return pack == .hint4l or pack == .hint4v2;
 }
 
-/// The 16 levels of a HINT4 pack in f64: HINT4L's table, or HINT4v2's (m + 11) * 126.8 / 26 * half(t * 384 + 192) / half(2880),
-/// with bit 3 of the code as the sign (tools/quantize/formats/formula_lut.py, halfbits-s384-o192-b11, before its rounding).
+/// HINT4v2's int8 levels, as every v2 pack records them (config.json hint4_v2.levels, written by the quantizer from
+/// tools/quantize/formats/formula_lut.py HalfBitsLut(384, 192, 11).table()): 16 scale rows of 16 codes, bit 3 of a code its sign.
+const HINT4V2_LEVELS_CPU = [256]i8{
+    3, 8,  14, 19, 25, 31, 43,  54,  -3, -8,  -14, -19, -25, -31, -43,  -54,
+    3, 9,  15, 21, 27, 34, 46,  59,  -3, -9,  -15, -21, -27, -34, -46,  -59,
+    3, 10, 16, 23, 30, 37, 50,  63,  -3, -10, -16, -23, -30, -37, -50,  -63,
+    4, 11, 18, 25, 32, 40, 54,  68,  -4, -11, -18, -25, -32, -40, -54,  -68,
+    4, 11, 19, 26, 34, 43, 58,  73,  -4, -11, -19, -26, -34, -43, -58,  -73,
+    4, 12, 20, 28, 36, 46, 62,  78,  -4, -12, -20, -28, -36, -46, -62,  -78,
+    4, 13, 21, 30, 39, 49, 66,  83,  -4, -13, -21, -30, -39, -49, -66,  -83,
+    5, 14, 23, 32, 41, 51, 70,  88,  -5, -14, -23, -32, -41, -51, -70,  -88,
+    5, 14, 24, 34, 43, 54, 73,  93,  -5, -14, -24, -34, -43, -54, -73,  -93,
+    5, 15, 25, 35, 45, 57, 77,  98,  -5, -15, -25, -35, -45, -57, -77,  -98,
+    5, 16, 26, 37, 48, 60, 81,  102, -5, -16, -26, -37, -48, -60, -81,  -102,
+    6, 17, 28, 39, 50, 63, 85,  107, -6, -17, -28, -39, -50, -63, -85,  -107,
+    6, 17, 29, 41, 52, 66, 89,  112, -6, -17, -29, -41, -52, -66, -89,  -112,
+    6, 18, 30, 42, 54, 69, 93,  117, -6, -18, -30, -42, -54, -69, -93,  -117,
+    6, 19, 32, 44, 57, 71, 97,  122, -6, -19, -32, -44, -57, -71, -97,  -122,
+    7, 20, 33, 46, 59, 74, 101, 127, -7, -20, -33, -46, -59, -74, -101, -127,
+};
+
 fn cpuHint4Level(pack: moe_u.Pack, m4: usize, nib: usize) f64 {
-    if (pack != .hint4v2) return @floatFromInt(HINT4_LUT_G16_CPU[m4 * 16 + nib]);
-    const h: f64 = @as(f16, @bitCast(@as(u16, @intCast((nib & 7) * 384 + 192))));
-    const top: f64 = @as(f16, @bitCast(@as(u16, 2880)));
-    const v = @as(f64, @floatFromInt(m4 + 11)) * (126.8 / 26.0) * h / top;
-    return if ((nib & 8) != 0) -v else v;
+    const levels: *const [256]i8 = if (pack == .hint4v2) &HINT4V2_LEVELS_CPU else &HINT4_LUT_G16_CPU;
+    return @floatFromInt(levels[m4 * 16 + nib]);
+}
+
+// The kernel's own f32 expression (Hint4HalfBitsLevels) for all 256 (row, code) pairs. The quantizer refuses a level within 1e-4
+// of a rounding tie and the f32 error at 127 is about 2e-5, so rint (ties to even) and the quantizer's rounding agree.
+test "moe unified parity: HINT4v2 f32 level expression == the pack's int8 levels, all 256 pairs" {
+    const k_scale: f32 = @as(f32, 126.8) / @as(f32, 26.0) / (@as(f32, 3712.0) / @as(f32, 16777216.0));
+    for (0..16) |m4| for (0..16) |nib| {
+        const bits: u16 = @intCast((nib & 7) * 384 + 192 + ((nib & 8) << 12));
+        const v = @as(f32, @as(f16, @bitCast(bits))) * (@as(f32, @floatFromInt(m4 + 11)) * k_scale);
+        try std.testing.expect(@abs(@abs(v - @trunc(v)) - 0.5) > 5e-5);
+        try std.testing.expectEqual(@as(f32, @floatFromInt(HINT4V2_LEVELS_CPU[m4 * 16 + nib])), @round(v));
+    };
 }
 
 fn cpuDotHint4lG16F64(
@@ -3774,7 +3802,7 @@ fn countDiffsU32(a: []const u32, b: []const u32, label: []const u8) usize {
     return diffs;
 }
 
-test "moe unified parity: fused-router S1 prologue 0-ULP whole MoE step across HINT8 (M=1..4), HINT4L (M=1..8), oQ4e (M=1)" {
+test "moe unified parity: fused-router S1 prologue 0-ULP whole MoE step across HINT8 (M=1..4), HINT4L and HINT4v2 (M=1..16), oQ4e (M=1)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (!isNaxMetal(&ctx)) return error.SkipZigTest;
@@ -4042,14 +4070,14 @@ test "moe unified parity: fused-router S1 prologue 0-ULP whole MoE step across H
         try std.testing.expect(mut_diffs_h8 > 0);
     }
 
-    // 2. HINT4L whole MoE step (`E = 256`, `M in {1, 2, 4, 8}`):
-    {
+    // 2. HINT4L and HINT4v2 whole MoE step (`E = 256`, `M in {1, 2, 4, 8, 16}`):
+    for ([_]moe_u.Pack{ .hint4l, .hint4v2 }) |pack| {
         var arena = try ctx.createArena(640 * 1024 * 1024);
         defer arena.deinit();
 
-        const x_all = try arena.allocTensor(&.{ 8, K_DIM }, .bfloat16);
-        const r_logits_all = try arena.allocTensor(&.{ 8, E_FULL }, .bfloat16);
-        const gate_all = try arena.allocTensor(&.{8}, .bfloat16);
+        const x_all = try arena.allocTensor(&.{ 16, K_DIM }, .bfloat16);
+        const r_logits_all = try arena.allocTensor(&.{ 16, E_FULL }, .bfloat16);
+        const gate_all = try arena.allocTensor(&.{16}, .bfloat16);
         const w_gu = try arena.allocTensor(&.{ E_FULL, 2 * INTER, K_DIM / 2 }, .uint8);
         const ms_gu = try arena.allocTensor(&.{ E_FULL, 2 * INTER, NB_K }, .uint64);
         const ws_gu = try arena.allocTensor(&.{ E_FULL, 2 * INTER, NB_K }, .float32);
@@ -4061,17 +4089,17 @@ test "moe unified parity: fused-router S1 prologue 0-ULP whole MoE step across H
         const w_sdn = try arena.allocTensor(&.{ H_DIM, NS_DIM }, .int8);
         const ws_sdn = try arena.allocTensor(&.{ NB_I, H_DIM }, .float32);
 
-        const ref_inds = try arena.allocTensor(&.{ 8, TOPK }, .uint32);
-        const ref_scores = try arena.allocTensor(&.{ 8, TOPK }, .bfloat16);
-        const ref_sw = try arena.allocTensor(&.{8 * (TOPK * INTER + NS_DIM)}, .float32);
-        const ref_act = try arena.allocTensor(&.{8 * (TOPK * INTER + NS_DIM)}, .bfloat16);
-        const ref_out = try arena.allocTensor(&.{ 8, H_DIM }, .bfloat16);
+        const ref_inds = try arena.allocTensor(&.{ 16, TOPK }, .uint32);
+        const ref_scores = try arena.allocTensor(&.{ 16, TOPK }, .bfloat16);
+        const ref_sw = try arena.allocTensor(&.{16 * (TOPK * INTER + NS_DIM)}, .float32);
+        const ref_act = try arena.allocTensor(&.{16 * (TOPK * INTER + NS_DIM)}, .bfloat16);
+        const ref_out = try arena.allocTensor(&.{ 16, H_DIM }, .bfloat16);
 
-        const fus_inds = try arena.allocTensor(&.{8 * TOPK}, .uint32);
-        const fus_scores = try arena.allocTensor(&.{8 * TOPK}, .bfloat16);
-        const fus_sw = try arena.allocTensor(&.{8 * (TOPK * INTER + NS_DIM)}, .float32);
-        const fus_act = try arena.allocTensor(&.{8 * (TOPK * INTER + NS_DIM)}, .bfloat16);
-        const fus_out = try arena.allocTensor(&.{ 8, H_DIM }, .bfloat16);
+        const fus_inds = try arena.allocTensor(&.{16 * TOPK}, .uint32);
+        const fus_scores = try arena.allocTensor(&.{16 * TOPK}, .bfloat16);
+        const fus_sw = try arena.allocTensor(&.{16 * (TOPK * INTER + NS_DIM)}, .float32);
+        const fus_act = try arena.allocTensor(&.{16 * (TOPK * INTER + NS_DIM)}, .bfloat16);
+        const fus_out = try arena.allocTensor(&.{ 16, H_DIM }, .bfloat16);
 
         fillBf16(x_all.hostSlice(u16).?, 0xF002_0001, 0.7);
         fillBf16(r_logits_all.hostSlice(u16).?, 0xF002_0002, 3.0);
@@ -4087,7 +4115,7 @@ test "moe unified parity: fused-router S1 prologue 0-ULP whole MoE step across H
         fillI8(w_sdn.hostSlice(i8).?, 0xF002_000C);
         fillF32(ws_sdn.hostSlice(f32).?, 0xF002_000D, 0.01);
 
-        for ([_]usize{ 1, 2, 4, 8 }) |m| {
+        for ([_]usize{ 1, 2, 4, 8, 16 }) |m| {
             const x_m = try x_all.sliceDim0(0, m);
             const rl_m = try r_logits_all.sliceDim0(0, m);
             const gate_m = try gate_all.sliceDim0(0, m);
@@ -4116,7 +4144,7 @@ test "moe unified parity: fused-router S1 prologue 0-ULP whole MoE step across H
                 enc.memoryBarrierBuffers();
                 if (m == 1) {
                     _ = try moe_u.encodeMoeUnifiedDecodeS1(ctx.dev, &ctx.pipelines, &enc, .{
-                        .pack = .hint4l,
+                        .pack = pack,
                         .k_dim = K_DIM,
                         .inter = INTER,
                         .ns = NS_DIM,
@@ -4133,7 +4161,7 @@ test "moe unified parity: fused-router S1 prologue 0-ULP whole MoE step across H
                     });
                     enc.memoryBarrierBuffers();
                     _ = try moe_u.encodeMoeUnifiedDecodeS2(ctx.dev, &ctx.pipelines, &enc, .{
-                        .pack = .hint4l,
+                        .pack = pack,
                         .h_dim = H_DIM,
                         .inter = INTER,
                         .ns = NS_DIM,
@@ -4151,7 +4179,7 @@ test "moe unified parity: fused-router S1 prologue 0-ULP whole MoE step across H
                     });
                 } else {
                     _ = try moe_u.encodeMoeUnifiedVerify(ctx.dev, &ctx.pipelines, &enc, .{
-                        .pack = .hint4l,
+                        .pack = pack,
                         .m_rows = @intCast(m),
                         .k_dim = K_DIM,
                         .h_dim = H_DIM,
@@ -4186,7 +4214,7 @@ test "moe unified parity: fused-router S1 prologue 0-ULP whole MoE step across H
                 var enc = try cb.beginCompute();
                 if (m == 1) {
                     const s1_res = try moe_u.encodeMoeUnifiedDecodeS1FusedRouter(ctx.dev, &ctx.pipelines, &enc, .{
-                        .pack = .hint4l,
+                        .pack = pack,
                         .k_dim = K_DIM,
                         .inter = INTER,
                         .ns = NS_DIM,
@@ -4206,7 +4234,7 @@ test "moe unified parity: fused-router S1 prologue 0-ULP whole MoE step across H
                     try std.testing.expect(s1_res.metrics.max_total_threads_per_threadgroup >= 512);
                     enc.memoryBarrierBuffers();
                     _ = try moe_u.encodeMoeUnifiedDecodeS2(ctx.dev, &ctx.pipelines, &enc, .{
-                        .pack = .hint4l,
+                        .pack = pack,
                         .h_dim = H_DIM,
                         .inter = INTER,
                         .ns = NS_DIM,
@@ -4224,7 +4252,7 @@ test "moe unified parity: fused-router S1 prologue 0-ULP whole MoE step across H
                     });
                 } else {
                     _ = try moe_u.encodeMoeUnifiedVerify(ctx.dev, &ctx.pipelines, &enc, .{
-                        .pack = .hint4l,
+                        .pack = pack,
                         .m_rows = @intCast(m),
                         .k_dim = K_DIM,
                         .h_dim = H_DIM,
@@ -4255,9 +4283,9 @@ test "moe unified parity: fused-router S1 prologue 0-ULP whole MoE step across H
                 _ = try cb.commitAndWait();
             }
 
-            try std.testing.expectEqual(@as(usize, 0), countDiffsU32(ref_inds.hostSlice(u32).?[0 .. m * TOPK], fus_inds.hostSlice(u32).?[0 .. m * TOPK], "hint4l_fused_r_inds"));
-            try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_scores.hostSlice(u16).?[0 .. m * TOPK], fus_scores.hostSlice(u16).?[0 .. m * TOPK], "hint4l_fused_r_scores"));
-            try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_out.hostSlice(u16).?[0 .. m * H_DIM], fus_out.hostSlice(u16).?[0 .. m * H_DIM], "hint4l_fused_y_out"));
+            try std.testing.expectEqual(@as(usize, 0), countDiffsU32(ref_inds.hostSlice(u32).?[0 .. m * TOPK], fus_inds.hostSlice(u32).?[0 .. m * TOPK], "hint4_fused_r_inds"));
+            try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_scores.hostSlice(u16).?[0 .. m * TOPK], fus_scores.hostSlice(u16).?[0 .. m * TOPK], "hint4_fused_r_scores"));
+            try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_out.hostSlice(u16).?[0 .. m * H_DIM], fus_out.hostSlice(u16).?[0 .. m * H_DIM], "hint4_fused_y_out"));
         }
     }
 
