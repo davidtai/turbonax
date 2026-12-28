@@ -1408,7 +1408,7 @@ fn fillCancelingInputsAndWeights(
     }
 }
 
-test "gpu-hc-unified-parity: chunked M = 9, 12, 16 (zero new pipelines) + canceling-sum reduction-order proof (HINT8 + oQ4e, L1 + L2)" {
+test "gpu-hc-unified-parity: chunked M = 9, 11, 12, 14, 16 (zero new pipelines) + canceling-sum reduction-order proof (HINT8 + oQ4e, L1 + L2)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     var arena = try ctx.createArena(64 * 1024 * 1024);
@@ -1451,16 +1451,17 @@ test "gpu-hc-unified-parity: chunked M = 9, 12, 16 (zero new pipelines) + cancel
     const uni_mixed = try allocGuardedBf16(&arena, &.{ MAX_DISPATCH_M, H });
     const uni_inj = try allocGuardedBf16(&arena, &.{ MAX_DISPATCH_M, HC });
 
-    // Round 0: general edge-row inputs across M = 9, 12, 16 (chunked 8-row dispatch).
-    // Round 1: canceling-sum reduction-order stress round across M = 1, 2, 3, 4, 5, 8, 9, 12, 16.
+    // Round 0: general edge-row inputs across M = 9, 11, 12, 14, 16 (chunked 8-row dispatch;
+    //          M = 11 [8+3] and M = 14 [8+6] mix #243 and pre-#243 L2 kernels in one call).
+    // Round 1: canceling-sum reduction-order stress round across M = 1..6, 8, 9, 11, 12, 14, 16.
     const RoundCfg = struct {
         label: []const u8,
         canceling: bool,
         ms: []const u32,
     };
     const rounds = [_]RoundCfg{
-        .{ .label = "chunked-M9-12-16", .canceling = false, .ms = &.{ 9, 12, 16 } },
-        .{ .label = "canceling-sum", .canceling = true, .ms = &.{ 1, 2, 3, 4, 5, 8, 9, 12, 16 } },
+        .{ .label = "chunked-M9-11-12-14-16", .canceling = false, .ms = &.{ 9, 11, 12, 14, 16 } },
+        .{ .label = "canceling-sum", .canceling = true, .ms = &.{ 1, 2, 3, 4, 5, 6, 8, 9, 11, 12, 14, 16 } },
     };
 
     var total_cases: usize = 0;
@@ -1803,11 +1804,9 @@ fn l1BundleFor(quant: hc.HcQuant, with_write: bool, with_inj: bool) qs.KernelBun
     unreachable;
 }
 
-fn l2BundleFor(quant: hc.HcQuant, with_inj: bool) qs.KernelBundle {
-    for (hc.hc_unified.L2_TABLE) |row| {
-        if (row.quant == quant and row.with_inj == with_inj) return row.bundle;
-    }
-    unreachable;
+fn l2BundleFor(quant: hc.HcQuant, with_inj: bool, m_rows: u32) qs.KernelBundle {
+    const tidx = hc.hc_unified.findL2Row(quant, with_inj, m_rows) orelse unreachable;
+    return hc.hc_unified.L2_TABLE[tidx].bundle;
 }
 
 test "gpu-hc-unified-parity: compiled GPU shader mutants across HINT8 and oQ4e (L1 & L2, all schedules, dual-sentinel positive control)" {
@@ -2119,22 +2118,22 @@ test "gpu-hc-unified-parity: compiled GPU shader mutants across HINT8 and oQ4e (
     const l2_q8_mutants = [_]HcShaderMutant{
         .{
             .name = "l2_q8g64_drop_inv_hc",
-            .needle = "const float v = Decoder::sumPart(b, r, tid) * inv_hc;",
-            .replacement = "const float v = Decoder::sumPart(b, r, tid);",
+            .needle = "            {\n                const float v = Decoder::sumPart(b, r, tid) * inv_hc;",
+            .replacement = "            {\n                const float v = Decoder::sumPart(b, r, tid);",
             .expect_killed_mask = 0b0001, // mixed
             .expect_unchanged_mask = 0b0010, // inj
         },
         .{
             .name = "l2_q8g64_drop_up_bias",
-            .needle = "accum += x1.w * float(c1.w);\n        return sc * accum + sum * bi;",
-            .replacement = "accum += x1.w * float(c1.w);\n        return sc * accum;",
+            .needle = "Decoder::dot4StreamsToQ(b, h0 + sgid, c, gq, x0, x1, sum, q + (sgid << 2u) * 33u);",
+            .replacement = "Decoder::dot4StreamsToQ(b, h0 + sgid, c, gq, x0, x1, 0.0f, q + (sgid << 2u) * 33u);",
             .expect_killed_mask = 0b0001, // mixed
             .expect_unchanged_mask = 0b0010, // inj
         },
         .{
             .name = "l2_q8g64_wrong_inj_scale",
-            .needle = "injv = bfloat(2.0f / (1.0f + metal::exp(-v)));",
-            .replacement = "injv = bfloat(1.0f / (1.0f + metal::exp(-v)));",
+            .needle = "                if (inj_thread) {\n                    const float v = Decoder::sumPart(b, r, R + tid) * inv_hc;\n                    injv = bfloat(2.0f / (1.0f + metal::exp(-v)));",
+            .replacement = "                if (inj_thread) {\n                    const float v = Decoder::sumPart(b, r, R + tid) * inv_hc;\n                    injv = bfloat(1.0f / (1.0f + metal::exp(-v)));",
             .expect_killed_mask = 0b0010, // inj
             .expect_unchanged_mask = 0b0001, // mixed
         },
@@ -2147,12 +2146,45 @@ test "gpu-hc-unified-parity: compiled GPU shader mutants across HINT8 and oQ4e (
         },
     };
 
+    const l2_q8_pre243_mutants = [_]HcShaderMutant{
+        .{
+            .name = "l2_q8g64_pre243_drop_inv_hc",
+            .needle = "        if (tid < R) {\n            const float v = Decoder::sumPart(b, r, tid) * inv_hc;",
+            .replacement = "        if (tid < R) {\n            const float v = Decoder::sumPart(b, r, tid);",
+            .expect_killed_mask = 0b0001, // mixed
+            .expect_unchanged_mask = 0b0010, // inj
+        },
+        .{
+            .name = "l2_q8g64_pre243_drop_up_bias",
+            .needle = "q[j * NCP + c] = Decoder::upDot8Packed(b, nj, gq, c, x0, x1, sum);",
+            .replacement = "q[j * NCP + c] = Decoder::upDot8Packed(b, nj, gq, c, x0, x1, 0.0f);",
+            .expect_killed_mask = 0b0001, // mixed
+            .expect_unchanged_mask = 0b0010, // inj
+        },
+        .{
+            .name = "l2_q8g64_pre243_wrong_inj_scale",
+            .needle = "            if (inj_thread) {\n                const float v = Decoder::sumPart(b, r, R + tid) * inv_hc;\n                injv = bfloat(2.0f / (1.0f + metal::exp(-v)));",
+            .replacement = "            if (inj_thread) {\n                const float v = Decoder::sumPart(b, r, R + tid) * inv_hc;\n                injv = bfloat(1.0f / (1.0f + metal::exp(-v)));",
+            .expect_killed_mask = 0b0010, // inj
+            .expect_unchanged_mask = 0b0001, // mixed
+        },
+        .{
+            .name = "l2_q8g64_pre243_wrong_mixed_scale",
+            .needle = "if (s == 0u) Store::storeMixed(b, r, h, bfloat(v * 0.25f));",
+            .replacement = "if (s == 0u) Store::storeMixed(b, r, h, bfloat(v * 0.5f));",
+            .expect_killed_mask = 0b0001, // mixed
+            .expect_unchanged_mask = 0b0010, // inj
+        },
+    };
+
     const l2_suites = [_]L2Suite{
         .{ .quant = .hint8, .m = 4, .mutants = &l2_hint8_mutants },  // pre-barrier n4 prefetch (k_rows<=4)
         .{ .quant = .hint8, .m = 8, .mutants = &l2_hint8_mutants },  // on-demand n4 (k_rows>4)
-        .{ .quant = .q8g64, .m = 1, .mutants = &l2_q8_mutants },      // M=1 single pipeline
-        .{ .quant = .q8g64, .m = 4, .mutants = &l2_q8_mutants },      // M=4 single pipeline
-        .{ .quant = .q8g64, .m = 8, .mutants = &l2_q8_mutants, .check_n4 = false }, // M=8 single pipeline
+        .{ .quant = .q8g64, .m = 1, .mutants = &l2_q8_mutants },      // M=1 #243 pipeline
+        .{ .quant = .q8g64, .m = 3, .mutants = &l2_q8_pre243_mutants, .check_n4 = false }, // M=3 pre-#243 NO=64
+        .{ .quant = .q8g64, .m = 4, .mutants = &l2_q8_mutants },      // M=4 #243 pipeline
+        .{ .quant = .q8g64, .m = 6, .mutants = &l2_q8_pre243_mutants, .check_n4 = false }, // M=6 pre-#243 NO=128
+        .{ .quant = .q8g64, .m = 8, .mutants = &l2_q8_mutants, .check_n4 = false }, // M=8 #243 pipeline
     };
 
     var total_l2_kills: usize = 0;
@@ -2223,7 +2255,7 @@ test "gpu-hc-unified-parity: compiled GPU shader mutants across HINT8 and oQ4e (
             }
         }
 
-        const bundle = l2BundleFor(suite.quant, true);
+        const bundle = l2BundleFor(suite.quant, true, m);
         const fc = try hc.hc_unified.buildL2FnConstants(suite.quant, m);
         const l2_spec: hc.HcL2UnifiedSpec = .{
             .quant = suite.quant,

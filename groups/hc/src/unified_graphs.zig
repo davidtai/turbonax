@@ -28,6 +28,7 @@ pub const SUPPORTED_EPS_BITS: u32 = 897988541; // 1e-6f
 /// Rule 2: strictly 1..8 only (single owner in Slice 1 `quant_decoder_hooks`, zero 9..16 variants).
 pub const MAX_BM: u32 = decoder_hooks.MAX_DECODE_VERIFY_M;
 pub const TG_THREADS: u32 = 256;
+pub const L2_AFFINE_PRE243_TG_THREADS: u32 = 320;
 
 pub const L1_HINT_TGS: u32 = 132;
 pub const L1_AFFINE_NOINJ_TGS: u32 = 128;
@@ -38,6 +39,7 @@ pub const L2_AFFINE_TGS_PER_ROW: u32 = SUPPORTED_K / 32; // 256 (8 hidden cols x
 pub const L1_SMEM_BYTES: u32 = 4160; // red[16] f32 (64 B) + stage[2048] bf16 (4096 B)
 pub const L2_ID_SMEM_BYTES: u32 = 4096; // act_tg[8 * 256] bf16 (ZERO qw SMEM for HINT8!)
 pub const L2_AFFINE_SMEM_BYTES: u32 = 512 + 32 * 33 * 4; // 4736 (acts[256] bf16 + q[32 * 33] f32; 3.7x smaller than 17408 B)
+pub const L2_AFFINE_PRE243_SMEM_BYTES: u32 = SUPPORTED_N_DOWN * 2 + 128 * 33 * 4; // 17408 (pre-#243 M=3/6 NO-tiled core)
 
 pub const AFFINE_GROUP_SIZE: u32 = 64;
 pub const AFFINE_PACK_FACTOR: u32 = 4;
@@ -46,6 +48,7 @@ pub const AFFINE_PARTS_COLS: u32 = SUPPORTED_N_DOWN + SUPPORTED_HC; // 260
 pub const FC_SLOT_ROWS: u32 = 0;
 pub const FC_SLOT_ROW_PAR: u32 = 1;
 pub const FC_SLOT_RPS: u32 = 2;
+pub const FC_SLOT_NO: u32 = 3;
 
 pub const GraphEntry = struct {
     graph: tree.Graph,
@@ -439,6 +442,102 @@ fn makeUnifiedL2Graph(
     };
 }
 
+fn makeUnifiedL2Pre243Graph(comptime with_inj: bool) tree.Graph {
+    const id_inj = if (with_inj) "_inj" else "_noinj";
+    const id = "hc_unified_l2_q8g64_pre243" ++ id_inj;
+    const sym_inj = if (with_inj) "WithInj" else "NoInj";
+    const decoder_sym = "HcAffineQ8G64L2" ++ sym_inj ++ "Decoder";
+    const store_sym = "HcUnifiedL2" ++ sym_inj ++ "IdStore";
+
+    const in_ops = [_]c.OperandDecl{ roBuf("xn", VT_BF16), roBuf("parts", VT_F32), roBuf("up_w", VT_U32), roBuf("up_s", VT_BF16), roBuf("up_b", VT_BF16) };
+    const out_id_ni = [_]c.OperandDecl{woBuf("mixed", VT_BF16)};
+    const out_id_in = [_]c.OperandDecl{ woBuf("mixed", VT_BF16), woBuf("inj", VT_BF16) };
+    const out_ops: []const c.OperandDecl = if (with_inj) &out_id_in else &out_id_ni;
+    const core_ops = [_]c.OperandDecl{ scalarU32("m_rows"), scalarF32("inv_hc") };
+
+    const H = struct {
+        const loader = tree.KernelNode.init(
+            id ++ "_loader",
+            .{
+                .role = .source_loader,
+                .in_arity = 0,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_L2,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &in_ops,
+                .needs_context = ROW_COL_CONTEXT,
+                .load_schedule = .default,
+                .block_m = MAX_BM,
+                .block_k = SUPPORTED_N_DOWN,
+                .cpp_symbol = decoder_sym,
+                .cpp_header = HDR,
+            },
+            refStub(id ++ "_loader"),
+            METAL_ONLY,
+            null,
+            null,
+        );
+        const store = tree.KernelNode.init(
+            id ++ "_store",
+            .{
+                .role = .hook_epilogue,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_L2,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = out_ops,
+                .needs_context = ROW_COL_CONTEXT,
+                .load_schedule = .default,
+                .block_m = MAX_BM,
+                .block_k = SUPPORTED_N_DOWN,
+                .cpp_symbol = store_sym,
+                .cpp_header = HDR,
+            },
+            refStub(id ++ "_store"),
+            METAL_ONLY,
+            null,
+            null,
+        );
+    };
+
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_L2,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &core_ops,
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = MAX_BM,
+                    .block_k = SUPPORTED_N_DOWN,
+                    .cpp_symbol = "HcL2UnifiedPre243Core",
+                    .cpp_header = HDR,
+                },
+                ROOT_CONSTRAINTS,
+                L2_AFFINE_PRE243_SMEM_BYTES,
+                refStub("hc_l2_unified_pre243_core"),
+                METAL_ONLY,
+                .{ .in = &H.loader, .store = &H.store },
+                makeMapSlots(&TILES_L2, VT_F32, VT_BF16),
+            ),
+        },
+    };
+}
+
 // ── 8 Unified L1 graphs (4x HINT8 + 4x oQ4e Q8-G64) ──
 pub const graph_hc_unified_l1_hint8_noinj = makeUnifiedL1Graph(.hint8, false, false);
 pub const graph_hc_unified_l1_hint8_inj = makeUnifiedL1Graph(.hint8, false, true);
@@ -450,12 +549,15 @@ pub const graph_hc_unified_l1_q8g64_inj = makeUnifiedL1Graph(.q8g64, false, true
 pub const graph_hc_unified_l1_q8g64_write_noinj = makeUnifiedL1Graph(.q8g64, true, false);
 pub const graph_hc_unified_l1_q8g64_write_inj = makeUnifiedL1Graph(.q8g64, true, true);
 
-// ── 4 Unified L2 graphs (2x HINT8 + 2x oQ4e Q8-G64; zero 8-TG starvation) ──
+// ── 6 Unified L2 graphs (2x HINT8 + 2x oQ4e Q8-G64 #243 + 2x oQ4e Q8-G64 pre-#243 M=3/6) ──
 pub const graph_hc_unified_l2_hint8_noinj = makeUnifiedL2Graph(.hint8, false);
 pub const graph_hc_unified_l2_hint8_inj = makeUnifiedL2Graph(.hint8, true);
 
 pub const graph_hc_unified_l2_q8g64_noinj = makeUnifiedL2Graph(.q8g64, false);
 pub const graph_hc_unified_l2_q8g64_inj = makeUnifiedL2Graph(.q8g64, true);
+
+pub const graph_hc_unified_l2_q8g64_pre243_noinj = makeUnifiedL2Pre243Graph(false);
+pub const graph_hc_unified_l2_q8g64_pre243_inj = makeUnifiedL2Pre243Graph(true);
 
 pub const HcUnifiedL1HintParams = params.HostParamsType(graph_hc_unified_l1_hint8_noinj.single);
 pub const HcUnifiedL1AffineParams = params.HostParamsType(graph_hc_unified_l1_q8g64_noinj.single);
@@ -475,15 +577,20 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_hc_unified_l2_hint8_inj },
     .{ .graph = graph_hc_unified_l2_q8g64_noinj },
     .{ .graph = graph_hc_unified_l2_q8g64_inj },
+    .{ .graph = graph_hc_unified_l2_q8g64_pre243_noinj },
+    .{ .graph = graph_hc_unified_l2_q8g64_pre243_inj },
 };
 
 comptime {
     @setEvalBranchQuota(500_000);
-    if (GRAPHS.len != 12) @compileError("unified_graphs.GRAPHS must contain exactly 12 served unified HC graphs");
+    if (GRAPHS.len != 14) @compileError("unified_graphs.GRAPHS must contain exactly 14 served unified HC graphs");
     if (@sizeOf(HcUnifiedL1HintParams) != 4) @compileError("HcUnifiedL1HintParams must be 4 bytes");
     if (@sizeOf(HcUnifiedL1AffineParams) != 12) @compileError("HcUnifiedL1AffineParams must be 12 bytes");
     if (@sizeOf(HcUnifiedL2HintParams) != 4) @compileError("HcUnifiedL2HintParams must be 4 bytes");
     if (@sizeOf(HcUnifiedL2AffineParams) != 8) @compileError("HcUnifiedL2AffineParams must be 8 bytes");
+    if (@sizeOf(params.HostParamsType(graph_hc_unified_l2_q8g64_pre243_noinj.single)) != @sizeOf(HcUnifiedL2AffineParams)) {
+        @compileError("pre243 L2 params size must match HcUnifiedL2AffineParams");
+    }
     for (GRAPHS) |entry| {
         const abi = params.deriveRootAbiLayout(entry.graph.single, .metal);
         if (abi.buffers.len < 5) @compileError("unified HC graph missing buffers");
@@ -491,7 +598,7 @@ comptime {
     }
 }
 
-test "hc unified_graphs: all 12 unified KGDAG graphs derive valid Metal 4.0 ABI layouts" {
+test "hc unified_graphs: all 14 unified KGDAG graphs derive valid Metal 4.0 ABI layouts" {
     inline for (GRAPHS) |entry| {
         const abi = comptime blk: {
             @setEvalBranchQuota(200_000);
