@@ -26,6 +26,8 @@ pub const MIN_GEMV_M: u32 = 1;
 pub const MAX_COMPILED_BM: u32 = 12;
 pub const MAX_COMPILED_F32_BM: u32 = 8;
 pub const FAST1_MAX_BM: u32 = 6;
+/// Served large-N `fast1` BF16 widths (`RPT=2, BN=16`). `BM=2` regressed on M5 Ultra and `BM=3` stays on FP32 alongside it.
+pub const FAST1_BF16_BMS = [_]u32{ 1, 4, 5, 6 };
 pub const LARGE_N_FAST1_THRESHOLD: u32 = 65536;
 pub const MAX_SERVED_NSG4_N: u32 = LARGE_N_FAST1_THRESHOLD - 1;
 pub const MIN_GEMV_N: u32 = 1;
@@ -4473,8 +4475,8 @@ pub const graph_nax_int8_q2_top32_rerank_blk_nolse_k16_bf16 = makeQ2MapGraph(
 );
 
 const NSG4_F32_COUNT: u32 = MAX_COMPILED_F32_BM - FAST1_MAX_BM; // BM=7..8 -> 2
-const FAST1_BF16_COUNT: u32 = 1; // Only BM=1 (`L219`) is served in BF16 at N=248320
-const TOTAL_GEMV_GRAPHS: u32 = MAX_COMPILED_BM + FAST1_BF16_COUNT + FAST1_MAX_BM + NSG4_F32_COUNT; // 12 + 1 + 6 + 2 = 21
+const FAST1_BF16_COUNT: u32 = FAST1_BF16_BMS.len; // BM in {1, 4, 5, 6} served in BF16 at N=248320 (`RPT=2, BN=16`)
+const TOTAL_GEMV_GRAPHS: u32 = MAX_COMPILED_BM + FAST1_BF16_COUNT + FAST1_MAX_BM + NSG4_F32_COUNT; // 12 + 4 + 6 + 2 = 24
 
 const ExtraGraphSpec = struct {
     graph: tree.Graph,
@@ -4540,12 +4542,15 @@ pub const GRAPHS: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.
         };
         idx += 1;
     }
-    // 1: large-N `fast1` BF16 (`RPT=2, BN=16, PAIR=false`, served row L219 only)
-    entries[idx] = .{
-        .graph = makeGemvGraph("nax_int8_gemv_i8_b256f_fast1_m1_bf16", 1, 16, &node_nax_store_bf16),
-        .gemv_tile = .{ .bm = 1, .bn = 16, .fg = 256, .nsg = 4, .rpt = 2, .pair = false, .out_f32 = false },
-    };
-    idx += 1;
+    // {1, 4, 5, 6}: large-N `fast1` BF16 (`RPT=2, BN=16, PAIR=false`, `NaxStoreBf16`)
+    for (FAST1_BF16_BMS) |bm| {
+        const name = std.fmt.comptimePrint("nax_int8_gemv_i8_b256f_fast1_m{d}_bf16", .{bm});
+        entries[idx] = .{
+            .graph = makeGemvGraph(name, bm, 16, &node_nax_store_bf16),
+            .gemv_tile = .{ .bm = bm, .bn = 16, .fg = 256, .nsg = 4, .rpt = 2, .pair = false, .out_f32 = false },
+        };
+        idx += 1;
+    }
     // 1..6: large-N `fast1` F32 (`RPT=2, BN=16, PAIR=false`, `NaxStoreF32`)
     for (0..FAST1_MAX_BM) |i| {
         const bm: u32 = @intCast(i + 1);

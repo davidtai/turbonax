@@ -124,11 +124,15 @@ fn expectF32BitsEqual(a: []const f32, b: []const f32) !void {
 
 test "gpu-fn-const-parity: comptime contract for specialized vs runtime-kept graphs (Tier 1 + Tier 2)" {
     // ── Tier 1 ──
-    // Rank 1: NaxInt8GemvCore specializes (n_dim, k_dim) only; m_dim stays runtime.
-    const r1 = nax_int8.graphs.graph_nax_int8_gemv_i8_b256f_m1_bf16.single;
-    try std.testing.expect(!comptime fusion.params.hasFnConst(r1, "m_dim"));
-    try std.testing.expect(comptime fusion.params.hasFnConst(r1, "n_dim"));
-    try std.testing.expect(comptime fusion.params.hasFnConst(r1, "k_dim"));
+    // Rank 1: NaxInt8GemvCore specializes (n_dim, k_dim) only; m_dim stays runtime across all 24 graphs.
+    inline for (nax_int8.graphs.GRAPHS) |entry| {
+        const r = entry.graph.single;
+        if (r != .gemv) continue;
+        if (comptime !std.mem.startsWith(u8, r.id(), "nax_int8_gemv_i8_b256f_")) continue;
+        try std.testing.expect(!comptime fusion.params.hasFnConst(r, "m_dim"));
+        try std.testing.expect(comptime fusion.params.hasFnConst(r, "n_dim"));
+        try std.testing.expect(comptime fusion.params.hasFnConst(r, "k_dim"));
+    }
 
     // Rank 3: Single Q8 specializes (n_dim, k_dim); Group4 specializes M=1 ONLY (r2..r8 kept runtime); Q6 kept runtime.
     inline for (.{
