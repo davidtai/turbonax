@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Fail-closed Quicksilver CBC runtime dispatch for `DenseInt8FoldCore`
-//! (16 served `turbonax_gemm_fold_m2_*` rows across 4 swizzle schedules).
+//! (16 served `turbonax_gemm_fold_m2_*` rows across 4 swizzle schedules, and DeepSeek's F32 heads).
 //!
 //! ## Ordering contract
 //! Runs on a caller-owned single-CommandBuffer `qs.Encoder`. Whenever `x` or `xs` was written
@@ -29,6 +29,10 @@ pub fn isSupportedShape(n: u32, k: u32) bool {
     return false;
 }
 
+pub fn isF32HeadK(k: u32) bool {
+    return std.mem.indexOfScalar(u32, &graphs.FOLD_F32_K, k) != null;
+}
+
 pub const DenseFoldSchedule = enum(u8) {
     /// Selects the M5 Ultra served tile schedule for `(M, N, K)`.
     auto,
@@ -51,7 +55,7 @@ pub const DenseFoldSpec = struct {
     xs: qs.Tensor,
     /// Block-major weight scales `[K / 256, N]`, F32, row-contiguous.
     ws: qs.Tensor,
-    /// Output `[M, N]`, BF16, row-contiguous, non-aliasing.
+    /// Output `[M, N]`, row-contiguous, non-aliasing: F32 for K in `graphs.FOLD_F32_K`, else BF16.
     y: qs.Tensor,
     /// Tile/swizzle schedule (`.auto` picks the served M5 Ultra schedule).
     schedule: DenseFoldSchedule = .auto,
@@ -81,17 +85,20 @@ fn validateDenseFoldDims(
     const n = try op_contract.checkedPosDimU32(wf.shape[0]);
     if (m < MIN_M or m > MAX_M) return error.InvalidShape;
     if (wf.shape[1] != xf.shape[1]) return error.InvalidShape;
-    if (!isSupportedShape(n, k)) return error.InvalidShape;
+    const f32_head = isF32HeadK(k);
+    // An F32 head takes any N. The contract's element limit on `w` and `y` bounds it, and so keeps the grid in i32 threads.
+    if (!f32_head and !isSupportedShape(n, k)) return error.InvalidShape;
+    if (yf.dtype != @as(op_contract.DType, if (f32_head) .float32 else .bfloat16)) return error.InvalidDType;
     const nb = k / FB_BLOCK;
 
     if (xsf.shape[0] != @as(i32, @intCast(nb)) or xsf.shape[1] != xf.shape[0]) return error.InvalidShape;
     if (wsf.shape[0] != @as(i32, @intCast(nb)) or wsf.shape[1] != wf.shape[0]) return error.InvalidShape;
     if (yf.shape[0] != xf.shape[0] or yf.shape[1] != wf.shape[0]) return error.InvalidShape;
 
-    // Element alignment for `xs`/`ws` (4-byte f32) and `y` (2-byte bf16).
+    // Element alignment for `xs`/`ws` (4-byte f32) and `y` (2-byte bf16 or 4-byte f32).
     if (!op_contract.isByteOffsetAligned(xsf, 4) or
         !op_contract.isByteOffsetAligned(wsf, 4) or
-        !op_contract.isByteOffsetAligned(yf, 2))
+        !op_contract.isByteOffsetAligned(yf, if (f32_head) 4 else 2))
     {
         return error.InvalidShape;
     }
@@ -114,14 +121,14 @@ fn validateDenseFoldDims(
     };
 }
 
-/// Fail-closed contract for `DenseInt8FoldCore` (`dense_i8_fold_*_bf16`).
+/// Fail-closed contract for `DenseInt8FoldCore` (`dense_i8_fold_*_bf16`, `dense_i8_fold_*_f32`).
 pub const DENSE_FOLD_CONTRACT: op_contract.OpContract(DenseFoldArg, common.Route, void, DenseFoldDims) = .{
     .args = .init(.{
         .x = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .w = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .xs = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .ws = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-        .y = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .y = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
     }),
     .kernels = .init(.{
         .metal = &.{
@@ -135,12 +142,18 @@ pub const DENSE_FOLD_CONTRACT: op_contract.OpContract(DenseFoldArg, common.Route
             fusion_gen.dense_i8_fold_64x128_sg8_s4_2d_k2048_bf16_metal_fn,
             fusion_gen.dense_i8_fold_64x128_sg8_s0_k1024_bf16_metal_fn,
             fusion_gen.dense_i8_fold_64x128_sg8_s0_k2048_bf16_metal_fn,
+            fusion_gen.dense_i8_fold_64x128_sg8_s0_k5120_f32_metal_fn,
+            fusion_gen.dense_i8_fold_64x128_sg8_s0_k7168_f32_metal_fn,
+            fusion_gen.dense_i8_fold_128x64_sg8_s3_k5120_f32_metal_fn,
+            fusion_gen.dense_i8_fold_128x64_sg8_s3_k7168_f32_metal_fn,
         },
     }),
     .dims = validateDenseFoldDims,
 };
 
 pub fn resolveAutoSchedule(m: u32, n: u32, k: u32) DenseFoldSchedule {
+    // The two generic rows of `tune.block_rows`.
+    if (isF32HeadK(k)) return if (m >= 8192) .m2_128x64_sg8_s3 else .m2_64x128_sg8_s0;
     if (k == 1024) return if (m >= 2048) .m2_64x128_sg8_s3_2d else .m2_64x128_sg8_s0;
     if (m >= 2048) {
         if (n == 12288 and k == 2048) return .m2_64x128_sg8_s4_2d;
@@ -273,6 +286,42 @@ pub fn encodeDenseFold(
                     .fn_name_z = fusion_gen.dense_i8_fold_128x64_sg8_s3_k4096_bf16_metal_fn,
                     .msl_source = fusion_gen.dense_i8_fold_128x64_sg8_s3_k4096_bf16_metal_msl,
                     .math_mode = fusion_gen.dense_i8_fold_128x64_sg8_s3_k4096_bf16_metal_math_mode,
+                },
+                dev,
+                cache,
+                enc,
+                v.ticket(),
+                spec,
+                v.dims,
+            ),
+            5120 => dispatchFoldGraph(
+                graphs.graph_dense_i8_fold_128x64_sg8_s3_k5120_f32.single,
+                128,
+                64,
+                3,
+                false,
+                .{
+                    .fn_name_z = fusion_gen.dense_i8_fold_128x64_sg8_s3_k5120_f32_metal_fn,
+                    .msl_source = fusion_gen.dense_i8_fold_128x64_sg8_s3_k5120_f32_metal_msl,
+                    .math_mode = fusion_gen.dense_i8_fold_128x64_sg8_s3_k5120_f32_metal_math_mode,
+                },
+                dev,
+                cache,
+                enc,
+                v.ticket(),
+                spec,
+                v.dims,
+            ),
+            7168 => dispatchFoldGraph(
+                graphs.graph_dense_i8_fold_128x64_sg8_s3_k7168_f32.single,
+                128,
+                64,
+                3,
+                false,
+                .{
+                    .fn_name_z = fusion_gen.dense_i8_fold_128x64_sg8_s3_k7168_f32_metal_fn,
+                    .msl_source = fusion_gen.dense_i8_fold_128x64_sg8_s3_k7168_f32_metal_msl,
+                    .math_mode = fusion_gen.dense_i8_fold_128x64_sg8_s3_k7168_f32_metal_math_mode,
                 },
                 dev,
                 cache,
@@ -416,10 +465,106 @@ pub fn encodeDenseFold(
                 spec,
                 v.dims,
             ),
+            5120 => dispatchFoldGraph(
+                graphs.graph_dense_i8_fold_64x128_sg8_s0_k5120_f32.single,
+                64,
+                128,
+                0,
+                false,
+                .{
+                    .fn_name_z = fusion_gen.dense_i8_fold_64x128_sg8_s0_k5120_f32_metal_fn,
+                    .msl_source = fusion_gen.dense_i8_fold_64x128_sg8_s0_k5120_f32_metal_msl,
+                    .math_mode = fusion_gen.dense_i8_fold_64x128_sg8_s0_k5120_f32_metal_math_mode,
+                },
+                dev,
+                cache,
+                enc,
+                v.ticket(),
+                spec,
+                v.dims,
+            ),
+            7168 => dispatchFoldGraph(
+                graphs.graph_dense_i8_fold_64x128_sg8_s0_k7168_f32.single,
+                64,
+                128,
+                0,
+                false,
+                .{
+                    .fn_name_z = fusion_gen.dense_i8_fold_64x128_sg8_s0_k7168_f32_metal_fn,
+                    .msl_source = fusion_gen.dense_i8_fold_64x128_sg8_s0_k7168_f32_metal_msl,
+                    .math_mode = fusion_gen.dense_i8_fold_64x128_sg8_s0_k7168_f32_metal_math_mode,
+                },
+                dev,
+                cache,
+                enc,
+                v.ticket(),
+                spec,
+                v.dims,
+            ),
             else => error.InvalidShape,
         },
         .auto => unreachable,
     };
+}
+
+fn fakeFoldFacts(m: u32, n: u32, k: u32, out: op_contract.DType) op_contract.Facts(DenseFoldArg) {
+    return .init(.{
+        .x = common.makeFakeFacts(&.{ m, k }, .int8, 1),
+        .w = common.makeFakeFacts(&.{ n, k }, .int8, 2),
+        .xs = common.makeFakeFacts(&.{ k / FB_BLOCK, m }, .float32, 3),
+        .ws = common.makeFakeFacts(&.{ k / FB_BLOCK, n }, .float32, 4),
+        .y = common.makeFakeFacts(&.{ m, n }, out, 5),
+    });
+}
+
+test "dense_int8/fold: F32 heads take any N, only their K, and v1's tile" {
+    const tune = @import("rf_dispatch.zig").rf_rules.tune;
+    for (graphs.FOLD_F32_K) |k| {
+        for ([_]u32{ 1, 143, 65_536, 129_280 }) |n| {
+            for ([_]u32{ MIN_M, 8191, 8192, MAX_M }) |m| {
+                const f = fakeFoldFacts(m, n, k, .float32);
+                if (@as(u64, m) * n <= op_contract.index_limit) {
+                    _ = try op_contract.validate(&DENSE_FOLD_CONTRACT, .metal, &f, {});
+                } else {
+                    try std.testing.expectError(error.ElementLimitExceeded, op_contract.validate(&DENSE_FOLD_CONTRACT, .metal, &f, {}));
+                }
+
+                const v1 = tune.pick(&tune.block_rows, "applegpu_g17d", .int8, @intCast(m), @intCast(n), @intCast(k));
+                const want: DenseFoldSchedule = if (v1.bm == 128) .m2_128x64_sg8_s3 else .m2_64x128_sg8_s0;
+                try std.testing.expectEqual(want, resolveAutoSchedule(m, n, k));
+                try std.testing.expectEqual(@as(c_int, if (v1.bm == 128) 3 else 0), v1.swz);
+                try std.testing.expect(!v1.two and v1.split == 1 and v1.nsg == 8);
+            }
+        }
+        const bf16_head = fakeFoldFacts(32, 65_536, k, .bfloat16);
+        try std.testing.expectError(error.InvalidDType, op_contract.validate(&DENSE_FOLD_CONTRACT, .metal, &bf16_head, {}));
+
+        const over_max_m = fakeFoldFacts(MAX_M + 1, 128, k, .float32);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_FOLD_CONTRACT, .metal, &over_max_m, {}));
+
+        // The largest N whose weights the contract can index, and one more.
+        const max_n: u32 = @intCast(op_contract.index_limit / k);
+        const largest = fakeFoldFacts(1, max_n, k, .float32);
+        _ = try op_contract.validate(&DENSE_FOLD_CONTRACT, .metal, &largest, {});
+        const too_many = fakeFoldFacts(1, max_n + 1, k, .float32);
+        try std.testing.expectError(error.ElementLimitExceeded, op_contract.validate(&DENSE_FOLD_CONTRACT, .metal, &too_many, {}));
+        // The largest grid stays in i32 threads.
+        for ([_]u32{ 1, 5120, 8192, MAX_M }) |m| {
+            const n: u32 = @intCast(@min(max_n, op_contract.index_limit / m));
+            const tgs = @max(foldGridTgs(64, 128, 0, false, m, n), foldGridTgs(128, 64, 3, false, m, n));
+            try std.testing.expect(tgs <= std.math.maxInt(i32) / TG_THREADS);
+        }
+
+        var unaligned = fakeFoldFacts(32, 65_536, k, .float32);
+        var y = common.makeFakeFacts(&.{ 32, 65_536 }, .float32, 5);
+        y.byte_offset = 2;
+        unaligned.set(.y, y);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_FOLD_CONTRACT, .metal, &unaligned, {}));
+    }
+    const f32_projection = fakeFoldFacts(32, 2048, 4096, .float32);
+    try std.testing.expectError(error.InvalidDType, op_contract.validate(&DENSE_FOLD_CONTRACT, .metal, &f32_projection, {}));
+    const other_k = fakeFoldFacts(32, 65_536, 6144, .float32);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_FOLD_CONTRACT, .metal, &other_k, {}));
 }
 
 test "dense_int8/fold: contract accepts valid B256F shapes and refuses bad K/scales/aliasing" {
