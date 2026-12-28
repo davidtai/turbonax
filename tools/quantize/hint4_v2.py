@@ -33,19 +33,31 @@ sys.path.insert(0, str(HERE))
 import quantize_hint4l as qh  # noqa: E402
 import splice_trunk as st  # noqa: E402
 from formats.block_lut import HINT4_LUT_G16  # noqa: E402
-from formats.formula_lut import FormulaLut, HalfBitsLut, parse  # noqa: E402
+from formats.formula_lut import FormulaLut, HalfBitsLut, HalfBitsShiftLut, parse  # noqa: E402
 from formats.gpu_lut import RoundForm, round_tensor  # noqa: E402
 from formats.job_memory import after_tensor, read_range  # noqa: E402
 
 GRID = [HalfBitsLut(s, o, b) for s, o in ((384, 192), (384, 144), (352, 132), (352, 176), (416, 156), (416, 208)) for b in (9, 11, 13)] + \
        [FormulaLut(0.008, 11), FormulaLut(0.0, 9)]  # the last two are references: cubic and evenly spaced
 V2_FORMAT = "hint4v2-g16"  # never hint4l-g16: an engine that knows only today's table must refuse a v2 pack
+V2_M8_FORMAT = "hint4v2-g16-m8"  # 8-bit selector (256 rows, 4.625 bpw)
+
+
+def _load_hint4xl_lut() -> np.ndarray:
+    import hashlib
+    import hint_spec
+    path = HERE / "data" / "lut_g16_m8_v1.npy"
+    lut = np.load(path)
+    if lut.dtype != np.int8 or lut.shape != (256, 16) or hashlib.sha256(np.ascontiguousarray(lut).tobytes()).hexdigest() != hint_spec.LUT_TABLE_SHA256:
+        raise SystemExit(f"STOP {path} is not {hint_spec.LUT_ID}")
+    return lut
 
 
 def recipe_form(lut: np.ndarray) -> RoundForm:
     """The standard recipe's rounding of an expert bank (tools/quantize/README.md), with this table."""
     s = qh.convert_settings(qh.with_parser_defaults(argparse.Namespace(src=Path("."), dst=Path("."), no_hessians=True)))
-    return RoundForm("hint4", stacked=True, group_size=16, lut=lut, passes=s["passes"], alphas=s["alphas"],
+    alphas = (0.94, 1.00, 1.06) if lut.shape[0] > 16 else s["alphas"]
+    return RoundForm("hint4", stacked=True, group_size=16, lut=lut, passes=s["passes"], alphas=alphas,
                      bf16_outer=s["bf16_scales"], damp=s["gptq_damp"], cd_iters=s["cd_iters"])
 
 
@@ -76,7 +88,17 @@ def h_error(rot: np.ndarray, q: np.ndarray, sc: np.ndarray, h: np.ndarray) -> fl
 
 def probe(a: argparse.Namespace) -> int:
     src = st.Source(a.src)
-    tables = {"hint4l": HINT4_LUT_G16, **{f.name: f.table() for f in GRID}}
+    if a.tables:
+        tables = {"hint4l": HINT4_LUT_G16}
+        for name in a.tables.split(","):
+            if name == "hint4l":
+                continue
+            elif name == "hint4xl":
+                tables["hint4xl"] = _load_hint4xl_lut()
+            else:
+                tables[name] = parse(name).table()
+    else:
+        tables = {"hint4l": HINT4_LUT_G16, **{f.name: f.table() for f in GRID}}
     rel: Dict[str, List[float]] = {k: [] for k in tables}
     banks = st.donor_bases(src.wm, {int(x) for x in a.layers.split(",")})
     for b in banks:
@@ -87,11 +109,12 @@ def probe(a: argparse.Namespace) -> int:
             rel[k].append(h_error(rot, q, sc, h))
         print(b, " ".join(f"{k}={v[-1] / rel['hint4l'][-1]:.4f}" for k, v in rel.items()), flush=True)
     ratio = {k: float(np.exp(np.mean(np.log(np.array(v) / np.array(rel["hint4l"]))))) for k, v in rel.items()}
-    best = {kind: min((k for k in ratio if k.startswith(kind)), key=ratio.get) for kind in ("halfbits", "cubic", "affine")}
+    best = {kind: min((k for k in ratio if k.startswith(kind)), key=ratio.get)
+            for kind in ("halfbits", "cubic", "affine") if any(k.startswith(kind) for k in ratio)}
     a.out.write_text(json.dumps({"banks": banks, "experts": a.experts, "relative_error": rel,
                                  "geomean_vs_hint4l": ratio, "best": best}, indent=1) + "\n")
     for k in sorted(ratio, key=ratio.get):
-        print(f"PROBE {k:18s} {ratio[k]:.4f}")
+        print(f"PROBE {k:42s} {ratio[k]:.4f}")
     print("BEST", best, flush=True)
     return 0
 
@@ -137,7 +160,10 @@ def finish(base: Path, part: Path, dst: Path, marker: Dict[str, Any], record: Di
 def pack_banks(base: Path):
     wm = json.loads((base / "model.safetensors.index.json").read_text())["weight_map"]
     cfg = json.loads((base / "config.json").read_text())
-    want = V2_FORMAT if "hint4_v2" in cfg else "hint4l-g16"
+    if "hint4_v2" in cfg:
+        want = V2_M8_FORMAT if len(cfg["hint4_v2"]["levels"]) > 16 else V2_FORMAT
+    else:
+        want = "hint4l-g16"
     if cfg["hint4l_quant"]["expert_format"] != want:
         raise SystemExit(f"{base}: experts are {cfg['hint4l_quant']['expert_format']}, want {want}")
     by: Dict[str, List[str]] = {s: [] for s in sorted(set(wm.values()))}
@@ -147,8 +173,11 @@ def pack_banks(base: Path):
 
 
 def build(a: argparse.Namespace) -> int:
-    best = json.loads(a.probe.read_text())["best"]
-    arms = [(parse(best[k]), d, begin(d)) for k, d in zip(a.kinds, a.dst, strict=True)]
+    if a.tables:
+        arms = [(parse(t), d, begin(d)) for t, d in zip(a.tables, a.dst, strict=True)]
+    else:
+        best = json.loads(a.probe.read_text())["best"]
+        arms = [(parse(best[k]), d, begin(d)) for k, d in zip(a.kinds, a.dst, strict=True)]
     wm, _cfg, by = pack_banks(a.base)
     src = st.Source(a.src)
     errs: Dict[str, Dict[str, float]] = {f.name: {} for f, _, _ in arms}
@@ -158,28 +187,35 @@ def build(a: argparse.Namespace) -> int:
         for b in banks:
             rot, h, _ = bank_input(src, a.hessians, b)
             for i, (f, _, _) in enumerate(arms):
-                codes, ms, sc, q = round_tensor(rot, h, recipe_form(f.table()))
-                if not np.array_equal(st_decode(codes, ms, f.table()), q):
+                lut = f.table()
+                codes, ms, sc, q = round_tensor(rot, h, recipe_form(lut))
+                if not np.array_equal(st_decode(codes, ms, lut), q):
                     raise SystemExit(f"{b}: the packed codes do not decode to the rounder's int8 values")
                 errs[f.name][b] = h_error(rot, q, sc, h)
+                ms_dt = "U8" if lut.shape[0] > 16 else "U64"
                 repl[i][b] = [(f"{b}.weight", "U8", list(codes.shape), codes.tobytes()),
-                              (f"{b}.mscales", "U64", list(ms.shape), ms.tobytes()),
+                              (f"{b}.mscales", ms_dt, list(ms.shape), ms.tobytes()),
                               (f"{b}.scales", "F32", list(sc.shape), sc.tobytes())]
         for i, (_, _, part) in enumerate(arms):
             new_shard(a.base, shard, part, repl[i])
         print(f"{shard}: {len(banks)} banks, {time.time() - t0:.0f} s", flush=True)
     for f, dst, part in arms:
-        finish(a.base, part, dst, {"expert_format": V2_FORMAT, "expert_layout": None}, {
-            "table": f.name, "levels": f.table().tolist(), "tool_commit": qh._tool_commit(),
+        lut = f.table()
+        fmt = V2_M8_FORMAT if lut.shape[0] > 16 else V2_FORMAT
+        finish(a.base, part, dst, {"expert_format": fmt, "expert_layout": None}, {
+            "table": f.name, "levels": lut.tolist(), "tool_commit": qh._tool_commit(),
             "rounding": "gptq, the standard recipe's settings", "hessians": qh.hessian_source(a.hessians),
             "relative_h_error": errs[f.name], "kept": "every tensor outside the routed expert banks is the base's bytes"}, wm)
     return 0
 
 
 def st_decode(codes: np.ndarray, ms: np.ndarray, lut: np.ndarray) -> np.ndarray:
-    """int8 values of a stacked HINT4L bank: codes [E, N, K/2], u64 selectors [E, N, K/256]."""
+    """int8 values of a stacked HINT4 bank: codes [E, N, K/2]; ms u64 [E, N, K/256] (16 rows) or u8 [E, N, K/16] (256 rows)."""
     E, N, hk = codes.shape
-    sel = ((ms[..., None] >> (np.arange(16, dtype=np.uint64) * np.uint64(4))) & np.uint64(15)).astype(np.uint8).reshape(E, N, -1)
+    if lut.shape[0] > 16:
+        sel = ms.astype(np.uint8).reshape(E, N, -1)
+    else:
+        sel = ((ms[..., None] >> (np.arange(16, dtype=np.uint64) * np.uint64(4))) & np.uint64(15)).astype(np.uint8).reshape(E, N, -1)
     out = np.empty((E, N, hk * 2), dtype=np.int8)
     row = np.repeat(sel, 8, axis=2).astype(np.uint16) << 4
     flat = lut.reshape(-1)
@@ -207,7 +243,8 @@ def expand(a: argparse.Namespace) -> int:
         for b in banks:
             arr = {x: src.read(f"{b}.{x}") for x in ("weight", "mscales", "scales")}
             codes = np.frombuffer(arr["weight"][2], np.uint8).reshape(arr["weight"][1])
-            ms = np.frombuffer(arr["mscales"][2], np.uint64).reshape(arr["mscales"][1])
+            ms_dt = np.uint8 if lut.shape[0] > 16 else np.uint64
+            ms = np.frombuffer(arr["mscales"][2], ms_dt).reshape(arr["mscales"][1])
             q = st_decode(codes, ms, lut)
             repl[b] = [(f"{b}.weight", "I8", list(q.shape), q.tobytes()), (f"{b}.scales", "F32", arr["scales"][1], arr["scales"][2])]
             del wm[f"{b}.mscales"]
@@ -235,9 +272,10 @@ def check(a: argparse.Namespace) -> int:
     print(f"check: {len(banks)} banks, {n} other tensors in rewritten shards compared")
     if a.expanded:
         X, lut = st.Source(a.expanded), table_of(cfg)
+        ms_dt = np.uint8 if lut.shape[0] > 16 else np.uint64
         for b in sorted(banks):
             c, m = P.read(f"{b}.weight"), P.read(f"{b}.mscales")
-            q = st_decode(np.frombuffer(c[2], np.uint8).reshape(c[1]), np.frombuffer(m[2], np.uint64).reshape(m[1]), lut)
+            q = st_decode(np.frombuffer(c[2], np.uint8).reshape(c[1]), np.frombuffer(m[2], ms_dt).reshape(m[1]), lut)
             if X.read(f"{b}.weight")[2] != q.tobytes() or X.read(f"{b}.scales") != P.read(f"{b}.scales"):
                 bad.append(f"{b}: the expanded bank is not the pack's int8 values")
     print("\n".join(f"FAIL {x}" for x in bad[:20]) or "PASS")
@@ -251,10 +289,13 @@ def main() -> int:
     p.add_argument("--src", type=Path, required=True); p.add_argument("--hessians", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True); p.add_argument("--layers", default="5,20,35")
     p.add_argument("--experts", type=int, default=32)
+    p.add_argument("--tables", default=None, help="comma-separated table names to probe (plus hint4l baseline)")
     p = sub.add_parser("build"); p.set_defaults(fn=build)
-    for x in ("src", "hessians", "base", "probe"):
+    for x in ("src", "hessians", "base"):
         p.add_argument(f"--{x}", type=Path, required=True)
-    p.add_argument("--kinds", nargs="+", required=True, choices=("halfbits", "cubic", "affine"))
+    p.add_argument("--probe", type=Path, default=None)
+    p.add_argument("--kinds", nargs="+", choices=("halfbits", "cubic", "affine"))
+    p.add_argument("--tables", nargs="+", default=None, help="explicit formula table names instead of --probe + --kinds")
     p.add_argument("--dst", type=Path, nargs="+", required=True)
     p = sub.add_parser("expand"); p.set_defaults(fn=expand)
     p.add_argument("--pack", type=Path, required=True); p.add_argument("--dst", type=Path, required=True)

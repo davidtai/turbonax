@@ -71,8 +71,62 @@ class HalfBitsLut:
         return np.rint(x).astype(np.int8)
 
 
+@dataclass(frozen=True)
+class HalfBitsShiftLut:
+    """Half-bits levels with a split scale + additive shift selector (row = k * n_scale + m):
+    low bits select scale m in 0..n_scale-1, high bits select shift k in 0..n_shift-1 evenly in [-dm, +dm].
+      - rel=False (abs): level = rint(A * ((m + b) / (n_scale - 1 + b) * u + d)),  A = 126.8 / (1 + dm)
+      - rel=True  (rel): level = rint(A * ((m + b) / (n_scale - 1 + b) * (u + d))), A = 126.8 / (1 + dm)
+    Both evaluate in one FMA + rint per weight in Metal/Zig (level = rint(fma(half, s, shift))) with zero table."""
+    step: int
+    off: int
+    n_scale: int
+    n_shift: int
+    b: int
+    dm_bp: int  # shift half-range in hundredths (e.g. 8 -> 0.08, 16 -> 0.16, 18 -> 0.18)
+    rel: bool = False
+
+    @property
+    def rows(self) -> int:
+        return self.n_scale * self.n_shift
+
+    @property
+    def dm(self) -> float:
+        return self.dm_bp / 100.0
+
+    @property
+    def name(self) -> str:
+        mode = "rel" if self.rel else "abs"
+        return f"halfbits-s{self.step}-o{self.off}-ns{self.n_scale}-nd{self.n_shift}-b{self.b}-d{self.dm_bp:02d}-{mode}"
+
+    def __post_init__(self) -> None:
+        if not (1 <= self.off and self.off + 7 * self.step < 0x7C00 and 1 <= self.b <= 256
+                and self.n_scale >= 2 and self.n_shift >= 2 and self.rows in (16, 256)
+                and 1 <= self.dm_bp <= 50):
+            raise ValueError(f"{self.name}: invalid HalfBitsShiftLut parameters")
+
+    def table(self) -> np.ndarray:
+        """int8 [n_scale * n_shift, 16] indexed by row = (k * n_scale + m) and stored 4-bit code."""
+        h = (np.arange(8) * self.step + self.off).astype(np.uint16).view(np.float16).astype(np.float64)
+        u = np.concatenate([h, -h]) / h[-1]
+        m = np.arange(self.n_scale, dtype=np.float64)
+        k = np.arange(self.n_shift, dtype=np.float64)
+        s = (m + self.b) / (self.n_scale - 1 + self.b)
+        d = self.dm * (2.0 * k - (self.n_shift - 1)) / (self.n_shift - 1)
+        raw = s[None, :, None] * (u[None, None, :] + d[:, None, None]) if self.rel else (
+            s[None, :, None] * u[None, None, :] + d[:, None, None]
+        )
+        x = (raw * (126.8 / (1.0 + self.dm))).reshape(self.rows, 16)
+        if np.min(np.abs(np.abs(x - np.floor(x)) - 0.5)) < 1e-4:
+            raise ValueError(f"{self.name}: a level lies within 1e-4 of a rounding tie")
+        return np.rint(x).astype(np.int8)
+
+
 def parse(name: str):
-    """The inverse of FormulaLut.name and HalfBitsLut.name."""
+    """The inverse of FormulaLut.name, HalfBitsLut.name, and HalfBitsShiftLut.name."""
+    ms = re.fullmatch(r"halfbits-s(\d+)-o(\d+)-ns(\d+)-nd(\d+)-b(\d+)-d(\d+)-(abs|rel)", name)
+    if ms:
+        return HalfBitsShiftLut(*map(int, ms.groups()[:6]), rel=(ms[7] == "rel"))
     m = re.fullmatch(r"halfbits-s(\d+)-o(\d+)-b(\d+)(-m8)?", name)
     if m:
         return HalfBitsLut(*map(int, m.groups()[:3]), rows=256 if m[4] else 16)
@@ -81,4 +135,4 @@ def parse(name: str):
         return FormulaLut(float(rest[0][1:]), int(rest[1][1:]))
     if kind == "affine" and len(rest) == 1 and rest[0][0] == "b":
         return FormulaLut(0.0, int(rest[0][1:]))
-    raise ValueError(f"{name!r} is not cubic-c<c>-b<b> or affine-b<b>")
+    raise ValueError(f"{name!r} is not a known formula LUT name")

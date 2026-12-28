@@ -144,7 +144,14 @@ class Fmt:
 
 
 _FMTS: Dict[str, Fmt] = {}
-FORMAT_KEYS = ("hint4l", "hint4xl", "hint4v2", "hint4v2-m8-b63", "hint4v2-m8-b103", "hint4v2-m8-b137")
+_V2_SHIFT_KEYS = {
+    "hint4v2-s4d4-b3-d08-rel": (384, 192, 4, 4, 3, 8, True),
+    "hint4v2-s4d4-b3-d08-abs": (384, 192, 4, 4, 3, 8, False),
+    "hint4v2-s8d2-b6-d08-rel": (384, 192, 8, 2, 6, 8, True),
+    "hint4v2-s16d16-b11-d16-abs": (384, 192, 16, 16, 11, 16, False),
+    "hint4v2-s16d16-b13-d18-abs": (384, 192, 16, 16, 13, 18, False),
+}
+FORMAT_KEYS = ("hint4l", "hint4xl", "hint4v2", "hint4v2-m8-b63", "hint4v2-m8-b103", "hint4v2-m8-b137", *_V2_SHIFT_KEYS)
 
 
 def fmt_of(key: str) -> Fmt:
@@ -161,6 +168,13 @@ def fmt_of(key: str) -> Fmt:
             if hashlib.sha256(np.ascontiguousarray(lut).tobytes()).hexdigest() != hint_spec.LUT_TABLE_SHA256:
                 raise SystemExit(f"STOP {path} is not {hint_spec.LUT_ID}")
             _FMTS[key] = Fmt("hint4xl", "L4G16M8-B128F", "HINT4_LUT_G16_M8", lut, 8, M8_ALPHAS)
+        elif key in _V2_SHIFT_KEYS:
+            from formats.formula_lut import HalfBitsShiftLut
+
+            t = HalfBitsShiftLut(*_V2_SHIFT_KEYS[key])
+            m8 = t.rows == 256
+            _FMTS[key] = Fmt(key, "L4G16M8-B128F-V2" if m8 else "L4G16-B128F-V2", t.name, t.table(), 8 if m8 else 4,
+                             M8_ALPHAS if m8 else ALPHAS)
         elif key in FORMAT_KEYS:
             from formats.formula_lut import HalfBitsLut
 
