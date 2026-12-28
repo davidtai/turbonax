@@ -12,6 +12,7 @@ rounder and checker that takes a table takes these.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 import numpy as np
@@ -45,8 +46,35 @@ class FormulaLut:
         return np.rint(x).astype(np.int8)
 
 
-def parse(name: str) -> FormulaLut:
-    """The inverse of FormulaLut.name."""
+@dataclass(frozen=True)
+class HalfBitsLut:
+    """The levels an IEEE half gives for free: a code is a sign bit (bit 3) and a 3-bit magnitude t, and
+    level(m, n) = rint(A * (m + b) * +-half_from_bits(t * step + off)). The half's exponent spaces the levels unevenly, so
+    the decoder needs one integer multiply-add and no int-to-float conversion. Codes 0..7 are positive, 8..15 negative."""
+    step: int
+    off: int
+    b: int
+
+    @property
+    def name(self) -> str:
+        return f"halfbits-s{self.step}-o{self.off}-b{self.b}"
+
+    def table(self) -> np.ndarray:
+        """int8 [16, 16] indexed by the stored code (not sorted: the rounders take any row order)."""
+        if not (1 <= self.off and self.off + 7 * self.step < 0x7C00 and 1 <= self.b <= 64):
+            raise ValueError(f"{self.name}: the bits must stay finite and positive")
+        h = (np.arange(8) * self.step + self.off).astype(np.uint16).view(np.float16).astype(np.float64)
+        x = 126.8 * ((np.arange(16) + self.b) / (15 + self.b))[:, None] * (np.concatenate([h, -h]) / h[-1])
+        if np.min(np.abs(np.abs(x - np.floor(x)) - 0.5)) < 1e-4:
+            raise ValueError(f"{self.name}: a level lies within 1e-4 of a rounding tie")
+        return np.rint(x).astype(np.int8)
+
+
+def parse(name: str):
+    """The inverse of FormulaLut.name and HalfBitsLut.name."""
+    m = re.fullmatch(r"halfbits-s(\d+)-o(\d+)-b(\d+)", name)
+    if m:
+        return HalfBitsLut(*map(int, m.groups()))
     kind, *rest = name.split("-")
     if kind == "cubic" and len(rest) == 2 and rest[0][0] == "c" and rest[1][0] == "b":
         return FormulaLut(float(rest[0][1:]), int(rest[1][1:]))

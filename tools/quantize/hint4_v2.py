@@ -2,13 +2,13 @@
 """The quality trial of HINT4 v2 (turbonax #268): HINT4L packs whose 16 x 16 table comes from a formula.
 
     hint4_v2.py probe  --src <16-bit source> --hessians <dir> --out <probe.json> [--layers 5,20,35] [--experts 32]
-    hint4_v2.py build  --src <16-bit source> --hessians <dir> --base <HINT4L pack> --probe <probe.json> --dst <cubic pack> <affine pack>
+    hint4_v2.py build  --src <16-bit source> --hessians <dir> --base <HINT4L pack> --probe <probe.json> --kinds halfbits --dst <pack>
     hint4_v2.py expand --pack <HINT4L or v2 pack> --dst <int8 pack>
     hint4_v2.py check  --base <HINT4L pack> --pack <v2 pack> [--expanded <int8 pack>]
 
 probe:  rounds the same expert banks with GPTQ on the collected Hessians for a grid of tables (today's HINT4L table
-        first) and writes each table's Hessian-weighted error relative to HINT4L's. It names the best cubic and affine.
-build:  both packs in one pass over the source. The routed expert banks are rounded with the standard recipe's settings
+        first) and writes each table's Hessian-weighted error relative to HINT4L's. It names the best table of each kind.
+build:  one pack for each of --kinds (halfbits, cubic, affine) in one pass over the source. The routed expert banks are rounded with the standard recipe's settings
         and one formula table each; every other tensor is the base pack's bytes (shards without a bank: hard links).
 expand: the routed experts decoded to int8 (`I8` weights and the same `F32` scales, HINT8's own form), so that a pack is
         measured on the served HINT8 kernels before a v2 decoder exists. Lossless: the int8 values are what HINT4 means.
@@ -33,12 +33,13 @@ sys.path.insert(0, str(HERE))
 import quantize_hint4l as qh  # noqa: E402
 import splice_trunk as st  # noqa: E402
 from formats.block_lut import HINT4_LUT_G16  # noqa: E402
-from formats.formula_lut import FormulaLut, parse  # noqa: E402
+from formats.formula_lut import FormulaLut, HalfBitsLut, parse  # noqa: E402
 from formats.gpu_lut import RoundForm, round_tensor  # noqa: E402
 from formats.job_memory import after_tensor, read_range  # noqa: E402
 
-GRID = [FormulaLut(c, b) for c in (0.006, 0.007, 0.008, 0.009, 0.011) for b in (9, 11, 13)] + \
-       [FormulaLut(0.0, b) for b in (4, 6, 9, 11, 13)]
+GRID = [HalfBitsLut(s, o, b) for s, o in ((384, 192), (384, 144), (352, 132), (352, 176), (416, 156), (416, 208)) for b in (9, 11, 13)] + \
+       [FormulaLut(0.008, 11), FormulaLut(0.0, 9)]  # the last two are references: cubic and evenly spaced
+V2_FORMAT = "hint4v2-g16"  # never hint4l-g16: an engine that knows only today's table must refuse a v2 pack
 
 
 def recipe_form(lut: np.ndarray) -> RoundForm:
@@ -86,7 +87,7 @@ def probe(a: argparse.Namespace) -> int:
             rel[k].append(h_error(rot, q, sc, h))
         print(b, " ".join(f"{k}={v[-1] / rel['hint4l'][-1]:.4f}" for k, v in rel.items()), flush=True)
     ratio = {k: float(np.exp(np.mean(np.log(np.array(v) / np.array(rel["hint4l"]))))) for k, v in rel.items()}
-    best = {kind: min((k for k in ratio if k.startswith(kind)), key=ratio.get) for kind in ("cubic", "affine")}
+    best = {kind: min((k for k in ratio if k.startswith(kind)), key=ratio.get) for kind in ("halfbits", "cubic", "affine")}
     a.out.write_text(json.dumps({"banks": banks, "experts": a.experts, "relative_error": rel,
                                  "geomean_vs_hint4l": ratio, "best": best}, indent=1) + "\n")
     for k in sorted(ratio, key=ratio.get):
@@ -136,8 +137,9 @@ def finish(base: Path, part: Path, dst: Path, marker: Dict[str, Any], record: Di
 def pack_banks(base: Path):
     wm = json.loads((base / "model.safetensors.index.json").read_text())["weight_map"]
     cfg = json.loads((base / "config.json").read_text())
-    if cfg["hint4l_quant"]["expert_format"] != "hint4l-g16":
-        raise SystemExit(f"{base}: experts are {cfg['hint4l_quant']['expert_format']}, want hint4l-g16")
+    want = V2_FORMAT if "hint4_v2" in cfg else "hint4l-g16"
+    if cfg["hint4l_quant"]["expert_format"] != want:
+        raise SystemExit(f"{base}: experts are {cfg['hint4l_quant']['expert_format']}, want {want}")
     by: Dict[str, List[str]] = {s: [] for s in sorted(set(wm.values()))}
     for b in st.donor_bases(wm, set(range(1000))):
         by[wm[f"{b}.weight"]].append(b)
@@ -146,7 +148,7 @@ def pack_banks(base: Path):
 
 def build(a: argparse.Namespace) -> int:
     best = json.loads(a.probe.read_text())["best"]
-    arms = [(parse(best[k]), d, begin(d)) for k, d in zip(("cubic", "affine"), a.dst)]
+    arms = [(parse(best[k]), d, begin(d)) for k, d in zip(a.kinds, a.dst, strict=True)]
     wm, _cfg, by = pack_banks(a.base)
     src = st.Source(a.src)
     errs: Dict[str, Dict[str, float]] = {f.name: {} for f, _, _ in arms}
@@ -167,8 +169,8 @@ def build(a: argparse.Namespace) -> int:
             new_shard(a.base, shard, part, repl[i])
         print(f"{shard}: {len(banks)} banks, {time.time() - t0:.0f} s", flush=True)
     for f, dst, part in arms:
-        finish(a.base, part, dst, {}, {
-            "table": f.name, "c": f.c, "b": f.b, "levels": f.table().tolist(), "tool_commit": qh._tool_commit(),
+        finish(a.base, part, dst, {"expert_format": V2_FORMAT, "expert_layout": None}, {
+            "table": f.name, "levels": f.table().tolist(), "tool_commit": qh._tool_commit(),
             "rounding": "gptq, the standard recipe's settings", "hessians": qh.hessian_source(a.hessians),
             "relative_h_error": errs[f.name], "kept": "every tensor outside the routed expert banks is the base's bytes"}, wm)
     return 0
@@ -252,7 +254,8 @@ def main() -> int:
     p = sub.add_parser("build"); p.set_defaults(fn=build)
     for x in ("src", "hessians", "base", "probe"):
         p.add_argument(f"--{x}", type=Path, required=True)
-    p.add_argument("--dst", type=Path, nargs=2, required=True)
+    p.add_argument("--kinds", nargs="+", required=True, choices=("halfbits", "cubic", "affine"))
+    p.add_argument("--dst", type=Path, nargs="+", required=True)
     p = sub.add_parser("expand"); p.set_defaults(fn=expand)
     p.add_argument("--pack", type=Path, required=True); p.add_argument("--dst", type=Path, required=True)
     p = sub.add_parser("check"); p.set_defaults(fn=check)

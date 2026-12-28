@@ -8,18 +8,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import hint4_v2 as v2  # noqa: E402
 import splice_trunk as st  # noqa: E402
 from formats.block_lut import HINT4_LUT_G16, unpack_lut_moe  # noqa: E402
-from formats.formula_lut import FormulaLut, parse  # noqa: E402
+from formats.formula_lut import HalfBitsLut, parse  # noqa: E402
 
 
 def tables():
     for f in v2.GRID:
         t = f.table()
         assert parse(f.name) == f and t.max() == 127 and t.min() == -127
-        assert (t == -t[:, ::-1]).all() and (np.diff(t.astype(int), axis=1) > 0).all(), f.name
+        assert (np.sort(t, 1) == -np.sort(t, 1)[:, ::-1]).all() and (np.diff(np.sort(t.astype(int), 1), axis=1) > 0).all(), f.name
         # the decoder's f32 arithmetic gives the same int8 values as the f64 table
-        u = np.arange(16, dtype=np.float32) - np.float32(7.5)
-        s = np.float32(f.amp) * (np.arange(16, dtype=np.float32) + np.float32(f.b))
-        assert (np.rint(s[:, None] * (u * (np.float32(f.c) * (u * u) + np.float32(1)))).astype(int) == t).all(), f.name
+        code, row = np.arange(16), np.arange(16, dtype=np.float32) + np.float32(f.b)
+        if isinstance(f, HalfBitsLut):
+            bits = ((code & 7) * f.step + f.off) | ((code & 8) << 12)
+            h = bits.astype(np.uint16).view(np.float16).astype(np.float32)
+            got = (row * np.float32(126.8 / (15 + f.b) / float(h[7])))[:, None] * h
+        else:
+            u = code.astype(np.float32) - np.float32(7.5)
+            got = (np.float32(f.amp) * row)[:, None] * (u * (np.float32(f.c) * (u * u) + np.float32(1)))
+        assert (np.rint(got).astype(int) == t).all(), f.name
     for bad in ("cubic-b3", "affine-c1-b2", "x"):
         try:
             parse(bad)
@@ -47,14 +53,14 @@ def packs():
               f"{b}.scales": "a.safetensors", "lm_head.weight": "b.safetensors"}
         (base / "model.safetensors.index.json").write_text(json.dumps({"weight_map": wm}))
         (base / "config.json").write_text(json.dumps({"hint4l_quant": {"expert_format": "hint4l-g16"}}))
-        f = FormulaLut(0.008, 11)
+        f = HalfBitsLut(384, 192, 11)
         pack = Path(d) / "v2"
         part = v2.begin(pack)
         c2 = rng.integers(0, 256, codes.shape, dtype=np.uint8)
         for s, r in (("a.safetensors", {b: [(f"{b}.weight", "U8", list(c2.shape), c2.tobytes()), (f"{b}.mscales", "U64", list(ms.shape), ms.tobytes()),
                                             (f"{b}.scales", "F32", list(sc.shape), sc.tobytes())]}), ("b.safetensors", {})):
             v2.new_shard(base, s, part, r)
-        v2.finish(base, part, pack, {}, {"table": f.name, "levels": f.table().tolist()}, wm)
+        v2.finish(base, part, pack, {"expert_format": v2.V2_FORMAT}, {"table": f.name, "levels": f.table().tolist()}, wm)
         for src, lut, cc in ((base, HINT4_LUT_G16, codes), (pack, f.table(), c2)):
             x = Path(d) / (src.name + "-i8")
             assert v2.expand(argparse.Namespace(pack=src, dst=x)) == 0
@@ -62,6 +68,8 @@ def packs():
             assert (got == unpack_lut_moe(cc, ms, sc, group_size=16, lut=lut)[0]).all()  # the repository's own decoder
             assert json.loads((x / "config.json").read_text())["hint4l_quant"]["expert_format"] == "hint8"
             assert v2.check(argparse.Namespace(base=base, pack=src, expanded=x)) == 0
+        cfg = json.loads((pack / "config.json").read_text())
+        assert cfg["hint4l_quant"]["expert_format"] == "hint4v2-g16" and (v2.table_of(cfg) == f.table()).all()
         # planted faults: another table's expansion, and a changed tensor outside the banks
         assert v2.check(argparse.Namespace(base=base, pack=pack, expanded=Path(d) / "base-i8")) == 1
         raw = bytearray((pack / "a.safetensors").read_bytes())
