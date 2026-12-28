@@ -6,14 +6,14 @@
 
 Ten graphs in `groups/nax_int8/src/moe_unified_graphs.zig` (7 base + 3 fused-router Stage 1):
 
-- **Stage 1 (`MoeUnifiedDecodeS1Core`, 0 B SMEM):**
-  - `nax_int8_moe_unified_decode_s1_hint8_bf16` (`.in = MoeHint8Decoder -> MoeHint8SharedDecoder`, `.store = MoeUnifiedS1SwF32Store -> Fwht256RotEpilogue`)
-  - `nax_int8_moe_unified_decode_s1_hint4l_bf16` (`.in = MoeHint4lDecoder -> MoeHint4lSharedI8Decoder`, `.store = MoeUnifiedS1SwF32Store -> Fwht256RotEpilogue`)
-  - `nax_int8_moe_unified_decode_s1_oq4e_bf16` (`.in = MoeAffineQ4G64Decoder -> MoeAffineQ8G128SharedDecoder`, `.store = MoeUnifiedS1Oq4eStore -> Bf16IdentityEpilogue`)
-- **Stage 1 with folded 0-ULP Router Softmax + Top-8 prologue (`MoeUnifiedDecodeS1Core` + `moe_router_topk_inline.qkh.hpp`, 0 B SMEM, 0 barriers):**
-  - `nax_int8_moe_unified_decode_s1_router_hint8_bf16` (`MoeS1RouterHintPrologue`, descending order, exact match to `MoeRouterSoftmaxCore`)
-  - `nax_int8_moe_unified_decode_s1_router_hint4l_bf16` (`MoeS1RouterHintPrologue`, descending order, exact match to `MoeRouterSoftmaxCore`)
-  - `nax_int8_moe_unified_decode_s1_router_oq4e_bf16` (`MoeS1RouterOq4ePrologue`, ascending order, exact match to `MoeRouterTopkMlxCore`)
+- **Stage 1 (`MoeUnifiedDecodeS1Core`):**
+  - `nax_int8_moe_unified_decode_s1_hint8_bf16` (SMEM `0 B`, `.in = MoeHint8Decoder -> MoeHint8SharedDecoder`, `.store = MoeUnifiedS1SwF32Store -> Fwht256RotEpilogue`)
+  - `nax_int8_moe_unified_decode_s1_hint4l_bf16` (SMEM `1024 B` `lut_tg[256]`, `.in = MoeHint4lDecoder -> MoeHint4lSharedI8Decoder`, `.store = MoeUnifiedS1SwF32Store -> Fwht256RotEpilogue`)
+  - `nax_int8_moe_unified_decode_s1_oq4e_bf16` (SMEM `0 B`, `.in = MoeAffineQ4G64Decoder -> MoeAffineQ8G128SharedDecoder`, `.store = MoeUnifiedS1Oq4eStore -> Bf16IdentityEpilogue`)
+- **Stage 1 with folded 0-ULP Router Softmax + Top-8 prologue (`MoeUnifiedDecodeS1Core` + `moe_router_topk_inline.qkh.hpp`):**
+  - `nax_int8_moe_unified_decode_s1_router_hint8_bf16` (SMEM `0 B`, `MoeS1RouterHintPrologue`, descending order, exact match to `MoeRouterSoftmaxCore`)
+  - `nax_int8_moe_unified_decode_s1_router_hint4l_bf16` (SMEM `1024 B` `lut_tg[256]`, `MoeS1RouterHintPrologue`, descending order, exact match to `MoeRouterSoftmaxCore`)
+  - `nax_int8_moe_unified_decode_s1_router_oq4e_bf16` (SMEM `0 B`, `MoeS1RouterOq4ePrologue`, ascending order, exact match to `MoeRouterTopkMlxCore`)
 - **Mid FWHT256 (`MoeUnifiedMidFwht256Core`, 0 B SMEM, HINT8/4L):**
   - `nax_int8_moe_unified_mid_fwht256_bf16` (`.in = MoeUnifiedMidSwF32Loader`, `.store = MoeUnifiedS1ActStore -> Fwht256RotEpilogue`)
 - **Stage 2 (`MoeUnifiedDecodeS2WsumCore`):**
@@ -26,7 +26,7 @@ flowchart LR
   subgraph S1["MoeUnifiedDecodeS1Core (3 graphs)"]
     x1["x_in BF16, inds U32<br/>routed + shared weights"]
     in1["in slot<br/>RoutedDecoder -> SharedDecoder"]
-    c1["MoeUnifiedDecodeS1Core<br/>TG (32, 2, 1), 0 B SMEM"]
+    c1["MoeUnifiedDecodeS1Core<br/>TG (32, 2, 1), 0 B / 1024 B HINT4L SMEM"]
     st1["store slot<br/>S1Store -> Epilogue"]
     y1["HINT8/4L: sw_out F32<br/>oQ4e: act_out + gate_out BF16"]
     x1 --> in1 --> c1 --> st1 --> y1
