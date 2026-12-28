@@ -775,13 +775,14 @@ test "gpu-oq4e-verify-parity: Q8-G64 & Q6-G64 RowExact 0-ULP M=1..8 (RED on affi
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc, .{ .bits = 8, .group_size = 64 }, x_all, w8, s8, b8, y_old, null);
-        _ = try nax_bf16.row_exact_qmv.encodeQ8G64(ctx.dev, &ctx.pipelines, &enc, .{
+        const r8 = try nax_bf16.row_exact_qmv.encodeQ8G64(ctx.dev, &ctx.pipelines, &enc, .{
             .x_in = x_all,
             .w_q = w8,
             .scales = s8,
             .biases = b8,
             .y_out = y_new,
         });
+        try std.testing.expectEqual(@as(u32, 1), r8.grid[1]);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -791,4 +792,199 @@ test "gpu-oq4e-verify-parity: Q8-G64 & Q6-G64 RowExact 0-ULP M=1..8 (RED on affi
     logDiff("q8g64_new_row_exact_qmv_M8", "8x512", q8_new);
     try std.testing.expect(q8_old.diffs > 0);
     try std.testing.expectEqual(@as(usize, 0), q8_new.diffs);
+
+    // Exhaustive M=2..8 single-pass (grid.y == 1) 0-ULP parity vs M=1 for Single Q8-G64 + mutant kill.
+    for ([_]usize{ 2, 3, 4, 5, 6, 7, 8 }) |m| {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const r = try nax_bf16.row_exact_qmv.encodeQ8G64(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = firstRows(x_all, m),
+            .w_q = w8,
+            .scales = s8,
+            .biases = b8,
+            .y_out = firstRows(y_new, m),
+        });
+        try std.testing.expectEqual(@as(u32, 1), r.grid[1]);
+        enc.end();
+        _ = try cb.commitAndWait();
+        try std.testing.expectEqual(@as(usize, 0), diffCountU16(y_new.hostSlice(u16).?[0 .. m * N], y_ref[0 .. m * N]));
+    }
+    {
+        const s_sl = s8.hostSlice(u16).?;
+        const orig = s_sl[19];
+        s_sl[19] = orig ^ 0x8000;
+        defer s_sl[19] = orig;
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try nax_bf16.row_exact_qmv.encodeQ8G64(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = firstRows(x_all, 5),
+            .w_q = w8,
+            .scales = s8,
+            .biases = b8,
+            .y_out = firstRows(y_new, 5),
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+        try std.testing.expect(diffCountU16(y_new.hostSlice(u16).?[0 .. 5 * N], y_ref[0 .. 5 * N]) > 0);
+    }
+
+    // Exhaustive M=2..8 single-pass (grid.y == 1) 0-ULP parity vs M=1 for Q6-G64 (BF16 & F32-direct) + odd N=515 tail + mutant kill.
+    const N6: usize = 515;
+    const w6 = try arena.allocTensor(&.{ N6, (K * 6) / 32 }, .uint32);
+    const s6 = try arena.allocTensor(&.{ N6, K / 64 }, .bfloat16);
+    const b6 = try arena.allocTensor(&.{ N6, K / 64 }, .bfloat16);
+    fillU32Random(w6.hostSlice(u32).?, 0xB002);
+    fillBf16Random(s6.hostSlice(u16).?, 0xB003, 0.05);
+    fillBf16Random(b6.hostSlice(u16).?, 0xB004, 0.05);
+
+    const y6_one = try arena.allocTensor(&.{ 1, N6 }, .bfloat16);
+    const y6_ref = try std.testing.allocator.alloc(u16, MAX_M * N6);
+    defer std.testing.allocator.free(y6_ref);
+    for (0..MAX_M) |r| {
+        @memcpy(x_one.hostSlice(u16).?, x_all.hostSlice(u16).?[r * K ..][0..K]);
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try nax_bf16.row_exact_qmv.encodeQ6G64(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = x_one,
+            .w_q = w6,
+            .scales = s6,
+            .biases = b6,
+            .y_out = y6_one,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+        @memcpy(y6_ref[r * N6 ..][0..N6], y6_one.hostSlice(u16).?);
+    }
+    const y6_bf16 = try arena.allocTensor(&.{ MAX_M, N6 }, .bfloat16);
+    const y6_f32 = try arena.allocTensor(&.{ MAX_M, N6 }, .float32);
+    for ([_]usize{ 2, 3, 4, 5, 6, 7, 8 }) |m| {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const rb = try nax_bf16.row_exact_qmv.encodeQ6G64(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = firstRows(x_all, m),
+            .w_q = w6,
+            .scales = s6,
+            .biases = b6,
+            .y_out = firstRows(y6_bf16, m),
+        });
+        const rf = try nax_bf16.row_exact_qmv.encodeQ6G64(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = firstRows(x_all, m),
+            .w_q = w6,
+            .scales = s6,
+            .biases = b6,
+            .y_out = firstRows(y6_f32, m),
+        });
+        try std.testing.expectEqual(@as(u32, 1), rb.grid[1]);
+        try std.testing.expectEqual(@as(u32, 1), rf.grid[1]);
+        enc.end();
+        _ = try cb.commitAndWait();
+        try std.testing.expectEqual(@as(usize, 0), diffCountU16(y6_bf16.hostSlice(u16).?[0 .. m * N6], y6_ref[0 .. m * N6]));
+        for (y6_f32.hostSlice(f32).?[0 .. m * N6], y6_ref[0 .. m * N6]) |got_f, want_bf16| {
+            try std.testing.expectEqual(@as(u32, want_bf16) << 16, @as(u32, @bitCast(got_f)));
+        }
+    }
+    {
+        const s_sl = s6.hostSlice(u16).?;
+        const orig = s_sl[23];
+        s_sl[23] = orig ^ 0x8000;
+        defer s_sl[23] = orig;
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try nax_bf16.row_exact_qmv.encodeQ6G64(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = firstRows(x_all, 7),
+            .w_q = w6,
+            .scales = s6,
+            .biases = b6,
+            .y_out = firstRows(y6_bf16, 7),
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+        try std.testing.expect(diffCountU16(y6_bf16.hostSlice(u16).?[0 .. 7 * N6], y6_ref[0 .. 7 * N6]) > 0);
+    }
+
+    // Exhaustive M=2..8 single-pass (grid.y == 1) 0-ULP parity vs M=1 for Group4 Q8-G64 (odd/even N) + mutant kill.
+    const G4_NS = [_]usize{ 513, 256, 35, 32 };
+    var g4_w: [4]qs.Tensor = undefined;
+    var g4_s: [4]qs.Tensor = undefined;
+    var g4_b: [4]qs.Tensor = undefined;
+    var g4_y1: [4]qs.Tensor = undefined;
+    var g4_ym: [4]qs.Tensor = undefined;
+    var g4_ref: [4][]u16 = undefined;
+    for (G4_NS, 0..) |gn, gi| {
+        g4_w[gi] = try arena.allocTensor(&.{ @intCast(gn), K / 4 }, .uint32);
+        g4_s[gi] = try arena.allocTensor(&.{ @intCast(gn), K / 64 }, .bfloat16);
+        g4_b[gi] = try arena.allocTensor(&.{ @intCast(gn), K / 64 }, .bfloat16);
+        g4_y1[gi] = try arena.allocTensor(&.{ 1, @intCast(gn) }, .bfloat16);
+        g4_ym[gi] = try arena.allocTensor(&.{ MAX_M, @intCast(gn) }, .bfloat16);
+        g4_ref[gi] = try std.testing.allocator.alloc(u16, MAX_M * gn);
+        fillU32Random(g4_w[gi].hostSlice(u32).?, 0xC100 + gi * 17);
+        fillBf16Random(g4_s[gi].hostSlice(u16).?, 0xC200 + gi * 17, 0.05);
+        fillBf16Random(g4_b[gi].hostSlice(u16).?, 0xC300 + gi * 17, 0.05);
+    }
+    defer for (g4_ref) |buf| std.testing.allocator.free(buf);
+
+    for (0..MAX_M) |r| {
+        @memcpy(x_one.hostSlice(u16).?, x_all.hostSlice(u16).?[r * K ..][0..K]);
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try nax_bf16.row_exact_qmv.encodeGroup4Q8G64(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = x_one,
+            .m0 = .{ .w_q = g4_w[0], .scales = g4_s[0], .biases = g4_b[0] },
+            .m1 = .{ .w_q = g4_w[1], .scales = g4_s[1], .biases = g4_b[1] },
+            .m2 = .{ .w_q = g4_w[2], .scales = g4_s[2], .biases = g4_b[2] },
+            .m3 = .{ .w_q = g4_w[3], .scales = g4_s[3], .biases = g4_b[3] },
+            .y0 = g4_y1[0],
+            .y1 = g4_y1[1],
+            .y2 = g4_y1[2],
+            .y3 = g4_y1[3],
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+        for (G4_NS, 0..) |gn, gi| {
+            @memcpy(g4_ref[gi][r * gn ..][0..gn], g4_y1[gi].hostSlice(u16).?);
+        }
+    }
+    for ([_]usize{ 2, 3, 4, 5, 6, 7, 8 }) |m| {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const rg = try nax_bf16.row_exact_qmv.encodeGroup4Q8G64(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = firstRows(x_all, m),
+            .m0 = .{ .w_q = g4_w[0], .scales = g4_s[0], .biases = g4_b[0] },
+            .m1 = .{ .w_q = g4_w[1], .scales = g4_s[1], .biases = g4_b[1] },
+            .m2 = .{ .w_q = g4_w[2], .scales = g4_s[2], .biases = g4_b[2] },
+            .m3 = .{ .w_q = g4_w[3], .scales = g4_s[3], .biases = g4_b[3] },
+            .y0 = firstRows(g4_ym[0], m),
+            .y1 = firstRows(g4_ym[1], m),
+            .y2 = firstRows(g4_ym[2], m),
+            .y3 = firstRows(g4_ym[3], m),
+        });
+        try std.testing.expectEqual(@as(u32, 1), rg.grid[1]);
+        enc.end();
+        _ = try cb.commitAndWait();
+        for (G4_NS, 0..) |gn, gi| {
+            try std.testing.expectEqual(@as(usize, 0), diffCountU16(g4_ym[gi].hostSlice(u16).?[0 .. m * gn], g4_ref[gi][0 .. m * gn]));
+        }
+    }
+    {
+        const s_sl = g4_s[2].hostSlice(u16).?;
+        const orig = s_sl[11];
+        s_sl[11] = orig ^ 0x8000;
+        defer s_sl[11] = orig;
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try nax_bf16.row_exact_qmv.encodeGroup4Q8G64(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = firstRows(x_all, 6),
+            .m0 = .{ .w_q = g4_w[0], .scales = g4_s[0], .biases = g4_b[0] },
+            .m1 = .{ .w_q = g4_w[1], .scales = g4_s[1], .biases = g4_b[1] },
+            .m2 = .{ .w_q = g4_w[2], .scales = g4_s[2], .biases = g4_b[2] },
+            .m3 = .{ .w_q = g4_w[3], .scales = g4_s[3], .biases = g4_b[3] },
+            .y0 = firstRows(g4_ym[0], 6),
+            .y1 = firstRows(g4_ym[1], 6),
+            .y2 = firstRows(g4_ym[2], 6),
+            .y3 = firstRows(g4_ym[3], 6),
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+        try std.testing.expect(diffCountU16(g4_ym[2].hostSlice(u16).?[0 .. 6 * G4_NS[2]], g4_ref[2][0 .. 6 * G4_NS[2]]) > 0);
+    }
 }
