@@ -23,7 +23,8 @@
 //!     e) Fast-math mode integrity (no `fast` FP ops in `.precise`/`.mlx_safe`; `.fast` must not emit `fp_fast == 0 && fp_nonfast > 2`).
 //!
 //! Usage:
-//!   turbonax-air-check [--require-metal4] <generated_dir> [out_ok_path]
+//!   turbonax-air-check [--groups-dir <dir>] [--metal4-state <file>] <generated_dir> [out_ok_path]
+//!   turbonax-air-check --probe-metal4 <state_file>
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -3873,46 +3874,92 @@ fn runNonFiniteSourceLint(
     return summary;
 }
 
+fn usageExit() noreturn {
+    std.debug.print(
+        \\usage: turbonax-air-check [--groups-dir <dir>] [--metal4-state <file>] <generated_dir> [out_ok_path]
+        \\       turbonax-air-check --probe-metal4 <state_file>
+        \\
+    , .{});
+    std.process.exit(2);
+}
+
+const METAL4_FOUND = "found\n";
+const METAL4_NONE = "none\n";
+
+/// Writes whether this machine has a Metal 4.0 compiler. The build runs this every time and gives the file to the
+/// cached check as an input, so a skip without the compiler is never reused once there is one.
+fn writeMetal4State(init: std.process.Init, state_path: []const u8) !void {
+    const allocator = init.gpa;
+    const cwd = std.Io.Dir.cwd();
+    const is_macos = builtin.os.tag == .macos;
+    const dev_dir = init.environ_map.get("DEVELOPER_DIR");
+    var found = false;
+    if (is_macos) {
+        const work_dir = std.fs.path.dirname(state_path) orelse ".";
+        if (try discoverMetal4Toolchain(allocator, init.io, cwd, work_dir, dev_dir, init.environ_map.get("HOME"))) |tc_val| {
+            var tc = tc_val;
+            tc.deinit(allocator);
+            found = true;
+        }
+    }
+    if (!found) {
+        const ci = init.environ_map.get("CI") orelse "";
+        if (is_macos and ci.len > 0) {
+            std.debug.print(
+                "[turbonax-air-check] FAIL (metal4-air): Metal 4.0 toolchain unavailable (DEVELOPER_DIR='{s}')\n",
+                .{dev_dir orelse ""},
+            );
+            return error.Metal4ToolchainUnavailable;
+        }
+        std.debug.print("[turbonax-air-check] SKIP (metal4-air): no Metal 4.0 toolchain; the shader checks do not run\n", .{});
+    }
+    const state = if (found) METAL4_FOUND else METAL4_NONE;
+    // Zig runs a step again when an input file was rewritten, even with the same text. Keep the file if it is right.
+    const old: ?[]u8 = cwd.readFileAlloc(init.io, state_path, allocator, .limited(64)) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    defer if (old) |text| allocator.free(text);
+    if (old != null and std.mem.eql(u8, old.?, state)) return;
+    try cwd.writeFile(init.io, .{ .sub_path = state_path, .data = state });
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
     const args = try init.minimal.args.toSlice(allocator);
     defer allocator.free(args);
 
-    var require_metal4 = false;
     var groups_dir: ?[]const u8 = null;
+    var metal4_state: ?[]const u8 = null;
     var generated_dir: ?[]const u8 = null;
     var out_ok_path: ?[]const u8 = null;
+
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--probe-metal4")) return writeMetal4State(init, args[2]);
 
     var arg_i: usize = 1;
     while (arg_i < args.len) : (arg_i += 1) {
         const arg = args[arg_i];
-        if (std.mem.eql(u8, arg, "--require-metal4")) {
-            require_metal4 = true;
-        } else if (std.mem.eql(u8, arg, "--groups-dir")) {
+        if (std.mem.eql(u8, arg, "--groups-dir")) {
             arg_i += 1;
-            if (arg_i >= args.len) {
-                std.debug.print("usage: turbonax-air-check [--require-metal4] [--groups-dir <dir>] <generated_dir> [out_ok_path]\n", .{});
-                std.process.exit(2);
-            }
+            if (arg_i >= args.len) usageExit();
             groups_dir = args[arg_i];
+        } else if (std.mem.eql(u8, arg, "--metal4-state")) {
+            arg_i += 1;
+            if (arg_i >= args.len) usageExit();
+            metal4_state = args[arg_i];
         } else if (std.mem.startsWith(u8, arg, "-")) {
-            std.debug.print("usage: turbonax-air-check [--require-metal4] [--groups-dir <dir>] <generated_dir> [out_ok_path]\n", .{});
-            std.process.exit(2);
+            usageExit();
         } else if (generated_dir == null) {
             generated_dir = arg;
         } else if (out_ok_path == null) {
             out_ok_path = arg;
         } else {
-            std.debug.print("usage: turbonax-air-check [--require-metal4] [--groups-dir <dir>] <generated_dir> [out_ok_path]\n", .{});
-            std.process.exit(2);
+            usageExit();
         }
     }
 
-    const gen_dir = generated_dir orelse {
-        std.debug.print("usage: turbonax-air-check [--require-metal4] [--groups-dir <dir>] <generated_dir> [out_ok_path]\n", .{});
-        std.process.exit(2);
-    };
+    const gen_dir = generated_dir orelse usageExit();
 
     const cwd = std.Io.Dir.cwd();
 
@@ -3933,40 +3980,29 @@ pub fn main(init: std.process.Init) !void {
         owned_work_dir.?;
     try ensureDirExists(cwd, io, work_dir);
 
-    const ci_val = init.environ_map.get("CI");
-    const in_ci = (ci_val != null and ci_val.?.len > 0);
-
-    if (builtin.os.tag != .macos) {
-        if (require_metal4) {
-            std.debug.print("[turbonax-air-check] FAIL (metal4-air): --require-metal4 set on non-macOS host\n", .{});
-            return error.Metal4ToolchainUnavailable;
+    if (metal4_state) |path| {
+        const state = try cwd.readFileAlloc(io, path, allocator, .limited(64));
+        defer allocator.free(state);
+        if (std.mem.eql(u8, state, METAL4_NONE)) {
+            if (out_ok_path) |ok_p| {
+                try cwd.writeFile(io, .{ .sub_path = ok_p, .data = "skip-no-metal4\n" });
+            }
+            return;
         }
-        std.debug.print("[turbonax-air-check] SKIP (metal4-air): non-macOS host\n", .{});
-        if (out_ok_path) |ok_p| {
-            try cwd.writeFile(io, .{ .sub_path = ok_p, .data = "skip-non-macos\n" });
-        }
-        return;
+        if (!std.mem.eql(u8, state, METAL4_FOUND)) return error.InvalidMetal4State;
     }
 
     const env_dev_dir = init.environ_map.get("DEVELOPER_DIR");
-    const env_home = init.environ_map.get("HOME");
-    var maybe_tc = try discoverMetal4Toolchain(allocator, io, cwd, work_dir, env_dev_dir, env_home);
+    var maybe_tc: ?MetalToolchain = if (builtin.os.tag == .macos)
+        try discoverMetal4Toolchain(allocator, io, cwd, work_dir, env_dev_dir, init.environ_map.get("HOME"))
+    else
+        null;
     if (maybe_tc == null) {
-        if (in_ci or require_metal4) {
-            std.debug.print(
-                "[turbonax-air-check] FAIL (metal4-air): Metal 4.0 toolchain unavailable (DEVELOPER_DIR='{s}')\n",
-                .{env_dev_dir orelse ""},
-            );
-            return error.Metal4ToolchainUnavailable;
-        }
         std.debug.print(
-            "[turbonax-air-check] SKIP (metal4-air): Metal 4.0 toolchain unavailable outside CI (set DEVELOPER_DIR or pass --require-metal4)\n",
-            .{},
+            "[turbonax-air-check] FAIL (metal4-air): Metal 4.0 toolchain unavailable (DEVELOPER_DIR='{s}')\n",
+            .{env_dev_dir orelse ""},
         );
-        if (out_ok_path) |ok_p| {
-            try cwd.writeFile(io, .{ .sub_path = ok_p, .data = "skip-no-metal4\n" });
-        }
-        return;
+        return error.Metal4ToolchainUnavailable;
     }
     defer maybe_tc.?.deinit(allocator);
     const tc = maybe_tc.?;

@@ -794,10 +794,7 @@ pub fn runQuantPerRowVerification(run_timing: bool) !void {
     defer if (!speed_done) harness.unwindSpeedGate();
 
     const allocator = std.testing.allocator;
-    var ctx = qs.Context.init(allocator) catch |err| {
-        std.debug.print("SKIP: Metal Context init failed: {s}\n", .{@errorName(err)});
-        return;
-    };
+    var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
 
     // Large arena to accommodate M=141,792 x K=512 (L149) and M=70,892 x K=2048 (L128)
