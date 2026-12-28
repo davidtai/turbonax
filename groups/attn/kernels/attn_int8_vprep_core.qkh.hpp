@@ -103,7 +103,10 @@ struct AttnInt8VprepCore {
         const device ElemT* v = Loader::v_ptr(b);
         device int8_t* vi = Store::vi_ptr(b);
 
-        const float4 sc = max(*(const device float4*)(vm + (size_t)(r / L) * (size_t)D + (size_t)lane * 4ul), float4(1e-20f)) / 127.0f;
+        const float4 vm4 = *(const device float4*)(vm + (size_t)(r / L) * (size_t)D + (size_t)lane * 4ul);
+        const float4 sc = float4(
+            qs_floor_nonfinite_f32(vm4.x, 1e-20f), qs_floor_nonfinite_f32(vm4.y, 1e-20f),
+            qs_floor_nonfinite_f32(vm4.z, 1e-20f), qs_floor_nonfinite_f32(vm4.w, 1e-20f)) / 127.0f;
         const float4 x = float4(*(const device vec<ElemT, 4>*)(v + (size_t)r * (size_t)D + (size_t)lane * 4ul));
         *(device char4*)(vi + (size_t)r * (size_t)D + (size_t)lane * 4ul) = char4(rint(x / sc));
 #else

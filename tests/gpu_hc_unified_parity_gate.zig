@@ -550,6 +550,7 @@ test "gpu-hc-unified-parity: HINT8 + oQ4e 0-ULP parity vs dedicated HC kernels, 
                 const exp_l2 = hc.hc_unified.l2Schedule(.q8g64, m);
                 try std.testing.expectEqual(exp_l2.grid, r_l2.grid);
                 try std.testing.expectEqual(exp_l2.tg, r_l2.tg);
+                try std.testing.expectEqual(@as(u32, m), r_l2.grid[2]);
                 const ref_l2_tgs: u32 = (@as(u32, K) / mainAutoNo(m)) * m;
                 const uni_l2_tgs: u32 = r_l2.grid[0] * r_l2.grid[1] * r_l2.grid[2];
                 try std.testing.expect(uni_l2_tgs >= ref_l2_tgs);
@@ -2091,7 +2092,7 @@ test "gpu-hc-unified-parity: compiled GPU shader mutants across HINT8 and oQ4e (
     }
 
     // ── L2 Shader Mutants across both served packs & both schedule regimes ──
-    const L2Suite = struct { quant: hc.HcQuant, m: u32, mutants: []const HcShaderMutant };
+    const L2Suite = struct { quant: hc.HcQuant, m: u32, mutants: []const HcShaderMutant, check_n4: bool = true };
     const l2_hint8_mutants = [_]HcShaderMutant{
         .{
             .name = "l2_hint8_silu_sign_flip",
@@ -2137,13 +2138,21 @@ test "gpu-hc-unified-parity: compiled GPU shader mutants across HINT8 and oQ4e (
             .expect_killed_mask = 0b0010, // inj
             .expect_unchanged_mask = 0b0001, // mixed
         },
+        .{
+            .name = "l2_q8g64_wrong_mixed_scale",
+            .needle = "if ((tid & 3u) == 0u) Store::storeMixed(b, r, h0 + (tid >> 2u), bfloat(v * 0.25f));",
+            .replacement = "if ((tid & 3u) == 0u) Store::storeMixed(b, r, h0 + (tid >> 2u), bfloat(v * 0.5f));",
+            .expect_killed_mask = 0b0001, // mixed
+            .expect_unchanged_mask = 0b0010, // inj
+        },
     };
 
     const l2_suites = [_]L2Suite{
         .{ .quant = .hint8, .m = 4, .mutants = &l2_hint8_mutants },  // pre-barrier n4 prefetch (k_rows<=4)
         .{ .quant = .hint8, .m = 8, .mutants = &l2_hint8_mutants },  // on-demand n4 (k_rows>4)
-        .{ .quant = .q8g64, .m = 1, .mutants = &l2_q8_mutants },      // NO=32
-        .{ .quant = .q8g64, .m = 4, .mutants = &l2_q8_mutants },      // NO=128
+        .{ .quant = .q8g64, .m = 1, .mutants = &l2_q8_mutants },      // M=1 single pipeline
+        .{ .quant = .q8g64, .m = 4, .mutants = &l2_q8_mutants },      // M=4 single pipeline
+        .{ .quant = .q8g64, .m = 8, .mutants = &l2_q8_mutants, .check_n4 = false }, // M=8 single pipeline
     };
 
     var total_l2_kills: usize = 0;
@@ -2206,10 +2215,12 @@ test "gpu-hc-unified-parity: compiled GPU shader mutants across HINT8 and oQ4e (
             }
             enc.end();
             _ = try cb.commitAndWait();
-            var st: n4.Stream = .{};
-            st.updateSlice(u16, ref_mx.hostSlice(u16).?[0 .. m_us * H]);
-            st.updateSlice(u16, ref_ij.hostSlice(u16).?[0 .. m_us * HC]);
-            try n4.expectHexKeyFmt("hc_t4_l2_{s}_m{d}", .{ @tagName(suite.quant), m }, st.finalHex());
+            if (suite.check_n4) {
+                var st: n4.Stream = .{};
+                st.updateSlice(u16, ref_mx.hostSlice(u16).?[0 .. m_us * H]);
+                st.updateSlice(u16, ref_ij.hostSlice(u16).?[0 .. m_us * HC]);
+                try n4.expectHexKeyFmt("hc_t4_l2_{s}_m{d}", .{ @tagName(suite.quant), m }, st.finalHex());
+            }
         }
 
         const bundle = l2BundleFor(suite.quant, true);

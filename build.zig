@@ -2366,6 +2366,32 @@ pub fn build(b: *std.Build) void {
     run_qsa_prefill_nonfinite.has_side_effects = true;
     gpu_qsa_prefill_nonfinite_parity_step.dependOn(&run_qsa_prefill_nonfinite.step);
 
+    // Every int8 quantizer outside `groups/quant` keeps a NaN or an Inf in its scale.
+    const quantizer_nonfinite_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_quantizer_nonfinite_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_hc", .module = hc_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+            .{ .name = "turbonax_attn", .module = attn_mod },
+            .{ .name = "microbench_core", .module = mb_core_mod },
+        },
+    });
+    const quantizer_nonfinite_test = addStrictTest(b, .{
+        .name = "turbonax-quantizer-nonfinite",
+        .root_module = quantizer_nonfinite_mod,
+        .filters = &.{"gpu-quantizer-nonfinite:"},
+    });
+    const gpu_quantizer_nonfinite_compile_step = b.step("gpu-quantizer-nonfinite-compile", "Compile the NaN/Inf test of the fused int8 quantizers without touching GPU");
+    gpu_quantizer_nonfinite_compile_step.dependOn(&b.addInstallArtifact(quantizer_nonfinite_test, .{}).step);
+    const gpu_quantizer_nonfinite_parity_step = b.step("gpu-quantizer-nonfinite-parity", "Run the NaN/Inf test of the fused int8 quantizers");
+    const run_quantizer_nonfinite = b.addRunArtifact(quantizer_nonfinite_test);
+    run_quantizer_nonfinite.has_side_effects = true;
+    gpu_quantizer_nonfinite_parity_step.dependOn(&run_quantizer_nonfinite.step);
+
     // The installed macOS's matmul2d cooperative-tensor map against groups/common/mpp.metal's rule
     const mpp_map_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_mpp_map_test.zig"),

@@ -46,6 +46,7 @@ SUM_TOPK_SHARED_BASES = (
     "hint8_moe_sum_topk_shared_inv_dep_v4",
 )
 GROUP_SMALL_M_BASE = "hint8_moe_group_small_m_desc"
+LEGACY_GROUP_SMALL_M_MAX_PAIRS = 1024
 GROUP_SMALL_M_HYBRID_BASE = "hint4l_moe_group_small_m_hybrid"
 ROT_ROUTER_GATE_BASE = "hint8_moe_rot_router_gate"
 PREFILL_ROUTER_I8_BASES = (
@@ -2746,7 +2747,7 @@ def parse_recording_texts(
                         f"Detail line {dline_no} ({p}): missing c1:4=[pairs] or b0/b5 in '{bufs}' | '{cbytes}'"
                     )
                 pairs = int(mc.group(1))
-                if pairs <= 0 or pairs > 1024:
+                if pairs <= 0 or pairs > LEGACY_GROUP_SMALL_M_MAX_PAIRS:
                     raise ValueError(f"Detail line {dline_no} ({p}): out-of-range pairs={pairs}")
                 exp_b0 = max(4096, mlx_alloc_bucket(pairs * 4))
                 if int(mb0.group(1)) != exp_b0 or int(mb5.group(1)) != exp_b0:

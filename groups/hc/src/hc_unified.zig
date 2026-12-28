@@ -156,7 +156,6 @@ pub fn l1Schedule(quant: HcQuant, with_inj: bool, m_rows: u32) L1Schedule {
 }
 
 pub const L2Schedule = struct {
-    no: u32,
     grid: [3]u32,
     tg: [3]u32,
     smem_bytes: u32,
@@ -169,19 +168,14 @@ pub const L2Schedule = struct {
 pub fn l2Schedule(quant: HcQuant, m_rows: u32) L2Schedule {
     switch (quant) {
         .hint8 => return .{
-            .no = 0,
             .grid = .{ ugraphs.L2_ID_TGS, 1, 1 },
             .tg = .{ TG_THREADS, 1, 1 },
             .smem_bytes = ugraphs.L2_ID_SMEM_BYTES,
         },
-        .q8g64 => {
-            const no: u32 = if (m_rows <= 1) 32 else if (m_rows <= 3) 64 else 128;
-            return .{
-                .no = no,
-                .grid = .{ 1, SUPPORTED_K / no, m_rows },
-                .tg = .{ ugraphs.L2_AFFINE_TG_THREADS, 1, 1 },
-                .smem_bytes = ugraphs.L2_AFFINE_SMEM_BYTES,
-            };
+        .q8g64 => return .{
+            .grid = .{ 1, ugraphs.L2_AFFINE_TGS_PER_ROW, m_rows },
+            .tg = .{ TG_THREADS, 1, 1 },
+            .smem_bytes = ugraphs.L2_AFFINE_SMEM_BYTES,
         },
     }
 }
@@ -200,11 +194,10 @@ pub fn buildL1FnConstants(quant: HcQuant, m_rows: u32) DispatchError!qs.FnConsta
 
 pub fn buildL2FnConstants(quant: HcQuant, m_rows: u32) DispatchError!qs.FnConstants {
     if (m_rows == 0 or m_rows > MAX_KERNEL_M_ROWS) return error.InvalidShape;
-    const sched = l2Schedule(quant, m_rows);
     var fc: qs.FnConstants = .none;
     switch (quant) {
         .hint8 => try fc.putInt32(ugraphs.FC_SLOT_ROWS, @intCast(m_rows)),
-        .q8g64 => try fc.putInt32(ugraphs.FC_SLOT_NO, @intCast(sched.no)),
+        .q8g64 => {},
     }
     return fc;
 }
@@ -1413,7 +1406,7 @@ test "hc_unified L2 contract: validates HINT8 and oQ4e across M=1..16 (128 TGs f
     const ok_q8 = try op_contract.validate(&HC_L2_UNIFIED_CONTRACT, .metal, &q8_base, .{ .quant = .q8g64 });
     try std.testing.expectEqual(@as(u32, 4), ok_q8.dims.m_rows);
     try std.testing.expect(ok_q8.dims.with_inj);
-    try std.testing.expectEqual(@as(u32, 256), l2Schedule(.q8g64, ok_q8.dims.m_rows).totalTgs());
+    try std.testing.expectEqual(@as(u32, 1024), l2Schedule(.q8g64, ok_q8.dims.m_rows).totalTgs());
 
     var bad_q8_alias = q8_base;
     bad_q8_alias.set(.mixed, common.makeFakeFacts(&.{ 1, 4, 2048 }, .bfloat16, 5));

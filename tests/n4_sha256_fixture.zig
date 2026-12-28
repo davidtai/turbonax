@@ -7,10 +7,8 @@
 //! Exception: `moe_h8_*` had no legacy kernel to record. They come from the unified kernels at
 //! `0b4ec703`, the commit that qwen4 pinned after its own HINT8 MoE gate had passed, on an M5 Max.
 //!
-//! Note on cross-chip provenance: these SHA-256 digests pin exact bit-level output on the
-//! recording Apple M5 Max Metal 4.0 GPU. If another GPU chip ever reports an N4 digest
-//! mismatch while live parity and independent host CPU oracles remain green, treat it as a
-//! chip-level tie/rounding difference rather than a functional regression.
+//! Provenance: these SHA-256 digests pin exact bit-level output on the recording
+//! Apple M5 Max Metal 4.0 GPU.
 //!
 //! These fixtures are verified whenever the GPU parity suite runs (`gpu-moe-unified-parity`,
 //! `gpu-gdn-unified-parity`, `gpu-qsa-unified-parity`, `gpu-hc-unified-parity`); CPU-only CI

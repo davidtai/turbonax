@@ -313,10 +313,8 @@ struct MoeDenseStage1SwigluQuantB256Core {
                 float v7 = ot_[ot_base + 7 * 32];
                 FwhtHook::template apply_sign_mask8<INTER>(k0_, v0, v1, v2, v3, v4, v5, v6, v7);
                 FwhtHook::fwht256_scaled(v0, v1, v2, v3, v4, v5, v6, v7, lane);
-                float t_ = metal::max(metal::max(metal::fabs(v0), metal::fabs(v1)), metal::max(metal::fabs(v2), metal::fabs(v3)));
-                t_ = metal::max(t_, metal::max(metal::max(metal::fabs(v4), metal::fabs(v5)), metal::max(metal::fabs(v6), metal::fabs(v7))));
-                const float a_ = metal::simd_max(t_);
-                const float sv_ = hover ? QNAN_VAL : metal::max(metal::precise::divide(a_, 127.0f), FLOOR_S);
+                const float a_ = qs_simd_absmax_f32(::qs_fwht::absmax8_bits<true>(v0, v1, v2, v3, v4, v5, v6, v7));
+                const float sv_ = hover ? QNAN_VAL : qs_floor_scale_f32(metal::precise::divide(a_, 127.0f), FLOOR_S);
                 const float inv_ = metal::precise::divide(1.0f, sv_);
                 const char4 q0_(
                     char(metal::clamp(metal::rint(v0 * inv_), -127.0f, 127.0f)),

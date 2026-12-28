@@ -78,6 +78,8 @@ fn validateInt8Quant(
     meta: Int8QuantMeta,
 ) op_contract.Error!op_contract.Need(Int8QuantArg, Int8QuantDims) {
     if (meta.B == 0 or meta.H == 0 or meta.L == 0) return error.InvalidShape;
+    // `qs_floor_scale_f32` needs a normal floor: a subnormal scale would pass a floor of 0 or a subnormal one.
+    if (!std.math.isNormal(meta.eps) or !(meta.eps > 0.0)) return error.InvalidShape;
     const xf = facts.get(.x) orelse return error.InvalidShape;
     const mf = facts.get(.mean) orelse return error.InvalidShape;
     if (xf.dtype != mf.dtype) return error.InvalidDType;
@@ -468,6 +470,12 @@ test "attn/int8_attn: negative contracts reject L < 32, mismatched GQA, bad quan
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&INT8_QUANT_CONTRACT, .metal, &qfacts_strided, .{
         .kind = .q1_d128, .B = 1, .H = 4, .L = 64, .contig = true, .eps = 1e-20, .strides = trans_strides,
     }));
+    // A floor that is not a positive normal number MUST be rejected.
+    for ([_]f32{ 0.0, -1e-20, 1e-40, std.math.inf(f32), std.math.nan(f32) }) |bad_eps| {
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&INT8_QUANT_CONTRACT, .metal, &qfacts_strided, .{
+            .kind = .q1_d128, .B = 1, .H = 4, .L = 64, .contig = false, .eps = bad_eps, .strides = trans_strides,
+        }));
+    }
     // OOB padded stride MUST be rejected.
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&INT8_QUANT_CONTRACT, .metal, &qfacts_strided, .{
         .kind = .q1_d128, .B = 1, .H = 4, .L = 64, .contig = false, .eps = 1e-20, .strides = .{ 4 * 64 * 128, 1 << 20, 128, 1 },
