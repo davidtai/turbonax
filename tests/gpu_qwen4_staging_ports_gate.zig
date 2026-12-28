@@ -16,6 +16,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const quant = @import("turbonax_quant");
 const gdn = @import("turbonax_gdn");
 const hc = @import("turbonax_hc");
@@ -439,8 +440,8 @@ fn v1AnchorTicket(anchor_bf16: qs.Tensor) !qs.op_contract.DispatchTicket {
 
 // ----------------------------------------------------------------------------
 // Real vendored Stock MLX 0.33.0 GPU A/B reference kernels (`.mlx_stock`):
-// - `rmsbfloat16`: verbatim `qs.metal_units.get(.kg_ops_rms_norm_mlx).source` (`rms_norm.metal`)
-// - `mlx_stock_{sigmoid,mul,add,ple_conv1d}_bf16`: verbatim `qs.metal_units.COMPILED_JIT_PREAMBLE_MSL`
+// - `rmsbfloat16`: verbatim `catalog.metal_units.get(.kg_ops_rms_norm_mlx).source` (`rms_norm.metal`)
+// - `mlx_stock_{sigmoid,mul,add,ple_conv1d}_bf16`: verbatim `catalog.metal_units.COMPILED_JIT_PREAMBLE_MSL`
 //   (`utils.h`, `bf16.h`, `bf16_math.h`, `unary_ops.h::Sigmoid`, `binary_ops.h::{Multiply,Add}`)
 // ----------------------------------------------------------------------------
 
@@ -475,7 +476,7 @@ fn stockMlxRefTicket(anchor_bf16: qs.Tensor) !qs.op_contract.DispatchTicket {
 
 const StockMlxPleConvParams = hc.graphs.PleConvParams;
 
-const StockMlxRefMsl: []const u8 = qs.metal_units.COMPILED_JIT_PREAMBLE_MSL ++
+const StockMlxRefMsl: []const u8 = catalog.metal_units.COMPILED_JIT_PREAMBLE_MSL ++
     \\struct StockMlxPleConvParams {
     \\    uint b_cnt;
     \\    uint seq_len;
@@ -823,7 +824,7 @@ test "gpu-qwen4-staging-ports-parity: gdn encodeBf16GdnNormGate Stock MLX F1/F8 
     // `rmsbfloat16` (`rms_norm.metal`), `Sigmoid`, and `Multiply` (`COMPILED_JIT_PREAMBLE_MSL`).
     const pso_mlx_rms = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
         .fn_name_z = "rmsbfloat16",
-        .msl_source = qs.metal_units.get(.kg_ops_rms_norm_mlx).source,
+        .msl_source = catalog.metal_units.get(.kg_ops_rms_norm_mlx).source,
         .math_mode = .mlx_stock,
     });
     const pso_mlx_sig = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{

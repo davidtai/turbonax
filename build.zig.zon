@@ -24,12 +24,12 @@
             .hash = "mlx_serve_kit-26.11.4-AfHnuhFQZwBZuqwA7Ukv7A7C0_44VIYo-YL6wRuS-gXU",
             .lazy = true,
         },
-        // Pinned Quicksilver runtime, op_contract (CBC), quickgroup_fusion DAG compiler,
-        // single-owner `qs_nonfinite.h` / `qs_nonfinite_lint` (#1749), Batches 28-44 (d430a27c) with the int8 scale
-        // helpers (#1944).
+        // Pinned Quicksilver runtime, op_contract (CBC + alignment checks #2017), quickgroup_fusion
+        // DAG compiler, quickgroup-catalog (#1905), single-owner `qs_nonfinite.h` / `qs_nonfinite_lint`
+        // (#1749), Batches 28-51 (913b4822).
         .quicksilver = .{
-            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#d430a27ce666aa0f5d4a937a037c6ed3dd2aec98",
-            .hash = "quicksilver-0.1.0-v3PSM2cmAQNBwpnAYwOtxHmYXWC8x8E0G8NkZtfSNaRy",
+            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#913b4822ecdbef6cf9b0723df7ab985fb3aa82b6",
+            .hash = "quicksilver-0.1.0-v3PSM19EBANTwnvocedzBrPMOG5gC6pz_Kq1YUm_H6o6",
         },
     },
 }
