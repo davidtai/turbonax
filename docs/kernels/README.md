@@ -4,6 +4,8 @@
 
 Start with the operation below. Each family guide explains the algorithm, shapes and checks. The source tables pair the Zig dispatch code with its Metal implementation. They cover the files in digests.txt (`src/digests.txt` on `v1.0.0`), including headers and shared fragments, and name the kernel group of a family that has left `src/`. Several files can form one launch, and one file can supply many kernels.
 
+A `.metal` file without a link is v1 and on tag `v1.0.0`. The column "On `main`" names the functions that do its work now. They cover the forms that are served, not every mode of the v1 file.
+
 ## Table of contents
 
 | Family guide | Implementation | Checks |
@@ -34,10 +36,10 @@ Choose the scale layout first. A row scale can be applied after a dot product. B
 
 [Dense projections and quantization guide](dense-gemm.md) · root.zig (`src/root.zig` on `v1.0.0`) · [tune.zig](../../groups/dense_int8/src/tune.zig) · w8a8.zig (`src/w8a8/w8a8.zig` on `v1.0.0`)
 
-| Metal source | Responsibility |
-|---|---|
-| `gemm.metal`, `reduce.metal` | Compute output tiles, then combine split-K partials when different groups own slices of the same dot product. |
-| `w8a8_quant.metal`, `rq.metal` | Create activation codes and scales. Check whether the caller already supplied rotated inputs before scheduling a rotation. |
+| Metal source | Responsibility | On `main` |
+|---|---|---|
+| `gemm.metal`, `reduce.metal` | Compute output tiles, then combine split-K partials when different groups own slices of the same dot product. | [`groups/dense_int8`](../../groups/dense_int8/src/root.zig): `encodeDenseFold` (block scales), `encodeGemmMode01` (row scales and bf16), `encodeDenseFoldSplitK`, `encodeDenseSplitKReduce` |
+| `w8a8_quant.metal`, `rq.metal` | Create activation codes and scales. Check whether the caller already supplied rotated inputs before scheduling a rotation. | [`groups/quant`](../../groups/quant/src/root.zig): `encodeQuantB256`, `encodeQuantI8` |
 
 ## Token decode and LM heads
 
@@ -45,10 +47,10 @@ For several projections of the same hidden state, check whether a pre-rotated in
 
 [Token decode and LM heads guide](hint8-decode.md) · hint8_gemv.zig (`src/w8a8/hint8_gemv.zig` on `v1.0.0`) · hint8_decode.zig (`src/w8a8/hint8_decode.zig` on `v1.0.0`) · hint8_w8a16_b256.zig (`src/w8a8/hint8_w8a16_b256.zig` on `v1.0.0`)
 
-| Metal source | Responsibility |
-|---|---|
-| `hint8_gemv.metal`, `hint8_decode.metal` | Rotate inputs, evaluate small batches and reduce vocabulary scores. See [decode steps](modes.md#decode-and-token-selection). |
-| `hint8_w8a16_b256.metal`, `hint8_w8a16_hw.metal` | Use floating activations with int8 weights. The B256 and hardware row-scale paths consume different scale layouts. |
+| Metal source | Responsibility | On `main` |
+|---|---|---|
+| `hint8_gemv.metal`, `hint8_decode.metal` | Rotate inputs, evaluate small batches and reduce vocabulary scores. See [decode steps](modes.md#decode-and-token-selection). | Rotation: [`groups/quant`](../../groups/quant/src/root.zig), `encodeHint8Rot`. GEMVs: [`groups/nax_int8`](../../groups/nax_int8/src/root.zig), `encodeGemv`, and [f5a_dispatch.zig](../../groups/nax_int8/src/f5a_dispatch.zig). LM heads: [q2_lm_head.zig](../../groups/nax_int8/src/q2_lm_head.zig), [f5b_dispatch.zig](../../groups/nax_int8/src/f5b_dispatch.zig) |
+| `hint8_w8a16_b256.metal`, `hint8_w8a16_hw.metal` | Use floating activations with int8 weights. The B256 and hardware row-scale paths consume different scale layouts. | [`groups/nax_int8`](../../groups/nax_int8/src/root.zig): `encodeW8A16B256PreRotated`, `encodeW8A16B256RotX`, `encodeW8A16HwPreRotated` |
 
 ## Small batches and verification
 
@@ -56,9 +58,9 @@ Use the wrapper's shape checks to distinguish a small-M SIMD product from a tens
 
 [Small batches and verification guide](narrow.md) · hint8_gemv.zig (`src/w8a8/hint8_gemv.zig` on `v1.0.0`) · hint8_decode.zig (`src/w8a8/hint8_decode.zig` on `v1.0.0`)
 
-| Metal source | Responsibility |
-|---|---|
-| `hint8_nax_narrow.metal`, `hint8_decode_narrow.metal` | Quantize narrow activations and evaluate int8 tiles, separately or through a fused specialization. |
+| Metal source | Responsibility | On `main` |
+|---|---|---|
+| `hint8_nax_narrow.metal`, `hint8_decode_narrow.metal` | Quantize narrow activations and evaluate int8 tiles, separately or through a fused specialization. | Products: [`groups/dense_int8`](../../groups/dense_int8/src/root.zig), `encodeDenseNarrow` (block scales) and `encodeDenseNarrowRf` (row scales). Quantizers: [`groups/quant`](../../groups/quant/src/root.zig), `encodeQuantSmallMB256Generic`, `encodeQuantSmallMRf`. Tiles of 32 or 128 columns, the three-weight form and the fused form are only on `v1.0.0` |
 
 ## Routed and shared experts
 
@@ -66,10 +68,10 @@ Follow a pair from token order into expert order and back. The reduction must ap
 
 [Routed and shared experts guide](hint8-moe.md) · hint8_moe.zig (`src/w8a8/hint8_moe.zig` on `v1.0.0`) · hint8_moe_fused.zig (`src/w8a8/hint8_moe_fused.zig` on `v1.0.0`) · [bf16_moe_decode.zig](../../groups/nax_bf16/src/bf16_moe_decode.zig)
 
-| Kernel source | Responsibility |
-|---|---|
-| `hint8_moe.metal`, [`bf16_moe_decode_gemv_core.qkh.hpp`](../../groups/nax_bf16/kernels/bf16_moe_decode_gemv_core.qkh.hpp) | Execute grouped expert projections with int8 or bf16 banks. |
-| `hint8_moe_fused.metal` | Route tokens, schedule tiles, project gate/up, transform activations, project down and reduce. See [fused MoE modes](modes.md#hint8-expert-pipeline). |
+| Kernel source | Responsibility | On `main` |
+|---|---|---|
+| `hint8_moe.metal`, [`bf16_moe_decode_gemv_core.qkh.hpp`](../../groups/nax_bf16/kernels/bf16_moe_decode_gemv_core.qkh.hpp) | Execute grouped expert projections with int8 or bf16 banks. | [f5a_dispatch.zig](../../groups/nax_int8/src/f5a_dispatch.zig): `encodeMoeCoop`, `encodeMoeGemv` |
+| `hint8_moe_fused.metal` | Route tokens, schedule tiles, project gate/up, transform activations, project down and reduce. See [fused MoE modes](modes.md#hint8-expert-pipeline). | [`groups/nax_int8`](../../groups/nax_int8/src/root.zig): `encodeMoeRotRouterGate`, `encodeMoeRouteTilesB256`, `encodeMoeCoopStage1DirectB256`, `encodeMoeCoopStage2Det5B256`, `encodeMoeDetI32FinDet5SharedBf16`, `encodeSwigluRot`, `encodeSumTopkSharedInv` |
 
 ## Packed lookup-table experts
 
@@ -77,10 +79,10 @@ Read the selector width from the format before choosing a decoder. The source di
 
 [Packed lookup-table experts guide](hint4-moe.md) · hint4l.zig (`src/hint4l/hint4l.zig` on `v1.0.0`) · moe.zig (`src/hint4l/moe.zig` on `v1.0.0`)
 
-| Metal source | Responsibility |
-|---|---|
-| `lut.metal` | Map packed nibbles and group selectors to signed codes. Constant and threadgroup lookup helpers have different address spaces. |
-| `moe.metal` | Unpack a bank or decode weights during projection. See [HINT4 modes](modes.md#hint4-expert-pipeline) for paired tiles, hot experts and the direct int8 path. |
+| Metal source | Responsibility | On `main` |
+|---|---|---|
+| `lut.metal` | Map packed nibbles and group selectors to signed codes. Constant and threadgroup lookup helpers have different address spaces. | [`hint4l_lut_g16.qkh.hpp`](../../groups/nax_int8/kernels/hint4l_lut_g16.qkh.hpp), [`hint4l_lut_g16_pair.qkh.hpp`](../../groups/nax_int8/kernels/hint4l_lut_g16_pair.qkh.hpp) |
+| `moe.metal` | Unpack a bank or decode weights during projection. See [HINT4 modes](modes.md#hint4-expert-pipeline) for paired tiles, hot experts and the direct int8 path. | [`groups/nax_int8`](../../groups/nax_int8/src/root.zig): `encodeMoeGroupSmallMHybrid`, `encodeHint4lMoeColdS1`, `encodeHint4lMoeColdS2`, `encodeHint4lMoeHotS1`, `encodeHint4lMoeHotS2`, `encodeMoeCoopStage1Hint4lB256`, `encodeMoeCoopStage2Det5Hint4lB256` |
 
 ## Qwen4 layer operations
 
@@ -88,12 +90,12 @@ Identify the state being updated before choosing between prompt processing, one-
 
 [Qwen4 layer operations guide](qwen4.md) · hc.zig (`src/qwen4/hc.zig` on `v1.0.0`) · epilogue.zig (`src/qwen4/epilogue.zig` on `v1.0.0`) · gdn_chunk.zig (`src/qwen4/gdn_chunk.zig` on `v1.0.0`) · ple.zig (`src/qwen4/ple.zig` on `v1.0.0`)
 
-| Metal source | Responsibility |
-|---|---|
-| `hc.metal` | Mix residual streams and form inputs for the next projection. A deferred write can be consumed at the next site. |
-| `epilogue.metal` | Combine gates, normalization, rotary or Hadamard transforms and quantization. Verify paths also produce state for subsequent commits. |
-| `gdn_chunk.metal` | Prepare chunk-local WY factors, propagate state between chunks and produce prompt outputs. |
-| `ple.metal` | Gate per-layer embeddings, apply dilated convolution and maintain history across calls. See [Qwen4 modes](modes.md#qwen4-layer-operations). |
+| Metal source | Responsibility | On `main` |
+|---|---|---|
+| `hc.metal` | Mix residual streams and form inputs for the next projection. A deferred write can be consumed at the next site. | [`groups/hc`](../../groups/hc/src/root.zig): `encodeHcL1Unified`, `encodeHcL2Unified`, `encodeHcPrefillDown`, `encodeHcSiluQuantRfPart`, `encodeHcUpMixPrefillFromH` |
+| `epilogue.metal` | Combine gates, normalization, rotary or Hadamard transforms and quantization. Verify paths also produce state for subsequent commits. | [`groups/gdn`](../../groups/gdn/src/root.zig): `encodeNormGateUnifiedBf16`, `encodeNormGateUnifiedRot`, `encodeNormGateUnifiedQuant`, `encodeRotAndAb`, `encodeDecodeReplay`. Attention gates: [`groups/qsa`](../../groups/qsa/src/root.zig), `encodeAttnGateEpilogue`, `encodeAttnGateMulQuantPrefill` |
+| `gdn_chunk.metal` | Prepare chunk-local WY factors, propagate state between chunks and produce prompt outputs. | [`groups/gdn`](../../groups/gdn/src/root.zig): `encodeWyPrepV6`, `encodeWyStateOutV6Dv8`, `encodeGdnChunk` |
+| `ple.metal` | Gate per-layer embeddings, apply dilated convolution and maintain history across calls. See [Qwen4 modes](modes.md#qwen4-layer-operations). | [`groups/hc`](../../groups/hc/src/root.zig): `encodePleGateNormJoined`, `encodePleDilatedConvAdd`, `encodePleGateNormConvAddV2`, `encodePleCommitBatch` |
 
 ## Attention and KV state
 
@@ -103,12 +105,12 @@ Choose by KV representation, causal or tree semantics and whether all keys or on
 
 | Kernel source | Responsibility |
 |---|---|
-| `qsa.metal`, [`attn_score_hooks.qkh.hpp`](../../groups/attn/kernels/attn_score_hooks.qkh.hpp) | Score pooled keys, select blocks and attend over the selected history. See [QSA modes](modes.md#query-sparse-attention). |
+| `qsa.metal`, [`attn_score_hooks.qkh.hpp`](../../groups/attn/kernels/attn_score_hooks.qkh.hpp) | Score pooled keys, select blocks and attend over the selected history. See [QSA modes](modes.md#query-sparse-attention). On `main`: [`groups/qsa`](../../groups/qsa/src/root.zig), `encodeScoreI8`, `encodeScoreDecode`, `encodeSelectAuto`, `encodePrefillNaxI8Paired`, `encodeDecodeParts`, `encodeDecodeMergeGate`. |
 | [`attn_dense_nax_core.qkh.hpp`](../../groups/attn/kernels/attn_dense_nax_core.qkh.hpp), [`attn_tiles.qkh.hpp`](../../groups/attn/kernels/attn_tiles.qkh.hpp) | Implement tiled attention and the matrix fragments used by the entry points. |
 | [`attn_dense_nax_256q8_core.qkh.hpp`](../../groups/attn/kernels/attn_dense_nax_256q8_core.qkh.hpp) | Bind 256-wide quantized attention entry points to the shared computation. |
 | [`attn_lane_bf16_core.qkh.hpp`](../../groups/attn/kernels/attn_lane_bf16_core.qkh.hpp) | Compute lane partials, combine their softmax statistics and handle the tail. |
 | [`attn_qkv_mpp_core.qkh.hpp`](../../groups/attn/kernels/attn_qkv_mpp_core.qkh.hpp) | Read packed KV pages for QK and PV matrix operations without expanding the entire cache. |
-| `int8_attn_quant.metal`, `int8_attn_vprep.metal`, `int8_attn.metal` | Prepare quantized inputs and values for diffusion-transformer attention, then compute attention. |
+| `int8_attn_quant.metal`, `int8_attn_vprep.metal`, `int8_attn.metal` | Prepare quantized inputs and values for diffusion-transformer attention, then compute attention. On `main`: [int8_attn.zig](../../groups/attn/src/int8_attn.zig), `encodeInt8Quant`, `encodeInt8Vprep`, `encodeFlashInt8D128`. |
 
 ## Gathered expert matmuls
 
