@@ -4,7 +4,7 @@
 //!
 //! Routes `(format, m, n, k, x_offset, w_offset, dev)` using Apple MLX 0.33.0's exact
 //! dispatch rules (`quantized.cpp:89-149, 481-694, 1022-1555, 1749-1826, 2409-2560`)
-//! directly to MLX 0.33.0's own vendored Metal kernels (`qs.metal_units`):
+//! directly to MLX 0.33.0's own vendored Metal kernels (`quickgroup_catalog.metal_units`):
 //!   - `M <= 16` & `useQmvMma` -> `affine_qmv_nax` (`WK=8, BN=32`)
 //!   - `M = 2..vector_limit-1` -> `affine_qmv_wide` (`VECS_PER_TG in {2..8}`)
 //!   - `M = 1`                 -> `affine_qmv_fast` (`K % qmvFastKAlignment == 0`) or `affine_qmv`
@@ -20,6 +20,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const qs_ops = @import("quickgroup_ops_host");
 const graphs = @import("graphs.zig");
 const affine_dequant = @import("affine_dequant.zig");
@@ -119,11 +120,11 @@ fn ceilDiv(a: u32, b: u32) u32 {
     return (a + b - 1) / b;
 }
 
-// ── Vendored MLX 0.33.0 Kernel Bundle Builders (`qs.metal_units`, `.mlx_safe`) ──
+// ── Vendored MLX 0.33.0 Kernel Bundle Builders (`catalog.metal_units`, `.mlx_safe`) ──
 
 pub const splitk_accum_bundle: qs.KernelBundle = .{
     .fn_name_z = "qs_mlx_gemm_splitk_accum_bf16_f32",
-    .msl_source = qs.metal_units.get(.qs_mlx_nax_splitk_accum).source,
+    .msl_source = catalog.metal_units.get(.qs_mlx_nax_splitk_accum).source,
     .math_mode = .mlx_safe,
 };
 
@@ -144,7 +145,7 @@ fn stockQmvFastBundle(comptime fmt: AffineFormat, comptime partial_rows: u1) qs.
             "affine_qmv_fast_bfloat16_t_gs_{d}_b_{d}_hgs_0_batch_0_pr_{d}_r_4",
             .{ fmt.group_size, fmt.bits, partial_rows },
         ),
-        .msl_source = qs.metal_units.get(.kg_gather_quantized_qmv_bf16).source,
+        .msl_source = catalog.metal_units.get(.kg_gather_quantized_qmv_bf16).source,
         .math_mode = .mlx_safe,
     };
 }
@@ -156,7 +157,7 @@ fn stockQmvGeneralBundle(comptime fmt: AffineFormat) qs.KernelBundle {
             "affine_qmv_bfloat16_t_gs_{d}_b_{d}_hgs_0_batch_0_pr_0_r_4",
             .{ fmt.group_size, fmt.bits },
         ),
-        .msl_source = qs.metal_units.get(.kg_gather_quantized_qmv_bf16).source,
+        .msl_source = catalog.metal_units.get(.kg_gather_quantized_qmv_bf16).source,
         .math_mode = .mlx_safe,
     };
 }
@@ -168,7 +169,7 @@ fn stockQmvWideBundle(comptime fmt: AffineFormat, comptime vecs: u32) qs.KernelB
             "affine_qmv_wide_bfloat16_t_gs_{d}_b_{d}_hgs_0_nv_{d}_kl_8_batch_0",
             .{ fmt.group_size, fmt.bits, vecs },
         ),
-        .msl_source = qs.metal_units.get(.kg_gather_quantized_qmv_bf16).source,
+        .msl_source = catalog.metal_units.get(.kg_gather_quantized_qmv_bf16).source,
         .math_mode = .mlx_safe,
     };
 }
@@ -180,7 +181,7 @@ fn stockQmvNaxBundle(comptime fmt: AffineFormat) qs.KernelBundle {
             "affine_qmv_nax_bfloat16_t_gs_{d}_b_{d}_hgs_0_wk_8_bn_32",
             .{ fmt.group_size, fmt.bits },
         ),
-        .msl_source = qs.metal_units.get(.kg_gather_quantized_qmm_nax).source,
+        .msl_source = catalog.metal_units.get(.kg_gather_quantized_qmm_nax).source,
         .math_mode = .mlx_safe,
     };
 }
@@ -192,7 +193,7 @@ fn stockQmmNaxStagedBundle(comptime fmt: AffineFormat) qs.KernelBundle {
             "affine_qmm_t_nax_bfloat16_t_gs_{d}_b_{d}_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1",
             .{ fmt.group_size, fmt.bits },
         ),
-        .msl_source = qs.metal_units.get(.kg_gather_quantized_qmm_nax).source,
+        .msl_source = catalog.metal_units.get(.kg_gather_quantized_qmm_nax).source,
         .math_mode = .mlx_safe,
     };
 }
@@ -204,7 +205,7 @@ fn stockQmmNaxSplitKBundle(comptime fmt: AffineFormat) qs.KernelBundle {
             "affine_qmm_t_nax_splitk_bfloat16_t_gs_{d}_b_{d}_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1",
             .{ fmt.group_size, fmt.bits },
         ),
-        .msl_source = qs.metal_units.get(.kg_gather_quantized_qmm_nax).source,
+        .msl_source = catalog.metal_units.get(.kg_gather_quantized_qmm_nax).source,
         .math_mode = .mlx_safe,
     };
 }
@@ -216,7 +217,7 @@ fn stockQmmNaxTgpBundle(comptime fmt: AffineFormat, comptime bm: u32, comptime a
             "affine_qmm_t_nax_bfloat16_t_gs_{d}_b_{d}_hgs_0_alN_{d}_batch_0_bm_{d}_bn_64_wm_2_wn_2",
             .{ fmt.group_size, fmt.bits, aligned_n, bm },
         ),
-        .msl_source = qs.metal_units.get(.kg_gather_quantized_qmm_nax).source,
+        .msl_source = catalog.metal_units.get(.kg_gather_quantized_qmm_nax).source,
         .math_mode = .mlx_safe,
     };
 }
@@ -228,7 +229,7 @@ fn stockQmmSplitKBundle(comptime fmt: AffineFormat, comptime aligned_n: u1) qs.K
             "affine_qmm_t_splitk_bfloat16_t_gs_{d}_b_{d}_hgs_0_alN_{d}_batch_0_bm_32_bn_32",
             .{ fmt.group_size, fmt.bits, aligned_n },
         ),
-        .msl_source = qs.metal_units.get(.kg_gather_quantized_qmm).source,
+        .msl_source = catalog.metal_units.get(.kg_gather_quantized_qmm).source,
         .math_mode = .mlx_safe,
     };
 }
@@ -960,7 +961,7 @@ pub fn encodeAffineMatmul(
     const dims = try validateOperands(fmt, x, w_q, w_scales, w_biases, y);
     const plan = try planAffineMatmul(DeviceProfile.fromDevice(dev), fmt, dims.m, dims.n, dims.k, x.byteOffset(), w_q.byteOffset());
     try validatePlanAndScratch(plan, x, w_q, w_scales, w_biases, y, scratch);
-    const pso = try qs.precompiled_catalog.compileUnitBundle(pipelines, dev.*, plan.bundle);
+    const pso = try catalog.precompiled_catalog.compileUnitBundle(pipelines, dev.*, plan.bundle);
     if (plan.kind == .qmm_dq_thin) {
         const sc = scratch orelse return error.InsufficientScratch;
         var w_bf16 = try Tensor.initContiguous(
@@ -976,7 +977,7 @@ pub fn encodeAffineMatmul(
         try qs_ops.mlx_nax_gemm.bf16GemmMlxNax(dev.*, pipelines, enc, x, w_bf16, y, null, true, .mlx);
         return plan;
     }
-    const accum_pso: ?qs.Pipeline = if (plan.accum_bundle) |ab| try qs.precompiled_catalog.compileUnitBundle(pipelines, dev.*, ab) else null;
+    const accum_pso: ?qs.Pipeline = if (plan.accum_bundle) |ab| try catalog.precompiled_catalog.compileUnitBundle(pipelines, dev.*, ab) else null;
     try dispatchPlanWithPso(enc, plan, pso, accum_pso, x, w_q, w_scales, w_biases, y, scratch);
     return plan;
 }

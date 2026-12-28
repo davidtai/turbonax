@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const fusion = @import("quickgroup_fusion");
 
 pub const SIMD_WIDTH: u32 = 32;
@@ -231,7 +232,7 @@ pub fn compileAndValidatePipelineFc(
 ) DispatchError!CompiledPipeline {
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
     if (require_nax and !dev.info.supportsNax()) return error.UnsupportedOperation;
-    const pso = try qs.precompiled_catalog.compileUnitBundleFc(cache, dev, bundle, fc);
+    const pso = try catalog.precompiled_catalog.compileUnitBundleFc(cache, dev, bundle, fc);
     const metrics: PsoMetrics = .{
         .max_total_threads_per_threadgroup = pso.max_tg_threads,
         .thread_execution_width = pso.simd_width,

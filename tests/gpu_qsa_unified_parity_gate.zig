@@ -23,6 +23,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const turbonax_qsa = @import("turbonax_qsa");
 const qsa_u = turbonax_qsa.qsa_unified;
 const n4 = @import("n4_sha256_fixture.zig");
@@ -305,8 +306,8 @@ const QsSdpaParams = extern struct {
 };
 
 fn compileMainDenseSdpaPso(ctx: *qs.Context) !qs.Pipeline {
-    const sdpa_u = qs.metal_units.get(.kg_ops_sdpa);
-    return qs.precompiled_catalog.compileUnit(
+    const sdpa_u = catalog.metal_units.get(.kg_ops_sdpa);
+    return catalog.precompiled_catalog.compileUnit(
         &ctx.pipelines,
         ctx.dev,
         .msl,
@@ -1111,8 +1112,8 @@ test "gpu-qsa-unified-parity: QsaPoolKPrepWithTailCore in-place tail & k_pool pa
     // Compile `main`'s served GPU kernels (`qs_fus__ops_rms_norm_bf16` + `qs_fus__ops_rope_mlx_bf16`)
     // directly from Quicksilver's precompiled catalog so every `(t_len, k_commit, rope_dims)` row
     // is verified at exact 0-ULP bit equality on GPU!
-    const rms_u = qs.metal_units.getFusion("qs_fus__ops_rms_norm_bf16");
-    const rms_pso = try qs.precompiled_catalog.compileUnit(
+    const rms_u = catalog.metal_units.getFusion("qs_fus__ops_rms_norm_bf16");
+    const rms_pso = try catalog.precompiled_catalog.compileUnit(
         &ctx.pipelines,
         ctx.dev,
         .msl,
@@ -1120,8 +1121,8 @@ test "gpu-qsa-unified-parity: QsaPoolKPrepWithTailCore in-place tail & k_pool pa
         "qs_fus__ops_rms_norm_bf16",
         rms_u.modes[0],
     );
-    const rope_u = qs.metal_units.getFusion("qs_fus__ops_rope_mlx_bf16");
-    const rope_pso = try qs.precompiled_catalog.compileUnit(
+    const rope_u = catalog.metal_units.getFusion("qs_fus__ops_rope_mlx_bf16");
+    const rope_pso = try catalog.precompiled_catalog.compileUnit(
         &ctx.pipelines,
         ctx.dev,
         .msl,
@@ -1213,7 +1214,7 @@ test "gpu-qsa-unified-parity: QsaPoolKPrepWithTailCore in-place tail & k_pool pa
 
         // Reference GPU chain (`main` served `ops_rms_norm_bf16` + `ops_rope_mlx_bf16`).
         if (n_blocks > 0) {
-            const rms_p: qs.metal_units.OpsRmsNormParams = .{
+            const rms_p: catalog.metal_units.OpsRmsNormParams = .{
                 .m_dim = n_blocks,
                 .h_dim = IDX_DIM,
                 .eps = 1e-6,
@@ -1223,7 +1224,7 @@ test "gpu-qsa-unified-parity: QsaPoolKPrepWithTailCore in-place tail & k_pool pa
             try enc.setTensorReadOnly(ref_mean_bf16.?, 0);
             try enc.setTensorReadOnly(norm_w, 1);
             try enc.setTensor(ref_norm_bf16.?, 2);
-            try enc.setValue(qs.metal_units.OpsRmsNormParams, &rms_p, 3);
+            try enc.setValue(catalog.metal_units.OpsRmsNormParams, &rms_p, 3);
             try enc.launchThreadgroups(tt, .{ n_blocks, 1, 1 }, .{ 256, 1, 1 });
             enc.memoryBarrierBuffers();
 
@@ -1231,7 +1232,7 @@ test "gpu-qsa-unified-parity: QsaPoolKPrepWithTailCore in-place tail & k_pool pa
                 const inv_freq_scale_f64: f64 = -2.0 * std.math.log2(@as(f64, 10_000_000.0)) / @as(f64, @floatFromInt(tc.rope_dims));
                 const inv_freq_scale: f32 = @floatCast(inv_freq_scale_f64);
                 const inv_freq_scale_lo: f32 = @floatCast(inv_freq_scale_f64 - @as(f64, inv_freq_scale));
-                const rope_p: qs.metal_units.OpsRopeStaticParams = .{
+                const rope_p: catalog.metal_units.OpsRopeStaticParams = .{
                     .b_dim = 1,
                     .h_dim = 1,
                     .s_dim = n_blocks,
@@ -1253,7 +1254,7 @@ test "gpu-qsa-unified-parity: QsaPoolKPrepWithTailCore in-place tail & k_pool pa
                 try enc.bindPipeline(tt, rope_pso);
                 try enc.setTensorReadOnly(ref_norm_bf16.?, 0);
                 try enc.setTensor(ref_rot_bf16.?, 1);
-                try enc.setValue(qs.metal_units.OpsRopeStaticParams, &rope_p, 2);
+                try enc.setValue(catalog.metal_units.OpsRopeStaticParams, &rope_p, 2);
                 const n_quads: u32 = IDX_DIM / 4;
                 const tg_y: u32 = @min(n_blocks, 256 / n_quads);
                 try enc.launchThreads(tt, .{ n_quads, n_blocks, 1 }, .{ n_quads, tg_y, 1 });
@@ -1464,10 +1465,10 @@ test "gpu-qsa-unified-parity: canceling-sum reduction-order round (0 ULP across 
 
     // (D) QsaPoolKPrepWithTailCore canceling 4-row mean + RMSNorm sum-of-squares!
     {
-        const rms_u = qs.metal_units.getFusion("qs_fus__ops_rms_norm_bf16");
-        const rms_pso = try qs.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, rms_u.source, "qs_fus__ops_rms_norm_bf16", rms_u.modes[0]);
-        const rope_u = qs.metal_units.getFusion("qs_fus__ops_rope_mlx_bf16");
-        const rope_pso = try qs.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, rope_u.source, "qs_fus__ops_rope_mlx_bf16", rope_u.modes[0]);
+        const rms_u = catalog.metal_units.getFusion("qs_fus__ops_rms_norm_bf16");
+        const rms_pso = try catalog.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, rms_u.source, "qs_fus__ops_rms_norm_bf16", rms_u.modes[0]);
+        const rope_u = catalog.metal_units.getFusion("qs_fus__ops_rope_mlx_bf16");
+        const rope_pso = try catalog.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, rope_u.source, "qs_fus__ops_rope_mlx_bf16", rope_u.modes[0]);
         const tt = qs.op_contract.mintTestTicket();
 
         const ratio: u32 = 4;
@@ -1531,19 +1532,19 @@ test "gpu-qsa-unified-parity: canceling-sum reduction-order round (0 ULP across 
             .eps = 1e-6,
             .rope_theta = 10_000_000.0,
         });
-        const rms_p: qs.metal_units.OpsRmsNormParams = .{ .m_dim = n_blocks, .h_dim = IDX_DIM, .eps = 1e-6, .has_weight = 1 };
+        const rms_p: catalog.metal_units.OpsRmsNormParams = .{ .m_dim = n_blocks, .h_dim = IDX_DIM, .eps = 1e-6, .has_weight = 1 };
         try enc.bindPipeline(tt, rms_pso);
         try enc.setTensorReadOnly(ref_mean, 0);
         try enc.setTensorReadOnly(norm_w, 1);
         try enc.setTensor(ref_norm, 2);
-        try enc.setValue(qs.metal_units.OpsRmsNormParams, &rms_p, 3);
+        try enc.setValue(catalog.metal_units.OpsRmsNormParams, &rms_p, 3);
         try enc.launchThreadgroups(tt, .{ n_blocks, 1, 1 }, .{ 256, 1, 1 });
         enc.memoryBarrierBuffers();
 
         const inv_freq_scale_f64: f64 = -2.0 * std.math.log2(@as(f64, 10_000_000.0)) / 64.0;
         const inv_freq_scale: f32 = @floatCast(inv_freq_scale_f64);
         const inv_freq_scale_lo: f32 = @floatCast(inv_freq_scale_f64 - @as(f64, inv_freq_scale));
-        const rope_p: qs.metal_units.OpsRopeStaticParams = .{
+        const rope_p: catalog.metal_units.OpsRopeStaticParams = .{
             .b_dim = 1,
             .h_dim = 1,
             .s_dim = n_blocks,
@@ -1565,7 +1566,7 @@ test "gpu-qsa-unified-parity: canceling-sum reduction-order round (0 ULP across 
         try enc.bindPipeline(tt, rope_pso);
         try enc.setTensorReadOnly(ref_norm, 0);
         try enc.setTensor(ref_rot, 1);
-        try enc.setValue(qs.metal_units.OpsRopeStaticParams, &rope_p, 2);
+        try enc.setValue(catalog.metal_units.OpsRopeStaticParams, &rope_p, 2);
         const n_quads: u32 = IDX_DIM / 4;
         const tg_y: u32 = @min(n_blocks, 256 / n_quads);
         try enc.launchThreads(tt, .{ n_quads, n_blocks, 1 }, .{ n_quads, tg_y, 1 });

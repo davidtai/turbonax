@@ -3,12 +3,13 @@
 //! AOT `rt_jit == 0`, and Standard Speed Gate for MLX-Exact Two-Launch
 //! oQ4e MoE Decode (`turbonax_nax_bf16.moe_decode`).
 //!
-//! Reference oracle: Apple MLX 0.33.0's own vendored Metal kernels (`qs.metal_units`:
+//! Reference oracle: Apple MLX 0.33.0's own vendored Metal kernels (`quickgroup_catalog.metal_units`:
 //! `affine_qmv_fast` / `affine_qmv` + `qs.ops.bf16GemmNt(..., .mlx)` + exact BF16 `SwiGLU`
 //! & `col_reduce_small` combine) executed on the EXACT same `MTLBuffer`s.
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const qs_ops = @import("quickgroup_ops_host");
 const bf16 = @import("turbonax_nax_bf16");
 const int8 = @import("turbonax_nax_int8");
@@ -177,10 +178,10 @@ const StockQmv = harness.RefLauncher(StockQmvArg, StockQmvLaunch, &StockQmvKerne
 const StockQmvPsos = std.EnumArray(StockQmvKernel, qs.Pipeline);
 
 fn compileStockQmvPsos(ctx: *qs.Context) !StockQmvPsos {
-    const src = qs.metal_units.get(.kg_gather_quantized_qmv_bf16).source;
+    const src = catalog.metal_units.get(.kg_gather_quantized_qmv_bf16).source;
     var psos: StockQmvPsos = undefined;
     for (std.enums.values(StockQmvKernel)) |kernel| {
-        psos.set(kernel, try qs.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, src, kernel.fnName(), .mlx_safe));
+        psos.set(kernel, try catalog.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, src, kernel.fnName(), .mlx_safe));
     }
     return psos;
 }
@@ -1519,7 +1520,7 @@ test "oq4e moe decode speed: standard speed gate M=1..16 vs old NAX BF16 MoE pat
 }
 
 test "host: StockQmv authorizes all 4 stock MLX kernels and refuses wrong dtype, kernel or launch dims" {
-    const src = qs.metal_units.get(.kg_gather_quantized_qmv_bf16).source;
+    const src = catalog.metal_units.get(.kg_gather_quantized_qmv_bf16).source;
     try std.testing.expect(std.mem.indexOf(u8, src, "instantiate_qmv_fast") != null or std.mem.indexOf(u8, src, "affine_qmv_fast") != null);
     var a: harness.HostArena = .{};
     for (std.enums.values(StockQmvKernel)) |kernel| {

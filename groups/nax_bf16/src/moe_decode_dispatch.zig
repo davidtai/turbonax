@@ -1347,7 +1347,8 @@ test "host: moe_decode_dispatch valid plans and fail-closed refusals (M=1..16)" 
             .topk = TOPK,
         });
 
-        // Gen path (`ni_dim = 384`, `routed_fast = false`, `uint` 4B load): 4B offset on w_q accepted, 2B refused.
+        // Gen path (`ni_dim = 384`, `routed_fast = false`, `uint` 4B load): 4B offset on w_q accepted,
+        // 2B refused fail-closed by `op_contract.validate` element-size alignment (`uint32` -> 4B, #2017).
         const NI_GEN: u32 = 384;
         const h1_gen = dummyTensor(23, &.{ 1, @intCast(scratchStride(TOPK, NI_GEN, NS, true)) }, .bfloat16);
         const wdn_gen_4b = dummyTensorOff(14, 4, &.{ @intCast(E), @intCast(H), @intCast(NI_GEN / 8) }, .uint32);
@@ -1366,7 +1367,7 @@ test "host: moe_decode_dispatch valid plans and fail-closed refusals (M=1..16)" 
             .ns_dim = NS,
             .topk = TOPK,
         });
-        try std.testing.expectError(error.UnalignedBuffer, validateDownSpec(.{
+        try std.testing.expectError(error.InvalidShape, validateDownSpec(.{
             .x_in = h1_gen,
             .rhs = rhs1,
             .scores = sc1,
