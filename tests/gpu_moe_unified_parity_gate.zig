@@ -167,7 +167,11 @@ fn cpuFwht256BlockF64(v: *[256]f64) void {
 }
 
 fn isHint4(pack: moe_u.Pack) bool {
-    return pack == .hint4l or pack == .hint4v2;
+    return pack == .hint4l or pack == .hint4v2 or pack == .hint4v2_s4d4 or pack == .hint4v2_s16d16;
+}
+
+fn isHint4M8(pack: moe_u.Pack) bool {
+    return pack == .hint4v2_s16d16;
 }
 
 /// HINT4v2's int8 levels, as every v2 pack records them (config.json hint4_v2.levels, written by the quantizer from
@@ -191,9 +195,27 @@ const HINT4V2_LEVELS_CPU = [256]i8{
     7, 20, 33, 46, 59, 74, 101, 127, -7, -20, -33, -46, -59, -74, -101, -127,
 };
 
-fn cpuHint4Level(pack: moe_u.Pack, m4: usize, nib: usize) f64 {
-    const levels: *const [256]i8 = if (pack == .hint4v2) &HINT4V2_LEVELS_CPU else &HINT4_LUT_G16_CPU;
-    return @floatFromInt(levels[m4 * 16 + nib]);
+fn cpuHalfBitsShiftF64(sel: usize, nib: usize, n_scale: usize, n_shift: usize, b: usize, dm: f64, rel: bool) f64 {
+    const bits: u16 = @intCast((nib & 7) * 384 + 192 + ((nib & 8) << 12));
+    const h: f64 = @floatCast(@as(f32, @as(f16, @bitCast(bits))));
+    const h_max: f64 = 3712.0 / 16777216.0;
+    const u: f64 = h / h_max;
+    const m: f64 = @floatFromInt(sel % n_scale);
+    const k: f64 = @floatFromInt(sel / n_scale);
+    const s: f64 = (m + @as(f64, @floatFromInt(b))) / @as(f64, @floatFromInt(n_scale - 1 + b));
+    const d: f64 = dm * (2.0 * k - @as(f64, @floatFromInt(n_shift - 1))) / @as(f64, @floatFromInt(n_shift - 1));
+    const raw: f64 = if (rel) s * (u + d) else (s * u + d);
+    return @round(raw * (126.8 / (1.0 + dm)));
+}
+
+fn cpuHint4Level(pack: moe_u.Pack, sel: usize, nib: usize) f64 {
+    return switch (pack) {
+        .hint4l => @floatFromInt(HINT4_LUT_G16_CPU[sel * 16 + nib]),
+        .hint4v2 => @floatFromInt(HINT4V2_LEVELS_CPU[sel * 16 + nib]),
+        .hint4v2_s4d4 => cpuHalfBitsShiftF64(sel, nib, 4, 4, 3, 0.08, true),
+        .hint4v2_s16d16 => cpuHalfBitsShiftF64(sel, nib, 16, 16, 13, 0.18, false),
+        else => unreachable,
+    };
 }
 
 // The kernel's own f32 expression (Hint4HalfBitsLevels) for all 256 (row, code) pairs. The quantizer refuses a level within 1e-4
@@ -208,28 +230,67 @@ test "moe unified parity: HINT4v2 f32 level expression == the pack's int8 levels
     };
 }
 
+test "moe unified parity: HINT4v2 s4d4 f32 FMA level expression == f64 int8 levels, all 256 pairs" {
+    const k_a: f32 = @as(f32, 126.8) / @as(f32, 1.08);
+    const k_scale: f32 = k_a / @as(f32, 6.0) / (@as(f32, 3712.0) / @as(f32, 16777216.0));
+    const k_shift: f32 = k_a * (@as(f32, 0.08) / @as(f32, 3.0)) / @as(f32, 6.0);
+    for (0..16) |sel| for (0..16) |nib| {
+        const bits: u16 = @intCast((nib & 7) * 384 + 192 + ((nib & 8) << 12));
+        const h: f32 = @as(f16, @bitCast(bits));
+        const s_int: f32 = @floatFromInt((sel & 3) + 3);
+        const k_int: f32 = @mulAdd(f32, @floatFromInt(sel >> 2), 2.0, -3.0);
+        const s: f32 = s_int * k_scale;
+        const d: f32 = (s_int * k_int) * k_shift;
+        const v: f32 = @mulAdd(f32, h, s, d);
+        try std.testing.expect(@abs(@abs(v - @trunc(v)) - 0.5) > 1e-3);
+        try std.testing.expectEqual(@as(f32, @floatCast(cpuHint4Level(.hint4v2_s4d4, sel, nib))), @round(v));
+    };
+}
+
+test "moe unified parity: HINT4v2 s16d16 f32 FMA level expression == f64 int8 levels, all 4096 pairs" {
+    const k_a: f32 = @as(f32, 126.8) / @as(f32, 1.18);
+    const k_scale: f32 = k_a / @as(f32, 28.0) / (@as(f32, 3712.0) / @as(f32, 16777216.0));
+    const k_shift: f32 = k_a * (@as(f32, 0.18) / @as(f32, 15.0));
+    for (0..256) |sel| for (0..16) |nib| {
+        const bits: u16 = @intCast((nib & 7) * 384 + 192 + ((nib & 8) << 12));
+        const h: f32 = @as(f16, @bitCast(bits));
+        const s: f32 = @as(f32, @floatFromInt((sel & 0xF) + 13)) * k_scale;
+        const d: f32 = @mulAdd(f32, @floatFromInt(sel >> 4), 2.0 * k_shift, -15.0 * k_shift);
+        const v: f32 = @mulAdd(f32, h, s, d);
+        try std.testing.expect(@abs(@abs(v - @trunc(v)) - 0.5) > 1e-4);
+        try std.testing.expectEqual(@as(f32, @floatCast(cpuHint4Level(.hint4v2_s16d16, sel, nib))), @round(v));
+    };
+}
+
+const Hint4MsSlice = union(enum) {
+    u64_packed: []const u64,
+    u8_bytes: []const u8,
+};
+
 fn cpuDotHint4lG16F64(
     pack: moe_u.Pack,
     x_bf16: []const u16,
     w_row: []const u8,
-    ms_row: []const u64,
+    ms_row: Hint4MsSlice,
     ws_row: []const f32,
     dim: usize,
 ) f64 {
     const nb = dim / 256;
     var total: f64 = 0.0;
     for (0..nb) |blk| {
-        const m64 = ms_row[blk];
         const scale: f64 = @floatCast(ws_row[blk]);
         var blk_sum: f64 = 0.0;
         for (0..16) |sub| {
-            const m4: usize = @intCast((m64 >> @as(u6, @intCast(sub * 4))) & 0xF);
+            const sel: usize = switch (ms_row) {
+                .u64_packed => |s| @intCast((s[blk] >> @as(u6, @intCast(sub * 4))) & 0xF),
+                .u8_bytes => |s| s[blk * 16 + sub],
+            };
             const k0 = blk * 256 + sub * 16;
             for (0..16) |j| {
                 const k = k0 + j;
                 const byte = w_row[k >> 1];
                 const nib: usize = if ((k & 1) == 0) (byte & 0xF) else (byte >> 4);
-                const w_val = cpuHint4Level(pack, m4, nib);
+                const w_val = cpuHint4Level(pack, sel, nib);
                 const x_val: f64 = @floatCast(qs.bf16ToF32(x_bf16[k]));
                 blk_sum += w_val * x_val;
             }
@@ -297,12 +358,12 @@ fn cpuHint4lMoe1RowRef(
     scores: []const u16,
     gate_bf16: u16,
     w_gu: []const u8,
-    ms_gu: []const u64,
+    ms_gu: Hint4MsSlice,
     ws_gu: []const f32,
     w_sgu: []const i8,
     ws_sgu: []const f32,
     w_dn: []const u8,
-    ms_dn: []const u64,
+    ms_dn: Hint4MsSlice,
     ws_dn: []const f32,
     w_sdn: []const i8,
     ws_sdn: []const f32,
@@ -327,11 +388,19 @@ fn cpuHint4lMoe1RowRef(
         for (0..INTER) |col| {
             const row_g = @as(usize, exp_id) * gu_n_tot + col;
             const row_u = row_g + INTER;
+            const ms_g: Hint4MsSlice = switch (ms_gu) {
+                .u64_packed => |sl| .{ .u64_packed = sl[row_g * NB_K ..][0..NB_K] },
+                .u8_bytes => |sl| .{ .u8_bytes = sl[row_g * (K_DIM / 16) ..][0 .. K_DIM / 16] },
+            };
+            const ms_u: Hint4MsSlice = switch (ms_gu) {
+                .u64_packed => |sl| .{ .u64_packed = sl[row_u * NB_K ..][0..NB_K] },
+                .u8_bytes => |sl| .{ .u8_bytes = sl[row_u * (K_DIM / 16) ..][0 .. K_DIM / 16] },
+            };
             const g_val = cpuDotHint4lG16F64(
                 pack,
                 x_row,
                 w_gu[row_g * gu_row_stride_w ..][0..gu_row_stride_w],
-                ms_gu[row_g * NB_K ..][0..NB_K],
+                ms_g,
                 ws_gu[row_g * NB_K ..][0..NB_K],
                 K_DIM,
             );
@@ -339,7 +408,7 @@ fn cpuHint4lMoe1RowRef(
                 pack,
                 x_row,
                 w_gu[row_u * gu_row_stride_w ..][0..gu_row_stride_w],
-                ms_gu[row_u * NB_K ..][0..NB_K],
+                ms_u,
                 ws_gu[row_u * NB_K ..][0..NB_K],
                 K_DIM,
             );
@@ -393,11 +462,15 @@ fn cpuHint4lMoe1RowRef(
             if (exp_id >= E_TEST) continue;
             const sc: f64 = @floatCast(qs.bf16ToF32(scores[t]));
             const row = @as(usize, exp_id) * H_DIM + col;
+            const ms_d: Hint4MsSlice = switch (ms_dn) {
+                .u64_packed => |sl| .{ .u64_packed = sl[row * NB_I ..][0..NB_I] },
+                .u8_bytes => |sl| .{ .u8_bytes = sl[row * (INTER / 16) ..][0 .. INTER / 16] },
+            };
             const d = cpuDotHint4lG16F64(
                 pack,
                 act_routed_bf16[t * INTER ..][0..INTER],
                 w_dn[row * dn_row_stride_w ..][0..dn_row_stride_w],
-                ms_dn[row * NB_I ..][0..NB_I],
+                ms_d,
                 ws_dn[row * NB_I ..][0..NB_I],
                 INTER,
             );
@@ -1105,6 +1178,14 @@ test "moe unified parity: HINT4v2 M=1 == f64 CPU decode + M=2..16 verify Form-2 
     try expectHint4PackParity(.hint4v2);
 }
 
+test "moe unified parity: HINT4v2 s4d4 M=1 == f64 CPU decode + M=2..16 verify Form-2 0-ULP + fail-closed M" {
+    try expectHint4PackParity(.hint4v2_s4d4);
+}
+
+test "moe unified parity: HINT4v2 s16d16 M=1 == f64 CPU decode + M=2..16 verify Form-2 0-ULP + fail-closed M" {
+    try expectHint4PackParity(.hint4v2_s16d16);
+}
+
 fn expectHint4PackParity(pack: moe_u.Pack) !void {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
@@ -1128,13 +1209,19 @@ fn expectHint4PackParity(pack: moe_u.Pack) !void {
     const gate_all = try arena.allocTensor(&.{MAX_VERIFY_M}, .bfloat16);
 
     const w_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER, K_DIM / 2 }, .uint8);
-    const ms_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER, NB_K }, .uint64);
+    const ms_gu = if (isHint4M8(pack))
+        try arena.allocTensor(&.{ E_TEST, 2 * INTER, K_DIM / 16 }, .uint8)
+    else
+        try arena.allocTensor(&.{ E_TEST, 2 * INTER, NB_K }, .uint64);
     const ws_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER, NB_K }, .float32);
     const w_sgu = try arena.allocTensor(&.{ 2 * NS_DIM, K_DIM }, .int8);
     const ws_sgu = try arena.allocTensor(&.{ NB_K, 2 * NS_DIM }, .float32);
 
     const w_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, INTER / 2 }, .uint8);
-    const ms_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, NB_I }, .uint64);
+    const ms_dn = if (isHint4M8(pack))
+        try arena.allocTensor(&.{ E_TEST, H_DIM, INTER / 16 }, .uint8)
+    else
+        try arena.allocTensor(&.{ E_TEST, H_DIM, NB_I }, .uint64);
     const ws_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, NB_I }, .float32);
     const w_sdn = try arena.allocTensor(&.{ H_DIM, NS_DIM }, .int8);
     const ws_sdn = try arena.allocTensor(&.{ NB_I, H_DIM }, .float32);
@@ -1142,12 +1229,12 @@ fn expectHint4PackParity(pack: moe_u.Pack) !void {
     fillBf16(x_all.hostSlice(u16).?, 0xB201, 0.5);
     fillCollidingRoutes(inds_all.hostSlice(u32).?, scores_all.hostSlice(u16).?, gate_all.hostSlice(u16).?, MAX_VERIFY_M, 0xB202);
     fillU8(w_gu.hostSlice(u8).?, 0xB203);
-    fillU64(ms_gu.hostSlice(u64).?, 0xB204);
+    if (isHint4M8(pack)) fillU8(ms_gu.hostSlice(u8).?, 0xB204) else fillU64(ms_gu.hostSlice(u64).?, 0xB204);
     fillF32(ws_gu.hostSlice(f32).?, 0xB205, 0.01);
     fillI8(w_sgu.hostSlice(i8).?, 0xB206);
     fillF32(ws_sgu.hostSlice(f32).?, 0xB207, 0.01);
     fillU8(w_dn.hostSlice(u8).?, 0xB208);
-    fillU64(ms_dn.hostSlice(u64).?, 0xB209);
+    if (isHint4M8(pack)) fillU8(ms_dn.hostSlice(u8).?, 0xB209) else fillU64(ms_dn.hostSlice(u64).?, 0xB209);
     fillF32(ws_dn.hostSlice(f32).?, 0xB20A, 0.01);
     fillI8(w_sdn.hostSlice(i8).?, 0xB20B);
     fillF32(ws_sdn.hostSlice(f32).?, 0xB20C, 0.01);
@@ -1236,6 +1323,14 @@ fn expectHint4PackParity(pack: moe_u.Pack) !void {
         defer std.testing.allocator.free(cpu_out);
 
         for ([_]usize{ 0, 1 }) |r| {
+            const ms_gu_ref: Hint4MsSlice = if (isHint4M8(pack))
+                .{ .u8_bytes = ms_gu.hostSlice(u8).? }
+            else
+                .{ .u64_packed = ms_gu.hostSlice(u64).? };
+            const ms_dn_ref: Hint4MsSlice = if (isHint4M8(pack))
+                .{ .u8_bytes = ms_dn.hostSlice(u8).? }
+            else
+                .{ .u64_packed = ms_dn.hostSlice(u64).? };
             cpuHint4lMoe1RowRef(
                 pack,
                 x_all.hostSlice(u16).?[r * K_DIM ..][0..K_DIM],
@@ -1243,12 +1338,12 @@ fn expectHint4PackParity(pack: moe_u.Pack) !void {
                 scores_all.hostSlice(u16).?[r * TOPK ..][0..TOPK],
                 gate_all.hostSlice(u16).?[r],
                 w_gu.hostSlice(u8).?,
-                ms_gu.hostSlice(u64).?,
+                ms_gu_ref,
                 ws_gu.hostSlice(f32).?,
                 w_sgu.hostSlice(i8).?,
                 ws_sgu.hostSlice(f32).?,
                 w_dn.hostSlice(u8).?,
-                ms_dn.hostSlice(u64).?,
+                ms_dn_ref,
                 ws_dn.hostSlice(f32).?,
                 w_sdn.hostSlice(i8).?,
                 ws_sdn.hostSlice(f32).?,
@@ -1955,7 +2050,7 @@ test "moe unified parity: 0/4/8-shared, overflow, OOR+Inf/NaN (N5), and guard ca
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
                 switch (pk) {
-                    .hint4l, .hint4v2 => {
+                    .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => {
                         _ = try moe_u.encodeMoeUnifiedDecodeS1(ctx.dev, &ctx.pipelines, &enc, .{
                             .pack = pk,
                             .k_dim = K_DIM,
@@ -2143,13 +2238,13 @@ test "moe unified parity: 0/4/8-shared, overflow, OOR+Inf/NaN (N5), and guard ca
                     .scores = try scores_all.sliceDim0(0, m * TOPK),
                     .gate = if (pk == .oq4e) null else try gate_all.sliceDim0(0, m),
                     .w_gu_q = switch (pk) {
-                        .hint4l, .hint4v2 => h4_w_gu,
+                        .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => h4_w_gu,
                         .hint8 => h8_w_gu,
                         .oq4e => oq_w_gu_q,
                     },
                     .w_gu_ms = if (isHint4(pk)) h4_ms_gu else null,
                     .w_gu_s = switch (pk) {
-                        .hint4l, .hint4v2 => h4_ws_gu,
+                        .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => h4_ws_gu,
                         .hint8 => h8_ws_gu,
                         .oq4e => null,
                     },
@@ -2167,13 +2262,13 @@ test "moe unified parity: 0/4/8-shared, overflow, OOR+Inf/NaN (N5), and guard ca
                     .g_w_scales = if (pk == .oq4e) oq_g_s else null,
                     .g_w_biases = if (pk == .oq4e) oq_g_b else null,
                     .w_dn_q = switch (pk) {
-                        .hint4l, .hint4v2 => h4_w_dn,
+                        .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => h4_w_dn,
                         .hint8 => h8_w_dn,
                         .oq4e => oq_w_dn_q,
                     },
                     .w_dn_ms = if (isHint4(pk)) h4_ms_dn else null,
                     .w_dn_s = switch (pk) {
-                        .hint4l, .hint4v2 => h4_ws_dn,
+                        .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => h4_ws_dn,
                         .hint8 => h8_ws_dn,
                         .oq4e => null,
                     },
@@ -2389,13 +2484,13 @@ test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HI
                 .x_in = try x_all.sliceDim0(r, 1),
                 .inds = try inds_all.sliceDim0(r * TOPK, TOPK),
                 .w_q = switch (pk) {
-                    .hint4l, .hint4v2 => h4_w_gu,
+                    .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => h4_w_gu,
                     .hint8 => h8_w_gu,
                     .oq4e => oq_w_gu_q,
                 },
                 .w_ms = if (isHint4(pk)) h4_ms_gu else null,
                 .w_s = switch (pk) {
-                    .hint4l, .hint4v2 => h4_ws_gu,
+                    .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => h4_ws_gu,
                     .hint8 => h8_ws_gu,
                     .oq4e => null,
                 },
@@ -2428,13 +2523,13 @@ test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HI
                 .scores = try scores_all.sliceDim0(r * TOPK, TOPK),
                 .gate = dec.gate_view,
                 .w_q = switch (pk) {
-                    .hint4l, .hint4v2 => h4_w_dn,
+                    .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => h4_w_dn,
                     .hint8 => h8_w_dn,
                     .oq4e => oq_w_dn_q,
                 },
                 .w_ms = if (isHint4(pk)) h4_ms_dn else null,
                 .w_s = switch (pk) {
-                    .hint4l, .hint4v2 => h4_ws_dn,
+                    .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => h4_ws_dn,
                     .hint8 => h8_ws_dn,
                     .oq4e => null,
                 },
@@ -2492,13 +2587,13 @@ test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HI
                 .scores = try scores_all.sliceDim0(0, m * TOPK),
                 .gate = if (pk == .oq4e) null else try gate_all.sliceDim0(0, m),
                 .w_gu_q = switch (pk) {
-                    .hint4l, .hint4v2 => h4_w_gu,
+                    .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => h4_w_gu,
                     .hint8 => h8_w_gu,
                     .oq4e => oq_w_gu_q,
                 },
                 .w_gu_ms = if (isHint4(pk)) h4_ms_gu else null,
                 .w_gu_s = switch (pk) {
-                    .hint4l, .hint4v2 => h4_ws_gu,
+                    .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => h4_ws_gu,
                     .hint8 => h8_ws_gu,
                     .oq4e => null,
                 },
@@ -2516,13 +2611,13 @@ test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HI
                 .g_w_scales = if (pk == .oq4e) oq_g_s else null,
                 .g_w_biases = if (pk == .oq4e) oq_g_b else null,
                 .w_dn_q = switch (pk) {
-                    .hint4l, .hint4v2 => h4_w_dn,
+                    .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => h4_w_dn,
                     .hint8 => h8_w_dn,
                     .oq4e => oq_w_dn_q,
                 },
                 .w_dn_ms = if (isHint4(pk)) h4_ms_dn else null,
                 .w_dn_s = switch (pk) {
-                    .hint4l, .hint4v2 => h4_ws_dn,
+                    .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => h4_ws_dn,
                     .hint8 => h8_ws_dn,
                     .oq4e => null,
                 },
@@ -3028,13 +3123,13 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, oQ4e (M=1, 
                 .x_in = x_one,
                 .inds = inds_one,
                 .w_q = switch (pk) {
-                    .hint4l, .hint4v2 => h4_w_gu,
+                    .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => h4_w_gu,
                     .hint8 => h8_w_gu,
                     .oq4e => oq_w_gu_q,
                 },
                 .w_ms = if (isHint4(pk)) h4_ms_gu else null,
                 .w_s = switch (pk) {
-                    .hint4l, .hint4v2 => h4_ws_gu,
+                    .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => h4_ws_gu,
                     .hint8 => h8_ws_gu,
                     .oq4e => null,
                 },
@@ -3067,13 +3162,13 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, oQ4e (M=1, 
                 .scores = scores_one,
                 .gate = dec.gate_view,
                 .w_q = switch (pk) {
-                    .hint4l, .hint4v2 => h4_w_dn,
+                    .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => h4_w_dn,
                     .hint8 => h8_w_dn,
                     .oq4e => oq_w_dn_q,
                 },
                 .w_ms = if (isHint4(pk)) h4_ms_dn else null,
                 .w_s = switch (pk) {
-                    .hint4l, .hint4v2 => h4_ws_dn,
+                    .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => h4_ws_dn,
                     .hint8 => h8_ws_dn,
                     .oq4e => null,
                 },
@@ -3124,7 +3219,7 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, oQ4e (M=1, 
         }
         switch (pk) {
             .hint4l => try n4.expectHexKey("moe_h4_cancel", cancel_stream.finalHex()),
-            .hint4v2 => {}, // no recorded hash: M = 1 is checked against the CPU decode, the rows against M = 1
+            .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => {}, // no recorded hash: M = 1 is checked against the CPU decode, the rows against M = 1
             .hint8 => try n4.expectHexKey("moe_h8_cancel", cancel_stream.finalHex()),
             .oq4e => {},
         }
@@ -3151,13 +3246,13 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, oQ4e (M=1, 
                 .scores = try scores_all.sliceDim0(0, m * TOPK),
                 .gate = if (pk == .oq4e) null else try gate_all.sliceDim0(0, m),
                 .w_gu_q = switch (pk) {
-                    .hint4l, .hint4v2 => h4_w_gu,
+                    .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => h4_w_gu,
                     .hint8 => h8_w_gu,
                     .oq4e => oq_w_gu_q,
                 },
                 .w_gu_ms = if (isHint4(pk)) h4_ms_gu else null,
                 .w_gu_s = switch (pk) {
-                    .hint4l, .hint4v2 => h4_ws_gu,
+                    .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => h4_ws_gu,
                     .hint8 => h8_ws_gu,
                     .oq4e => null,
                 },
@@ -3175,13 +3270,13 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, oQ4e (M=1, 
                 .g_w_scales = if (pk == .oq4e) oq_g_s else null,
                 .g_w_biases = if (pk == .oq4e) oq_g_b else null,
                 .w_dn_q = switch (pk) {
-                    .hint4l, .hint4v2 => h4_w_dn,
+                    .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => h4_w_dn,
                     .hint8 => h8_w_dn,
                     .oq4e => oq_w_dn_q,
                 },
                 .w_dn_ms = if (isHint4(pk)) h4_ms_dn else null,
                 .w_dn_s = switch (pk) {
-                    .hint4l, .hint4v2 => h4_ws_dn,
+                    .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => h4_ws_dn,
                     .hint8 => h8_ws_dn,
                     .oq4e => null,
                 },
@@ -4018,8 +4113,8 @@ test "moe unified parity: fused-router S1 prologue 0-ULP whole MoE step across H
         try std.testing.expect(mut_diffs_h8 > 0);
     }
 
-    // 2. HINT4L and HINT4v2 whole MoE step (`E = 256`, `M in {1, 2, 4, 8, 16}`):
-    for ([_]moe_u.Pack{ .hint4l, .hint4v2 }) |pack| {
+    // 2. HINT4L and HINT4v2 variants whole MoE step (`E = 256`, `M in {1, 2, 4, 8, 16}`):
+    for ([_]moe_u.Pack{ .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 }) |pack| {
         var arena = try ctx.createArena(640 * 1024 * 1024);
         defer arena.deinit();
 
@@ -4027,12 +4122,18 @@ test "moe unified parity: fused-router S1 prologue 0-ULP whole MoE step across H
         const r_logits_all = try arena.allocTensor(&.{ 16, E_FULL }, .bfloat16);
         const gate_all = try arena.allocTensor(&.{16}, .bfloat16);
         const w_gu = try arena.allocTensor(&.{ E_FULL, 2 * INTER, K_DIM / 2 }, .uint8);
-        const ms_gu = try arena.allocTensor(&.{ E_FULL, 2 * INTER, NB_K }, .uint64);
+        const ms_gu = if (isHint4M8(pack))
+            try arena.allocTensor(&.{ E_FULL, 2 * INTER, K_DIM / 16 }, .uint8)
+        else
+            try arena.allocTensor(&.{ E_FULL, 2 * INTER, NB_K }, .uint64);
         const ws_gu = try arena.allocTensor(&.{ E_FULL, 2 * INTER, NB_K }, .float32);
         const w_sgu = try arena.allocTensor(&.{ 2 * NS_DIM, K_DIM }, .int8);
         const ws_sgu = try arena.allocTensor(&.{ NB_K, 2 * NS_DIM }, .float32);
         const w_dn = try arena.allocTensor(&.{ E_FULL, H_DIM, INTER / 2 }, .uint8);
-        const ms_dn = try arena.allocTensor(&.{ E_FULL, H_DIM, NB_I }, .uint64);
+        const ms_dn = if (isHint4M8(pack))
+            try arena.allocTensor(&.{ E_FULL, H_DIM, INTER / 16 }, .uint8)
+        else
+            try arena.allocTensor(&.{ E_FULL, H_DIM, NB_I }, .uint64);
         const ws_dn = try arena.allocTensor(&.{ E_FULL, H_DIM, NB_I }, .float32);
         const w_sdn = try arena.allocTensor(&.{ H_DIM, NS_DIM }, .int8);
         const ws_sdn = try arena.allocTensor(&.{ NB_I, H_DIM }, .float32);
@@ -4053,12 +4154,12 @@ test "moe unified parity: fused-router S1 prologue 0-ULP whole MoE step across H
         fillBf16(r_logits_all.hostSlice(u16).?, 0xF002_0002, 3.0);
         fillBf16(gate_all.hostSlice(u16).?, 0xF002_0003, 1.5);
         fillU8(w_gu.hostSlice(u8).?, 0xF002_0004);
-        fillU64(ms_gu.hostSlice(u64).?, 0xF002_0005);
+        if (isHint4M8(pack)) fillU8(ms_gu.hostSlice(u8).?, 0xF002_0005) else fillU64(ms_gu.hostSlice(u64).?, 0xF002_0005);
         fillF32(ws_gu.hostSlice(f32).?, 0xF002_0006, 0.01);
         fillI8(w_sgu.hostSlice(i8).?, 0xF002_0007);
         fillF32(ws_sgu.hostSlice(f32).?, 0xF002_0008, 0.01);
         fillU8(w_dn.hostSlice(u8).?, 0xF002_0009);
-        fillU64(ms_dn.hostSlice(u64).?, 0xF002_000A);
+        if (isHint4M8(pack)) fillU8(ms_dn.hostSlice(u8).?, 0xF002_000A) else fillU64(ms_dn.hostSlice(u64).?, 0xF002_000A);
         fillF32(ws_dn.hostSlice(f32).?, 0xF002_000B, 0.01);
         fillI8(w_sdn.hostSlice(i8).?, 0xF002_000C);
         fillF32(ws_sdn.hostSlice(f32).?, 0xF002_000D, 0.01);
@@ -5026,7 +5127,8 @@ test "moe unified parity: HINT4L and HINT4v2 stage-2 exact left-to-right f32 red
     const scores = try arena.allocTensor(&.{TOPK}, .bfloat16);
     const gate = try arena.allocTensor(&.{1}, .bfloat16);
     const w_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, INTER / 2 }, .uint8);
-    const ms_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, NB_I }, .uint64);
+    const ms_dn_u64 = try arena.allocTensor(&.{ E_TEST, H_DIM, NB_I }, .uint64);
+    const ms_dn_u8 = try arena.allocTensor(&.{ E_TEST, H_DIM, INTER / 16 }, .uint8);
     const ws_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, NB_I }, .float32);
     const w_sdn = try arena.allocTensor(&.{ H_DIM, NS_DIM }, .int8);
     const ws_sdn = try arena.allocTensor(&.{ NB_I, H_DIM }, .float32);
@@ -5048,37 +5150,63 @@ test "moe unified parity: HINT4L and HINT4v2 stage-2 exact left-to-right f32 red
     // Under left-to-right ((d0 + d1) + d2) + d3, both +/-1 terms are absorbed into +/-2^24 -> 0.0 (0x0000).
     // Under paired (d0 + d1) + (d2 + d3), d2 + d3 = -/+2^24 +/- 1 is exact in f32 -> +/-1.0 (0x3F80 / 0xBF80).
     const act_s = act_in.hostSlice(u16).?;
-    act_s[0] = qs.f32ToBf16(4194304.0); // 2^22 exact in bf16; * (+/-4) = +/-2^24
-    act_s[4] = qs.f32ToBf16(0.25); // * (+/-4) = +/-1.0
-    act_s[8] = qs.f32ToBf16(0.25); // * (+/-4) = +/-1.0
-    act_s[12] = qs.f32ToBf16(4194304.0); // * (-/+4) = -/+2^24
+    act_s[0] = qs.f32ToBf16(4194304.0); // 2^22 exact in bf16; * (+4) = +2^24
+    act_s[4] = qs.f32ToBf16(0.25); // * (+4) = +1.0
+    act_s[8] = qs.f32ToBf16(0.25); // * (+4) = +1.0
     act_s[256] = qs.f32ToBf16(1.0); // block 1 control: +4 * 1.0 = +4.0 when ws[1] != 0
 
-    for ([_]moe_u.Pack{ .hint4l, .hint4v2 }) |pack| {
-        const m4: u64 = if (pack == .hint4v2) 3 else 7; // both rows have exact levels +4 and -4
-        const pos4: u8 = if (pack == .hint4v2) 0 else 8;
-        const neg4: u8 = if (pack == .hint4v2) 8 else 7;
-        try std.testing.expectEqual(@as(f64, 4.0), cpuHint4Level(pack, @intCast(m4), pos4));
-        try std.testing.expectEqual(@as(f64, -4.0), cpuHint4Level(pack, @intCast(m4), neg4));
+    for ([_]moe_u.Pack{ .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 }) |pack| {
+        const sel: usize = switch (pack) {
+            .hint4l => 7,
+            .hint4v2 => 3,
+            .hint4v2_s4d4 => 0,
+            .hint4v2_s16d16 => 24,
+            else => unreachable,
+        };
+        const pos4: u8 = switch (pack) {
+            .hint4l => 8,
+            .hint4v2 => 0,
+            .hint4v2_s4d4 => 1,
+            .hint4v2_s16d16 => 2,
+            else => unreachable,
+        };
+        const neg_c: u8 = switch (pack) {
+            .hint4l => 7, // -4
+            .hint4v2 => 8, // -4
+            .hint4v2_s4d4 => 8, // -8 (paired with act_s[12] = 2^21 -> -2^24)
+            .hint4v2_s16d16 => 1, // -4
+            else => unreachable,
+        };
+        const neg_val: f64 = if (pack == .hint4v2_s4d4) -8.0 else -4.0;
+        act_s[12] = qs.f32ToBf16(if (pack == .hint4v2_s4d4) 2097152.0 else 4194304.0);
+        try std.testing.expectEqual(@as(f64, 4.0), cpuHint4Level(pack, sel, pos4));
+        try std.testing.expectEqual(neg_val, cpuHint4Level(pack, sel, neg_c));
 
         const w_s = w_dn.hostSlice(u8).?;
-        const ms_s = ms_dn.hostSlice(u64).?;
+        const ms_s64 = ms_dn_u64.hostSlice(u64).?;
+        const ms_s8 = ms_dn_u8.hostSlice(u8).?;
         const ws_s = ws_dn.hostSlice(f32).?;
         @memset(w_s, 0);
-        @memset(ms_s, 0);
+        @memset(ms_s64, 0);
+        @memset(ms_s8, 0);
         @memset(ws_s, 0.0);
 
         const n_check: usize = 16;
         var expected: [n_check]u16 = undefined;
         for (0..n_check) |col| {
-            const flip = (col & 4) != 0;
+            const flip = (col & 4) != 0 and (pack != .hint4v2_s4d4);
             const add_blk1 = col >= 8;
-            const c_pos = if (flip) neg4 else pos4;
-            const c_neg = if (flip) pos4 else neg4;
+            const c_pos = if (flip) neg_c else pos4;
+            const c_neg = if (flip) pos4 else neg_c;
 
-            ms_s[col * NB_I + 0] = m4;
+            if (isHint4M8(pack)) {
+                ms_s8[col * (INTER / 16) + 0] = @intCast(sel);
+                ms_s8[col * (INTER / 16) + 16] = @intCast(sel);
+            } else {
+                ms_s64[col * NB_I + 0] = @intCast(sel);
+                ms_s64[col * NB_I + 1] = @intCast(sel);
+            }
             ws_s[col * NB_I + 0] = 1.0;
-            ms_s[col * NB_I + 1] = m4;
             ws_s[col * NB_I + 1] = if (add_blk1) 1.0 else 0.0;
 
             const w_row = w_s[col * (INTER / 2) ..][0 .. INTER / 2];
@@ -5091,15 +5219,15 @@ test "moe unified parity: HINT4L and HINT4v2 stage-2 exact left-to-right f32 red
             w_row[128] = pos4 | (pos4 << 4);
 
             // Exact host f32 emulation of stage-2 h4_s2_dot16: ((d0 + d1) + d2) + d3.
-            const d0: f32 = @as(f32, @floatCast(cpuHint4Level(pack, @intCast(m4), c_pos))) * qs.bf16ToF32(act_s[0]);
-            const d1: f32 = @as(f32, @floatCast(cpuHint4Level(pack, @intCast(m4), c_pos))) * qs.bf16ToF32(act_s[4]);
-            const d2: f32 = @as(f32, @floatCast(cpuHint4Level(pack, @intCast(m4), c_pos))) * qs.bf16ToF32(act_s[8]);
-            const d3: f32 = @as(f32, @floatCast(cpuHint4Level(pack, @intCast(m4), c_neg))) * qs.bf16ToF32(act_s[12]);
+            const d0: f32 = @as(f32, @floatCast(cpuHint4Level(pack, sel, c_pos))) * qs.bf16ToF32(act_s[0]);
+            const d1: f32 = @as(f32, @floatCast(cpuHint4Level(pack, sel, c_pos))) * qs.bf16ToF32(act_s[4]);
+            const d2: f32 = @as(f32, @floatCast(cpuHint4Level(pack, sel, c_pos))) * qs.bf16ToF32(act_s[8]);
+            const d3: f32 = @as(f32, @floatCast(cpuHint4Level(pack, sel, c_neg))) * qs.bf16ToF32(act_s[12]);
             const ltr: f32 = ((d0 + d1) + d2) + d3;
             const paired: f32 = (d0 + d1) + (d2 + d3);
             // Prove the input distinguishes left-to-right from paired reduction before launching GPU.
             try std.testing.expect(qs.f32ToBf16(ltr) != qs.f32ToBf16(paired));
-            const blk1: f32 = if (add_blk1) @as(f32, @floatCast(cpuHint4Level(pack, @intCast(m4), pos4))) * qs.bf16ToF32(act_s[256]) else 0.0;
+            const blk1: f32 = if (add_blk1) @as(f32, @floatCast(cpuHint4Level(pack, sel, pos4))) * qs.bf16ToF32(act_s[256]) else 0.0;
             expected[col] = qs.f32ToBf16(ltr + blk1);
         }
 
@@ -5117,7 +5245,7 @@ test "moe unified parity: HINT4L and HINT4v2 stage-2 exact left-to-right f32 red
             .scores = scores,
             .gate = gate,
             .w_q = w_dn,
-            .w_ms = ms_dn,
+            .w_ms = if (isHint4M8(pack)) ms_dn_u8 else ms_dn_u64,
             .w_s = ws_dn,
             .w_sdn = w_sdn,
             .ws_sdn = ws_sdn,
