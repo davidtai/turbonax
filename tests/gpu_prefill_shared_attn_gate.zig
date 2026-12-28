@@ -328,10 +328,12 @@ fn verifyDenseStage1(
             };
             const encOld = struct {
                 fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
-                    enc.setPipeline(s.v1_pso);
-                    try V1DenseStage1.bindTensors(enc, .init(.{ .xq = s.xq, .w_gu = s.w_gu, .xs = s.xs, .ws_gu = s.ws_gu, .act_q = s.aq, .act_s = s.as_t }));
+                    const tensors: V1DenseStage1.Tensors = .init(.{ .xq = s.xq, .w_gu = s.w_gu, .xs = s.xs, .ws_gu = s.ws_gu, .act_q = s.aq, .act_s = s.as_t });
+                    const ticket = try V1DenseStage1.ticketForTensors(tensors, {});
+                    try enc.bindPipeline(ticket, s.v1_pso);
+                    try V1DenseStage1.bindTensors(enc, tensors);
                     try enc.setValue([2]i32, &s.xq_shape, 1);
-                    try enc.dispatchThreadgroups(s.grid, s.tg);
+                    try enc.launchThreadgroups(ticket, s.grid, s.tg);
                 }
             }.f;
             const encNew = struct {
@@ -568,10 +570,12 @@ fn verifyAttnGateMulQuant(
                 };
                 const encOld = struct {
                     fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
-                        enc.setPipeline(s.v1_pso);
-                        try V1AttnEpi.bindTensors(enc, .init(.{ .attn_out = s.attn_out, .q_proj = s.q_proj, .xq = s.xq, .xs = s.xs }));
+                        const tensors: V1AttnEpi.Tensors = .init(.{ .attn_out = s.attn_out, .q_proj = s.q_proj, .xq = s.xq, .xs = s.xs });
+                        const ticket = try V1AttnEpi.ticketForTensors(tensors, {});
+                        try enc.bindPipeline(ticket, s.v1_pso);
+                        try V1AttnEpi.bindTensors(enc, tensors);
                         try enc.setValue([4]i32, &s.attn_shape, 1);
-                        try enc.dispatchThreadgroups(s.grid, s.tg);
+                        try enc.launchThreadgroups(ticket, s.grid, s.tg);
                     }
                 }.f;
                 const encNew = struct {
@@ -906,17 +910,19 @@ fn verifyAttnPrefillQkvPrepQuant(
             };
             const encOld = struct {
                 fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
-                    enc.setPipeline(s.v1_pso);
-                    try V1QkvPrep.bindTensors(enc, .init(.{
+                    const tensors: V1QkvPrep.Tensors = .init(.{
                         .tq = s.q_proj, .tk = s.v1_k_view, .tv = s.v1_v_view, .tqn = s.q_norm, .tkn = s.k_norm,
                         .tp = s.params_buf, .oqq = s.qq, .oqs = s.qs_t, .ook = s.ok, .oov = s.ov,
-                    }));
+                    });
+                    const ticket = try V1QkvPrep.ticketForTensors(tensors, {});
+                    try enc.bindPipeline(ticket, s.v1_pso);
+                    try V1QkvPrep.bindTensors(enc, tensors);
                     try enc.setValue([3]i64, &s.q_st, 1);
                     try enc.setValue([3]i64, &s.k_st, 3);
                     try enc.setValue([3]i64, &s.v_st, 5);
                     try enc.setValue([1]i64, &s.w_st, 7);
                     try enc.setValue([1]i64, &s.w_st, 9);
-                    try enc.dispatchThreadgroups(s.grid, s.tg);
+                    try enc.launchThreadgroups(ticket, s.grid, s.tg);
                 }
             }.f;
             const encNew = struct {
