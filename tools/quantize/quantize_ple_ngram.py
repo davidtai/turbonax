@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The Qwen4 PLE n-gram table ("engrams") as HINT4L or HINT4XL rows, rounded by GPTQ on the PLE projection's Gram.
 
-Two row formats (--format), each one table row of 128 values in one block, no rotation:
+The row formats (--format), each one table row of 128 values in one block, no rotation:
 
   hint4l   L4G16-B128F, 72 bytes (4.5 bits per value), the 16-row HINT4_LUT_G16:
     bytes  0..63  codes: value k in byte k // 2, even k in the low nibble (HINT4L's code order)
@@ -12,6 +12,8 @@ Two row formats (--format), each one table row of 128 values in one block, no ro
     bytes  0..63  codes, as above
     bytes 64..71  selectors, one u8 per group: byte 64 + g is the table row of values 16g..16g+15
     bytes 72..75  scale s, f32 little-endian
+    hint4v2  HINT4L's 72-byte row, and hint4v2-m8-b<b>, HINT4XL's 76-byte row: the levels come from the bits of a half
+           (formats/formula_lut.py HalfBitsLut, the experts' HINT4v2 levels), so a reader needs no table
   value k = bf16_rne(f32(s) * f32(TABLE[selector of k // 16][code k]))
 
 Objective. The PLE reads the gathered embedding e (16 heads x 128 values) only through key = Wk e and value = Wv e
@@ -36,6 +38,8 @@ Subcommands (box only; the rounding on the GPU, formats/gpu_lut.round_tensor):
     convert  --src BF16 --out ARTIFACT [--gram G] [--format F]   the whole table -> ARTIFACT (8 files + marker +
              report); defaults --gram balanced --format hint4xl, the published table's settings (rebuild only: the
              standard recipe assembles the published table, README.md "Standard recipe")
+    expand   --artifact A --pack PACK --dst NEW    NEW = PACK with the table decoded to BF16 inside it (large; for measuring
+                                                   a new row format on an engine that cannot read it yet)
     assemble --pack PACK --artifact A --dst NEW    NEW = PACK with the table replaced (hard links, no copies)
     table    --artifact A --dst TABLEDIR --repo ID the table as its own directory (its own HF repo): the artifact's files
                                                    (hard links), their index, and ple_ngram_table.json (format, rows,
@@ -140,7 +144,7 @@ class Fmt:
 
 
 _FMTS: Dict[str, Fmt] = {}
-FORMAT_KEYS = ("hint4l", "hint4xl")
+FORMAT_KEYS = ("hint4l", "hint4xl", "hint4v2", "hint4v2-m8-b63", "hint4v2-m8-b103", "hint4v2-m8-b137")
 
 
 def fmt_of(key: str) -> Fmt:
@@ -157,6 +161,13 @@ def fmt_of(key: str) -> Fmt:
             if hashlib.sha256(np.ascontiguousarray(lut).tobytes()).hexdigest() != hint_spec.LUT_TABLE_SHA256:
                 raise SystemExit(f"STOP {path} is not {hint_spec.LUT_ID}")
             _FMTS[key] = Fmt("hint4xl", "L4G16M8-B128F", "HINT4_LUT_G16_M8", lut, 8, M8_ALPHAS)
+        elif key in FORMAT_KEYS:
+            from formats.formula_lut import HalfBitsLut
+
+            m8 = key.startswith("hint4v2-m8-b")
+            t = HalfBitsLut(384, 192, int(key.rsplit("b", 1)[1]), 256) if m8 else HalfBitsLut(384, 192, 11)
+            _FMTS[key] = Fmt(key, "L4G16M8-B128F-V2" if m8 else "L4G16-B128F-V2", t.name, t.table(), 8 if m8 else 4,
+                             M8_ALPHAS if m8 else ALPHAS)
         else:
             raise SystemExit(f"STOP format {key}: want one of {FORMAT_KEYS}")
     return _FMTS[key]
@@ -505,6 +516,15 @@ def cmd_proxy(args) -> int:
         out["hint4xl_clearly_lower"] = clear
         print("  HINT4XL / HINT4L (GPTQ): " + " ".join(f"{m} {xl[m]:.3f}" for m in metrics))
         print("PROXY_XL " + ("CLEARLY_LOWER" if clear else "NOT_CLEARLY_LOWER"))
+    v2 = [k for k in keys if k.startswith("hint4v2")]
+    if v2 and "hint4xl" in keys:
+        # HINT4v2 against today's published HINT4XL table: the worst of the key, value and normed-key errors. The 72-byte
+        # layout is the experts' own, so it wins when it stays within 5 % of HINT4XL; else the best v2 layout does.
+        worst = {k: max(rel["gptq-" + k][m] / rel["gptq-hint4xl"][m] for m in ("key", "value", "keynorm")) for k in v2}
+        pick = "hint4v2" if worst.get("hint4v2", 9.0) <= 1.05 else min(worst, key=worst.get)
+        out["hint4v2_over_hint4xl_worst"], out["pick"] = worst, pick
+        print("  HINT4v2 / HINT4XL (GPTQ), worst of key, value, keynorm: " + " ".join(f"{k} {x:.3f}" for k, x in worst.items()))
+        print("PICK " + pick)
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "proxy.json").write_text(json.dumps(out, indent=1))
     return 0
@@ -623,7 +643,7 @@ def cmd_convert(args) -> int:
                      "key_proj Wk and value_proj Wv: " + ("G_h = Wk_h^T Wk_h + Wv_h^T Wv_h" if args.gram == "raw" else
                      "G_h = Wk_h^T Wk_h / |Wk|_F^2 + Wv_h^T Wv_h / |Wv|_F^2"),
         "gram": args.gram, "damp": DAMP, "actorder": True, "start_scale_alphas": list(fmt.alphas),
-        "source": str(args.src), "rows": src.rows, "shards": n_sh, "tool_commit": tool_commit(),
+        "source": args.source_name or str(args.src), "rows": src.rows, "shards": n_sh, "tool_commit": tool_commit(),
     })
     (out / "ple_ngram_quant.json").write_text(json.dumps(marker, indent=1))
     (out / "ple_ngram.index.json").write_text(json.dumps(art_index, indent=1, sort_keys=True))
@@ -721,7 +741,8 @@ def cmd_assemble(args) -> int:
     src_index = json.loads((pack / "model.safetensors.index.json").read_text())
     wm = src_index["weight_map"]
     ng = {k for k in wm if SHARD_MARK in k}
-    if ng != set(art_idx):
+    beside = not ng and "ple_ngram_table" in json.loads((pack / "config.json").read_text())
+    if ng != set(art_idx) and not (beside and args.table is not None):  # a pack whose table lies beside it takes another one
         raise SystemExit("STOP the pack's n-gram tensor names differ from the artifact's")
     ng_files = {wm[k] for k in ng}
     other_files = {wm[k] for k in wm if k not in ng}
@@ -801,6 +822,69 @@ def cmd_assemble(args) -> int:
     return 0
 
 
+def cmd_expand(args) -> int:
+    import mlx.core as mx
+
+    art, pack, dst = args.artifact, args.pack, args.dst
+    if dst.exists():
+        raise SystemExit(f"STOP {dst} exists")
+    marker = json.loads((art / "ple_ngram_quant.json").read_text())
+    fmt = next((f for f in map(fmt_of, FORMAT_KEYS) if f.lut_name == marker["lut"] and f.name == marker["format"]), None)
+    if fmt is None or fmt.lut_sha256 != marker["lut_sha256"]:
+        raise SystemExit(f"STOP the artifact's row format {marker['format']} / {marker['lut']} is not known here")
+    wm = json.loads((pack / "model.safetensors.index.json").read_text())
+    cfg = json.loads((pack / "config.json").read_text())
+    if any(SHARD_MARK in k for k in wm["weight_map"]) or "ple_ngram_table" not in cfg:
+        raise SystemExit("STOP --pack must be a pack whose table lies beside it")
+    dst.mkdir()
+    for p in sorted(pack.iterdir()):
+        if p.is_file() and p.name not in ("config.json", "model.safetensors.index.json"):
+            os.link(p, dst / p.name)
+    lut = mx.array(fmt.lut.astype(np.float32).reshape(-1))
+    art_idx = json.loads((art / "ple_ngram.index.json").read_text())
+    for fname in sorted(set(art_idx.values())):
+        hdr, base = read_header(art / fname)
+        names = sorted((k for k in hdr if k != "__metadata__"), key=lambda k: hdr[k]["data_offsets"][0])
+        out_name, off, new = "bf16-" + fname, 0, {}
+        for k in names:
+            n = hdr[k]["shape"][0] * ROW * 2
+            new[k] = {"dtype": "BF16", "shape": [hdr[k]["shape"][0], ROW], "data_offsets": [off, off + n]}
+            off += n
+        hb = json.dumps(new, separators=(",", ":")).encode()
+        hb += b" " * ((8 - len(hb) % 8) % 8)
+        with (dst / out_name).open("xb") as f:
+            f.write(struct.pack("<Q", len(hb)) + hb)
+            for k in names:
+                rows = hdr[k]["shape"][0]
+                pk = np.frombuffer(read_range(art / fname, base + hdr[k]["data_offsets"][0], rows * fmt.row_bytes),
+                                   dtype=np.uint8).reshape(rows, fmt.row_bytes)
+                a = mx.array(pk)
+                c = a[:, :64]
+                idx = mx.stack([c & 15, c >> 4], axis=2).reshape(rows, ROW).astype(mx.uint32)
+                g = mx.arange(4, dtype=mx.uint32)
+                sel = (a[:, 64:72] if fmt.sel_bytes == 8 else
+                       mx.stack([a[:, 64:68] & 15, a[:, 64:68] >> 4], axis=2).reshape(rows, 8)).astype(mx.uint32)
+                o = 64 + fmt.sel_bytes
+                s_ = mx.sum(a[:, o:o + 4].astype(mx.uint32) << (g * 8), axis=1).view(mx.float32)
+                v = mx.take(lut, mx.repeat(sel, GROUP, axis=1) * 16 + idx) * s_[:, None]
+                b = np.array(v.astype(mx.bfloat16).view(mx.uint16))
+                chk = np.linspace(0, rows - 1, 2048).astype(np.int64)
+                if not np.array_equal(b[chk], fmt.decode_bf16(pk[chk])):
+                    raise SystemExit(f"STOP {k}: the GPU's decode differs from the format's own")
+                f.write(b.tobytes())
+                wm["weight_map"][k] = out_name
+        mx.clear_cache()
+        print(f"[expand] {out_name} {off / 1e9:.2f} GB", flush=True)
+    for k in ("ple_ngram_table", "ple_ngram_quant"):
+        cfg.pop(k, None)
+    cfg["ple_ngram_expanded_from"] = marker
+    wm["weight_map"] = dict(sorted(wm["weight_map"].items()))
+    (dst / "model.safetensors.index.json").write_text(json.dumps(wm, indent=2))
+    (dst / "config.json").write_text(json.dumps(cfg, indent=2))
+    print(f"EXPANDED {dst}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """The command line: the one owner of the subcommands' defaults (tests/standard_recipe_test.py parses through it).
     convert's defaults are the published table's settings: --gram balanced, --format hint4xl."""
@@ -816,6 +900,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--formats", default="hint4l,hint4xl")
     p = sub.add_parser("convert")
     p.add_argument("--src", type=Path, required=True)
+    p.add_argument("--source-name", help="the checkpoint's public name for the marker (default: the --src path)")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--gram", choices=GRAMS, default="balanced",
                    help="default balanced, the published table's (OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL)")
@@ -829,6 +914,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help=f"with --table: the sha256 the table's {TABLE_MANIFEST} must have; any other is refused before "
                         "anything is written")
     p.add_argument("--dst", type=Path, required=True)
+    p = sub.add_parser("expand")
+    for x in ("artifact", "pack", "dst"):
+        p.add_argument(f"--{x}", type=Path, required=True)
     p = sub.add_parser("table")
     p.add_argument("--artifact", type=Path, required=True)
     p.add_argument("--dst", type=Path, required=True)
@@ -839,6 +927,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[List[str]] = None) -> int:
     a = build_parser().parse_args(argv)
     return {"selftest": cmd_selftest, "proxy": cmd_proxy, "convert": cmd_convert, "assemble": cmd_assemble,
+            "expand": cmd_expand,
             "table": cmd_table}[a.cmd](a)
 
 
