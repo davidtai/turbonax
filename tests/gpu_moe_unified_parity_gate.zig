@@ -215,11 +215,9 @@ fn cpuDotHint4lG16F64(
     ms_row: []const u64,
     ws_row: []const f32,
     dim: usize,
-    mag: ?*f64,
 ) f64 {
     const nb = dim / 256;
     var total: f64 = 0.0;
-    var abs_total: f64 = 0.0;
     for (0..nb) |blk| {
         const m64 = ms_row[blk];
         const scale: f64 = @floatCast(ws_row[blk]);
@@ -234,12 +232,10 @@ fn cpuDotHint4lG16F64(
                 const w_val = cpuHint4Level(pack, m4, nib);
                 const x_val: f64 = @floatCast(qs.bf16ToF32(x_bf16[k]));
                 blk_sum += w_val * x_val;
-                abs_total += @abs(w_val * x_val * scale);
             }
         }
         total += blk_sum * scale;
     }
-    if (mag) |m| m.* = abs_total;
     return total;
 }
 
@@ -292,22 +288,6 @@ fn bf16HalfUlpF64(v: f64) f64 {
     return std.math.ldexp(@as(f64, 1.0), exp_u - 8);
 }
 
-/// SwiGLU rounds gate and up to bf16 first. A value within the f32 dot product's own rounding error of the midpoint between two
-/// bf16 numbers may round either way, on the GPU as on the CPU. Returns the size of the change of the SwiGLU output if it does,
-/// and 0 for every other value. The error bound: 1e-7 of the sum of the absolute terms (one f32 rounding is 6e-8).
-fn cpuSwigluTieChange(g: f64, g_mag: f64, u: f64, u_mag: f64) f64 {
-    const base = cpuSwigluHintF64(g, u);
-    var change: f64 = 0.0;
-    for ([_]f64{ -1.0, 1.0 }) |side| {
-        change = @max(change, @abs(cpuSwigluHintF64(g + side * 1e-7 * g_mag, u) - base));
-    }
-    var change_u: f64 = 0.0;
-    for ([_]f64{ -1.0, 1.0 }) |side| {
-        change_u = @max(change_u, @abs(cpuSwigluHintF64(g, u + side * 1e-7 * u_mag) - base));
-    }
-    return change + change_u;
-}
-
 /// Independent host f64 CPU reference for 1-row HINT4L MoE (S1 LUT-G16 + SiLU*mul + FWHT-256 +
 /// S2 LUT-G16 weighted sum + inline INT8 shared expert).
 fn cpuHint4lMoe1RowRef(
@@ -329,9 +309,6 @@ fn cpuHint4lMoe1RowRef(
     out_routed_act_f64: []f64,
     out_shared_act_f64: []f64,
     out_y_f64: []f64,
-    /// HINT4v2: per routed activation, how far bf16 ties in its 256-block may move it; the second stage then starts from the
-    /// GPU's checked activations. null (HINT4L): neither, the reference as it always was.
-    ties: ?struct { slack: []f64, gpu_routed_act: []const u16 },
 ) void {
     var act_routed_bf16: [TOPK * INTER]u16 = undefined;
     var act_shared_bf16: [NS_DIM]u16 = undefined;
@@ -345,13 +322,9 @@ fn cpuHint4lMoe1RowRef(
         if (exp_id >= E_TEST) {
             @memset(out_routed_act_f64[s * INTER ..][0..INTER], 0.0);
             @memset(act_routed_bf16[s * INTER ..][0..INTER], 0);
-            if (ties) |t| @memset(t.slack[s * INTER ..][0..INTER], 0.0);
             continue;
         }
-        var tie_change: [INTER / 256]f64 = @splat(0.0);
         for (0..INTER) |col| {
-            var g_mag: f64 = 0.0;
-            var u_mag: f64 = 0.0;
             const row_g = @as(usize, exp_id) * gu_n_tot + col;
             const row_u = row_g + INTER;
             const g_val = cpuDotHint4lG16F64(
@@ -361,7 +334,6 @@ fn cpuHint4lMoe1RowRef(
                 ms_gu[row_g * NB_K ..][0..NB_K],
                 ws_gu[row_g * NB_K ..][0..NB_K],
                 K_DIM,
-                &g_mag,
             );
             const u_val = cpuDotHint4lG16F64(
                 pack,
@@ -370,10 +342,8 @@ fn cpuHint4lMoe1RowRef(
                 ms_gu[row_u * NB_K ..][0..NB_K],
                 ws_gu[row_u * NB_K ..][0..NB_K],
                 K_DIM,
-                &u_mag,
             );
             sw_row[col] = cpuSwigluHintF64(g_val, u_val);
-            if (ties != null) tie_change[col / 256] += cpuSwigluTieChange(g_val, g_mag, u_val, u_mag) * 0.0625; // FWHT / 16
         }
         for (0..INTER / 256) |blk| {
             var v: [256]f64 = undefined;
@@ -386,10 +356,6 @@ fn cpuHint4lMoe1RowRef(
                 const k = blk * 256 + j;
                 out_routed_act_f64[s * INTER + k] = v[j];
                 act_routed_bf16[s * INTER + k] = qs.f32ToBf16(@floatCast(v[j]));
-                if (ties) |t| {
-                    t.slack[s * INTER + k] = tie_change[blk];
-                    act_routed_bf16[s * INTER + k] = t.gpu_routed_act[s * INTER + k];
-                }
             }
         }
     }
@@ -434,7 +400,6 @@ fn cpuHint4lMoe1RowRef(
                 ms_dn[row * NB_I ..][0..NB_I],
                 ws_dn[row * NB_I ..][0..NB_I],
                 INTER,
-                null,
             );
             acc += d * sc;
         }
@@ -452,18 +417,6 @@ fn verifyBf16AgainstF64Oracle(
     abs_floor: f64,
     label: []const u8,
 ) !void {
-    return verifyBf16AgainstF64OracleTies(got, ref_f64, null, max_ulp, rel_tol, abs_floor, label);
-}
-
-fn verifyBf16AgainstF64OracleTies(
-    got: []const u16,
-    ref_f64: []const f64,
-    slack: ?[]const f64,
-    max_ulp: u16,
-    rel_tol: f64,
-    abs_floor: f64,
-    label: []const u8,
-) !void {
     try std.testing.expectEqual(got.len, ref_f64.len);
     for (got, ref_f64, 0..) |g_bits, r_val, i| {
         const g_f32 = qs.bf16ToF32(g_bits);
@@ -474,9 +427,8 @@ fn verifyBf16AgainstF64OracleTies(
         const r_bf16 = qs.f32ToBf16(@floatCast(r_val));
         const ulp = bf16UlpDist(g_bits, r_bf16);
         const err = @abs(@as(f64, g_f32) - r_val);
-        const tie: f64 = if (slack) |sl| sl[i] else 0.0;
-        const bound = bf16HalfUlpF64(r_val) + rel_tol * @abs(r_val) + abs_floor + tie;
-        if (err > bound or (tie == 0.0 and ulp > max_ulp and @abs(r_val) > abs_floor * 16.0)) {
+        const bound = bf16HalfUlpF64(r_val) + rel_tol * @abs(r_val) + abs_floor;
+        if (err > bound or (ulp > max_ulp and @abs(r_val) > abs_floor * 16.0)) {
             std.debug.print(
                 "  [CPU ORACLE MISMATCH {s}] idx={d} got=0x{x:0>4}({d:.6}) ref_bf16=0x{x:0>4}({d:.6}) ulp={d} err={e:.3} bound={e:.3}\n",
                 .{ label, i, g_bits, g_f32, r_bf16, r_val, ulp, err, bound },
@@ -1282,8 +1234,6 @@ fn expectHint4PackParity(pack: moe_u.Pack) !void {
         defer std.testing.allocator.free(cpu_shared);
         const cpu_out = try std.testing.allocator.alloc(f64, H_DIM);
         defer std.testing.allocator.free(cpu_out);
-        const tie_slack = try std.testing.allocator.alloc(f64, TOPK * INTER);
-        defer std.testing.allocator.free(tie_slack);
 
         for ([_]usize{ 0, 1 }) |r| {
             cpuHint4lMoe1RowRef(
@@ -1305,12 +1255,10 @@ fn expectHint4PackParity(pack: moe_u.Pack) !void {
                 cpu_routed,
                 cpu_shared,
                 cpu_out,
-                if (pack == .hint4v2) .{ .slack = tie_slack, .gpu_routed_act = ref_routed_act[r * TOPK * INTER ..][0 .. TOPK * INTER] } else null,
             );
-            try verifyBf16AgainstF64OracleTies(
+            try verifyBf16AgainstF64Oracle(
                 ref_routed_act[r * TOPK * INTER ..][0 .. TOPK * INTER],
                 cpu_routed,
-                if (pack == .hint4v2) tie_slack else null,
                 1,
                 1e-3,
                 1e-4,
