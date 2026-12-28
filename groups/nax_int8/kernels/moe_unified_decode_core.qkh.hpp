@@ -525,11 +525,11 @@ struct Hint4HalfBitsLevels {
     QS_STATIC_CONSTEXPR bool kUsesTable = false;
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     // Codes 0..3 and 4..7 of a u32 sit in the low and high 16 bits of four words: two codes per 32-bit operation.
-    static QS_DEVICE QS_FORCEINLINE float dot8(uint w, float s, metal::float4 xa, metal::float4 xb) {
+    static QS_DEVICE QS_FORCEINLINE void decode8(uint w, float s, thread metal::float4& wa, thread metal::float4& wb) {
         const uint4 t = uint4(w) >> uint4(0u, 4u, 8u, 12u);
         const uint4 h = ((t & 0x00070007u) * 384u + 0x00C000C0u) | ((t & 0x00080008u) << 12u);
-        return metal::dot(metal::rint(metal::float4(as_type<metal::half4>(metal::ushort4(h))) * s), xa) +
-               metal::dot(metal::rint(metal::float4(as_type<metal::half4>(metal::ushort4(h >> 16u))) * s), xb);
+        wa = metal::rint(metal::float4(as_type<metal::half4>(metal::ushort4(h))) * s);
+        wb = metal::rint(metal::float4(as_type<metal::half4>(metal::ushort4(h >> 16u))) * s);
     }
     static QS_DEVICE QS_FORCEINLINE float dot16_s1(
         uint2 pw, ulong m64, uint sub, const threadgroup float*,
@@ -537,14 +537,20 @@ struct Hint4HalfBitsLevels {
     ) {
         constexpr float kScale = 126.8f / 26.0f / (3712.0f / 16777216.0f);  // half(7 * 384 + 192) = 3712 / 2^24
         const float s = float(uint((m64 >> (sub << 2u)) & 0xFul) + 11u) * kScale;
-        return dot8(pw.x, s, x0, x1) + dot8(pw.y, s, x2, x3);
+        metal::float4 w0, w1, w2, w3;
+        decode8(pw.x, s, w0, w1);
+        decode8(pw.y, s, w2, w3);
+        return ::qs_moeu_detail::CommonMath::h4_s1_dot16_wregs_f32(w0, w1, w2, w3, x0, x1, x2, x3);
     }
     static QS_DEVICE QS_FORCEINLINE float dot16_s2(
-        const device bfloat* act_row, uint k0, uint2 pw, ulong m64, uint sub, const threadgroup float* lut_tg
+        const device bfloat* act_row, uint k0, uint2 pw, ulong m64, uint sub, const threadgroup float*
     ) {
-        metal::float4 x0, x1, x2, x3;
-        ::qs_moeu_detail::CommonMath::load_x16_bf16(act_row + k0, x0, x1, x2, x3);
-        return dot16_s1(pw, m64, sub, lut_tg, x0, x1, x2, x3);
+        constexpr float kScale = 126.8f / 26.0f / (3712.0f / 16777216.0f);  // half(7 * 384 + 192) = 3712 / 2^24
+        const float s = float(uint((m64 >> (sub << 2u)) & 0xFul) + 11u) * kScale;
+        metal::float4 w0, w1, w2, w3;
+        decode8(pw.x, s, w0, w1);
+        decode8(pw.y, s, w2, w3);
+        return ::qs_moeu_detail::CommonMath::h4_s2_dot16(act_row + k0, w0, w1, w2, w3);
     }
 #endif
 };

@@ -5012,3 +5012,123 @@ test "moe unified parity: #250 HINT8 & HINT4L non-finite router logits (!fin_nor
         }
     }
 }
+
+test "moe unified parity: HINT4L and HINT4v2 stage-2 exact left-to-right f32 reduction order ((d0+d1)+d2)+d3" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!isNaxMetal(&ctx)) return error.SkipZigTest;
+
+    var arena = try ctx.createArena(128 * 1024 * 1024);
+    defer arena.deinit();
+
+    const act_in = try arena.allocTensor(&.{TOPK * INTER + NS_DIM}, .bfloat16);
+    const inds = try arena.allocTensor(&.{TOPK}, .uint32);
+    const scores = try arena.allocTensor(&.{TOPK}, .bfloat16);
+    const gate = try arena.allocTensor(&.{1}, .bfloat16);
+    const w_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, INTER / 2 }, .uint8);
+    const ms_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, NB_I }, .uint64);
+    const ws_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, NB_I }, .float32);
+    const w_sdn = try arena.allocTensor(&.{ H_DIM, NS_DIM }, .int8);
+    const ws_sdn = try arena.allocTensor(&.{ NB_I, H_DIM }, .float32);
+    const out = try arena.allocTensor(&.{ 1, H_DIM }, .bfloat16);
+
+    @memset(act_in.hostSlice(u16).?, 0);
+    @memset(inds.hostSlice(u32).?, 0);
+    @memset(scores.hostSlice(u16).?, 0);
+    @memset(gate.hostSlice(u16).?, 0);
+    @memset(w_sdn.hostSlice(i8).?, 0);
+    @memset(ws_sdn.hostSlice(f32).?, 0.0);
+
+    // Only routed slot 0 (expert 0) contributes, with unit score and unit block scale.
+    inds.hostSlice(u32).?[0] = 0;
+    scores.hostSlice(u16).?[0] = qs.f32ToBf16(1.0);
+
+    // Craft sub-group 0 (k = 0..15) so the four float4 dot products are:
+    //   d0 = +/-2^24, d1 = +/-1, d2 = +/-1, d3 = -/+2^24
+    // Under left-to-right ((d0 + d1) + d2) + d3, both +/-1 terms are absorbed into +/-2^24 -> 0.0 (0x0000).
+    // Under paired (d0 + d1) + (d2 + d3), d2 + d3 = -/+2^24 +/- 1 is exact in f32 -> +/-1.0 (0x3F80 / 0xBF80).
+    const act_s = act_in.hostSlice(u16).?;
+    act_s[0] = qs.f32ToBf16(4194304.0); // 2^22 exact in bf16; * (+/-4) = +/-2^24
+    act_s[4] = qs.f32ToBf16(0.25); // * (+/-4) = +/-1.0
+    act_s[8] = qs.f32ToBf16(0.25); // * (+/-4) = +/-1.0
+    act_s[12] = qs.f32ToBf16(4194304.0); // * (-/+4) = -/+2^24
+    act_s[256] = qs.f32ToBf16(1.0); // block 1 control: +4 * 1.0 = +4.0 when ws[1] != 0
+
+    for ([_]moe_u.Pack{ .hint4l, .hint4v2 }) |pack| {
+        const m4: u64 = if (pack == .hint4v2) 3 else 7; // both rows have exact levels +4 and -4
+        const pos4: u8 = if (pack == .hint4v2) 0 else 8;
+        const neg4: u8 = if (pack == .hint4v2) 8 else 7;
+        try std.testing.expectEqual(@as(f64, 4.0), cpuHint4Level(pack, @intCast(m4), pos4));
+        try std.testing.expectEqual(@as(f64, -4.0), cpuHint4Level(pack, @intCast(m4), neg4));
+
+        const w_s = w_dn.hostSlice(u8).?;
+        const ms_s = ms_dn.hostSlice(u64).?;
+        const ws_s = ws_dn.hostSlice(f32).?;
+        @memset(w_s, 0);
+        @memset(ms_s, 0);
+        @memset(ws_s, 0.0);
+
+        const n_check: usize = 16;
+        var expected: [n_check]u16 = undefined;
+        for (0..n_check) |col| {
+            const flip = (col & 4) != 0;
+            const add_blk1 = col >= 8;
+            const c_pos = if (flip) neg4 else pos4;
+            const c_neg = if (flip) pos4 else neg4;
+
+            ms_s[col * NB_I + 0] = m4;
+            ws_s[col * NB_I + 0] = 1.0;
+            ms_s[col * NB_I + 1] = m4;
+            ws_s[col * NB_I + 1] = if (add_blk1) 1.0 else 0.0;
+
+            const w_row = w_s[col * (INTER / 2) ..][0 .. INTER / 2];
+            // Pack k = 0, 4, 8, 12 (even indices occupy low nibbles of bytes 0, 2, 4, 6).
+            w_row[0] = c_pos | (c_pos << 4);
+            w_row[2] = c_pos | (c_pos << 4);
+            w_row[4] = c_pos | (c_pos << 4);
+            w_row[6] = c_neg | (c_pos << 4);
+            // Block 1 k = 256 (byte 128 low nibble) = +4.
+            w_row[128] = pos4 | (pos4 << 4);
+
+            // Exact host f32 emulation of stage-2 h4_s2_dot16: ((d0 + d1) + d2) + d3.
+            const d0: f32 = @as(f32, @floatCast(cpuHint4Level(pack, @intCast(m4), c_pos))) * qs.bf16ToF32(act_s[0]);
+            const d1: f32 = @as(f32, @floatCast(cpuHint4Level(pack, @intCast(m4), c_pos))) * qs.bf16ToF32(act_s[4]);
+            const d2: f32 = @as(f32, @floatCast(cpuHint4Level(pack, @intCast(m4), c_pos))) * qs.bf16ToF32(act_s[8]);
+            const d3: f32 = @as(f32, @floatCast(cpuHint4Level(pack, @intCast(m4), c_neg))) * qs.bf16ToF32(act_s[12]);
+            const ltr: f32 = ((d0 + d1) + d2) + d3;
+            const paired: f32 = (d0 + d1) + (d2 + d3);
+            // Prove the input distinguishes left-to-right from paired reduction before launching GPU.
+            try std.testing.expect(qs.f32ToBf16(ltr) != qs.f32ToBf16(paired));
+            const blk1: f32 = if (add_blk1) @as(f32, @floatCast(cpuHint4Level(pack, @intCast(m4), pos4))) * qs.bf16ToF32(act_s[256]) else 0.0;
+            expected[col] = qs.f32ToBf16(ltr + blk1);
+        }
+
+        @memset(out.hostSlice(u16).?, 0xDEAD);
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try moe_u.encodeMoeUnifiedDecodeS2(ctx.dev, &ctx.pipelines, &enc, .{
+            .pack = pack,
+            .h_dim = H_DIM,
+            .inter = INTER,
+            .ns = NS_DIM,
+            .e_dim = E_TEST,
+            .act_in = act_in,
+            .inds = inds,
+            .scores = scores,
+            .gate = gate,
+            .w_q = w_dn,
+            .w_ms = ms_dn,
+            .w_s = ws_dn,
+            .w_sdn = w_sdn,
+            .ws_sdn = ws_sdn,
+            .out = out,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const got = out.hostSlice(u16).?;
+        for (0..n_check) |col| {
+            try std.testing.expectEqual(expected[col], got[col]);
+        }
+    }
+}
