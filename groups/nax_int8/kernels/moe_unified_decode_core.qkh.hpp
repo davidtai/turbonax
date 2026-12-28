@@ -496,12 +496,66 @@ struct MoeHint8Decoder {
 #endif
 };
 
-/// HINT4L-G16 Packed 4-bit + LUT Routed Expert Decoder (`[E, N, K/2] u8`, `[E, N, NB] u64/f32`).
-struct MoeHint4lDecoder {
+/// The two sources of HINT4's 16 levels. Both read the same pack layout; only the values of the codes differ.
+/// `Hint4TableLevels`: HINT4L, the 16 x 16 table staged in threadgroup memory.
+struct Hint4TableLevels {
+    QS_STATIC_CONSTEXPR bool kUsesTable = true;
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    static QS_DEVICE QS_FORCEINLINE float dot16_s1(
+        uint2 pw, ulong m64, uint sub, const threadgroup float* lut_tg,
+        metal::float4 x0, metal::float4 x1, metal::float4 x2, metal::float4 x3
+    ) {
+        return ::qs_moeu_detail::CommonMath::h4_s1_dot16_tg_f32_regs(pw, m64, sub, lut_tg, x0, x1, x2, x3);
+    }
+    static QS_DEVICE QS_FORCEINLINE float dot16_s2(
+        const device bfloat* x, uint2 pw, ulong m64, uint sub, const threadgroup float* lut_tg
+    ) {
+        metal::float4 w0, w1, w2, w3;
+        ::qs_moeu_detail::CommonMath::decode_h4_tg_16(pw, m64, sub, lut_tg, w0, w1, w2, w3);
+        return ::qs_moeu_detail::CommonMath::h4_s2_dot16(x, w0, w1, w2, w3);
+    }
+#endif
+};
+
+/// `Hint4HalfBitsLevels`: HINT4v2. A code is a sign (bit 3) and a 3-bit size t; t * 384 + 192 are the bits of a half, whose
+/// exponent spaces the levels unevenly. No table, no threadgroup memory. The level is (m + 11) * kScale * half, as the
+/// quantizer computes it (tools/quantize/formats/formula_lut.py, halfbits-s384-o192-b11). The three smallest are subnormal.
+struct Hint4HalfBitsLevels {
+    QS_STATIC_CONSTEXPR bool kUsesTable = false;
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    // Codes 0..3 and 4..7 of a u32 sit in the low and high 16 bits of four words: two codes per 32-bit operation.
+    static QS_DEVICE QS_FORCEINLINE float dot8(uint w, metal::float4 xa, metal::float4 xb) {
+        const uint4 t = uint4(w) >> uint4(0u, 4u, 8u, 12u);
+        const uint4 h = ((t & 0x00070007u) * 384u + 0x00C000C0u) | ((t & 0x00080008u) << 12u);
+        return metal::dot(metal::float4(as_type<metal::half4>(metal::ushort4(h))), xa) +
+               metal::dot(metal::float4(as_type<metal::half4>(metal::ushort4(h >> 16u))), xb);
+    }
+    static QS_DEVICE QS_FORCEINLINE float dot16_s1(
+        uint2 pw, ulong m64, uint sub, const threadgroup float*,
+        metal::float4 x0, metal::float4 x1, metal::float4 x2, metal::float4 x3
+    ) {
+        constexpr float kScale = 126.8f / 26.0f / (3712.0f / 16777216.0f);  // half(7 * 384 + 192) = 3712 / 2^24
+        const float s = float(uint((m64 >> (sub << 2u)) & 0xFul) + 11u) * kScale;
+        return (dot8(pw.x, x0, x1) + dot8(pw.y, x2, x3)) * s;
+    }
+    static QS_DEVICE QS_FORCEINLINE float dot16_s2(
+        const device bfloat* x, uint2 pw, ulong m64, uint sub, const threadgroup float* lut_tg
+    ) {
+        metal::float4 x0, x1, x2, x3;
+        ::qs_moeu_detail::CommonMath::load_x16_bf16(x, x0, x1, x2, x3);
+        return dot16_s1(pw, m64, sub, lut_tg, x0, x1, x2, x3);
+    }
+#endif
+};
+
+/// HINT4 G16 packed 4-bit routed expert decoder (`[E, N, K/2] u8`, `[E, N, NB] u64/f32`), one loop for both level sources.
+template <typename LevelsT>
+struct MoeHint4G16Decoder {
+    using Levels = LevelsT;
     QS_STATIC_CONSTEXPR qs_u32 kPack = ::qs_moeu_detail::kPackHint4l;
     QS_STATIC_CONSTEXPR QsReductionOrder kReductionOrder = QsReductionOrder::kHint4lG16B256F32;
-    QS_STATIC_CONSTEXPR qs_u32 kDecodeS1SmemBytes = 1024u; // 1024 B lut_tg[256]
-    QS_STATIC_CONSTEXPR qs_u32 kDecodeS2SmemBytes = 1088u; // 1024 B lut_tg + 32 B ex_tg + 32 B sc_tg
+    QS_STATIC_CONSTEXPR qs_u32 kDecodeS1SmemBytes = LevelsT::kUsesTable ? 1024u : 0u; // lut_tg[256]
+    QS_STATIC_CONSTEXPR qs_u32 kDecodeS2SmemBytes = kDecodeS1SmemBytes + 64u; // table + 32 B ex_tg + 32 B sc_tg
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
@@ -573,12 +627,12 @@ struct MoeHint4lDecoder {
             const device bfloat* xp = x_row + (g0 << 8u) + x_lane_off;
             metal::float4 x0, x1, x2, x3;
             ::qs_moeu_detail::CommonMath::load_x16_bf16(xp, x0, x1, x2, x3);
-            const float dg0 = ::qs_moeu_detail::CommonMath::h4_s1_dot16_tg_f32_regs(pwg_cur.xy, msg_cur, sub0, lut_tg, x0, x1, x2, x3);
-            const float du0 = ::qs_moeu_detail::CommonMath::h4_s1_dot16_tg_f32_regs(pwu_cur.xy, msu_cur, sub0, lut_tg, x0, x1, x2, x3);
+            const float dg0 = LevelsT::dot16_s1(pwg_cur.xy, msg_cur, sub0, lut_tg, x0, x1, x2, x3);
+            const float du0 = LevelsT::dot16_s1(pwu_cur.xy, msu_cur, sub0, lut_tg, x0, x1, x2, x3);
 
             ::qs_moeu_detail::CommonMath::load_x16_bf16(xp + 16u, x0, x1, x2, x3);
-            const float dg1 = ::qs_moeu_detail::CommonMath::h4_s1_dot16_tg_f32_regs(pwg_cur.zw, msg_cur, sub1, lut_tg, x0, x1, x2, x3);
-            const float du1 = ::qs_moeu_detail::CommonMath::h4_s1_dot16_tg_f32_regs(pwu_cur.zw, msu_cur, sub1, lut_tg, x0, x1, x2, x3);
+            const float dg1 = LevelsT::dot16_s1(pwg_cur.zw, msg_cur, sub1, lut_tg, x0, x1, x2, x3);
+            const float du1 = LevelsT::dot16_s1(pwu_cur.zw, msu_cur, sub1, lut_tg, x0, x1, x2, x3);
 
             acc_g = metal::fma(dg0 + dg1, wsg_cur, acc_g);
             acc_u = metal::fma(du0 + du1, wsu_cur, acc_u);
@@ -615,10 +669,8 @@ struct MoeHint4lDecoder {
             const uint k0 = (half_sg << 8u) + (sub << 4u);
             const uint2 pw = *reinterpret_cast<const device uint2*>(w_row + (k0 >> 1u));
             const ulong m64 = ms_row[half_sg];
-            metal::float4 w0, w1, w2, w3;
-            ::qs_moeu_detail::CommonMath::decode_h4_tg_16(pw, m64, sub, lut_tg, w0, w1, w2, w3);
             return metal::fma(
-                ::qs_moeu_detail::CommonMath::h4_s2_dot16(act_row + k0, w0, w1, w2, w3),
+                LevelsT::dot16_s2(act_row + k0, pw, m64, sub, lut_tg),
                 ws_row[half_sg],
                 0.0f
             );
@@ -628,10 +680,8 @@ struct MoeHint4lDecoder {
             const uint k0 = (g << 8u) + (sub << 4u);
             const uint2 pw = *reinterpret_cast<const device uint2*>(w_row + (k0 >> 1u));
             const ulong m64 = ms_row[g];
-            metal::float4 w0, w1, w2, w3;
-            ::qs_moeu_detail::CommonMath::decode_h4_tg_16(pw, m64, sub, lut_tg, w0, w1, w2, w3);
             expert_acc = metal::fma(
-                ::qs_moeu_detail::CommonMath::h4_s2_dot16(act_row + k0, w0, w1, w2, w3),
+                LevelsT::dot16_s2(act_row + k0, pw, m64, sub, lut_tg),
                 ws_row[g],
                 expert_acc
             );
@@ -640,6 +690,9 @@ struct MoeHint4lDecoder {
     }
 #endif
 };
+
+struct MoeHint4lDecoder : MoeHint4G16Decoder<Hint4TableLevels> {};
+struct MoeHint4v2Decoder : MoeHint4G16Decoder<Hint4HalfBitsLevels> {};
 
 /// oQ4e Affine Q4-G64 Routed Expert Decoder (`[E, N, K/8] u32`, `[E, N, K/64] bf16` scales & biases).
 struct MoeAffineQ4G64Decoder {
@@ -1344,11 +1397,13 @@ struct MoeUnifiedDecodeS1Core {
                 } else {
                     const uint tid = (sgid << 5u) + lane;
                     threadgroup float* lut_tg = reinterpret_cast<threadgroup float*>(smem);
-                    lut_tg[tid] = TNX_MOEU_HINT4_LUT_G16_F32[tid];
-                    lut_tg[tid + 64u] = TNX_MOEU_HINT4_LUT_G16_F32[tid + 64u];
-                    lut_tg[tid + 128u] = TNX_MOEU_HINT4_LUT_G16_F32[tid + 128u];
-                    lut_tg[tid + 192u] = TNX_MOEU_HINT4_LUT_G16_F32[tid + 192u];
-                    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+                    if constexpr (RoutedDecoder::Levels::kUsesTable) {
+                        lut_tg[tid] = TNX_MOEU_HINT4_LUT_G16_F32[tid];
+                        lut_tg[tid + 64u] = TNX_MOEU_HINT4_LUT_G16_F32[tid + 64u];
+                        lut_tg[tid + 128u] = TNX_MOEU_HINT4_LUT_G16_F32[tid + 128u];
+                        lut_tg[tid + 192u] = TNX_MOEU_HINT4_LUT_G16_F32[tid + 192u];
+                        metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+                    }
 
                     if (col >= dim_lim) return;
                     const uint exp_id = qs_moeu_router_dispatch<RouterPrologue>::resolve_exp_id(
@@ -1588,9 +1643,10 @@ struct MoeUnifiedDecodeS2WsumCore {
 
             const uint tid = (sgid << 5u) + lane;
             threadgroup float* lut_tg = reinterpret_cast<threadgroup float*>(smem);
-            threadgroup uint* ex_tg = reinterpret_cast<threadgroup uint*>(smem + 1024u);
-            threadgroup float* sc_tg = reinterpret_cast<threadgroup float*>(smem + 1056u);
-            lut_tg[tid] = TNX_MOEU_HINT4_LUT_G16_F32[tid];
+            constexpr uint kTableBytes = RoutedDecoder::kDecodeS1SmemBytes;
+            threadgroup uint* ex_tg = reinterpret_cast<threadgroup uint*>(smem + kTableBytes);
+            threadgroup float* sc_tg = reinterpret_cast<threadgroup float*>(smem + kTableBytes + 32u);
+            if constexpr (RoutedDecoder::Levels::kUsesTable) lut_tg[tid] = TNX_MOEU_HINT4_LUT_G16_F32[tid];
             if (tid < TOPK) {
                 ex_tg[tid] = b.qs__op_inds[pair_base + tid];
                 sc_tg[tid] = float(scores[pair_base + tid]);
