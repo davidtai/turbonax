@@ -1550,6 +1550,45 @@ pub fn build(b: *std.Build) void {
     run_narrow_rf_paired.has_side_effects = true;
     gpu_narrow_rf_gate_step.dependOn(&run_narrow_rf_paired.step);
 
+    const dense_fold_f32_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_dense_fold_f32_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
+            .{ .name = "turbonax_dense_int8", .module = dense_int8_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "microbench_core", .module = mb_core_mod },
+        },
+    });
+    dense_fold_f32_gate_mod.addAnonymousImport("v1_mpp_metal", .{
+        .root_source_file = b.path("groups/common/mpp.metal"),
+    });
+    const dense_fold_f32_parity_test = addStrictTest(b, .{
+        .name = "turbonax-dense-fold-f32-parity",
+        .root_module = dense_fold_f32_gate_mod,
+        .filters = &.{"gpu-dense-fold-f32-parity:"},
+    });
+    const dense_fold_f32_paired_test = addStrictTest(b, .{
+        .name = "turbonax-dense-fold-f32-paired",
+        .root_module = dense_fold_f32_gate_mod,
+        .filters = &.{"gpu-dense-fold-f32-paired:"},
+    });
+    const gpu_dense_fold_f32_compile_step = b.step("gpu-dense-fold-f32-compile", "Compile the DeepSeek F32 head fold GPU parity and PairedGate");
+    gpu_dense_fold_f32_compile_step.dependOn(&b.addInstallArtifact(dense_fold_f32_parity_test, .{}).step);
+    gpu_dense_fold_f32_compile_step.dependOn(&b.addInstallArtifact(dense_fold_f32_paired_test, .{}).step);
+
+    const gpu_dense_fold_f32_parity_step = b.step("gpu-dense-fold-f32-parity", "Run the DeepSeek F32 head fold GPU 0-ULP parity + host fold + 3 GPU mutants (no timing)");
+    const run_dense_fold_f32_parity = b.addRunArtifact(dense_fold_f32_parity_test);
+    run_dense_fold_f32_parity.has_side_effects = true;
+    gpu_dense_fold_f32_parity_step.dependOn(&run_dense_fold_f32_parity.step);
+
+    const gpu_dense_fold_f32_gate_step = b.step("gpu-dense-fold-f32-gate", "Run the DeepSeek F32 head fold PairedGate speed gate (invoke via paired.py)");
+    const run_dense_fold_f32_paired = b.addRunArtifact(dense_fold_f32_paired_test);
+    run_dense_fold_f32_paired.has_side_effects = true;
+    gpu_dense_fold_f32_gate_step.dependOn(&run_dense_fold_f32_paired.step);
+
     const bf16_lmhead_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_bf16_lmhead_gate.zig"),
         .target = target,
