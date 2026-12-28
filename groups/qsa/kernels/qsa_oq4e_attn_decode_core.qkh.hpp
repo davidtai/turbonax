@@ -72,7 +72,8 @@ struct AttnOq4ePrepQkCore {
         const int h = int(QS_BLOCK_IDX_X());
         const int t = int(QS_BLOCK_IDX_Y());
         const int q_len = int(p.qs__op_q_len);
-        const int kv_pos = int(p.qs__op_kv_pos);
+        const int kv_pos = int(p.qs__op_kv_pos);  // rotation
+        const int kv_write_pos = int(p.qs__op_kv_write_pos);  // first cache row written
         const int kv_max_seq = int(p.qs__op_kv_max_seq);
         const float eps = p.qs__op_eps;
         const bool is_q = (h < kQh);
@@ -137,7 +138,7 @@ struct AttnOq4ePrepQkCore {
         const float pos = float(kv_pos + t);
         device bfloat* x_out = is_q
             ? (queries + (size_t(h) * size_t(q_len) + size_t(t)) * size_t(kD))
-            : (kv_k_cache + (size_t(h - kQh) * size_t(kv_max_seq) + size_t(kv_pos + t)) * size_t(kD));
+            : (kv_k_cache + (size_t(h - kQh) * size_t(kv_max_seq) + size_t(kv_write_pos + t)) * size_t(kD));
 
         for (int slot = int(lid); slot < half_dim + kD - kRot; slot += 64) {
             if (slot >= half_dim) {
@@ -167,7 +168,7 @@ struct AttnOq4ePrepQkCore {
         } else {
             const int kv_h = h - kQh;
             const device bfloat* v_in = v_proj + (size_t(t) * size_t(kKh) + size_t(kv_h)) * size_t(kD) + lid * N_READS;
-            device bfloat* v_out = kv_v_cache + (size_t(kv_h) * size_t(kv_max_seq) + size_t(kv_pos + t)) * size_t(kD) + lid * N_READS;
+            device bfloat* v_out = kv_v_cache + (size_t(kv_h) * size_t(kv_max_seq) + size_t(kv_write_pos + t)) * size_t(kD) + lid * N_READS;
             v_out[0] = v_in[0];
             v_out[1] = v_in[1];
             v_out[2] = v_in[2];

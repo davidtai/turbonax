@@ -3,6 +3,7 @@
 Composable Metal 4.0 KGDAG core for oQ4e full-attention decode Q/K prep (`HQ = 16`, `KH = 2`, `GQA = 8`, `D = 256`, `ROT = 64`, `M = 1..16`):
 
 - `AttnOq4ePrepQkCore` (`qsa_oq4e_prep_qk_bf16`): fused Q/K RMSNorm (F32 `1 + w` scale), MRoPE (`ROT = 64`), persistent KV-cache K/V append, and exact BF16 `sigmoid(gate)`.
+  - `kv_pos` is the position of the rotation, `kv_write_pos` the first cache row that K and V are written to. They are equal in the trunk; an MTP head has two different ones. `encodeOq4ePrepQk` takes `kv_pos` when `kv_write_pos` is null.
 
 Dense SDPA chains/combine and unrotated gate-mul are served by the unified cores in `qsa_dense_sdpa_unified_core.qkh.hpp` and `qsa_merge_gate_unified_core.qkh.hpp`.
 

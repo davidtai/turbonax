@@ -1595,6 +1595,210 @@ test "gpu-oq4e-gdn-attn-lm-parity: full attention dense block 0-ULP vs stock MLX
     try std.testing.expectEqual(@as(usize, 0), total_wrong);
 }
 
+const PrepMutantRun = struct {
+    fn dispatch(ctx: *qs.Context, pso: qs.Pipeline, spec: qsa.Oq4ePrepQkSpec) anyerror!void {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try qsa.oq4e_attn_decode.encodeOq4ePrepQkPipeline(&enc, spec, pso);
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+};
+
+/// Copies the first `m` rows of each head from a stock reference `[heads, ref_rows, D]` to rows `at..` of `[heads, dst_rows, D]`.
+fn placeHeadRows(dst: []u16, dst_rows: usize, at: usize, src: []const u16, ref_rows: usize, heads: usize, m: usize) void {
+    for (0..heads) |h| {
+        @memcpy(dst[(h * dst_rows + at) * fx.ATTN_HD ..][0 .. m * fx.ATTN_HD], src[h * ref_rows * fx.ATTN_HD ..][0 .. m * fx.ATTN_HD]);
+    }
+}
+
+/// The same for values, whose reference is `[rows, heads, D]`.
+fn placeValueRows(dst: []u16, dst_rows: usize, at: usize, m: usize) void {
+    for (0..fx.ATTN_HKV) |h| for (0..m) |r| {
+        @memcpy(dst[(h * dst_rows + at + r) * fx.ATTN_HD ..][0..fx.ATTN_HD], fx.attn.v_out[(r * fx.ATTN_HKV + h) * fx.ATTN_HD ..][0..fx.ATTN_HD]);
+    };
+}
+
+test "gpu-oq4e-gdn-attn-lm-parity: prep QK rotates for kv_pos and writes the cache at kv_write_pos" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (!nax(&ctx)) return error.SkipZigTest;
+    var arena = try ctx.createArena(32 * 1024 * 1024);
+    defer arena.deinit();
+
+    const cache_rows = 24;
+    const cache_elems = fx.ATTN_HKV * cache_rows * fx.ATTN_HD;
+    const cache_shape = [_]i32{ 1, fx.ATTN_HKV, cache_rows, fx.ATTN_HD };
+    const unwritten: u16 = 0x7FA5; // a NaN that no reference holds
+
+    const q_proj = try arena.allocTensor(&.{ fx.ROWS, fx.ATTN_HQ * 2 * fx.ATTN_HD }, .bfloat16);
+    @memcpy(q_proj.hostSlice(u16).?[0..fx.attn.q_out.len], fx.attn.q_out[0..]);
+    const k_proj = try arena.allocTensor(&.{ fx.ROWS, fx.ATTN_HKV * fx.ATTN_HD }, .bfloat16);
+    @memcpy(k_proj.hostSlice(u16).?[0..fx.attn.k_out.len], fx.attn.k_out[0..]);
+    const v_proj = try arena.allocTensor(&.{ fx.ROWS, fx.ATTN_HKV * fx.ATTN_HD }, .bfloat16);
+    @memcpy(v_proj.hostSlice(u16).?[0..fx.attn.v_out.len], fx.attn.v_out[0..]);
+    const q_scale = try arena.allocTensor(&.{fx.ATTN_HD}, .float32);
+    fx.attn.qScaleF32(q_scale.hostSlice(f32).?[0..fx.ATTN_HD]);
+    const k_scale = try arena.allocTensor(&.{fx.ATTN_HD}, .float32);
+    fx.attn.kScaleF32(k_scale.hostSlice(f32).?[0..fx.ATTN_HD]);
+    const inv_freq = try arena.allocTensor(&.{fx.ATTN_ROT / 2}, .float32);
+    fx.attn.invFreq(inv_freq.hostSlice(f32).?[0 .. fx.ATTN_ROT / 2]);
+
+    const kv_k = try arena.allocTensor(&cache_shape, .bfloat16);
+    const kv_v = try arena.allocTensor(&cache_shape, .bfloat16);
+    const gate_sig = try arena.allocTensor(&.{ fx.ROWS, fx.ATTN_HQ * fx.ATTN_HD }, .bfloat16);
+    const want = try allocator.alloc(u16, cache_elems);
+    defer allocator.free(want);
+
+    const cases = [_]struct { rope: u32, write: u32, queries: []const u16, keys: []const u16 }{
+        // An MTP head on the dense cache: it rotates for one position more than it writes to.
+        .{ .rope = fx.ATTN_PAST_SHORT, .write = fx.ATTN_PAST_SHORT - 1, .queries = fx.attn.short_p1.queries, .keys = fx.attn.short_p1.keys },
+        // Its draft cache: the row is the draft's index, and the rotation is past the end of the cache.
+        .{ .rope = fx.ATTN_PAST_P1, .write = 0, .queries = fx.attn.plan1.queries, .keys = fx.attn.plan1.keys },
+        .{ .rope = fx.ATTN_PAST_P1, .write = cache_rows - fx.ROWS, .queries = fx.attn.plan1.queries, .keys = fx.attn.plan1.keys },
+    };
+    var wrong: usize = 0;
+    for (cases) |c| for (fx.ROW_COUNTS) |m| {
+        const queries = try arena.allocTensor(&.{ 1, fx.ATTN_HQ, @intCast(m), fx.ATTN_HD }, .bfloat16);
+        for ([_]qs.Tensor{ queries, kv_k, kv_v, gate_sig }) |t| @memset(t.hostSlice(u16).?, unwritten);
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try qsa.encodeOq4ePrepQk(ctx.dev, &ctx.pipelines, &enc, .{
+            .q_proj = firstRows(q_proj, m),
+            .k_proj = firstRows(k_proj, m),
+            .v_proj = firstRows(v_proj, m),
+            .q_scale = q_scale,
+            .k_scale = k_scale,
+            .inv_freq = inv_freq,
+            .queries = queries,
+            .kv_k_cache = kv_k,
+            .kv_v_cache = kv_v,
+            .gate_sig = firstRows(gate_sig, m),
+            .kv_pos = c.rope,
+            .kv_write_pos = c.write,
+            .eps = fx.EPS,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const want_q = try allocator.alloc(u16, fx.ATTN_HQ * m * fx.ATTN_HD);
+        defer allocator.free(want_q);
+        placeHeadRows(want_q, m, 0, c.queries, fx.ROWS, fx.ATTN_HQ, m);
+        wrong += checkDiff("prep.queries", m, queries, want_q);
+        wrong += checkDiff("prep.gate_sig", m, gate_sig, fx.attn.gate_sig[0 .. m * fx.ATTN_HQ * fx.ATTN_HD]);
+        // The whole cache: the written rows, and every other cell as it was.
+        @memset(want, unwritten);
+        placeHeadRows(want, cache_rows, c.write, c.keys, fx.ROWS, fx.ATTN_HKV, m);
+        wrong += checkDiff("prep.kv_k_cache", m, kv_k, want);
+        @memset(want, unwritten);
+        placeValueRows(want, cache_rows, c.write, m);
+        wrong += checkDiff("prep.kv_v_cache", m, kv_v, want);
+    };
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+
+    // Each use of a position, with the other one put in its place.
+    const m = 4;
+    const c = cases[0];
+    const q_shape = [_]i32{ 1, fx.ATTN_HQ, m, fx.ATTN_HD };
+    const v1_q = try harness.allocGuardedTensor(&arena, &q_shape, .bfloat16, false);
+    const v2_q = try harness.allocGuardedTensor(&arena, &q_shape, .bfloat16, true);
+    const v1_k = try harness.allocGuardedTensor(&arena, &cache_shape, .bfloat16, false);
+    const v2_k = try harness.allocGuardedTensor(&arena, &cache_shape, .bfloat16, true);
+    const v1_v = try harness.allocGuardedTensor(&arena, &cache_shape, .bfloat16, false);
+    const v2_v = try harness.allocGuardedTensor(&arena, &cache_shape, .bfloat16, true);
+    placeHeadRows(v1_q.view.hostSlice(u16).?, m, 0, c.queries, fx.ROWS, fx.ATTN_HQ, m);
+    placeHeadRows(v1_k.view.hostSlice(u16).?, cache_rows, c.write, c.keys, fx.ROWS, fx.ATTN_HKV, m);
+    placeValueRows(v1_v.view.hostSlice(u16).?, cache_rows, c.write, m);
+    const written = try allocator.alloc(bool, cache_elems);
+    defer allocator.free(written);
+    for (written, 0..) |*w, i| {
+        const row = (i / fx.ATTN_HD) % cache_rows;
+        w.* = row >= c.write and row < c.write + m;
+    }
+
+    const bundle = qsa.oq4e_attn_decode.allServedBundles()[0];
+    try harness.runGpuMutantSuite(
+        qsa.Oq4ePrepQkSpec,
+        allocator,
+        &ctx,
+        "AttnOq4ePrepQkCore",
+        bundle.fn_name_z,
+        bundle.msl_source.?,
+        bundle.math_mode,
+        &.{
+            .{ .name = "prep.queries", .v1 = v1_q, .v2 = v2_q },
+            .{ .name = "prep.kv_k_cache", .v1 = v1_k, .v2 = v2_k, .written_mask = written },
+            .{ .name = "prep.kv_v_cache", .v1 = v1_v, .v2 = v2_v, .written_mask = written },
+        },
+        &.{
+            .{ .patch = .{
+                .name = "prep_rotates_for_write_pos",
+                .site_class = .rounding,
+                .needle = "const float pos = float(kv_pos + t);",
+                .replacement = "const float pos = float(kv_write_pos + t);",
+            }, .killed_outputs = &.{ .{ .output_idx = 0 }, .{ .output_idx = 1 } }, .unchanged_outputs = &.{2} },
+            .{ .patch = .{
+                .name = "prep_writes_keys_at_kv_pos",
+                .site_class = .indexing,
+                .needle = "size_t(kv_max_seq) + size_t(kv_write_pos + t)) * size_t(kD));",
+                .replacement = "size_t(kv_max_seq) + size_t(kv_pos + t)) * size_t(kD));",
+            }, .killed_outputs = &.{.{ .output_idx = 1 }}, .unchanged_outputs = &.{ 0, 2 } },
+            .{ .patch = .{
+                .name = "prep_writes_values_at_kv_pos",
+                .site_class = .stride,
+                .needle = "size_t(kv_max_seq) + size_t(kv_write_pos + t)) * size_t(kD) + lid",
+                .replacement = "size_t(kv_max_seq) + size_t(kv_pos + t)) * size_t(kD) + lid",
+            }, .killed_outputs = &.{.{ .output_idx = 2 }}, .unchanged_outputs = &.{ 0, 1 } },
+        },
+        .{
+            .q_proj = firstRows(q_proj, m),
+            .k_proj = firstRows(k_proj, m),
+            .v_proj = firstRows(v_proj, m),
+            .q_scale = q_scale,
+            .k_scale = k_scale,
+            .inv_freq = inv_freq,
+            .queries = v2_q.view,
+            .kv_k_cache = v2_k.view,
+            .kv_v_cache = v2_v.view,
+            .gate_sig = firstRows(gate_sig, m),
+            .kv_pos = c.rope,
+            .kv_write_pos = c.write,
+            .eps = fx.EPS,
+        },
+        PrepMutantRun.dispatch,
+    );
+
+    // Refused: a write past the cache, also when the sum would wrap, and a rotation position that leaves i32.
+    var cb = try ctx.beginCommandBuffer(false);
+    var enc = try cb.beginCompute();
+    const refused = [_]struct { rope: u32, write: ?u32 }{
+        .{ .rope = 0, .write = cache_rows - m + 1 },
+        .{ .rope = 0, .write = std.math.maxInt(u32) },
+        .{ .rope = cache_rows, .write = null },
+        .{ .rope = std.math.maxInt(i32) - m + 1, .write = 0 },
+    };
+    for (refused) |r| {
+        try std.testing.expectError(error.InvalidShape, qsa.encodeOq4ePrepQk(ctx.dev, &ctx.pipelines, &enc, .{
+            .q_proj = firstRows(q_proj, m),
+            .k_proj = firstRows(k_proj, m),
+            .v_proj = firstRows(v_proj, m),
+            .q_scale = q_scale,
+            .k_scale = k_scale,
+            .inv_freq = inv_freq,
+            .queries = v2_q.view,
+            .kv_k_cache = v2_k.view,
+            .kv_v_cache = v2_v.view,
+            .gate_sig = firstRows(gate_sig, m),
+            .kv_pos = r.rope,
+            .kv_write_pos = r.write,
+            .eps = fx.EPS,
+        }));
+    }
+    enc.end();
+    _ = try cb.commitAndWait();
+}
+
 test "gpu-oq4e-gdn-attn-lm-parity: LM head Q6-G64 0-ULP vs stock MLX 0.33.0 (BF16 & direct F32, 1..16 rows)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
