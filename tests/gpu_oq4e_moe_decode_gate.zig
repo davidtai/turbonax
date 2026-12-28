@@ -461,7 +461,7 @@ test "oq4e moe decode parity: 0-ULP vs stock MLX 0.33.0, red-first, row invarian
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
 
-    // Precompile all 9 served AOT bundles; subsequent served dispatches must have rt_jit == 0.
+    // Precompile all 11 served AOT bundles; subsequent served dispatches must have rt_jit == 0.
     for (moe_dec.allServedBundles()) |b| {
         _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, b);
     }
@@ -594,7 +594,7 @@ test "oq4e moe decode parity: 0-ULP vs stock MLX 0.33.0, red-first, row invarian
         // 1b. Folded Q8-G128 shared + Q8-G64 gate across M = 1, 2, 3, 4, 8, 12, 16 (0-ULP + row invariance!)
         const rt_before_1b = ctx.dev.runtimeCompileCount();
         var row0_m1_bits: [2048]u16 = undefined;
-        for ([_]u32{ 1, 2, 3, 4, 8, 12, 16 }) |m| {
+        for ([_]u32{ 1, 2, 3, 4, 5, 6, 8, 12, 16 }) |m| {
             const x_m = try sliceRow(x_all, 0, 0, &.{ @intCast(m), 2048 });
             const rhs_m = try sliceRow(rhs_all, 0, 0, &.{@intCast(m * 8)});
             const sc_m = try sliceRow(sc_all, 0, 0, &.{@intCast(m * 8)});
@@ -652,10 +652,10 @@ test "oq4e moe decode parity: 0-ULP vs stock MLX 0.33.0, red-first, row invarian
         }
         try std.testing.expectEqual(rt_before_1b, ctx.dev.runtimeCompileCount());
 
-        // 1c. Folded Q8-G128 shared + BF16 split-8 gate (parity test Run 2/3 layout) at M=1 and M=4
+        // 1c. Folded Q8-G128 shared + BF16 split-8 gate across the M4 border (M=1,2,3,4,5,6,8,16)
         {
-            try runStockMlxReference(&ctx, &ref_arena, &psos, fix, x_all, rhs_all, sc_all, 4, .bf16_split8, h_ref, sh_dn_ref, sg_ref, y_ref);
-            for ([_]u32{ 1, 4 }) |m| {
+            try runStockMlxReference(&ctx, &ref_arena, &psos, fix, x_all, rhs_all, sc_all, 16, .bf16_split8, h_ref, sh_dn_ref, sg_ref, y_ref);
+            for ([_]u32{ 1, 2, 3, 4, 5, 6, 8, 16 }) |m| {
                 const x_m = try sliceRow(x_all, 0, 0, &.{ @intCast(m), 2048 });
                 const rhs_m = try sliceRow(rhs_all, 0, 0, &.{@intCast(m * 8)});
                 const sc_m = try sliceRow(sc_all, 0, 0, &.{@intCast(m * 8)});
@@ -1251,9 +1251,23 @@ test "oq4e moe decode parity: 0-ULP vs stock MLX 0.33.0, red-first, row invarian
             .ns_dim = 0,
             .topk = TOPK_A,
         }));
+        // Fail-closed cross-border PSO refusal: passing the m4 PSO below MULTI_ROW_SHARED_MIN_M
+        // or the single-row PSO at/above MULTI_ROW_SHARED_MIN_M MUST fail with InvalidKernelId.
+        const x4 = try a_align.allocTensor(&.{ 4, @intCast(K_A) }, .bfloat16);
+        const h4_fold = try a_align.allocTensor(&.{ 4, @intCast(st_fold) }, .bfloat16);
+        const pso_single = try ctx.pipelines.getOrCompileBundle(ctx.dev, moe_dec.bundle_gu_q8g128_g_q8g64);
+        const pso_m4 = try ctx.pipelines.getOrCompileBundle(ctx.dev, moe_dec.bundle_gu_q8g128_g_q8g64_m4);
+        try std.testing.expect(pso_single.raw != pso_m4.raw);
+        try std.testing.expectError(error.InvalidKernelId, moe_dec.encodeGateUpWithPso(&enc_a, pso_m4, gu_base));
+        var gu4 = gu_base;
+        gu4.x_in = x4;
+        gu4.rhs = rhs4;
+        gu4.y_out = h4_fold;
+        try std.testing.expectError(error.InvalidKernelId, moe_dec.encodeGateUpWithPso(&enc_a, pso_single, gu4));
+
         enc_a.end();
         _ = try cb_a.commitAndWait();
-        std.debug.print("[ALIGN-CONTRACT] PASS: all 10 GateUp/DownCombine unaligned Metal slices refused with UnalignedBuffer\n", .{});
+        std.debug.print("[ALIGN-CONTRACT] PASS: all 10 GateUp/DownCombine unaligned Metal slices refused with UnalignedBuffer + cross-border PSO refusal\n", .{});
     }
 }
 
