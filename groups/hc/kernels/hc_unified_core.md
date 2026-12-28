@@ -52,7 +52,7 @@ Static Metal function constants (`fc_pipeline`):
 - L1 HINT8: TG `(256,1,1)`, grid `(132,1,1)` (`M <= 4`) or `(M,132,1)` (`M = 5..8`), SMEM `4160 B`.
 - L1 Q8G64: TG `(256,1,1)`, grid `(128 or 132, 1, 1)` (`M <= 2`) or `(1, 4 * (256 / (8 * rps) + inj), M)` (`M = 3..8`), SMEM `4160 B`.
 - L2 HINT8: TG `(256,1,1)`, grid `(128,1,1)`, SMEM `4096 B` (zero `qw` SMEM via `u2v` shuffle).
-- L2 Q8G64: TG `(256,1,1)`, grid `(1, 8192 / NO, M)`, SMEM `4736 B` (right-sized `q[32 * 33]` reused across `NO / 32` passes via warp-local `simdgroup_barrier`, 1 hidden col / warp / pass, 4-way parallel stream loads).
+- L2 Q8G64: TG `(256,1,1)`, grid `(1, 8192 / NO, M)`, SMEM `4736 B` (right-sized `q[32 * 33]` reused across `NO / 32` passes with warp-0 `tid < 32` 100%-SIMD epilogue, 1 hidden col / warp / pass, 4-way parallel stream loads).
 - For `M = 9..16`, the outer dispatcher chunks into `<= 8`-row slices reusing the `1..8` pipelines.
 
 ## Exactness and limits

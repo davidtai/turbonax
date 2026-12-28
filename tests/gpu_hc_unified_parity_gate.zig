@@ -2116,14 +2116,7 @@ test "gpu-hc-unified-parity: compiled GPU shader mutants across HINT8 and oQ4e (
             .expect_unchanged_mask = 0b0001, // mixed
         },
     };
-    const l2_q8_mutants = [_]HcShaderMutant{
-        .{
-            .name = "l2_q8g64_drop_inv_hc",
-            .needle = "const float v = Decoder::sumPart(b, r, tid) * inv_hc;",
-            .replacement = "const float v = Decoder::sumPart(b, r, tid);",
-            .expect_killed_mask = 0b0001, // mixed
-            .expect_unchanged_mask = 0b0010, // inj
-        },
+    const l2_q8_mutants_no32 = [_]HcShaderMutant{
         .{
             .name = "l2_q8g64_drop_up_bias",
             .needle = "accum += x1.w * float(c1.w);\n        return sc * accum + sum * bi;",
@@ -2132,29 +2125,52 @@ test "gpu-hc-unified-parity: compiled GPU shader mutants across HINT8 and oQ4e (
             .expect_unchanged_mask = 0b0010, // inj
         },
         .{
-            .name = "l2_q8g64_wrong_inj_scale",
-            .needle = "injv = bfloat(2.0f / (1.0f + metal::exp(-v)));",
-            .replacement = "injv = bfloat(1.0f / (1.0f + metal::exp(-v)));",
+            .name = "l2_q8g64_wrong_mixed_scale_no32",
+            .needle = "if ((tid & 3u) == 0u) Store::storeMixed(b, r, h0 + (tid >> 2u), bfloat(v * 0.25f));",
+            .replacement = "if ((tid & 3u) == 0u) Store::storeMixed(b, r, h0 + (tid >> 2u), bfloat(v * 0.5f));",
+            .expect_killed_mask = 0b0001, // mixed
+            .expect_unchanged_mask = 0b0010, // inj
+        },
+        .{
+            .name = "l2_q8g64_wrong_inj_scale_no32",
+            .needle = "if ((tid & 3u) == 0u) Store::storeMixed(b, r, h0 + (tid >> 2u), bfloat(v * 0.25f));\n                if constexpr (Decoder::kWithInj) {\n                    if (inj_thread) Store::storeInj(b, r, tid, injv);",
+            .replacement = "if ((tid & 3u) == 0u) Store::storeMixed(b, r, h0 + (tid >> 2u), bfloat(v * 0.25f));\n                if constexpr (Decoder::kWithInj) {\n                    if (inj_thread) Store::storeInj(b, r, tid, bfloat(float(injv) * 0.5f));",
             .expect_killed_mask = 0b0010, // inj
             .expect_unchanged_mask = 0b0001, // mixed
         },
+    };
+    const l2_q8_mutants_multi = [_]HcShaderMutant{
         .{
-            .name = "l2_q8g64_wrong_mixed_scale",
-            .needle = "if (lane == 0u) Store::storeMixed(b, r, h, bfloat(v * 0.25f));",
-            .replacement = "if (lane == 0u) Store::storeMixed(b, r, h, bfloat(v * 0.5f));",
+            .name = "l2_q8g64_drop_up_bias",
+            .needle = "accum += x1.w * float(c1.w);\n        return sc * accum + sum * bi;",
+            .replacement = "accum += x1.w * float(c1.w);\n        return sc * accum;",
             .expect_killed_mask = 0b0001, // mixed
             .expect_unchanged_mask = 0b0010, // inj
+        },
+        .{
+            .name = "l2_q8g64_wrong_mixed_scale_multi",
+            .needle = "if ((tid & 3u) == 0u) Store::storeMixed(b, r, hp + (tid >> 2u), bfloat(v * 0.25f));",
+            .replacement = "if ((tid & 3u) == 0u) Store::storeMixed(b, r, hp + (tid >> 2u), bfloat(v * 0.5f));",
+            .expect_killed_mask = 0b0001, // mixed
+            .expect_unchanged_mask = 0b0010, // inj
+        },
+        .{
+            .name = "l2_q8g64_wrong_inj_scale_multi",
+            .needle = "                if (p + 1u < k_passes) {\n                    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);\n                }\n            }\n            if constexpr (Decoder::kWithInj) {\n                if (inj_thread) Store::storeInj(b, r, tid, injv);",
+            .replacement = "                if (p + 1u < k_passes) {\n                    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);\n                }\n            }\n            if constexpr (Decoder::kWithInj) {\n                if (inj_thread) Store::storeInj(b, r, tid, bfloat(float(injv) * 0.5f));",
+            .expect_killed_mask = 0b0010, // inj
+            .expect_unchanged_mask = 0b0001, // mixed
         },
     };
 
     const l2_suites = [_]L2Suite{
         .{ .quant = .hint8, .m = 4, .mutants = &l2_hint8_mutants },  // pre-barrier n4 prefetch (k_rows<=4)
         .{ .quant = .hint8, .m = 8, .mutants = &l2_hint8_mutants },  // on-demand n4 (k_rows>4)
-        .{ .quant = .q8g64, .m = 1, .mutants = &l2_q8_mutants },      // NO=32 (k_passes=1)
-        .{ .quant = .q8g64, .m = 3, .mutants = &l2_q8_mutants, .check_n4 = false }, // NO=64 (k_passes=2)
-        .{ .quant = .q8g64, .m = 4, .mutants = &l2_q8_mutants },      // NO=32 (k_passes=1)
-        .{ .quant = .q8g64, .m = 6, .mutants = &l2_q8_mutants, .check_n4 = false }, // NO=128 (k_passes=4)
-        .{ .quant = .q8g64, .m = 8, .mutants = &l2_q8_mutants, .check_n4 = false }, // NO=32 (k_passes=1)
+        .{ .quant = .q8g64, .m = 1, .mutants = &l2_q8_mutants_no32 },      // NO=32 (verbatim #243)
+        .{ .quant = .q8g64, .m = 3, .mutants = &l2_q8_mutants_multi, .check_n4 = false }, // NO=64 (k_passes=2)
+        .{ .quant = .q8g64, .m = 4, .mutants = &l2_q8_mutants_no32 },      // NO=32 (verbatim #243)
+        .{ .quant = .q8g64, .m = 6, .mutants = &l2_q8_mutants_multi, .check_n4 = false }, // NO=128 (k_passes=4)
+        .{ .quant = .q8g64, .m = 8, .mutants = &l2_q8_mutants_no32, .check_n4 = false }, // NO=32 (verbatim #243)
     };
 
     var total_l2_kills: usize = 0;
