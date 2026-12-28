@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Verify that adding, deleting, or editing files under `groups/`
+# Verify that adding, deleting, or editing files under `groups/` or `tests/`
 # invalidates every cached build/test check in TurboNAX that walks that tree
-# (attribution, no-float-atomics, fusion-gen/air-check, dispatch table)
+# (attribution, no-float-atomics, fusion-gen/air-check, dispatch table, test audits)
 # without deleting `.zig-cache`.
 set -euo pipefail
 
@@ -148,4 +148,18 @@ if grep -Fq "probe_dispatch_watch.zig" "$TMP_REAL/cfg_del.zon"; then
   exit 1
 fi
 echo "PASS T4: added/deleted files updated turbonax-fusion-gen and dispatch-table configuration"
+
+# ── T5: Warm cache + add a bad test file under tests/ turns both test audits red ─
+probe_test="$WORK/tests/probe_dir_watch.zig"
+cat > "$probe_test" <<'EOF'
+fn bad(ctx: *qs.Context, src: []const u8) !void {
+    if (!ctx.dev.info.supportsNax()) return;
+    _ = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, src, "k", .mlx_safe);
+}
+EOF
+assert_test_fail "T5a" "turbonax-gate-audit-test" "tests/probe_dir_watch.zig:2"
+assert_test_fail "T5b" "turbonax-gate-harness-test" "StaticCompileInTests"
+rm -f "$probe_test"
+zig build test
+echo "PASS T5: warm cache caught a bad file under tests/ in both audits and recovered on delete"
 echo "turbonax test-build-dir-watch: ALL CHECKS PASSED"

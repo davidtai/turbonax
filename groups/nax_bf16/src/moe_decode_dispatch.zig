@@ -105,6 +105,19 @@ pub fn scratchStride(topk: u32, ni_dim: u32, ns_dim: u32, folded: bool) u32 {
     return if (folded) topk * ni_dim + ns_dim + 1 else topk * ni_dim;
 }
 
+/// Minimum row count `M` at which Launch-1 GateUp switches from the lean single-row PSO
+/// (`MlxAffineMoeDecodeGateUpCore`) to the 4-row weight-amortized shared PSO
+/// (`MlxAffineMoeDecodeGateUpM4Core`). Locked by the M5 Ultra `M=2,3,4,5,6,8,16`
+/// PairedGate sweep (`7/7` PASS, controls `0.00%`: `m2 -7.39%`, `m3 -4.84%` on lean single-row
+/// vs `-1.50%` on 4-row; `m4 -3.15%`, `m5 -1.70%`, `m6 -3.41%`, `m8 -1.63%`, `m16 -3.42%`).
+pub const MULTI_ROW_SHARED_MIN_M: u32 = 4;
+
+/// Single-owner border policy driving Launch-1 GateUp PSO selection, grid geometry,
+/// and AOT served-bundle prewarm (`allServedBundles()`).
+pub fn useMultiRowSharedM4(m_rows: u32) bool {
+    return m_rows >= MULTI_ROW_SHARED_MIN_M;
+}
+
 /// Down rows per simdgroup (`2` for single-token decode, `4` for multi-row verify windows).
 pub fn downRowsPerSimdgroup(m: u32) u32 {
     return if (m == 1) 2 else 4;
@@ -119,7 +132,9 @@ fn bundleFor(comptime id: []const u8) qs.KernelBundle {
 }
 
 pub const bundle_gu_q8g128_g_q8g64 = bundleFor("nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_bf16");
+pub const bundle_gu_q8g128_g_q8g64_m4 = bundleFor("nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_m4_bf16");
 pub const bundle_gu_q8g128_g_bf16 = bundleFor("nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_bf16_bf16");
+pub const bundle_gu_q8g128_g_bf16_m4 = bundleFor("nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_bf16_m4_bf16");
 pub const bundle_gu_routed = bundleFor("nax_bf16_moe_dec_gu_q4g64_routed_bf16");
 pub const bundle_dn_fast_sh_rps2 = bundleFor("nax_bf16_moe_dec_dn_q4g64_fast_sh_q8g128_rps2_bf16");
 pub const bundle_dn_fast_sh_rps4 = bundleFor("nax_bf16_moe_dec_dn_q4g64_fast_sh_q8g128_rps4_bf16");
@@ -128,12 +143,15 @@ pub const bundle_dn_fast_ext_rps4 = bundleFor("nax_bf16_moe_dec_dn_q4g64_fast_ex
 pub const bundle_dn_gen_sh_rps2 = bundleFor("nax_bf16_moe_dec_dn_q4g64_gen_sh_q8g128_rps2_bf16");
 pub const bundle_dn_gen_sh_rps4 = bundleFor("nax_bf16_moe_dec_dn_q4g64_gen_sh_q8g128_rps4_bf16");
 
-/// All 9 AOT-precompiled KGDAG bundles for MLX-exact oQ4e MoE decode (`rt_jit == 0`).
+/// All 11 AOT-precompiled KGDAG bundles for MLX-exact oQ4e MoE decode (`rt_jit == 0`),
+/// including both `< MULTI_ROW_SHARED_MIN_M` and `>= MULTI_ROW_SHARED_MIN_M` Launch-1 PSOs.
 pub fn allServedBundles() []const qs.KernelBundle {
     const S = struct {
         const list = [_]qs.KernelBundle{
             bundle_gu_q8g128_g_q8g64,
+            bundle_gu_q8g128_g_q8g64_m4,
             bundle_gu_q8g128_g_bf16,
+            bundle_gu_q8g128_g_bf16_m4,
             bundle_gu_routed,
             bundle_dn_fast_sh_rps2,
             bundle_dn_fast_sh_rps4,
@@ -276,6 +294,14 @@ fn woArg(comptime rank: op_contract.Rank, comptime dt: op_contract.DType) op_con
 
 pub const GateUpVariant = enum(u8) {
     folded_q8g128_gate_q8g64,
+    folded_q8g128_gate_q8g64_m4,
+    folded_q8g128_gate_bf16,
+    folded_q8g128_gate_bf16_m4,
+    routed_only,
+};
+
+const GateUpSharedMode = enum(u8) {
+    folded_q8g128_gate_q8g64,
     folded_q8g128_gate_bf16,
     routed_only,
 };
@@ -300,7 +326,7 @@ pub const GateUpArg = enum(u8) {
 };
 
 const GateUpScalars = struct {
-    variant: GateUpVariant,
+    shared_mode: GateUpSharedMode,
     num_experts: u32,
     ni_dim: u32,
     ns_dim: u32,
@@ -314,9 +340,28 @@ const GateUpDims = struct {
     ns: u32,
     topk: u32,
     num_experts: u32,
+    variant: GateUpVariant,
     total_blocks: u32,
     grid_y: u32,
 };
+
+fn gateUpVariantFromMode(mode: GateUpSharedMode, m_rows: u32) GateUpVariant {
+    const m4 = useMultiRowSharedM4(m_rows);
+    return switch (mode) {
+        .folded_q8g128_gate_q8g64 => if (m4) .folded_q8g128_gate_q8g64_m4 else .folded_q8g128_gate_q8g64,
+        .folded_q8g128_gate_bf16 => if (m4) .folded_q8g128_gate_bf16_m4 else .folded_q8g128_gate_bf16,
+        .routed_only => .routed_only,
+    };
+}
+
+pub fn gateUpVariantOf(shared: SharedGateUpSpec, m_rows: u32) GateUpVariant {
+    const mode: GateUpSharedMode = switch (shared) {
+        .folded_q8g128_gate_q8g64 => .folded_q8g128_gate_q8g64,
+        .folded_q8g128_gate_bf16 => .folded_q8g128_gate_bf16,
+        .external => .routed_only,
+    };
+    return gateUpVariantFromMode(mode, m_rows);
+}
 
 fn validateGateUpDims(
     facts: *const op_contract.Facts(GateUpArg),
@@ -339,11 +384,11 @@ fn validateGateUpDims(
     // Routed Q4-G64 gate_up uses qmv_fast -> K must be a multiple of 512.
     if (k < 512 or (k % 512) != 0) return error.InvalidShape;
 
-    const folded = s.variant != .routed_only;
+    const folded = s.shared_mode != .routed_only;
     if (folded) {
         if (s.ns_dim == 0 or (s.ns_dim % GU_ROWS) != 0) return error.InvalidShape;
     }
-    if (s.variant == .folded_q8g128_gate_bf16) {
+    if (s.shared_mode == .folded_q8g128_gate_bf16) {
         // Dense BF16 split-8 gemv_t requires K % 1024 == 0 (exact MLX dispatch rule).
         if ((k % 1024) != 0) return error.InvalidShape;
     }
@@ -366,7 +411,7 @@ fn validateGateUpDims(
     elems.set(.w_biases, wb_elems);
     elems.set(.y_out, try op_contract.checkedMulU64(m, expected_y_cols));
 
-    switch (s.variant) {
+    switch (s.shared_mode) {
         .folded_q8g128_gate_q8g64 => {
             if (facts.get(.g_w) != null) return error.InvalidShape;
             elems.set(.sg_w_q, try validateMatrix2d(facts.get(.sg_w_q) orelse return error.InvalidShape, .uint32, s.ns_dim, k / 4));
@@ -398,9 +443,12 @@ fn validateGateUpDims(
 
     const routed_blocks: u32 = (s.topk * s.ni_dim) / GU_ROWS;
     const shared_blocks: u32 = if (folded) (1 + s.ns_dim / GU_ROWS) else 0;
-    const shared_row_tiles: u32 = if (m == 1) 1 else (m + 3) / 4;
     const total_blocks: u32 = routed_blocks + shared_blocks;
-    const grid_y: u32 = shared_blocks * shared_row_tiles + routed_blocks * m;
+    const use_m4 = folded and useMultiRowSharedM4(m);
+    const grid_y: u32 = if (use_m4)
+        shared_blocks * ((m + 3) / 4) + routed_blocks * m
+    else
+        total_blocks * m;
     return .{
         .dims = .{
             .m = m,
@@ -409,6 +457,7 @@ fn validateGateUpDims(
             .ns = if (folded) s.ns_dim else 0,
             .topk = s.topk,
             .num_experts = s.num_experts,
+            .variant = gateUpVariantFromMode(s.shared_mode, m),
             .total_blocks = total_blocks,
             .grid_y = grid_y,
         },
@@ -437,7 +486,9 @@ const GATE_UP_CONTRACT: op_contract.OpContract(GateUpArg, Route, GateUpScalars, 
     }),
     .kernels = .init(.{ .metal = &.{
         gen.nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_bf16_metal_fn,
+        gen.nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_m4_bf16_metal_fn,
         gen.nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_bf16_bf16_metal_fn,
+        gen.nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_bf16_m4_bf16_metal_fn,
         gen.nax_bf16_moe_dec_gu_q4g64_routed_bf16_metal_fn,
     } }),
     .dims = validateGateUpDims,
@@ -446,12 +497,14 @@ const GATE_UP_CONTRACT: op_contract.OpContract(GateUpArg, Route, GateUpScalars, 
 pub fn gateUpBundle(variant: GateUpVariant) qs.KernelBundle {
     return switch (variant) {
         .folded_q8g128_gate_q8g64 => bundle_gu_q8g128_g_q8g64,
+        .folded_q8g128_gate_q8g64_m4 => bundle_gu_q8g128_g_q8g64_m4,
         .folded_q8g128_gate_bf16 => bundle_gu_q8g128_g_bf16,
+        .folded_q8g128_gate_bf16_m4 => bundle_gu_q8g128_g_bf16_m4,
         .routed_only => bundle_gu_routed,
     };
 }
 
-fn gateUpVariantOf(shared: SharedGateUpSpec) GateUpVariant {
+fn gateUpSharedModeOf(shared: SharedGateUpSpec) GateUpSharedMode {
     return switch (shared) {
         .folded_q8g128_gate_q8g64 => .folded_q8g128_gate_q8g64,
         .folded_q8g128_gate_bf16 => .folded_q8g128_gate_bf16,
@@ -513,11 +566,8 @@ fn encodeGateUpRoot(
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads, .rps = GU_RPS };
 }
 
-fn validateGateUpSpec(spec: GateUpSpec) DispatchError!struct {
-    variant: GateUpVariant,
-    validated: op_contract.Validated(Route, GateUpDims),
-} {
-    const variant = gateUpVariantOf(spec.shared);
+fn validateGateUpSpec(spec: GateUpSpec) DispatchError!op_contract.Validated(Route, GateUpDims) {
+    const shared_mode = gateUpSharedModeOf(spec.shared);
     var facts: op_contract.Facts(GateUpArg) = .initFill(null);
     facts.set(.x_in, spec.x_in.facts());
     facts.set(.rhs, spec.rhs.facts());
@@ -566,7 +616,7 @@ fn validateGateUpSpec(spec: GateUpSpec) DispatchError!struct {
         },
     }
     const v = try op_contract.validate(&GATE_UP_CONTRACT, .metal, &facts, .{
-        .variant = variant,
+        .shared_mode = shared_mode,
         .num_experts = spec.num_experts,
         .ni_dim = spec.ni_dim,
         .ns_dim = spec.ns_dim,
@@ -607,7 +657,7 @@ fn validateGateUpSpec(spec: GateUpSpec) DispatchError!struct {
         },
         .external => {},
     }
-    return .{ .variant = variant, .validated = v };
+    return v;
 }
 
 pub fn encodeGateUpWithPso(
@@ -615,13 +665,15 @@ pub fn encodeGateUpWithPso(
     pso: qs.Pipeline,
     spec: GateUpSpec,
 ) DispatchError!DispatchResult {
-    const res = try validateGateUpSpec(spec);
-    const expected_fn = gateUpBundle(res.variant).fn_name_z;
+    const v = try validateGateUpSpec(spec);
+    const expected_fn = gateUpBundle(v.dims.variant).fn_name_z;
     if (pso.kernel_id != op_contract.kernelId(expected_fn)) return error.InvalidKernelId;
-    return switch (res.variant) {
-        .folded_q8g128_gate_q8g64 => encodeGateUpRoot(graphs.graph_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_bf16.single, enc, res.validated, pso, spec),
-        .folded_q8g128_gate_bf16 => encodeGateUpRoot(graphs.graph_moe_dec_gu_q4g64_sh_q8g128_g_bf16_bf16.single, enc, res.validated, pso, spec),
-        .routed_only => encodeGateUpRoot(graphs.graph_moe_dec_gu_q4g64_routed_bf16.single, enc, res.validated, pso, spec),
+    return switch (v.dims.variant) {
+        .folded_q8g128_gate_q8g64 => encodeGateUpRoot(graphs.graph_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_bf16.single, enc, v, pso, spec),
+        .folded_q8g128_gate_q8g64_m4 => encodeGateUpRoot(graphs.graph_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_m4_bf16.single, enc, v, pso, spec),
+        .folded_q8g128_gate_bf16 => encodeGateUpRoot(graphs.graph_moe_dec_gu_q4g64_sh_q8g128_g_bf16_bf16.single, enc, v, pso, spec),
+        .folded_q8g128_gate_bf16_m4 => encodeGateUpRoot(graphs.graph_moe_dec_gu_q4g64_sh_q8g128_g_bf16_m4_bf16.single, enc, v, pso, spec),
+        .routed_only => encodeGateUpRoot(graphs.graph_moe_dec_gu_q4g64_routed_bf16.single, enc, v, pso, spec),
     };
 }
 
@@ -632,12 +684,14 @@ pub fn encodeGateUp(
     spec: GateUpSpec,
 ) DispatchError!DispatchResult {
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
-    const res = try validateGateUpSpec(spec);
-    const pso = try cache.getOrCompileBundle(dev, gateUpBundle(res.variant));
-    return switch (res.variant) {
-        .folded_q8g128_gate_q8g64 => encodeGateUpRoot(graphs.graph_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_bf16.single, enc, res.validated, pso, spec),
-        .folded_q8g128_gate_bf16 => encodeGateUpRoot(graphs.graph_moe_dec_gu_q4g64_sh_q8g128_g_bf16_bf16.single, enc, res.validated, pso, spec),
-        .routed_only => encodeGateUpRoot(graphs.graph_moe_dec_gu_q4g64_routed_bf16.single, enc, res.validated, pso, spec),
+    const v = try validateGateUpSpec(spec);
+    const pso = try cache.getOrCompileBundle(dev, gateUpBundle(v.dims.variant));
+    return switch (v.dims.variant) {
+        .folded_q8g128_gate_q8g64 => encodeGateUpRoot(graphs.graph_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_bf16.single, enc, v, pso, spec),
+        .folded_q8g128_gate_q8g64_m4 => encodeGateUpRoot(graphs.graph_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_m4_bf16.single, enc, v, pso, spec),
+        .folded_q8g128_gate_bf16 => encodeGateUpRoot(graphs.graph_moe_dec_gu_q4g64_sh_q8g128_g_bf16_bf16.single, enc, v, pso, spec),
+        .folded_q8g128_gate_bf16_m4 => encodeGateUpRoot(graphs.graph_moe_dec_gu_q4g64_sh_q8g128_g_bf16_m4_bf16.single, enc, v, pso, spec),
+        .routed_only => encodeGateUpRoot(graphs.graph_moe_dec_gu_q4g64_routed_bf16.single, enc, v, pso, spec),
     };
 }
 
@@ -971,6 +1025,14 @@ comptime {
     if (gu_abi.buffers.len != 15 or gu_abi.params_buffer_index != 15) @compileError("GateUp folded Q8-G64 ABI buffer count drifted");
     if (gu_abi.params_size != @sizeOf(MoeDecodeGateUpParams)) @compileError("MoeDecodeGateUpParams size mismatch");
 
+    const gu_m4_abi = fusion.params.deriveRootAbiLayout(graphs.graph_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_m4_bf16.single, .metal);
+    if (gu_m4_abi.buffers.len != 15 or gu_m4_abi.params_buffer_index != 15) @compileError("GateUp folded Q8-G64 m4 ABI buffer count drifted");
+    if (gu_m4_abi.params_size != @sizeOf(MoeDecodeGateUpParams)) @compileError("MoeDecodeGateUpParams m4 size mismatch");
+
+    const gu_bf16_m4_abi = fusion.params.deriveRootAbiLayout(graphs.graph_moe_dec_gu_q4g64_sh_q8g128_g_bf16_m4_bf16.single, .metal);
+    if (gu_bf16_m4_abi.buffers.len != 13 or gu_bf16_m4_abi.params_buffer_index != 13) @compileError("GateUp folded BF16 m4 ABI buffer count drifted");
+    if (gu_bf16_m4_abi.params_size != @sizeOf(MoeDecodeGateUpParams)) @compileError("MoeDecodeGateUpParams bf16 m4 size mismatch");
+
     const dn_abi = fusion.params.deriveRootAbiLayout(graphs.graph_moe_dec_dn_q4g64_fast_sh_q8g128_rps2_bf16.single, .metal);
     if (dn_abi.buffers.len != 10 or dn_abi.params_buffer_index != 10) @compileError("DownCombine folded ABI buffer count drifted");
     if (dn_abi.params_size != @sizeOf(MoeDecodeDownParams)) @compileError("MoeDecodeDownParams size mismatch");
@@ -1014,15 +1076,24 @@ test "host: moe_decode_dispatch valid plans and fail-closed refusals (M=1..16)" 
     const sd_s = dummyTensor(18, &.{ @intCast(H), @intCast(NS / 128) }, .bfloat16);
     const sd_b = dummyTensor(19, &.{ @intCast(H), @intCast(NS / 128) }, .bfloat16);
 
-    // Valid M=1 and M=16 folded Q8-G64 gate + BF16 gate
-    for ([_]u32{ 1, 2, 4, 8, 16 }) |m| {
+    // Valid M=1..16 folded Q8-G64 gate + BF16 gate + single-owner M4 border pinning
+    for ([_]u32{ 1, 2, 3, 4, 5, 6, 8, 16 }) |m| {
         const x = dummyTensor(20, &.{ @intCast(m), @intCast(H) }, .bfloat16);
         const rhs = dummyTensor(21, &.{@intCast(m * TOPK)}, .uint32);
         const scores = dummyTensor(22, &.{@intCast(m * TOPK)}, .bfloat16);
         const h_buf = dummyTensor(23, &.{ @intCast(m), @intCast(scratchStride(TOPK, NI, NS, true)) }, .bfloat16);
         const y_buf = dummyTensor(24, &.{ @intCast(m), @intCast(H) }, .bfloat16);
 
-        const gu_res = try validateGateUpSpec(.{
+        const want_m4 = m >= MULTI_ROW_SHARED_MIN_M;
+        try std.testing.expectEqual(want_m4, useMultiRowSharedM4(m));
+        const routed_blocks: u32 = (TOPK * NI) / GU_ROWS;
+        const shared_blocks: u32 = 1 + NS / GU_ROWS;
+        const want_grid_y: u32 = if (want_m4)
+            shared_blocks * ((m + 3) / 4) + routed_blocks * m
+        else
+            (routed_blocks + shared_blocks) * m;
+
+        const gu_v = try validateGateUpSpec(.{
             .x_in = x,
             .rhs = rhs,
             .routed_gu = .{ .w_q = w_gu_q, .scales = w_gu_s, .biases = w_gu_b },
@@ -1037,9 +1108,11 @@ test "host: moe_decode_dispatch valid plans and fail-closed refusals (M=1..16)" 
             .ns_dim = NS,
             .topk = TOPK,
         });
-        try std.testing.expectEqual(@as(u32, 1 + 128 + 1024), gu_res.validated.dims.total_blocks);
+        try std.testing.expectEqual(@as(u32, 1 + 128 + 1024), gu_v.dims.total_blocks);
+        try std.testing.expectEqual(if (want_m4) GateUpVariant.folded_q8g128_gate_q8g64_m4 else GateUpVariant.folded_q8g128_gate_q8g64, gu_v.dims.variant);
+        try std.testing.expectEqual(want_grid_y, gu_v.dims.grid_y);
 
-        _ = try validateGateUpSpec(.{
+        const gu_bf16_v = try validateGateUpSpec(.{
             .x_in = x,
             .rhs = rhs,
             .routed_gu = .{ .w_q = w_gu_q, .scales = w_gu_s, .biases = w_gu_b },
@@ -1054,6 +1127,23 @@ test "host: moe_decode_dispatch valid plans and fail-closed refusals (M=1..16)" 
             .ns_dim = NS,
             .topk = TOPK,
         });
+        try std.testing.expectEqual(if (want_m4) GateUpVariant.folded_q8g128_gate_bf16_m4 else GateUpVariant.folded_q8g128_gate_bf16, gu_bf16_v.dims.variant);
+        try std.testing.expectEqual(want_grid_y, gu_bf16_v.dims.grid_y);
+
+        const h_ext = dummyTensor(27, &.{ @intCast(m), @intCast(scratchStride(TOPK, NI, 0, false)) }, .bfloat16);
+        const gu_routed_v = try validateGateUpSpec(.{
+            .x_in = x,
+            .rhs = rhs,
+            .routed_gu = .{ .w_q = w_gu_q, .scales = w_gu_s, .biases = w_gu_b },
+            .shared = .external,
+            .y_out = h_ext,
+            .num_experts = E,
+            .ni_dim = NI,
+            .ns_dim = 0,
+            .topk = TOPK,
+        });
+        try std.testing.expectEqual(GateUpVariant.routed_only, gu_routed_v.dims.variant);
+        try std.testing.expectEqual(routed_blocks * m, gu_routed_v.dims.grid_y);
 
         const dn_v = try validateDownSpec(.{
             .x_in = h_buf,
@@ -1288,5 +1378,41 @@ test "host: moe_decode_dispatch valid plans and fail-closed refusals (M=1..16)" 
             .ns_dim = NS,
             .topk = TOPK,
         }));
+    }
+}
+
+test "host: moe_decode_dispatch MULTI_ROW_SHARED_MIN_M border and served bundle registration" {
+    try std.testing.expectEqual(@as(u32, 4), MULTI_ROW_SHARED_MIN_M);
+    try std.testing.expect(!useMultiRowSharedM4(1));
+    try std.testing.expect(!useMultiRowSharedM4(2));
+    try std.testing.expect(!useMultiRowSharedM4(3));
+    try std.testing.expect(useMultiRowSharedM4(4));
+    try std.testing.expect(useMultiRowSharedM4(5));
+    try std.testing.expect(useMultiRowSharedM4(8));
+    try std.testing.expect(useMultiRowSharedM4(16));
+
+    // Verify both < MULTI_ROW_SHARED_MIN_M and >= MULTI_ROW_SHARED_MIN_M Launch-1 PSOs are distinct
+    // and registered in allServedBundles() so AOT capture compiles both with rt_jit == 0.
+    try std.testing.expect(!std.mem.eql(u8, bundle_gu_q8g128_g_q8g64.fn_name_z, bundle_gu_q8g128_g_q8g64_m4.fn_name_z));
+    try std.testing.expect(!std.mem.eql(u8, bundle_gu_q8g128_g_bf16.fn_name_z, bundle_gu_q8g128_g_bf16_m4.fn_name_z));
+
+    const served = allServedBundles();
+    try std.testing.expectEqual(graphs.GRAPHS.len, served.len);
+    const required = [_][]const u8{
+        bundle_gu_q8g128_g_q8g64.fn_name_z,
+        bundle_gu_q8g128_g_q8g64_m4.fn_name_z,
+        bundle_gu_q8g128_g_bf16.fn_name_z,
+        bundle_gu_q8g128_g_bf16_m4.fn_name_z,
+        bundle_gu_routed.fn_name_z,
+    };
+    for (required) |fn_name| {
+        var found = false;
+        for (served) |b| {
+            if (std.mem.eql(u8, b.fn_name_z, fn_name)) {
+                found = true;
+                break;
+            }
+        }
+        try std.testing.expect(found);
     }
 }

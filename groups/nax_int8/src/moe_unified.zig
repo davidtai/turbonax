@@ -216,7 +216,9 @@ pub const MoeUnifiedStage = enum(u8) {
     decode_s1,
     decode_s2,
     oq4e_form1_gu_q8g64,
+    oq4e_form1_gu_q8g64_m4,
     oq4e_form1_gu_bf16,
+    oq4e_form1_gu_bf16_m4,
     oq4e_form1_dn_fast_rps4,
     oq4e_form1_dn_gen_rps4,
 };
@@ -225,7 +227,8 @@ pub const MoeUnifiedPrewarmEntry = struct {
     /// `null` for pack-shared pipelines (`mid_fwht256`).
     pack: ?Pack,
     stage: MoeUnifiedStage,
-    /// `0` for M-independent stages, `1..16` for Form 2 HINT8/HINT4L, `1` for Form 1 oQ4e decode.
+    /// `0` for M-independent stages (including all 6 Form-1 oQ4e `nax_bf16.moe_decode`
+    /// GateUp/Down PSOs), `1..16` for Form 2 HINT8/HINT4L, `1` for Form 1 oQ4e unified decode.
     m_rows: u32,
 };
 
@@ -236,6 +239,8 @@ pub const MoeUnifiedPrewarmSpec = struct {
     ns: u32,
     e_dim: u32,
     /// Maximum `M` width (`1..VERIFY_DISPATCH_MAX_M`) to prewarm for Form-2 packs (HINT8/HINT4L).
+    /// Form-1 oQ4e warms all 8 pipelines (2 M=1 unified + 6 M=2..16 GateUp/Down incl. `_m4`)
+    /// for any `max_m = 1..16` (matching `maxUnifiedM(.oq4e) == 1`).
     /// Defaults to `VERIFY_DISPATCH_MAX_M` (16); callers can pass e.g. `4` for HINT8 and `16` for HINT4L.
     max_m: u32 = VERIFY_DISPATCH_MAX_M,
 };
@@ -243,11 +248,12 @@ pub const MoeUnifiedPrewarmSpec = struct {
 /// Complete comptime prewarm list covering ALL MoE unified pipelines across all 3 packs (`M = 1..16`):
 ///   - 1 `mid_fwht256` (shared by HINT8 & HINT4L)
 ///   - HINT8 & HINT4L (Form 2): 16 `decode_s1` (`M = 1..16`) + 16 `decode_s2` (`M = 1..16`) = 32 each
-///   - oQ4e (Form 1): 2 `M = 1` unified (`decode_s1`, `decode_s2`) + 4 verbatim `nax_bf16.moe_decode`
-///     (`gu_q8g64`, `gu_bf16`, `dn_fast_rps4`, `dn_gen_rps4`) covering ALL `M = 2..16` = 6 total.
-///   Total = 1 + 32 + 32 + 6 = 71 entries.
-pub const MOE_UNIFIED_PREWARM_LIST: [71]MoeUnifiedPrewarmEntry = blk: {
-    var list: [71]MoeUnifiedPrewarmEntry = undefined;
+///   - oQ4e (Form 1): 2 `M = 1` unified (`decode_s1`, `decode_s2`) + 6 `nax_bf16.moe_decode`
+///     (`gu_q8g64`, `gu_q8g64_m4`, `gu_bf16`, `gu_bf16_m4`, `dn_fast_rps4`, `dn_gen_rps4`)
+///     covering ALL `M = 2..16` = 8 total.
+///   Total = 1 + 32 + 32 + 8 = 73 entries.
+pub const MOE_UNIFIED_PREWARM_LIST: [73]MoeUnifiedPrewarmEntry = blk: {
+    var list: [73]MoeUnifiedPrewarmEntry = undefined;
     var idx: usize = 0;
     list[idx] = .{ .pack = null, .stage = .mid_fwht256, .m_rows = 0 };
     idx += 1;
@@ -269,13 +275,17 @@ pub const MOE_UNIFIED_PREWARM_LIST: [71]MoeUnifiedPrewarmEntry = blk: {
     idx += 1;
     list[idx] = .{ .pack = .oq4e, .stage = .oq4e_form1_gu_q8g64, .m_rows = 0 };
     idx += 1;
+    list[idx] = .{ .pack = .oq4e, .stage = .oq4e_form1_gu_q8g64_m4, .m_rows = 0 };
+    idx += 1;
     list[idx] = .{ .pack = .oq4e, .stage = .oq4e_form1_gu_bf16, .m_rows = 0 };
+    idx += 1;
+    list[idx] = .{ .pack = .oq4e, .stage = .oq4e_form1_gu_bf16_m4, .m_rows = 0 };
     idx += 1;
     list[idx] = .{ .pack = .oq4e, .stage = .oq4e_form1_dn_fast_rps4, .m_rows = 0 };
     idx += 1;
     list[idx] = .{ .pack = .oq4e, .stage = .oq4e_form1_dn_gen_rps4, .m_rows = 0 };
     idx += 1;
-    if (idx != 71) @compileError("MOE_UNIFIED_PREWARM_LIST size mismatch");
+    if (idx != 73) @compileError("MOE_UNIFIED_PREWARM_LIST size mismatch");
     break :blk list;
 };
 
@@ -312,7 +322,9 @@ fn prewarmEntry(
             _ = try fc_pipeline.compileStaticFc(dev, cache, DECODE_S2_BUNDLES[@intFromEnum(pk)], &fc);
         },
         .oq4e_form1_gu_q8g64 => _ = try cache.getOrCompileBundle(dev, bf16_md.bundle_gu_q8g128_g_q8g64),
+        .oq4e_form1_gu_q8g64_m4 => _ = try cache.getOrCompileBundle(dev, bf16_md.bundle_gu_q8g128_g_q8g64_m4),
         .oq4e_form1_gu_bf16 => _ = try cache.getOrCompileBundle(dev, bf16_md.bundle_gu_q8g128_g_bf16),
+        .oq4e_form1_gu_bf16_m4 => _ = try cache.getOrCompileBundle(dev, bf16_md.bundle_gu_q8g128_g_bf16_m4),
         .oq4e_form1_dn_fast_rps4 => _ = try cache.getOrCompileBundle(dev, bf16_md.bundle_dn_fast_sh_rps4),
         .oq4e_form1_dn_gen_rps4 => _ = try cache.getOrCompileBundle(dev, bf16_md.bundle_dn_gen_sh_rps4),
     }
@@ -349,7 +361,8 @@ fn collectPackPrewarmEntries(
 
 /// Prewarm every unified MoE pipeline needed by `pack` across `M = 1..spec.max_m`
 /// so steady-state execution achieves `rt_jit == 0` (`1 + 2 * spec.max_m` pipelines for
-/// Form-2 HINT8/HINT4L — e.g., 9 for `max_m = 4`, 33 for `max_m = 16` — and 6 for Form-1 oQ4e).
+/// Form-2 HINT8/HINT4L — e.g., 9 for `max_m = 4`, 33 for `max_m = 16` — and all 8 for Form-1 oQ4e
+/// including both `_m4` GateUp PSOs regardless of `max_m = 1..16`, matching `maxUnifiedM(.oq4e) == 1`).
 /// Fails closed with `error.InvalidShape` if `spec.max_m < 1 or spec.max_m > VERIFY_DISPATCH_MAX_M`.
 pub fn prewarmMoeUnifiedPack(
     dev: qs.Device,
@@ -366,7 +379,7 @@ pub fn prewarmMoeUnifiedPack(
 }
 
 /// Prewarm the entire `MOE_UNIFIED_PREWARM_LIST` up to `spec.max_m` across HINT8, HINT4L, and oQ4e
-/// (all 71 pipelines when `spec.max_m == VERIFY_DISPATCH_MAX_M`).
+/// (all 73 pipelines when `spec.max_m == VERIFY_DISPATCH_MAX_M`).
 /// Fails closed with `error.InvalidShape` if `spec.max_m < 1 or spec.max_m > VERIFY_DISPATCH_MAX_M`.
 pub fn prewarmMoeUnifiedAll(
     dev: qs.Device,
@@ -1719,7 +1732,7 @@ fn encodeOq4eForm1Verify(
     try checkNoOverlap(out_m, sd_w_scales);
     try checkNoOverlap(out_m, sd_w_biases);
 
-    const gu_variant: bf16_md.GateUpVariant = if (spec.g_w_bf16 != null) .folded_q8g128_gate_bf16 else .folded_q8g128_gate_q8g64;
+    const gu_variant = bf16_md.gateUpVariantOf(shared_gu, spec.m_rows);
     const dn_variant: bf16_md.DownVariant = if ((spec.inter % 512) == 0) .fast_folded_rps4 else .gen_folded_rps4;
     const gu_bundle = bf16_md.gateUpBundle(gu_variant);
     const dn_bundle = bf16_md.downBundle(dn_variant);
@@ -1810,9 +1823,9 @@ test "nax_int8/moe_unified: comptime ABI slots across all 7 surviving graphs" {
     try std.testing.expectEqual(@as(u32, 2), comptime paramsSlot(g.graph_mid_fwht256.single));
 }
 
-test "nax_int8/moe_unified: prewarm list completeness (71 entries) and scratch sizing" {
-    // 1 mid_fwht256 + 2 * 32 (Form 2 HINT8/HINT4L M=1..16) + 6 (Form 1 oQ4e M=1..16) = 71.
-    try std.testing.expectEqual(@as(usize, 71), MOE_UNIFIED_PREWARM_LIST.len);
+test "nax_int8/moe_unified: prewarm list completeness (73 entries) and scratch sizing" {
+    // 1 mid_fwht256 + 2 * 32 (Form 2 HINT8/HINT4L M=1..16) + 8 (Form 1 oQ4e M=1..16 incl. 2 m4 GateUp) = 73.
+    try std.testing.expectEqual(@as(usize, 73), MOE_UNIFIED_PREWARM_LIST.len);
     var mid_cnt: usize = 0;
     var pack_cnt = [3]usize{ 0, 0, 0 };
     for (MOE_UNIFIED_PREWARM_LIST) |e| {
@@ -1825,7 +1838,7 @@ test "nax_int8/moe_unified: prewarm list completeness (71 entries) and scratch s
     try std.testing.expectEqual(@as(usize, 1), mid_cnt);
     try std.testing.expectEqual(@as(usize, 32), pack_cnt[@intFromEnum(Pack.hint8)]);
     try std.testing.expectEqual(@as(usize, 32), pack_cnt[@intFromEnum(Pack.hint4l)]);
-    try std.testing.expectEqual(@as(usize, 6), pack_cnt[@intFromEnum(Pack.oq4e)]);
+    try std.testing.expectEqual(@as(usize, 8), pack_cnt[@intFromEnum(Pack.oq4e)]);
 
     try std.testing.expectEqual(@as(u64, 16 * (8 * 512 + 512)), verifyActScratchElems(.hint8, 16, 512, 512));
     try std.testing.expectEqual(@as(u64, 16 * (8 * 512 + 512)), verifyActScratchElems(.hint4l, 16, 512, 512));
@@ -1875,9 +1888,25 @@ test "nax_int8/moe_unified: MoeUnifiedPrewarmSpec.max_m caps HINT8/HINT4L to 1..
     const h4_m16 = try collectPackPrewarmEntries(.hint4l, 16, &buf);
     try std.testing.expectEqual(@as(usize, 33), h4_m16.len);
 
-    // oQ4e with max_m = 4 still selects all 6 Form-1 entries (m_rows in {0, 1}).
-    const oq_m4 = try collectPackPrewarmEntries(.oq4e, 4, &buf);
-    try std.testing.expectEqual(@as(usize, 6), oq_m4.len);
+    // oQ4e Form 1 warms all 8 entries (2 M=1 unified + all 6 M=2..16 Form-1 GateUp/Down PSOs,
+    // including both _m4 stages) even at max_m = 1 (matching qwen4's maxUnifiedM(.oq4e) == 1).
+    for ([_]u32{ 1, bf16_md.MULTI_ROW_SHARED_MIN_M - 1, bf16_md.MULTI_ROW_SHARED_MIN_M, VERIFY_DISPATCH_MAX_M }) |m_oq| {
+        const oq_sel = try collectPackPrewarmEntries(.oq4e, m_oq, &buf);
+        try std.testing.expectEqual(@as(usize, 8), oq_sel.len);
+        var saw_q8_m4 = false;
+        var saw_bf16_m4 = false;
+        for (oq_sel) |e| {
+            if (e.stage == .oq4e_form1_gu_q8g64_m4) {
+                try std.testing.expectEqual(@as(u32, 0), e.m_rows);
+                saw_q8_m4 = true;
+            }
+            if (e.stage == .oq4e_form1_gu_bf16_m4) {
+                try std.testing.expectEqual(@as(u32, 0), e.m_rows);
+                saw_bf16_m4 = true;
+            }
+        }
+        try std.testing.expect(saw_q8_m4 and saw_bf16_m4);
+    }
 
     // Fail-closed on max_m == 0 and max_m == 17 (both helper and public prewarm entry points).
     for ([_]u32{ 0, VERIFY_DISPATCH_MAX_M + 1 }) |bad_m| {
