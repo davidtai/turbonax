@@ -1823,7 +1823,12 @@ fn s2Geometry(pack: Pack, dims: MoeUnifiedS2Dims) struct {
     if (pack != .oq4e) {
         // Form 2 (`HINT8` & `HINT4L`, `M = 1..16`): adjacent-row 2D grid `(M, ceilDiv(H, 8), 1)`.
         const tg_threads: u32 = if (pack == .hint8) g.S2_HINT8_DECODE_TG else g.S2_HINT4L_DECODE_TG;
-        const smem: u32 = if (pack == .hint8) g.SMEM_DECODE_S2_HINT8 else g.SMEM_DECODE_S2_HINT4L;
+        const smem: u32 = switch (pack) {
+            .hint8 => g.SMEM_DECODE_S2_HINT8,
+            .hint4l => g.SMEM_DECODE_S2_HINT4L,
+            .hint4v2 => g.SMEM_DECODE_S2_HINT4V2,
+            .oq4e => unreachable,
+        };
         return .{
             .grid = .{ dims.m_rows, ceilDiv(dims.h_dim, g.S2_HINT8_COLS_PER_TG), 1 },
             .tg = .{ 32, tg_threads / 32, 1 },
@@ -2466,6 +2471,7 @@ test "nax_int8/moe_unified: prewarm list completeness (154 entries) and scratch 
     try std.testing.expectEqual(@as(usize, 1), mid_cnt);
     try std.testing.expectEqual(@as(usize, 48), pack_cnt[@backingInt(Pack.hint8)]);
     try std.testing.expectEqual(@as(usize, 48), pack_cnt[@backingInt(Pack.hint4l)]);
+    try std.testing.expectEqual(@as(usize, 48), pack_cnt[@backingInt(Pack.hint4v2)]);
     try std.testing.expectEqual(@as(usize, 9), pack_cnt[@backingInt(Pack.oq4e)]);
 
     try std.testing.expectEqual(@as(u64, 16 * (8 * 512 + 512)), verifyActScratchElems(.hint8, 16, 512, 512));
@@ -2574,6 +2580,9 @@ test "nax_int8/moe_unified: SMEM < 16 KiB, Form-2 TG geometry (M=1..16), and FC 
     try std.testing.expectEqual(@as(u32, 0), g.graph_decode_s1_oq4e.single.map.smem_bytes);
     try std.testing.expectEqual(@as(u32, 0), g.graph_decode_s1_router_hint8.single.map.smem_bytes);
     try std.testing.expectEqual(@as(u32, 1024), g.graph_decode_s1_router_hint4l.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 0), g.graph_decode_s1_hint4v2.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 0), g.graph_decode_s1_router_hint4v2.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 64), g.graph_decode_s2_hint4v2.single.map.smem_bytes);
     try std.testing.expectEqual(@as(u32, 0), g.graph_decode_s1_router_oq4e.single.map.smem_bytes);
 
     // 2. Form-2 Stage-1 & Stage-2 geometry and FC lengths across M = 1..16.
@@ -2582,6 +2591,14 @@ test "nax_int8/moe_unified: SMEM < 16 KiB, Form-2 TG geometry (M=1..16), and FC 
         const h4_s1 = s1Geometry(.hint4l, .{ .pack = .hint4l, .mode = .form2_m1_16, .m_rows = m, .k_dim = 2048, .inter = inter, .ns = ns, .e_dim = 256 });
         try std.testing.expectEqual([3]u32{ m, 256, 9 }, h4_s1.grid);
         try std.testing.expectEqual(@as(u32, 1024), h4_s1.smem);
+
+        // HINT4v2: HINT4L's geometry, without the table in threadgroup memory.
+        const v2_s1 = s1Geometry(.hint4v2, .{ .pack = .hint4v2, .mode = .form2_m1_16, .m_rows = m, .k_dim = 2048, .inter = inter, .ns = ns, .e_dim = 256 });
+        try std.testing.expectEqual(h4_s1.grid, v2_s1.grid);
+        try std.testing.expectEqual(@as(u32, 0), v2_s1.smem);
+        const v2_s2 = s2Geometry(.hint4v2, .{ .pack = .hint4v2, .mode = .form2_m1_16, .m_rows = m, .h_dim = h_dim, .inter = inter, .ns = ns, .e_dim = 256 });
+        try std.testing.expectEqual([3]u32{ m, 256, 1 }, v2_s2.grid);
+        try std.testing.expectEqual(g.graph_decode_s2_hint4v2.single.map.smem_bytes, v2_s2.smem);
 
         const h8_s1 = s1Geometry(.hint8, .{ .pack = .hint8, .mode = .form2_m1_16, .m_rows = m, .k_dim = 2048, .inter = inter, .ns = ns, .e_dim = 256 });
         try std.testing.expectEqual([3]u32{ m, 64, 9 }, h8_s1.grid);

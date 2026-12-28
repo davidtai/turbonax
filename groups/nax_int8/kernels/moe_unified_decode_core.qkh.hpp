@@ -518,17 +518,18 @@ struct Hint4TableLevels {
 };
 
 /// `Hint4HalfBitsLevels`: HINT4v2. A code is a sign (bit 3) and a 3-bit size t; t * 384 + 192 are the bits of a half, whose
-/// exponent spaces the levels unevenly. No table, no threadgroup memory. The level is (m + 11) * kScale * half, as the
-/// quantizer computes it (tools/quantize/formats/formula_lut.py, halfbits-s384-o192-b11). The three smallest are subnormal.
+/// exponent spaces the levels unevenly. No table, no threadgroup memory. The level is rint((m + 11) * kScale * half), the int8
+/// value the quantizer rounds to (tools/quantize/formats/formula_lut.py, halfbits-s384-o192-b11; no product lies within 1e-4
+/// of a rounding tie), so every reader of a pack sees the same weights. The three smallest halves are subnormal.
 struct Hint4HalfBitsLevels {
     QS_STATIC_CONSTEXPR bool kUsesTable = false;
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     // Codes 0..3 and 4..7 of a u32 sit in the low and high 16 bits of four words: two codes per 32-bit operation.
-    static QS_DEVICE QS_FORCEINLINE float dot8(uint w, metal::float4 xa, metal::float4 xb) {
+    static QS_DEVICE QS_FORCEINLINE float dot8(uint w, float s, metal::float4 xa, metal::float4 xb) {
         const uint4 t = uint4(w) >> uint4(0u, 4u, 8u, 12u);
         const uint4 h = ((t & 0x00070007u) * 384u + 0x00C000C0u) | ((t & 0x00080008u) << 12u);
-        return metal::dot(metal::float4(as_type<metal::half4>(metal::ushort4(h))), xa) +
-               metal::dot(metal::float4(as_type<metal::half4>(metal::ushort4(h >> 16u))), xb);
+        return metal::dot(metal::rint(metal::float4(as_type<metal::half4>(metal::ushort4(h))) * s), xa) +
+               metal::dot(metal::rint(metal::float4(as_type<metal::half4>(metal::ushort4(h >> 16u))) * s), xb);
     }
     static QS_DEVICE QS_FORCEINLINE float dot16_s1(
         uint2 pw, ulong m64, uint sub, const threadgroup float*,
@@ -536,7 +537,7 @@ struct Hint4HalfBitsLevels {
     ) {
         constexpr float kScale = 126.8f / 26.0f / (3712.0f / 16777216.0f);  // half(7 * 384 + 192) = 3712 / 2^24
         const float s = float(uint((m64 >> (sub << 2u)) & 0xFul) + 11u) * kScale;
-        return (dot8(pw.x, x0, x1) + dot8(pw.y, x2, x3)) * s;
+        return dot8(pw.x, s, x0, x1) + dot8(pw.y, s, x2, x3);
     }
     static QS_DEVICE QS_FORCEINLINE float dot16_s2(
         const device bfloat* act_row, uint k0, uint2 pw, ulong m64, uint sub, const threadgroup float* lut_tg
