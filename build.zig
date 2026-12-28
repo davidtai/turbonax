@@ -2924,6 +2924,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_catalog", .module = catalog_mod },
             .{ .name = "turbonax_qsa", .module = qsa_mod },
             .{ .name = "turbonax_dflash2", .module = dflash2_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
