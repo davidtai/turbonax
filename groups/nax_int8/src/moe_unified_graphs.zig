@@ -978,5 +978,5 @@ pub const GRAPHS = [_]GraphEntry{
 };
 
 comptime {
-    if (GRAPHS.len != 10) @compileError("moe_unified_graphs must register exactly 10 graphs");
+    if (GRAPHS.len != 13) @compileError("moe_unified_graphs must register exactly 13 graphs");
 }

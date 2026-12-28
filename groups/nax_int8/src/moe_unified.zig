@@ -2431,7 +2431,7 @@ test "nax_int8/moe_unified: comptime ABI slots across all 10 unified graphs and 
         assertZeroParams(g.graph_decode_s2_hint4l.single);
         assertZeroParams(g.graph_decode_s2_oq4e.single);
         if (@sizeOf(g.MoeUnifiedMidFwhtParams) != 4) @compileError("MoeUnifiedMidFwhtParams must be 4 bytes");
-        if (g.GRAPHS.len != 10) @compileError("moe_unified_graphs must expose exactly 10 graphs");
+        if (g.GRAPHS.len != 13) @compileError("moe_unified_graphs must expose exactly 13 graphs");
     }
     try std.testing.expectEqual(@as(usize, g.GRAPHS.len), allServedBundles().len);
     try std.testing.expectEqual(@as(u32, 0), comptime bufSlot(g.graph_mid_fwht256.single, "sw_in"));
