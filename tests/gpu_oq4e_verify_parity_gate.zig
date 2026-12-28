@@ -188,7 +188,7 @@ test "gpu-oq4e-verify-parity: MoE router & shared-gate BF16 GEMV 0-ULP M=1..8 ==
             .w_nk = w_nk,
             .y_out = firstRows(y_batch_new, m),
         });
-        try std.testing.expectEqual(@as(u32, 1), res.grid[1]);
+        try std.testing.expectEqual(@as(u32, if (m >= 7) 2 else 1), res.grid[1]);
         // An odd N leaves the last simdgroup with one column.
         const y_odd = try arena.allocTensor(&.{ @intCast(m), N - 1 }, .bfloat16);
         _ = try nax_bf16.encodeRowExactBf16Gemv(ctx.dev, &ctx.pipelines, &enc, .{
@@ -794,7 +794,7 @@ test "gpu-oq4e-verify-parity: Q8-G64 & Q6-G64 RowExact 0-ULP M=1..8 (RED on affi
             .biases = b8,
             .y_out = y_new,
         });
-        try std.testing.expectEqual(@as(u32, 1), r8.grid[1]);
+        try std.testing.expectEqual(@as(u32, 2), r8.grid[1]);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -805,7 +805,7 @@ test "gpu-oq4e-verify-parity: Q8-G64 & Q6-G64 RowExact 0-ULP M=1..8 (RED on affi
     try std.testing.expect(q8_old.diffs > 0);
     try std.testing.expectEqual(@as(usize, 0), q8_new.diffs);
 
-    // Exhaustive M=2..8 single-pass (grid.y == 1) 0-ULP parity vs M=1 for Single Q8-G64 + mutant kill.
+    // Exhaustive M=2..8 0-ULP parity vs M=1 for Single Q8-G64 (one pass up to M=7) + mutant kill.
     for ([_]usize{ 2, 3, 4, 5, 6, 7, 8 }) |m| {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
@@ -816,7 +816,7 @@ test "gpu-oq4e-verify-parity: Q8-G64 & Q6-G64 RowExact 0-ULP M=1..8 (RED on affi
             .biases = b8,
             .y_out = firstRows(y_new, m),
         });
-        try std.testing.expectEqual(@as(u32, 1), r.grid[1]);
+        try std.testing.expectEqual(@as(u32, if (m == 8) 2 else 1), r.grid[1]);
         enc.end();
         _ = try cb.commitAndWait();
         try std.testing.expectEqual(@as(usize, 0), diffCountU16(y_new.hostSlice(u16).?[0 .. m * N], y_ref[0 .. m * N]));
@@ -914,7 +914,7 @@ test "gpu-oq4e-verify-parity: Q8-G64 & Q6-G64 RowExact 0-ULP M=1..8 (RED on affi
         try std.testing.expect(diffCountU16(y6_bf16.hostSlice(u16).?[0 .. 7 * N6], y6_ref[0 .. 7 * N6]) > 0);
     }
 
-    // Exhaustive M=2..8 single-pass (grid.y == 1) 0-ULP parity vs M=1 for Group4 Q8-G64 (odd/even N) + mutant kill.
+    // Exhaustive M=2..8 0-ULP parity vs M=1 for Group4 Q8-G64 (one pass up to M=7, odd/even N) + mutant kill.
     const G4_NS = [_]usize{ 513, 256, 35, 32 };
     var g4_w: [4]qs.Tensor = undefined;
     var g4_s: [4]qs.Tensor = undefined;
@@ -970,7 +970,7 @@ test "gpu-oq4e-verify-parity: Q8-G64 & Q6-G64 RowExact 0-ULP M=1..8 (RED on affi
             .y2 = firstRows(g4_ym[2], m),
             .y3 = firstRows(g4_ym[3], m),
         });
-        try std.testing.expectEqual(@as(u32, 1), rg.grid[1]);
+        try std.testing.expectEqual(@as(u32, if (m == 8) 2 else 1), rg.grid[1]);
         enc.end();
         _ = try cb.commitAndWait();
         for (G4_NS, 0..) |gn, gi| {
