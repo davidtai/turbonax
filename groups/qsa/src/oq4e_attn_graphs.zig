@@ -194,6 +194,7 @@ pub const graph_qsa_oq4e_prep_qk_bf16: tree.Graph = .{
                 .operands = &.{
                     .{ .name = "q_len", .spec = .scalar_u32, .required = true },
                     .{ .name = "kv_pos", .spec = .scalar_u32, .required = true },
+                    .{ .name = "kv_write_pos", .spec = .scalar_u32, .required = true },
                     .{ .name = "kv_max_seq", .spec = .scalar_u32, .required = true },
                     .{ .name = "eps", .spec = .scalar_f32, .required = true },
                 },
