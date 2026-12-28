@@ -140,7 +140,8 @@ def checksum(*arrays):
             v = np.array(a).view(np.uint32).reshape(-1).astype(np.uint64)
         else:
             v = raw(a).reshape(-1).astype(np.uint64)
-        total += (v * np.arange(1, v.size + 1, dtype=np.uint64)).sum(dtype=np.uint64)
+        with np.errstate(over="ignore"):  # wraps in u64, as the fixture's checksum does
+            total += (v * np.arange(1, v.size + 1, dtype=np.uint64)).sum(dtype=np.uint64)
     return np.array([total], dtype="<u8").tobytes()
 
 
