@@ -3785,7 +3785,7 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/qsa/kernels/qsa_select_split_core.qkh.hpp", .max_calls = 7, .reason = "existing select isnan/min/max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_small_s_merge_core.qkh.hpp", .max_calls = 5, .reason = "Family 4 fixed: 4 merge max + 1 simd_max in NS<=128 fast path guarded by Z/m_ok" },
     .{ .rel_path = "groups/qsa/kernels/qsa_small_s_parts_core.qkh.hpp", .max_calls = 10, .reason = "Package D v1-exact port (integer min/max + Family 4 softmax); migrate per kernel-nonfinite" },
-    .{ .rel_path = "groups/qsa/kernels/qsa_tree_dec_solo_multiq_core.qkh.hpp", .max_calls = 15, .reason = "existing integer/float min/max; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_tree_dec_solo_multiq_core.qkh.hpp", .max_calls = 15, .reason = "Family 4 fixed: 11 int min + 4 online-softmax max (p_wt uses y == -INFINITY so NaN propagates into st.l on all tiles incl. partial-tile all-NaN)" },
     .{ .rel_path = "groups/qsa/kernels/qsa_tree_decode_parts_core.qkh.hpp", .max_calls = 8, .reason = "Package D v1-exact port (integer min/max + Family 4 softmax); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/quant/kernels/fwht_butterfly.qkh.hpp", .max_calls = 8, .reason = "Family 6 fixed: 7 float max after the rotation, where one NaN makes every value NaN, + the clamp of the int8 codes" },
     .{ .rel_path = "groups/quant/kernels/hint8_convert_core.qkh.hpp", .max_calls = 18, .reason = "Family 6 fixed: 7 float max inside one rotated block + 6 uint max over the bits of |x| between blocks + 5 clamps of the int8 codes" },

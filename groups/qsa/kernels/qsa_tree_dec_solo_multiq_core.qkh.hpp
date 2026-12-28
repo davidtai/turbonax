@@ -564,11 +564,11 @@ struct QsaTreeDecSoloMultiqCore {
         static_assert(K37_PASS_W <= 5, "K37_PASS_W must stay <= 5 to keep 0 B stack");
 
         auto run_kv_pass = [&](int w_base) __attribute__((always_inline)) {
-            WAcc s0 = { -3.0e38f, 0.0f, float4(0.0f), float4(0.0f) };
-            WAcc s1 = { -3.0e38f, 0.0f, float4(0.0f), float4(0.0f) };
-            WAcc s2 = { -3.0e38f, 0.0f, float4(0.0f), float4(0.0f) };
-            WAcc s3 = { -3.0e38f, 0.0f, float4(0.0f), float4(0.0f) };
-            WAcc s4 = { -3.0e38f, 0.0f, float4(0.0f), float4(0.0f) };
+            WAcc s0 = { -INFINITY, 0.0f, float4(0.0f), float4(0.0f) };
+            WAcc s1 = { -INFINITY, 0.0f, float4(0.0f), float4(0.0f) };
+            WAcc s2 = { -INFINITY, 0.0f, float4(0.0f), float4(0.0f) };
+            WAcc s3 = { -INFINITY, 0.0f, float4(0.0f), float4(0.0f) };
+            WAcc s4 = { -INFINITY, 0.0f, float4(0.0f), float4(0.0f) };
 
             bool ran_tile = false;
             for (int ti = 0; ti < n_tiles_tot; ++ti) {
@@ -675,8 +675,8 @@ struct QsaTreeDecSoloMultiqCore {
                     bm = max(bm, simd_shuffle_xor(bm, ushort(8)));
                     bm = max(bm, simd_shuffle_xor(bm, ushort(16)));
                     const float m_new = max(st.m, bm);
-                    const float factor = (st.m == -3.0e38f) ? 0.0f : exp2(st.m - m_new);
-                    const float p_wt = (m_new == -INFINITY) ? 0.0f : exp2(y - m_new);
+                    const float factor = (st.m == -INFINITY) ? 0.0f : exp2(st.m - m_new);
+                    const float p_wt = (y == -INFINITY) ? 0.0f : exp2(y - m_new);
                     float lb = p_wt + simd_shuffle_xor(p_wt, ushort(4));
                     lb += simd_shuffle_xor(lb, ushort(8));
                     lb += simd_shuffle_xor(lb, ushort(16));
@@ -707,7 +707,8 @@ struct QsaTreeDecSoloMultiqCore {
             }
 
             const int s_glob_base = row_off - chunk_row0;
-            auto store_w = [&](int w, WAcc st) __attribute__((always_inline)) {
+            uint empty_wmask = 0u;
+            auto store_w = [&](int wi, int w, WAcc st) __attribute__((always_inline)) {
                 if (w >= qL) return;
                 const int s_glob = s_glob_base + w;
                 if (s_glob >= M_chunk) return;
@@ -715,17 +716,46 @@ struct QsaTreeDecSoloMultiqCore {
                 device float* pa = pacc + pidx * 256 + (long)lane * 8;
                 *reinterpret_cast<device float4*>(pa) = st.a0;
                 *reinterpret_cast<device float4*>(pa + 4) = st.a1;
+                if (st.l <= 0.0f) empty_wmask |= (1u << uint(wi));
                 if (lane == 0u) {
-                    const bool empty = (st.l <= 0.0f);
-                    pml[pidx * 2] = empty ? -INFINITY : st.m;
-                    pml[pidx * 2 + 1] = empty ? 0.0f : st.l;
+                    if (qs_is_nonfinite_f32(st.l) || qs_isnan_f32(st.m) || ((st.l > 0.0f) && qs_is_nonfinite_f32(st.m))) {
+                        pml[pidx * 2] = qs_qnan_f32();
+                        pml[pidx * 2 + 1] = qs_qnan_f32();
+                    } else {
+                        const bool empty = (st.l <= 0.0f);
+                        pml[pidx * 2] = empty ? -INFINITY : st.m;
+                        pml[pidx * 2 + 1] = empty ? 0.0f : st.l;
+                    }
                 }
             };
-            if constexpr (K37_PASS_W > 0) store_w(w_base + 0, s0);
-            if constexpr (K37_PASS_W > 1) store_w(w_base + 1, s1);
-            if constexpr (K37_PASS_W > 2) store_w(w_base + 2, s2);
-            if constexpr (K37_PASS_W > 3) store_w(w_base + 3, s3);
-            if constexpr (K37_PASS_W > 4) store_w(w_base + 4, s4);
+            if constexpr (K37_PASS_W > 0) store_w(0, w_base + 0, s0);
+            if constexpr (K37_PASS_W > 1) store_w(1, w_base + 1, s1);
+            if constexpr (K37_PASS_W > 2) store_w(2, w_base + 2, s2);
+            if constexpr (K37_PASS_W > 3) store_w(3, w_base + 3, s3);
+            if constexpr (K37_PASS_W > 4) store_w(4, w_base + 4, s4);
+
+            // Single cold empty-row Q check (`empty_wmask` is warp-uniform; never taken on active splits,
+            // runs after all `s0..s4` accumulators are dead so hot-loop register pressure is unchanged).
+            if (empty_wmask != 0u) {
+                for (int wi = 0; wi < K37_PASS_W; ++wi) {
+                    if (((empty_wmask >> uint(wi)) & 1u) == 0u) continue;
+                    const int w = w_base + wi;
+                    const device bfloat* qp = qb + q_base0 + (long)w * q_st2 + long(lane * 8u);
+                    bool q_nf = false;
+#pragma clang loop unroll(full)
+                    for (int qi = 0; qi < 8; ++qi) q_nf |= qs_is_nonfinite_f32(float(qp[qi]));
+                    if (simd_any(q_nf)) {
+                        const long pidx = ((long)head * (long)M_chunk + (long)(s_glob_base + w)) * (long)NS + (long)split;
+                        device float* pa = pacc + pidx * 256 + (long)lane * 8;
+                        *reinterpret_cast<device float4*>(pa) = float4(qs_qnan_f32());
+                        *reinterpret_cast<device float4*>(pa + 4) = float4(qs_qnan_f32());
+                        if (lane == 0u) {
+                            pml[pidx * 2] = qs_qnan_f32();
+                            pml[pidx * 2 + 1] = qs_qnan_f32();
+                        }
+                    }
+                }
+            }
         };
 
         if constexpr (K37_NUM_PASSES == 1) {

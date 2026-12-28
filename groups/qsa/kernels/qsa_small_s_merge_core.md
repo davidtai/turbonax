@@ -52,9 +52,9 @@ The core ignores which structs fill the slots: it reads the bound buffers by nam
 ## Exactness
 
 - Math mode: `mlx_safe` (served row `tnx_qsa_small_s_merge`).
-- `NS <= 128` path: warp 0 loads the `(m, l)` pairs (4 per lane, `-INFINITY` / `0` for `j >= NS`), takes `M = max` over `l > 0` with `simd_max`, computes `w_j = (l_j > 0) ? exp2(m_j - M) : 0`, stores `w_j` to `wts`, and `Z = simd_sum(w0*l0 + w1*l1 + w2*l2 + w3*l3)`. Then each thread accumulates `a0..a3` with `fma(wts[j], pacc[j, d], a_k)` cycling over four accumulators, and writes `bfloat(((a0 + a1) + (a2 + a3)) / Z)`, or `bfloat(0.0f)` when `Z <= 0`.
-- `NS > 128` path: scalar loop over all splits: `M` over `l_j > 0`, then `Z += w * l_j` and `acc += w * pacc[j, d]` in ascending split order with plain adds, writing `bfloat(acc / Z)` or `bfloat(0.0f)` when `Z <= 0`. No shared memory.
-- The file header states exact 0-ULP equivalence with `tnx_qsa_small_s_merge` (`src/attention/qsa.metal`, `QSA_KERNEL == 10`).
+- `NS <= 128` path: warp 0 loads the `(m, l)` pairs (4 per lane, `-INFINITY` / `0` for `j >= NS`), takes `M = max` / `simd_max` over `l > 0`, computes `w_j = (l_j > 0) ? exp2(m_j - M) : 0`, stores `wts[j] = (l_j > 0) ? w_j : -1.0f` and an `any_empty` flag in `zsum[1]` (marking empty splits negative so stale `NaN`/`Inf` in empty `pacc` slices is never read or multiplied by `0`), checks `m_ok` (`l > 0 ? m >= -FLT_MAX : m == m`), and reduces `Z = simd_sum(m_ok ? Z : qs_qnan_f32())` with non-finite `Z` mapped to `qs_qnan_f32()`. After the barrier, an all-active fast path (`zsum[1] == 0.0f`) runs the branchless 4-way FMA loop, while the empty-split path skips `w < 0.0f`; each thread writes `(denom == 0.0f) ? bfloat(0.0f) : bfloat(((a0 + a1) + (a2 + a3)) / denom)`.
+- `NS > 128` path: scalar loop over all splits: `M` over `l_j > 0` with identical `bad` checks, then `Z += w * l_j` and `acc += w * pacc[j, d]` skipping `l_j <= 0`, writing `bfloat(qs_qnan_f32())` on `bad` / non-finite `Z` or `qs_safe_div_or_zero_f32(acc, Z)`. No shared memory.
+- The file header states exact 0-ULP equivalence with `tnx_qsa_small_s_merge` (`src/attention/qsa.metal`, `QSA_KERNEL == 10`) on finite inputs, plus NaN/Inf propagation and empty-split stale-`pacc` isolation.
 
 ## Tests
 

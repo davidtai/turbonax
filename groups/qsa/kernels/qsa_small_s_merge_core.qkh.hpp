@@ -101,18 +101,35 @@ struct QsaSmallSMergeCore {
                 const float w1 = (l1 > 0.0f) ? exp2(m1 - M) : 0.0f;
                 const float w2 = (l2 > 0.0f) ? exp2(m2 - M) : 0.0f;
                 const float w3 = (l3 > 0.0f) ? exp2(m3 - M) : 0.0f;
-                if (j0 < NS) wts[j0] = w0;
-                if (j1 < NS) wts[j1] = w1;
-                if (j2 < NS) wts[j2] = w2;
-                if (j3 < NS) wts[j3] = w3;
+                // Mark empty splits (`l <= 0`) with `-1.0f` (`exp2(...)` is never negative) so the
+                // empty-split path skips reading stale `pacc` slices (`0.0f * NaN/Inf = NaN`).
+                if (j0 < NS) wts[j0] = (l0 > 0.0f) ? w0 : -1.0f;
+                if (j1 < NS) wts[j1] = (l1 > 0.0f) ? w1 : -1.0f;
+                if (j2 < NS) wts[j2] = (l2 > 0.0f) ? w2 : -1.0f;
+                if (j3 < NS) wts[j3] = (l3 > 0.0f) ? w3 : -1.0f;
 
                 float Z = 0.0f;
                 Z += w0 * l0;
                 Z += w1 * l1;
                 Z += w2 * l2;
                 Z += w3 * l3;
-                Z = simd_sum(Z);
-                if (lane == 0u) zsum[0] = (fabs(Z) <= 3.402823466e+38f) ? Z : qs_qnan_f32();
+                // Catch the two non-finite cases not naturally turned into NaN by `w * l`:
+                // `m = NaN` when `l <= 0`, and `m = -Inf` when `l > 0` alongside a finite split.
+                const bool m_ok =
+                    ((l0 > 0.0f) ? (m0 >= -3.402823466e+38f) : (m0 == m0)) &
+                    ((l1 > 0.0f) ? (m1 >= -3.402823466e+38f) : (m1 == m1)) &
+                    ((l2 > 0.0f) ? (m2 >= -3.402823466e+38f) : (m2 == m2)) &
+                    ((l3 > 0.0f) ? (m3 >= -3.402823466e+38f) : (m3 == m3));
+                Z = simd_sum(m_ok ? Z : qs_qnan_f32());
+                const bool any_empty = simd_any(
+                    (j0 < NS && !(l0 > 0.0f)) ||
+                    (j1 < NS && !(l1 > 0.0f)) ||
+                    (j2 < NS && !(l2 > 0.0f)) ||
+                    (j3 < NS && !(l3 > 0.0f)));
+                if (lane == 0u) {
+                    zsum[0] = (fabs(Z) <= 3.402823466e+38f) ? Z : qs_qnan_f32();
+                    zsum[1] = any_empty ? 1.0f : 0.0f;
+                }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -122,15 +139,31 @@ struct QsaSmallSMergeCore {
             float a2 = 0.0f;
             float a3 = 0.0f;
             int j = 0;
-            for (; j + 3 < NS; j += 4) {
-                a0 = fma(wts[j + 0], pa[(long)(j + 0) * BD], a0);
-                a1 = fma(wts[j + 1], pa[(long)(j + 1) * BD], a1);
-                a2 = fma(wts[j + 2], pa[(long)(j + 2) * BD], a2);
-                a3 = fma(wts[j + 3], pa[(long)(j + 3) * BD], a3);
+            if (zsum[1] == 0.0f) {
+                for (; j + 3 < NS; j += 4) {
+                    a0 = fma(wts[j + 0], pa[(long)(j + 0) * BD], a0);
+                    a1 = fma(wts[j + 1], pa[(long)(j + 1) * BD], a1);
+                    a2 = fma(wts[j + 2], pa[(long)(j + 2) * BD], a2);
+                    a3 = fma(wts[j + 3], pa[(long)(j + 3) * BD], a3);
+                }
+                if (j < NS) { a0 = fma(wts[j], pa[(long)j * BD], a0); ++j; }
+                if (j < NS) { a1 = fma(wts[j], pa[(long)j * BD], a1); ++j; }
+                if (j < NS) { a2 = fma(wts[j], pa[(long)j * BD], a2); }
+            } else {
+                for (; j + 3 < NS; j += 4) {
+                    const float w0 = wts[j + 0];
+                    const float w1 = wts[j + 1];
+                    const float w2 = wts[j + 2];
+                    const float w3 = wts[j + 3];
+                    if (w0 >= 0.0f) a0 = fma(w0, pa[(long)(j + 0) * BD], a0);
+                    if (w1 >= 0.0f) a1 = fma(w1, pa[(long)(j + 1) * BD], a1);
+                    if (w2 >= 0.0f) a2 = fma(w2, pa[(long)(j + 2) * BD], a2);
+                    if (w3 >= 0.0f) a3 = fma(w3, pa[(long)(j + 3) * BD], a3);
+                }
+                if (j < NS) { const float w = wts[j]; if (w >= 0.0f) a0 = fma(w, pa[(long)j * BD], a0); ++j; }
+                if (j < NS) { const float w = wts[j]; if (w >= 0.0f) a1 = fma(w, pa[(long)j * BD], a1); ++j; }
+                if (j < NS) { const float w = wts[j]; if (w >= 0.0f) a2 = fma(w, pa[(long)j * BD], a2); }
             }
-            if (j < NS) { a0 = fma(wts[j], pa[(long)j * BD], a0); ++j; }
-            if (j < NS) { a1 = fma(wts[j], pa[(long)j * BD], a1); ++j; }
-            if (j < NS) { a2 = fma(wts[j], pa[(long)j * BD], a2); }
             const float denom = zsum[0];
             out[((long)hq * (long)qL + (long)s) * BD + d] =
                 (denom == 0.0f) ? bfloat(0.0f) : bfloat(((a0 + a1) + (a2 + a3)) / denom);

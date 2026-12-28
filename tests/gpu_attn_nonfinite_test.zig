@@ -660,3 +660,506 @@ test "gpu-attn-nonfinite: Dflash2AttnPartCore split-K + Merge propagates kb=NaN 
         }
     }
 }
+
+test "gpu-attn-nonfinite: QsaSmallSMergeCore NS<=128 empty-split stale NaN/Inf in pacc does not poison valid output" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, qsa.verify_tree_sdpa.SMALL_S_MERGE_BUNDLE);
+    const hq: usize = 16;
+    const ql: usize = 2;
+    const d: usize = 256;
+
+    for ([_]usize{ 8, 32, 64, 65 }) |ns| {
+        try arena.reset();
+        const pacc = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), @intCast(d) }, .float32);
+        const pml = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), 2 }, .float32);
+        const out = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
+
+        fillPaccPml(pacc.hostSlice(f32).?, pml.hostSlice(f32).?, hq * ql, ns, d, 0xF4_9000 + ns);
+        // Set empty splits to canonical (-Inf, 0.0f) as emitted by QsaTreeDecSoloMultiqCore.
+        const pml_s = pml.hostSlice(f32).?;
+        for (0..(hq * ql * ns)) |off| {
+            if (pml_s[off * 2 + 1] == 0.0) pml_s[off * 2 + 0] = -std.math.inf(f32);
+        }
+
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.verify_tree_sdpa.encodeSmallSMergeWithPso(&enc, pso, .{ .pacc = pacc, .pml = pml, .out = out });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const base = try allocator.dupe(u16, out.hostSlice(u16).?);
+        defer allocator.free(base);
+        for (base) |b| try std.testing.expect(!isBf16NonFinite(b));
+
+        // Poison pacc of empty splits (including tail split when ns==65) with stale NaN, +Inf, and -Inf.
+        const pacc_s = pacc.hostSlice(f32).?;
+        const stale_vals = [_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) };
+        for (0..(hq * ql)) |r| {
+            for (0..ns) |sp| {
+                const off = r * ns + sp;
+                if (pml_s[off * 2 + 1] == 0.0) {
+                    const poison = stale_vals[(r + sp) % stale_vals.len];
+                    for (0..d) |c| pacc_s[off * d + c] = poison;
+                }
+            }
+        }
+        // Also make row 0 completely empty (all splits l=0, m=-Inf, stale NaN in pacc) -> must output exact 0.0f.
+        for (0..ns) |sp| {
+            pml_s[sp * 2 + 0] = -std.math.inf(f32);
+            pml_s[sp * 2 + 1] = 0.0;
+            for (0..d) |c| pacc_s[sp * d + c] = std.math.nan(f32);
+        }
+
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.verify_tree_sdpa.encodeSmallSMergeWithPso(&enc, pso, .{ .pacc = pacc, .pml = pml, .out = out });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const got = out.hostSlice(u16).?;
+        for (got[0..d], 0..) |bits, c| {
+            if (bits != 0) {
+                std.debug.print("[FAIL QsaSmallSMerge NS={d} all-empty stale NaN] c={d} got bf16=0x{x:0>4} (expected 0x0000)\n", .{ ns, c, bits });
+                return error.TestUnexpectedResult;
+            }
+        }
+        for (1..(hq * ql)) |r| {
+            try std.testing.expectEqualSlices(u16, base[r * d .. (r + 1) * d], got[r * d .. (r + 1) * d]);
+        }
+    }
+}
+
+test "gpu-attn-nonfinite: QsaSmallSMergeCore NS<=128 propagates m=NaN(l=0), m=-Inf(l>0), l=-Inf, and all-empty+NaN matching NS>128" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, qsa.verify_tree_sdpa.SMALL_S_MERGE_BUNDLE);
+    const hq: usize = 16;
+    const ql: usize = 2;
+    const d: usize = 256;
+
+    for ([_]usize{ 8, 32, 64 }) |ns| {
+        try arena.reset();
+        const pacc = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), @intCast(d) }, .float32);
+        const pml = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), 2 }, .float32);
+        const out = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
+
+        fillPaccPml(pacc.hostSlice(f32).?, pml.hostSlice(f32).?, hq * ql, ns, d, 0xF4_9100 + ns);
+        const pml_clean = try allocator.dupe(f32, pml.hostSlice(f32).?);
+        defer allocator.free(pml_clean);
+
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.verify_tree_sdpa.encodeSmallSMergeWithPso(&enc, pso, .{ .pacc = pacc, .pml = pml, .out = out });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const base = try allocator.dupe(u16, out.hostSlice(u16).?);
+        defer allocator.free(base);
+
+        const target_row: usize = 5 * ql + 1;
+        const cases = [_]struct { label: []const u8, sp: usize, m: f32, l: f32, clear_row: bool }{
+            .{ .label = "m=NaN,l=0 on empty split", .sp = 1, .m = std.math.nan(f32), .l = 0.0, .clear_row = false },
+            .{ .label = "m=-Inf,l=1.0 alongside finite split", .sp = 4, .m = -std.math.inf(f32), .l = 1.0, .clear_row = false },
+            .{ .label = "l=-Inf", .sp = 1, .m = 0.25, .l = -std.math.inf(f32), .clear_row = false },
+            .{ .label = "all-empty + m=NaN,l=0", .sp = 2, .m = std.math.nan(f32), .l = 0.0, .clear_row = true },
+        };
+        for (cases) |tc| {
+            @memcpy(pml.hostSlice(f32).?, pml_clean);
+            const pml_s = pml.hostSlice(f32).?;
+            if (tc.clear_row) {
+                for (0..ns) |sp| {
+                    pml_s[(target_row * ns + sp) * 2 + 0] = -std.math.inf(f32);
+                    pml_s[(target_row * ns + sp) * 2 + 1] = 0.0;
+                }
+            }
+            pml_s[(target_row * ns + tc.sp) * 2 + 0] = tc.m;
+            pml_s[(target_row * ns + tc.sp) * 2 + 1] = tc.l;
+
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.verify_tree_sdpa.encodeSmallSMergeWithPso(&enc, pso, .{ .pacc = pacc, .pml = pml, .out = out });
+            enc.end();
+            _ = try cb.commitAndWait();
+            const got = out.hostSlice(u16).?;
+            for (0..(hq * ql)) |r| {
+                if (r == target_row) {
+                    try expectRowNonFinite(got, r * d, d, tc.label);
+                } else {
+                    try std.testing.expectEqualSlices(u16, base[r * d .. (r + 1) * d], got[r * d .. (r + 1) * d]);
+                }
+            }
+        }
+    }
+}
+
+test "gpu-attn-nonfinite: QsaTreeDecSoloMultiqCore propagates K=NaN/+Inf and partial-tile all-NaN into pml.m, pml.l, and merged out" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const ts = qsa.verify_tree_sdpa;
+    const pso_merge = try ctx.pipelines.getOrCompileBundle(ctx.dev, ts.SMALL_S_MERGE_BUNDLE);
+    const hq: usize = 16;
+    const hkv: usize = 2;
+    const d: usize = 256;
+
+    for ([_]u32{ 2, 4, 8 }) |q_len| {
+        // Sub-case 1: single visible key K=NaN and K=+Inf alongside finite keys in the same 8-token tile.
+        {
+            try arena.reset();
+            const p0: u32 = 32;
+            const kb: u32 = 8;
+            const ns = try ts.planTreeDecSoloSplits(p0, q_len, q_len, kb, 4, 0);
+            const ql: usize = q_len;
+            const q = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
+            const nk = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(ql), @intCast(d) }, .bfloat16);
+            const nv = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(ql), @intCast(d) }, .bfloat16);
+            const blk = try arena.allocTensor(&.{ 1, @intCast(ql), @intCast(kb) }, .int32);
+            const anc = try arena.allocTensor(&.{@intCast(ql)}, .uint32);
+            const hk = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(p0), @intCast(d) }, .bfloat16);
+            const hv = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(p0), @intCast(d) }, .bfloat16);
+            const pacc = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), @intCast(d) }, .float32);
+            const pml = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), 2 }, .float32);
+            const out = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
+
+            fillBf16Small(q.hostSlice(u16).?, 0xF4_A001 + q_len);
+            // Keep col=5 strictly positive across Q so K[col=5]=+Inf yields score=+Inf (not masked -Inf).
+            for (0..(hq * ql)) |r| q.hostSlice(u16).?[r * d + 5] = BF16_POS_QUARTER;
+            fillBf16Small(nk.hostSlice(u16).?, 0xF4_A002 + q_len);
+            fillBf16Small(nv.hostSlice(u16).?, 0xF4_A003 + q_len);
+            fillBf16Small(hk.hostSlice(u16).?, 0xF4_A004 + q_len);
+            fillBf16Small(hv.hostSlice(u16).?, 0xF4_A005 + q_len);
+            for (0..ql) |w| {
+                for (0..kb) |bi| blk.hostSlice(i32).?[w * kb + bi] = @intCast(bi);
+                anc.hostSlice(u32).?[w] = (@as(u32, 1) << @intCast(w + 1)) - 1;
+            }
+
+            const spec: ts.TreeDecSoloSpec = .{
+                .qb = q, .nkb = nk, .nvb = nv, .blkb = blk, .ancb = anc, .hk0 = hk, .hv0 = hv,
+                .pacc = pacc, .pml = pml, .ratio = 4, .scale = 1.0 / 16.0, .m_chunk = q_len,
+                .q_len = q_len, .p0 = p0, .nk_len = q_len, .tree_mode = false, .kb = kb,
+            };
+            const pso_solo = try ctx.pipelines.getOrCompileBundle(ctx.dev, try ts.treeSoloBundleForQLen(q_len));
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try ts.encodeTreeDecSoloMultiqWithPso(&enc, pso_solo, spec);
+                enc.memoryBarrierBuffers();
+                _ = try ts.encodeSmallSMergeWithPso(&enc, pso_merge, .{ .pacc = pacc, .pml = pml, .out = out });
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            const base_out = try allocator.dupe(u16, out.hostSlice(u16).?);
+            defer allocator.free(base_out);
+            for (base_out) |b| try std.testing.expect(!isBf16NonFinite(b));
+
+            for ([_]struct { label: []const u8, bits: u16 }{
+                .{ .label = "K=NaN", .bits = BF16_QNAN },
+                .{ .label = "K=+Inf", .bits = BF16_POS_INF },
+            }) |kc| {
+                // Single visible history key in kvh=1, pos=2 (inside tile 0 alongside 7 finite keys).
+                const k_idx: usize = (1 * p0 + 2) * d + 5;
+                const saved = hk.hostSlice(u16).?[k_idx];
+                hk.hostSlice(u16).?[k_idx] = kc.bits;
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try ts.encodeTreeDecSoloMultiqWithPso(&enc, pso_solo, spec);
+                enc.memoryBarrierBuffers();
+                _ = try ts.encodeSmallSMergeWithPso(&enc, pso_merge, .{ .pacc = pacc, .pml = pml, .out = out });
+                enc.end();
+                _ = try cb.commitAndWait();
+                hk.hostSlice(u16).?[k_idx] = saved;
+
+                // Both pml.m AND pml.l on split 0 for heads 8..15 must be NaN (never finite m swallowing NaN!).
+                const pml_s = pml.hostSlice(f32).?;
+                for (8..hq) |h| {
+                    for (0..ql) |w| {
+                        const pidx = (h * ql + w) * ns + 0;
+                        if (!std.math.isNan(pml_s[pidx * 2 + 0]) or !std.math.isNan(pml_s[pidx * 2 + 1])) {
+                            std.debug.print("[FAIL TreeDecSolo q={d} {s}] h={d} w={d} pml=({d},{d}) expected (NaN,NaN)\n", .{
+                                q_len, kc.label, h, w, pml_s[pidx * 2 + 0], pml_s[pidx * 2 + 1],
+                            });
+                            return error.TestUnexpectedResult;
+                        }
+                    }
+                }
+                const got = out.hostSlice(u16).?;
+                for (0..hq) |h| {
+                    for (0..ql) |w| {
+                        const off = (h * ql + w) * d;
+                        if (h >= 8) {
+                            try expectRowNonFinite(got, off, d, kc.label);
+                        } else {
+                            try std.testing.expectEqualSlices(u16, base_out[off .. off + d], got[off .. off + d]);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sub-case 2: partial tile (4 valid tokens + 4 masked -Inf lanes in tile 0) where ALL valid tokens have y=NaN!
+        {
+            try arena.reset();
+            const p0: u32 = 4; // 1 complete block = 4 tokens -> partial 8-token tile with 4 masked lanes!
+            const kb: u32 = 1;
+            const ns = try ts.planTreeDecSoloSplits(p0, q_len, q_len, kb, 4, 0);
+            const ql: usize = q_len;
+            const q = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
+            const nk = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(ql), @intCast(d) }, .bfloat16);
+            const nv = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(ql), @intCast(d) }, .bfloat16);
+            const blk = try arena.allocTensor(&.{ 1, @intCast(ql), @intCast(kb) }, .int32);
+            const anc = try arena.allocTensor(&.{@intCast(ql)}, .uint32);
+            const hk = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(p0), @intCast(d) }, .bfloat16);
+            const hv = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(p0), @intCast(d) }, .bfloat16);
+            const pacc = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), @intCast(d) }, .float32);
+            const pml = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), 2 }, .float32);
+            const out = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
+
+            fillBf16Small(q.hostSlice(u16).?, 0xF4_A101 + q_len);
+            fillBf16Small(nk.hostSlice(u16).?, 0xF4_A102 + q_len);
+            fillBf16Small(nv.hostSlice(u16).?, 0xF4_A103 + q_len);
+            fillBf16Small(hk.hostSlice(u16).?, 0xF4_A104 + q_len);
+            fillBf16Small(hv.hostSlice(u16).?, 0xF4_A105 + q_len);
+            for (0..ql) |w| {
+                blk.hostSlice(i32).?[w] = 0;
+                anc.hostSlice(u32).?[w] = (@as(u32, 1) << @intCast(w + 1)) - 1;
+            }
+            // Poison ALL 4 tokens in kvh=0 history block 0 so tile 0 has 4 valid NaN lanes + 4 masked -Inf lanes.
+            for (0..4) |pos| hk.hostSlice(u16).?[pos * d + 1] = BF16_QNAN;
+
+            const pso_solo = try ctx.pipelines.getOrCompileBundle(ctx.dev, try ts.treeSoloBundleForQLen(q_len));
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try ts.encodeTreeDecSoloMultiqWithPso(&enc, pso_solo, .{
+                .qb = q, .nkb = nk, .nvb = nv, .blkb = blk, .ancb = anc, .hk0 = hk, .hv0 = hv,
+                .pacc = pacc, .pml = pml, .ratio = 4, .scale = 1.0 / 16.0, .m_chunk = q_len,
+                .q_len = q_len, .p0 = p0, .nk_len = q_len, .tree_mode = false, .kb = kb,
+            });
+            enc.memoryBarrierBuffers();
+            _ = try ts.encodeSmallSMergeWithPso(&enc, pso_merge, .{ .pacc = pacc, .pml = pml, .out = out });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const pml_s = pml.hostSlice(f32).?;
+            for (0..8) |h| {
+                for (0..ql) |w| {
+                    const pidx = (h * ql + w) * ns + 0;
+                    if (!std.math.isNan(pml_s[pidx * 2 + 0]) or !std.math.isNan(pml_s[pidx * 2 + 1])) {
+                        std.debug.print("[FAIL TreeDecSolo q={d} partial-tile all-NaN] h={d} w={d} pml=({d},{d})\n", .{
+                            q_len, h, w, pml_s[pidx * 2 + 0], pml_s[pidx * 2 + 1],
+                        });
+                        return error.TestUnexpectedResult;
+                    }
+                    try expectRowNonFinite(out.hostSlice(u16).?, (h * ql + w) * d, d, "TreeDecSolo partial-tile all-NaN");
+                }
+            }
+        }
+    }
+}
+
+test "gpu-attn-nonfinite: QsaTreeDecSoloMultiqCore propagates Q=-Inf all-scores -Inf into pml and merged out" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const ts = qsa.verify_tree_sdpa;
+    const pso_merge = try ctx.pipelines.getOrCompileBundle(ctx.dev, ts.SMALL_S_MERGE_BUNDLE);
+    const hq: usize = 16;
+    const hkv: usize = 2;
+    const d: usize = 256;
+    const p0: u32 = 32;
+    const kb: u32 = 8;
+
+    for ([_]u32{ 2, 4, 8 }) |q_len| {
+        try arena.reset();
+        const ns = try ts.planTreeDecSoloSplits(p0, q_len, q_len, kb, 4, 0);
+        const ql: usize = q_len;
+        const q = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
+        const nk = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(ql), @intCast(d) }, .bfloat16);
+        const nv = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(ql), @intCast(d) }, .bfloat16);
+        const blk = try arena.allocTensor(&.{ 1, @intCast(ql), @intCast(kb) }, .int32);
+        const anc = try arena.allocTensor(&.{@intCast(ql)}, .uint32);
+        const hk = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(p0), @intCast(d) }, .bfloat16);
+        const hv = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(p0), @intCast(d) }, .bfloat16);
+        const pacc = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), @intCast(d) }, .float32);
+        const pml = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), 2 }, .float32);
+        const out = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
+
+        fillBf16Small(q.hostSlice(u16).?, 0xF4_B001 + q_len);
+        fillBf16Small(nk.hostSlice(u16).?, 0xF4_B002 + q_len);
+        fillBf16Small(nv.hostSlice(u16).?, 0xF4_B003 + q_len);
+        fillBf16Small(hk.hostSlice(u16).?, 0xF4_B004 + q_len);
+        fillBf16Small(hv.hostSlice(u16).?, 0xF4_B005 + q_len);
+        // Strictly positive col=3 across all keys so Q[h, w, col=3] = -Inf produces -Inf on EVERY key.
+        for (0..(hkv * p0)) |r| hk.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
+        for (0..(hkv * ql)) |r| nk.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
+        for (0..ql) |w| {
+            for (0..kb) |bi| blk.hostSlice(i32).?[w * kb + bi] = @intCast(bi);
+            anc.hostSlice(u32).?[w] = (@as(u32, 1) << @intCast(w + 1)) - 1;
+        }
+
+        const spec: ts.TreeDecSoloSpec = .{
+            .qb = q, .nkb = nk, .nvb = nv, .blkb = blk, .ancb = anc, .hk0 = hk, .hv0 = hv,
+            .pacc = pacc, .pml = pml, .ratio = 4, .scale = 1.0 / 16.0, .m_chunk = q_len,
+            .q_len = q_len, .p0 = p0, .nk_len = q_len, .tree_mode = false, .kb = kb,
+        };
+        const pso_solo = try ctx.pipelines.getOrCompileBundle(ctx.dev, try ts.treeSoloBundleForQLen(q_len));
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try ts.encodeTreeDecSoloMultiqWithPso(&enc, pso_solo, spec);
+            enc.memoryBarrierBuffers();
+            _ = try ts.encodeSmallSMergeWithPso(&enc, pso_merge, .{ .pacc = pacc, .pml = pml, .out = out });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const base = try allocator.dupe(u16, out.hostSlice(u16).?);
+        defer allocator.free(base);
+
+        // Poison query row (h=3, w=q_len-1) — covers second pass when q_len=8!
+        const tgt_h: usize = 3;
+        const tgt_w: usize = ql - 1;
+        q.hostSlice(u16).?[(tgt_h * ql + tgt_w) * d + 3] = BF16_NEG_INF;
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try ts.encodeTreeDecSoloMultiqWithPso(&enc, pso_solo, spec);
+            enc.memoryBarrierBuffers();
+            _ = try ts.encodeSmallSMergeWithPso(&enc, pso_merge, .{ .pacc = pacc, .pml = pml, .out = out });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const got = out.hostSlice(u16).?;
+        for (0..hq) |h| {
+            for (0..ql) |w| {
+                const off = (h * ql + w) * d;
+                if (h == tgt_h and w == tgt_w) {
+                    try expectRowNonFinite(got, off, d, "TreeDecSolo Q=-Inf all-scores -Inf");
+                } else {
+                    try std.testing.expectEqualSlices(u16, base[off .. off + d], got[off .. off + d]);
+                }
+            }
+        }
+    }
+}
+
+test "gpu-attn-nonfinite: QsaTreeDecSoloMultiqCore -INFINITY sentinel handles finite scores <= -3.0e38f without dropping tiles" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const ts = qsa.verify_tree_sdpa;
+    const pso_merge = try ctx.pipelines.getOrCompileBundle(ctx.dev, ts.SMALL_S_MERGE_BUNDLE);
+    const hq: usize = 16;
+    const hkv: usize = 2;
+    const d: usize = 256;
+    const p0: u32 = 16; // 4 blocks = 16 tokens -> 2 full 8-token tiles in split 0!
+    const kb: u32 = 4;
+    // scale = ln(2) so scale_log2e = 1.0f; Q[0] = -1.0f, K[0] = 0x7F71 (~3.204e38f) => score y = -3.204e38f < -3.0e38f!
+    const scale_ln2: f32 = 0.6931471805599453;
+    const bf16_neg_one: u16 = 0xBF80;
+    const bf16_huge_pos: u16 = 0x7F71; // ~3.20416e38f > 3.0e38f
+    const bf16_two: u16 = 0x4000;
+    const bf16_three: u16 = 0x4040;
+
+    for ([_]u32{ 2, 4, 8 }) |q_len| {
+        try arena.reset();
+        const ns = try ts.planTreeDecSoloSplits(p0, q_len, q_len, kb, 4, 0);
+        const ql: usize = q_len;
+        const q = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
+        const nk = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(ql), @intCast(d) }, .bfloat16);
+        const nv = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(ql), @intCast(d) }, .bfloat16);
+        const blk = try arena.allocTensor(&.{ 1, @intCast(ql), @intCast(kb) }, .int32);
+        const anc = try arena.allocTensor(&.{@intCast(ql)}, .uint32);
+        const hk = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(p0), @intCast(d) }, .bfloat16);
+        const hv = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(p0), @intCast(d) }, .bfloat16);
+        const pacc = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), @intCast(d) }, .float32);
+        const pml = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), 2 }, .float32);
+        const out = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
+
+        @memset(q.hostSlice(u16).?, 0);
+        @memset(nk.hostSlice(u16).?, 0);
+        @memset(nv.hostSlice(u16).?, 0);
+        @memset(hk.hostSlice(u16).?, 0);
+        @memset(hv.hostSlice(u16).?, 0);
+
+        for (0..(hq * ql)) |r| q.hostSlice(u16).?[r * d + 0] = bf16_neg_one;
+        // All history keys AND new keys produce identical score y = -3.204e38f (< -3.0e38f).
+        // Tile 0 (pos 0..7) has V = 1.0f, Tile 1 (pos 8..15) has V = 3.0f, new tokens have V = 2.0f ->
+        // uniform weights across all tokens => exact average = 2.0f for every query row!
+        for (0..hkv) |hkv_i| {
+            for (0..p0) |pos| {
+                hk.hostSlice(u16).?[(hkv_i * p0 + pos) * d + 0] = bf16_huge_pos;
+                const v_val: u16 = if (pos < 8) BF16_POS_ONE else bf16_three;
+                for (0..d) |c| hv.hostSlice(u16).?[(hkv_i * p0 + pos) * d + c] = v_val;
+            }
+            for (0..ql) |u| {
+                nk.hostSlice(u16).?[(hkv_i * ql + u) * d + 0] = bf16_huge_pos;
+                for (0..d) |c| nv.hostSlice(u16).?[(hkv_i * ql + u) * d + c] = bf16_two;
+            }
+        }
+        for (0..ql) |w| {
+            for (0..kb) |bi| blk.hostSlice(i32).?[w * kb + bi] = @intCast(bi);
+            anc.hostSlice(u32).?[w] = (@as(u32, 1) << @intCast(w + 1)) - 1;
+        }
+
+        const pso_solo = try ctx.pipelines.getOrCompileBundle(ctx.dev, try ts.treeSoloBundleForQLen(q_len));
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try ts.encodeTreeDecSoloMultiqWithPso(&enc, pso_solo, .{
+            .qb = q, .nkb = nk, .nvb = nv, .blkb = blk, .ancb = anc, .hk0 = hk, .hv0 = hv,
+            .pacc = pacc, .pml = pml, .ratio = 4, .scale = scale_ln2, .m_chunk = q_len,
+            .q_len = q_len, .p0 = p0, .nk_len = q_len, .tree_mode = false, .kb = kb,
+        });
+        enc.memoryBarrierBuffers();
+        _ = try ts.encodeSmallSMergeWithPso(&enc, pso_merge, .{ .pacc = pacc, .pml = pml, .out = out });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const pml_s = pml.hostSlice(f32).?;
+        const got = out.hostSlice(u16).?;
+        for (0..hq) |h| {
+            for (0..ql) |w| {
+                const pidx = (h * ql + w) * ns + 0;
+                if (!std.math.isFinite(pml_s[pidx * 2 + 0]) or pml_s[pidx * 2 + 1] <= 0.0) {
+                    std.debug.print("[FAIL TreeDecSolo q={d} <=-3e38 sentinel] h={d} w={d} pml=({d},{d})\n", .{
+                        q_len, h, w, pml_s[pidx * 2 + 0], pml_s[pidx * 2 + 1],
+                    });
+                    return error.TestUnexpectedResult;
+                }
+                const off = (h * ql + w) * d;
+                for (got[off .. off + d], 0..) |bits, c| {
+                    if (bits != bf16_two) {
+                        std.debug.print("[FAIL TreeDecSolo q={d} <=-3e38 sentinel] h={d} w={d} c={d} got bf16=0x{x:0>4} (expected 0x4000 = 2.0)\n", .{
+                            q_len, h, w, c, bits,
+                        });
+                        return error.TestUnexpectedResult;
+                    }
+                }
+            }
+        }
+    }
+}
