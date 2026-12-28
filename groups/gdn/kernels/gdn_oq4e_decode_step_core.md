@@ -1,6 +1,6 @@
 # gdn_oq4e_decode_step_core
 
-`GdnOq4eDecodeStepCore` fuses a complete oQ4e GatedDeltaNet (GDN) decode or verify step (`S = 1..16`) into a single Metal 4.0 launch: 4-tap depthwise conv1d + SiLU + L2 Q/K normalization, BF16 softplus + FP32 exponential decay `g` and BF16 `sigmoid(b)`, packed-btree FP32 recurrent state update, and per-head gated RMSNorm output.
+`GdnOq4eDecodeStepCore` fuses a complete oQ4e GatedDeltaNet (GDN) decode or verify step (`S = 1..16`) into a single Metal 4.0 launch: 4-tap depthwise conv1d + SiLU + L2 Q/K normalization, FP32 decay `g` and BF16 `sigmoid(b)`, packed-btree FP32 recurrent state update, and per-head gated RMSNorm output.
 
 ## Graphs
 
@@ -63,10 +63,10 @@ flowchart LR
 
 - Math mode: `mlx_safe`. Zero LLVM AIR stack allocas (`allocas = 0`).
 - Fixed geometry (`static_assert`): `HK = 16, HV = 32, DK = 128, DV = 128, CONV_DIM = 8192`; runtime contract checks `1 <= S <= 16`.
-- Uses packed-btree FP32 recurrence (`lanes_per_row = 4`, 8x `float4` SSA state registers), BF16 butterfly L2 Q/K norm (`dk^-0.5`), exact BF16 softplus + FP32 `exp` decay, BF16 `sigmoid(b)`, and per-head RMSNorm(128) * `norm_w` * FP32 `sigmoid(z)` -> BF16.
+- Uses packed-btree FP32 recurrence (`lanes_per_row = 4`, 8x `float4` SSA state registers), BF16 butterfly L2 Q/K norm (`dk^-0.5`), FP32 decay `exp(-(exp(a_log) * softplus(a + dt_bias)))`, BF16 `sigmoid(b)`, and per-head RMSNorm(128) * `norm_w` * FP32 `sigmoid(z)` -> BF16.
 - Metal 4.0 only.
 
 ## Tests
 
-- GPU parity: `tests/gpu_oq4e_gdn_attn_lm_gate.zig` (`zig build gpu-oq4e-gdn-attn-lm-parity`).
+- GPU parity: `tests/gpu_oq4e_gdn_attn_lm_gate.zig` (`zig build gpu-oq4e-gdn-attn-lm-parity`): 0-ULP against oMLX's step with mlx-serve's decay gate, run from their unchanged kernels (`tests/ref/oq4e_gdn/ORIGIN.txt`).
 - AIR lint: `tools/turbonax_air_check.zig`.
