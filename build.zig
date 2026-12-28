@@ -706,12 +706,19 @@ pub fn build(b: *std.Build) void {
     v2_step.dependOn(&run_refusal_grid_test.step);
     step.dependOn(&run_refusal_grid_test.step);
 
+    // Also used by qwen4, with `tools/strict_test_runner.zig`.
+    const gate_audit_mod = b.addModule("gate_audit", .{
+        .root_source_file = b.path("tools/gate_audit.zig"),
+        .target = host_target,
+        .optimize = optimize,
+    });
     const fc_pipeline_audit_test = addStrictTest(b, .{
         .name = "turbonax-fc-pipeline-audit-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/fc_pipeline_audit_test.zig"),
             .target = host_target,
             .optimize = optimize,
+            .imports = &.{.{ .name = "gate_audit", .module = gate_audit_mod }},
         }),
     });
     const run_fc_pipeline_audit_test = b.addRunArtifact(fc_pipeline_audit_test);
@@ -726,15 +733,21 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tests/gate_audit_test.zig"),
             .target = host_target,
             .optimize = optimize,
+            .imports = &.{.{ .name = "gate_audit", .module = gate_audit_mod }},
         }),
+    }));
+    const run_gate_audit_self_test = b.addRunArtifact(addStrictTest(b, .{
+        .name = "turbonax-gate-audit-self-test",
+        .root_module = gate_audit_mod,
     }));
     run_gate_audit_test.setCwd(b.path("."));
     run_gate_audit_test.addFileInput(b.path("build.zig"));
     addTrackedFileInputs(b, run_gate_audit_test, tests_files, &.{".zig"});
     const gate_audit_step = b.step("gate-audit-test", "Refuse test binaries without a strict runner and tests that pass without a measurement");
     gate_audit_step.dependOn(&run_gate_audit_test.step);
-    v2_step.dependOn(&run_gate_audit_test.step);
-    step.dependOn(&run_gate_audit_test.step);
+    gate_audit_step.dependOn(&run_gate_audit_self_test.step);
+    v2_step.dependOn(gate_audit_step);
+    step.dependOn(gate_audit_step);
 
     const pkg_d_refusal_parity_mod = b.createModule(.{
         .root_source_file = b.path("tests/pkg_d_refusal_parity_test.zig"),
