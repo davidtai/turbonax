@@ -9,7 +9,7 @@
 //       `E <= 256, K = 8, BF16, NORM = 1`):
 //         * Descending `(bf16_prob, idx)` order, highest expert index wins ties (stock MLX 0.33.0)
 //         * Exact `VT = 64, SIMDS = 2` reduction tree (`0.0f + e.x + e.y + e.z + e.w`, `simd_sum`)
-//         * Exact `qs_isfinite(snorm)` fallback (`myidx = e_dim - 1`, `v_last` via `simd_shuffle`)
+//         * Exact `qs_isfinite(snorm)` fallback (`myidx = e_dim - 1`, `v_last` via `logits_row[e_dim - 1u]`)
 //         * Exact ascending BF16-rounded sum `tot` + `w / float(bfloat(tot))` -> `bfloat`
 //   - oQ4e mode (`kAscending = true`, `MoeS1RouterOq4ePrologue`):
 //       Exact 0-ULP bit-exact match to `MoeRouterTopkMlxCore` (`qwen4_moe_router_topk_mlx_bf16`,
@@ -180,9 +180,7 @@ struct RouterTopkInline {
                     if (fin_norm) {
                         w = float(as_type<bfloat>(ushort((mykey >> 8u) - 1u)));
                     } else {
-                        const float v_last = (e_dim == 256u)
-                            ? metal::simd_shuffle(v1.w, ushort(31))
-                            : float(logits_row[e_dim - 1u]);
+                        const float v_last = float(logits_row[e_dim - 1u]);
                         w = float(static_cast<bfloat>(metal::fast::exp(v_last - smax) * snorm));
                     }
                 }

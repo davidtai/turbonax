@@ -4679,3 +4679,278 @@ test "moe unified parity: fused-router S1 adversarial ties, stock MLX ties, and 
         }
     }
 }
+
+test "moe unified parity: #250 HINT8 & HINT4L non-finite router logits (!fin_norm path, e_dim=256, M=1..8) 0-ULP parity" {
+    var ctx = qs.Context.init(std.testing.allocator) catch return error.SkipZigTest;
+    defer ctx.deinit();
+    if (!isNaxMetal(&ctx)) return error.SkipZigTest;
+
+    const E_FULL: usize = 256;
+    const MAX_M: usize = 8;
+
+    const BF16_QNAN: u16 = 0x7FC0;
+    const BF16_POS_INF: u16 = 0x7F80;
+    const BF16_NEG_INF: u16 = 0xFF80;
+
+    // 8 rows hitting every non-finite !fin_norm case on e_dim == 256 (NaN, +Inf, -Inf, +Inf with
+    // distinct finite value at index 255, plus finite control rows interleaved):
+    var nf_rows: [MAX_M][E_FULL]u16 = undefined;
+    for (0..MAX_M) |r| {
+        fillBf16(&nf_rows[r], 0xF100 + @as(u64, r), 2.0);
+    }
+    // Row 0: single +qNaN at index 5, finite at 255
+    nf_rows[0][5] = BF16_QNAN;
+    nf_rows[0][E_FULL - 1] = qs.f32ToBf16(1.25);
+    // Row 1: single +Inf at index 0, finite -5.0 at 255
+    nf_rows[1][0] = BF16_POS_INF;
+    nf_rows[1][E_FULL - 1] = qs.f32ToBf16(-5.0);
+    // Row 2: all -Inf
+    @memset(&nf_rows[2], BF16_NEG_INF);
+    // Row 3: all +qNaN
+    @memset(&nf_rows[3], BF16_QNAN);
+    // Row 4: multiple +Inf (indices 10, 200, 255)
+    nf_rows[4][10] = BF16_POS_INF;
+    nf_rows[4][200] = BF16_POS_INF;
+    nf_rows[4][E_FULL - 1] = BF16_POS_INF;
+    // Row 5: finite control row
+    // Row 6: single +qNaN at index 255 (lane 31 v1.w)
+    nf_rows[6][E_FULL - 1] = BF16_QNAN;
+    // Row 7: all -Inf except +Inf at index 255
+    @memset(&nf_rows[7], BF16_NEG_INF);
+    nf_rows[7][E_FULL - 1] = BF16_POS_INF;
+
+    // 1. HINT8 across served M = 1, 2, 4
+    {
+        var arena = try ctx.createArena(1024 * 1024 * 1024);
+        defer arena.deinit();
+
+        const w_gu = try arena.allocTensor(&.{ E_FULL, 2 * INTER, K_DIM }, .int8);
+        const ws_gu = try arena.allocTensor(&.{ E_FULL, NB_K, 2 * INTER }, .float32);
+        const w_sgu = try arena.allocTensor(&.{ 2 * NS_DIM, K_DIM }, .int8);
+        const ws_sgu = try arena.allocTensor(&.{ NB_K, 2 * NS_DIM }, .float32);
+        const w_dn = try arena.allocTensor(&.{ E_FULL, H_DIM, INTER }, .int8);
+        const ws_dn = try arena.allocTensor(&.{ E_FULL, NB_I, H_DIM }, .float32);
+        const w_sdn = try arena.allocTensor(&.{ H_DIM, NS_DIM }, .int8);
+        const ws_sdn = try arena.allocTensor(&.{ NB_I, H_DIM }, .float32);
+        fillI8(w_gu.hostSlice(i8).?, 0xF201);
+        fillF32(ws_gu.hostSlice(f32).?, 0xF202, 0.01);
+        fillI8(w_sgu.hostSlice(i8).?, 0xF203);
+        fillF32(ws_sgu.hostSlice(f32).?, 0xF204, 0.01);
+        fillI8(w_dn.hostSlice(i8).?, 0xF205);
+        fillF32(ws_dn.hostSlice(f32).?, 0xF206, 0.01);
+        fillI8(w_sdn.hostSlice(i8).?, 0xF207);
+        fillF32(ws_sdn.hostSlice(f32).?, 0xF208, 0.01);
+
+        for ([_]usize{ 1, 2, 4 }) |m| {
+            const m_i: i32 = @intCast(m);
+            const x_m = try arena.allocTensor(&.{ m_i, K_DIM }, .bfloat16);
+            const rl_m = try arena.allocTensor(&.{ m_i, E_FULL }, .bfloat16);
+            const gate_m = try arena.allocTensor(&.{m_i}, .bfloat16);
+            const ref_inds = try arena.allocTensor(&.{ m_i, TOPK }, .uint32);
+            const ref_scores = try arena.allocTensor(&.{ m_i, TOPK }, .bfloat16);
+            const fus_inds = try arena.allocTensor(&.{m_i * @as(i32, TOPK)}, .uint32);
+            const fus_scores = try arena.allocTensor(&.{m_i * @as(i32, TOPK)}, .bfloat16);
+            const fus_sw = try arena.allocTensor(&.{m_i * @as(i32, TOPK * INTER + NS_DIM)}, .float32);
+            const fus_act = try arena.allocTensor(&.{m_i * @as(i32, TOPK * INTER + NS_DIM)}, .bfloat16);
+            const fus_out = try arena.allocTensor(&.{ m_i, H_DIM }, .bfloat16);
+            fillBf16(x_m.hostSlice(u16).?, 0xF210 + @as(u64, m), 0.5);
+            fillBf16(gate_m.hostSlice(u16).?, 0xF220 + @as(u64, m), 1.0);
+            for (0..m) |r| @memcpy(rl_m.hostSlice(u16).?[r * E_FULL ..][0..E_FULL], &nf_rows[r]);
+
+            {
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                _ = try nax_int8.encodeMoeRouterSoftmax(ctx.dev, &ctx.pipelines, &enc, .{
+                    .logits = rl_m,
+                    .inds = ref_inds,
+                    .scores = ref_scores,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            {
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                if (m == 1) {
+                    const res = try moe_u.encodeMoeUnifiedDecodeS1FusedRouter(ctx.dev, &ctx.pipelines, &enc, .{
+                        .pack = .hint8,
+                        .k_dim = K_DIM,
+                        .inter = INTER,
+                        .ns = NS_DIM,
+                        .e_dim = E_FULL,
+                        .x_in = x_m,
+                        .r_logits = rl_m,
+                        .inds = fus_inds,
+                        .scores = fus_scores,
+                        .w_q = w_gu,
+                        .w_s = ws_gu,
+                        .w_sgu = w_sgu,
+                        .ws_sgu = ws_sgu,
+                        .sw_scratch_f32 = fus_sw,
+                        .act_out = fus_act,
+                    });
+                    try std.testing.expect(res.metrics.max_total_threads_per_threadgroup >= 512);
+                } else {
+                    _ = try moe_u.encodeMoeUnifiedVerify(ctx.dev, &ctx.pipelines, &enc, .{
+                        .pack = .hint8,
+                        .m_rows = @intCast(m),
+                        .k_dim = K_DIM,
+                        .h_dim = H_DIM,
+                        .inter = INTER,
+                        .ns = NS_DIM,
+                        .e_dim = E_FULL,
+                        .x_in = x_m,
+                        .r_logits = rl_m,
+                        .inds = fus_inds,
+                        .scores = fus_scores,
+                        .gate = gate_m,
+                        .w_gu_q = w_gu,
+                        .w_gu_s = ws_gu,
+                        .w_sgu = w_sgu,
+                        .ws_sgu = ws_sgu,
+                        .w_dn_q = w_dn,
+                        .w_dn_s = ws_dn,
+                        .w_sdn = w_sdn,
+                        .ws_sdn = ws_sdn,
+                        .sw_scratch_f32 = fus_sw,
+                        .act_scratch = fus_act,
+                        .out = fus_out,
+                    });
+                }
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+
+            try std.testing.expectEqual(@as(usize, 0), countDiffsU32(ref_inds.hostSlice(u32).?, fus_inds.hostSlice(u32).?, "nf_hint8_inds"));
+            try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_scores.hostSlice(u16).?, fus_scores.hostSlice(u16).?, "nf_hint8_scores"));
+            // All rows 0..min(m,4) are non-finite -> every top-8 index must be e_dim-1 (255) and score NaN.
+            for (0..m) |r| {
+                for (0..TOPK) |k| {
+                    try std.testing.expectEqual(@as(u32, E_FULL - 1), fus_inds.hostSlice(u32).?[r * TOPK + k]);
+                    try std.testing.expect(std.math.isNan(qs.bf16ToF32(fus_scores.hostSlice(u16).?[r * TOPK + k])));
+                }
+            }
+        }
+    }
+
+    // 2. HINT4L across served M = 1, 2, 4, 8
+    {
+        var arena = try ctx.createArena(1024 * 1024 * 1024);
+        defer arena.deinit();
+
+        const w_gu = try arena.allocTensor(&.{ E_FULL, 2 * INTER, K_DIM / 2 }, .uint8);
+        const ms_gu = try arena.allocTensor(&.{ E_FULL, 2 * INTER, NB_K }, .uint64);
+        const ws_gu = try arena.allocTensor(&.{ E_FULL, 2 * INTER, NB_K }, .float32);
+        const w_sgu = try arena.allocTensor(&.{ 2 * NS_DIM, K_DIM }, .int8);
+        const ws_sgu = try arena.allocTensor(&.{ NB_K, 2 * NS_DIM }, .float32);
+        const w_dn = try arena.allocTensor(&.{ E_FULL, H_DIM, INTER / 2 }, .uint8);
+        const ms_dn = try arena.allocTensor(&.{ E_FULL, H_DIM, NB_I }, .uint64);
+        const ws_dn = try arena.allocTensor(&.{ E_FULL, H_DIM, NB_I }, .float32);
+        const w_sdn = try arena.allocTensor(&.{ H_DIM, NS_DIM }, .int8);
+        const ws_sdn = try arena.allocTensor(&.{ NB_I, H_DIM }, .float32);
+        fillU8(w_gu.hostSlice(u8).?, 0xF301);
+        fillU64(ms_gu.hostSlice(u64).?, 0xF302);
+        fillF32(ws_gu.hostSlice(f32).?, 0xF303, 0.01);
+        fillI8(w_sgu.hostSlice(i8).?, 0xF304);
+        fillF32(ws_sgu.hostSlice(f32).?, 0xF305, 0.01);
+        fillU8(w_dn.hostSlice(u8).?, 0xF306);
+        fillU64(ms_dn.hostSlice(u64).?, 0xF307);
+        fillF32(ws_dn.hostSlice(f32).?, 0xF308, 0.01);
+        fillI8(w_sdn.hostSlice(i8).?, 0xF309);
+        fillF32(ws_sdn.hostSlice(f32).?, 0xF30A, 0.01);
+
+        for ([_]usize{ 1, 2, 4, 8 }) |m| {
+            const m_i: i32 = @intCast(m);
+            const x_m = try arena.allocTensor(&.{ m_i, K_DIM }, .bfloat16);
+            const rl_m = try arena.allocTensor(&.{ m_i, E_FULL }, .bfloat16);
+            const gate_m = try arena.allocTensor(&.{m_i}, .bfloat16);
+            const ref_inds = try arena.allocTensor(&.{ m_i, TOPK }, .uint32);
+            const ref_scores = try arena.allocTensor(&.{ m_i, TOPK }, .bfloat16);
+            const fus_inds = try arena.allocTensor(&.{m_i * @as(i32, TOPK)}, .uint32);
+            const fus_scores = try arena.allocTensor(&.{m_i * @as(i32, TOPK)}, .bfloat16);
+            const fus_sw = try arena.allocTensor(&.{m_i * @as(i32, TOPK * INTER + NS_DIM)}, .float32);
+            const fus_act = try arena.allocTensor(&.{m_i * @as(i32, TOPK * INTER + NS_DIM)}, .bfloat16);
+            const fus_out = try arena.allocTensor(&.{ m_i, H_DIM }, .bfloat16);
+            fillBf16(x_m.hostSlice(u16).?, 0xF310 + @as(u64, m), 0.5);
+            fillBf16(gate_m.hostSlice(u16).?, 0xF320 + @as(u64, m), 1.0);
+            for (0..m) |r| @memcpy(rl_m.hostSlice(u16).?[r * E_FULL ..][0..E_FULL], &nf_rows[r]);
+
+            {
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                _ = try nax_int8.encodeMoeRouterSoftmax(ctx.dev, &ctx.pipelines, &enc, .{
+                    .logits = rl_m,
+                    .inds = ref_inds,
+                    .scores = ref_scores,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            {
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                if (m == 1) {
+                    const res = try moe_u.encodeMoeUnifiedDecodeS1FusedRouter(ctx.dev, &ctx.pipelines, &enc, .{
+                        .pack = .hint4l,
+                        .k_dim = K_DIM,
+                        .inter = INTER,
+                        .ns = NS_DIM,
+                        .e_dim = E_FULL,
+                        .x_in = x_m,
+                        .r_logits = rl_m,
+                        .inds = fus_inds,
+                        .scores = fus_scores,
+                        .w_q = w_gu,
+                        .w_ms = ms_gu,
+                        .w_s = ws_gu,
+                        .w_sgu = w_sgu,
+                        .ws_sgu = ws_sgu,
+                        .sw_scratch_f32 = fus_sw,
+                        .act_out = fus_act,
+                    });
+                    try std.testing.expect(res.metrics.max_total_threads_per_threadgroup >= 512);
+                } else {
+                    _ = try moe_u.encodeMoeUnifiedVerify(ctx.dev, &ctx.pipelines, &enc, .{
+                        .pack = .hint4l,
+                        .m_rows = @intCast(m),
+                        .k_dim = K_DIM,
+                        .h_dim = H_DIM,
+                        .inter = INTER,
+                        .ns = NS_DIM,
+                        .e_dim = E_FULL,
+                        .x_in = x_m,
+                        .r_logits = rl_m,
+                        .inds = fus_inds,
+                        .scores = fus_scores,
+                        .gate = gate_m,
+                        .w_gu_q = w_gu,
+                        .w_gu_ms = ms_gu,
+                        .w_gu_s = ws_gu,
+                        .w_sgu = w_sgu,
+                        .ws_sgu = ws_sgu,
+                        .w_dn_q = w_dn,
+                        .w_dn_ms = ms_dn,
+                        .w_dn_s = ws_dn,
+                        .w_sdn = w_sdn,
+                        .ws_sdn = ws_sdn,
+                        .sw_scratch_f32 = fus_sw,
+                        .act_scratch = fus_act,
+                        .out = fus_out,
+                    });
+                }
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+
+            try std.testing.expectEqual(@as(usize, 0), countDiffsU32(ref_inds.hostSlice(u32).?, fus_inds.hostSlice(u32).?, "nf_hint4l_inds"));
+            try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_scores.hostSlice(u16).?, fus_scores.hostSlice(u16).?, "nf_hint4l_scores"));
+            for (0..m) |r| {
+                if (r == 5) continue; // finite control row
+                for (0..TOPK) |k| {
+                    try std.testing.expectEqual(@as(u32, E_FULL - 1), fus_inds.hostSlice(u32).?[r * TOPK + k]);
+                    try std.testing.expect(std.math.isNan(qs.bf16ToF32(fus_scores.hostSlice(u16).?[r * TOPK + k])));
+                }
+            }
+        }
+    }
+}
