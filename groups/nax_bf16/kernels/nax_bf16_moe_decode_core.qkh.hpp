@@ -641,7 +641,16 @@ struct qs_moe_dec_store_unwrap<::QsChain<Pro, StoreT, AuxT>> {
 
 /// Composable Launch-1 Core: Routed Gate+Up+SwiGLU + optional Folded Shared Gate+Up+SwiGLU
 /// + optional Folded Shared-Expert Gate (`M = 1..16`, `NSG = 2, RPS = 2`, 0 B SMEM).
-struct MlxAffineMoeDecodeGateUpCore {
+///
+/// Split into two separate Metal PSOs via `ENABLE_M4`:
+///   - `MlxAffineMoeDecodeGateUpCore` (`ENABLE_M4 = false`): verbatim single-row shared path
+///     for `M < MULTI_ROW_SHARED_MIN_M` (and routed-only for all `M`). Zero `run_rows_m4` code
+///     or 16-accumulator register bloat; grid `(1, total_blocks * M, 1)`.
+///   - `MlxAffineMoeDecodeGateUpM4Core` (`ENABLE_M4 = true`): 4-row weight-amortized shared
+///     path for folded `M >= MULTI_ROW_SHARED_MIN_M`; grid
+///     `(1, shared_blocks * ceil(M / 4) + routed_blocks * M, 1)`.
+template <bool ENABLE_M4>
+struct MlxAffineMoeDecodeGateUpCoreImpl {
     template <typename Binding>
     static constexpr qs_u32 smem_bytes() {
         return 0u;
@@ -676,46 +685,24 @@ struct MlxAffineMoeDecodeGateUpCore {
         const uint E = p.qs__op_num_experts;
 
         const uint tgy = QS_BLOCK_IDX_Y();
-        const uint ns_blocks = SharedLoader::fold_shared ? (uint(NS) >> 2u) : 0u;
-        const uint shared_blocks = (GateLoader::fold_gate ? 1u : 0u) + ns_blocks;
-        const uint shared_row_tiles = (M == 1u) ? 1u : ((M + 3u) >> 2u);
-        const uint shared_tgs = shared_blocks * shared_row_tiles;
         const size_t y_stride = static_cast<size_t>(TOPK * NI) +
             (SharedLoader::fold_shared ? static_cast<size_t>(NS) : 0u) +
             (GateLoader::fold_gate ? 1u : 0u);
         const device bfloat* x_base = reinterpret_cast<const device bfloat*>(b.qs__op_x_in);
         device bfloat* y_base = reinterpret_cast<device bfloat*>(b.qs__op_y_out);
 
-        if constexpr (GateLoader::fold_gate || SharedLoader::fold_shared) {
+        if constexpr (ENABLE_M4 && (GateLoader::fold_gate || SharedLoader::fold_shared)) {
+            const uint ns_blocks = SharedLoader::fold_shared ? (uint(NS) >> 2u) : 0u;
+            const uint shared_blocks = (GateLoader::fold_gate ? 1u : 0u) + ns_blocks;
+            const uint shared_row_tiles = (M + 3u) >> 2u;
+            const uint shared_tgs = shared_blocks * shared_row_tiles;
+
             if (tgy < shared_tgs) {
-                const uint r_tile = (M == 1u) ? 0u : (tgy % shared_row_tiles);
-                uint sb_idx = (M == 1u) ? tgy : (tgy / shared_row_tiles);
+                const uint r_tile = tgy % shared_row_tiles;
+                uint sb_idx = tgy / shared_row_tiles;
                 const uint row0 = r_tile << 2u;
 
-                if (M == 1u) {
-                    const device bfloat* x_row = x_base;
-                    device bfloat* y_row = y_base;
-                    if constexpr (GateLoader::fold_gate) {
-                        if (sb_idx == 0u) {
-                            if (simd_gid == 0u) {
-                                const float g_val = GateLoader::run_gate(b, x_row, K, simd_lid);
-                                const size_t g_off = static_cast<size_t>(TOPK * NI) +
-                                    (SharedLoader::fold_shared ? static_cast<size_t>(NS) : 0u);
-                                Store::store_scalar(g_val, y_row + g_off, simd_lid);
-                            }
-                            return;
-                        }
-                        sb_idx -= 1u;
-                    }
-                    if constexpr (SharedLoader::fold_shared) {
-                        const int out_row = int(sb_idx) * ROWS + static_cast<int>(simd_gid) * RPS;
-                        const float4 res = SharedLoader::template run_rows<RPS>(b, out_row, x_row, K, simd_lid);
-                        Store::template store_swiglu<RPS>(res, y_row + static_cast<size_t>(TOPK * NI + out_row), simd_lid);
-                    }
-                    return;
-                }
-
-                // Multi-row (M = 2..16): amortize shared weights across up to 4 rows per TG.
+                // Multi-row (M >= MULTI_ROW_SHARED_MIN_M): amortize shared weights across up to 4 rows per TG.
                 const size_t k_sz = static_cast<size_t>(uint(K));
                 const device bfloat* x0 = x_base + static_cast<size_t>(row0) * k_sz;
                 const device bfloat* x1 = (row0 + 1u < M) ? (x0 + k_sz) : x0;
@@ -748,43 +735,100 @@ struct MlxAffineMoeDecodeGateUpCore {
                 }
                 return;
             }
+
+            const uint rt = tgy - shared_tgs;
+            const uint window_row = rt % M;
+            const uint b_idx = rt / M;
+
+            const device bfloat* x_row = x_base + static_cast<size_t>(window_row) * static_cast<size_t>(uint(K));
+            const device uint32_t* rhs_row = b.qs__op_rhs + static_cast<size_t>(window_row) * static_cast<size_t>(uint(TOPK));
+            device bfloat* y_row = y_base + static_cast<size_t>(window_row) * y_stride;
+
+            const uint ni_blocks = uint(NI) >> 2u;
+            const int slot = int(b_idx / ni_blocks);
+            if (slot >= TOPK) return;
+            const int out_row = int(b_idx % ni_blocks) * ROWS + static_cast<int>(simd_gid) * RPS;
+            const uint32_t expert_u = rhs_row[slot];
+            if (expert_u >= E) return;
+            const size_t expert = static_cast<size_t>(expert_u);
+
+            const device uint8_t* w_bytes = reinterpret_cast<const device uint8_t*>(b.qs__op_w_q);
+            const device bfloat* w_s = reinterpret_cast<const device bfloat*>(b.qs__op_w_scales);
+            const device bfloat* w_b = reinterpret_cast<const device bfloat*>(b.qs__op_w_biases);
+            const float4 res = RoutedLoader::template qmv_rows<true, RPS, RPS, true>(
+                w_bytes, w_s, w_b, expert * static_cast<size_t>(2 * NI) + static_cast<size_t>(out_row),
+                w_bytes, w_s, w_b, expert * static_cast<size_t>(2 * NI) + static_cast<size_t>(NI + out_row),
+                x_row, K, simd_lid
+            );
+            Store::template store_swiglu<RPS>(
+                res,
+                y_row + static_cast<size_t>(slot) * static_cast<size_t>(NI) + static_cast<size_t>(out_row),
+                simd_lid
+            );
+        } else {
+            // Verbatim pre-#212 (7799b9b1) single-row shared path (zero m4 code / register pressure).
+            const uint window_row = (M == 1u) ? 0u : (tgy % M);
+            int b_idx = static_cast<int>((M == 1u) ? tgy : (tgy / M));
+
+            const device bfloat* x_row = x_base + static_cast<size_t>(window_row) * static_cast<size_t>(K);
+            const device uint32_t* rhs_row = b.qs__op_rhs + static_cast<size_t>(window_row) * static_cast<size_t>(TOPK);
+            device bfloat* y_row = y_base + static_cast<size_t>(window_row) * y_stride;
+
+            if constexpr (GateLoader::fold_gate) {
+                if (b_idx == 0) {
+                    if (simd_gid == 0u) {
+                        const float g_val = GateLoader::run_gate(b, x_row, K, simd_lid);
+                        const size_t g_off = static_cast<size_t>(TOPK * NI) +
+                            (SharedLoader::fold_shared ? static_cast<size_t>(NS) : 0u);
+                        Store::store_scalar(g_val, y_row + g_off, simd_lid);
+                    }
+                    return;
+                }
+                b_idx -= 1;
+            }
+
+            if constexpr (SharedLoader::fold_shared) {
+                const int ns_blocks = NS / ROWS;
+                if (b_idx < ns_blocks) {
+                    const int out_row = b_idx * ROWS + static_cast<int>(simd_gid) * RPS;
+                    const float4 res = SharedLoader::template run_rows<RPS>(b, out_row, x_row, K, simd_lid);
+                    Store::template store_swiglu<RPS>(res, y_row + static_cast<size_t>(TOPK * NI + out_row), simd_lid);
+                    return;
+                }
+                b_idx -= ns_blocks;
+            }
+
+            const int ni_blocks = NI / ROWS;
+            const int slot = b_idx / ni_blocks;
+            if (slot >= TOPK) return;
+            const int out_row = (b_idx % ni_blocks) * ROWS + static_cast<int>(simd_gid) * RPS;
+            const uint32_t expert_u = rhs_row[slot];
+            if (expert_u >= E) return;
+            const size_t expert = static_cast<size_t>(expert_u);
+
+            const device uint8_t* w_bytes = reinterpret_cast<const device uint8_t*>(b.qs__op_w_q);
+            const device bfloat* w_s = reinterpret_cast<const device bfloat*>(b.qs__op_w_scales);
+            const device bfloat* w_b = reinterpret_cast<const device bfloat*>(b.qs__op_w_biases);
+            const float4 res = RoutedLoader::template qmv_rows<true, RPS, RPS, true>(
+                w_bytes, w_s, w_b, expert * static_cast<size_t>(2 * NI) + static_cast<size_t>(out_row),
+                w_bytes, w_s, w_b, expert * static_cast<size_t>(2 * NI) + static_cast<size_t>(NI + out_row),
+                x_row, K, simd_lid
+            );
+            Store::template store_swiglu<RPS>(
+                res,
+                y_row + static_cast<size_t>(slot) * static_cast<size_t>(NI) + static_cast<size_t>(out_row),
+                simd_lid
+            );
         }
-
-        const uint rt = tgy - shared_tgs;
-        const uint window_row = (M == 1u) ? 0u : (rt % M);
-        const uint b_idx = (M == 1u) ? rt : (rt / M);
-
-        const device bfloat* x_row = x_base + static_cast<size_t>(window_row) * static_cast<size_t>(uint(K));
-        const device uint32_t* rhs_row = b.qs__op_rhs + static_cast<size_t>(window_row) * static_cast<size_t>(uint(TOPK));
-        device bfloat* y_row = y_base + static_cast<size_t>(window_row) * y_stride;
-
-        const uint ni_blocks = uint(NI) >> 2u;
-        const int slot = int(b_idx / ni_blocks);
-        if (slot >= TOPK) return;
-        const int out_row = int(b_idx % ni_blocks) * ROWS + static_cast<int>(simd_gid) * RPS;
-        const uint32_t expert_u = rhs_row[slot];
-        if (expert_u >= E) return;
-        const size_t expert = static_cast<size_t>(expert_u);
-
-        const device uint8_t* w_bytes = reinterpret_cast<const device uint8_t*>(b.qs__op_w_q);
-        const device bfloat* w_s = reinterpret_cast<const device bfloat*>(b.qs__op_w_scales);
-        const device bfloat* w_b = reinterpret_cast<const device bfloat*>(b.qs__op_w_biases);
-        const float4 res = RoutedLoader::template qmv_rows<true, RPS, RPS, true>(
-            w_bytes, w_s, w_b, expert * static_cast<size_t>(2 * NI) + static_cast<size_t>(out_row),
-            w_bytes, w_s, w_b, expert * static_cast<size_t>(2 * NI) + static_cast<size_t>(NI + out_row),
-            x_row, K, simd_lid
-        );
-        Store::template store_swiglu<RPS>(
-            res,
-            y_row + static_cast<size_t>(slot) * static_cast<size_t>(NI) + static_cast<size_t>(out_row),
-            simd_lid
-        );
 #else
         (void)b;
         (void)p;
 #endif
     }
 };
+
+using MlxAffineMoeDecodeGateUpCore = MlxAffineMoeDecodeGateUpCoreImpl<false>;
+using MlxAffineMoeDecodeGateUpM4Core = MlxAffineMoeDecodeGateUpCoreImpl<true>;
 
 /// Composable Launch-2 Core: Routed Down + optional Folded Shared Down + MLX `col_reduce_small`
 /// Weighted Combine + `sigmoid(gate) * shared` (`M = 1..16`, `TG = (32, NPART, 1)`).

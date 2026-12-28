@@ -1719,7 +1719,7 @@ fn encodeOq4eForm1Verify(
     try checkNoOverlap(out_m, sd_w_scales);
     try checkNoOverlap(out_m, sd_w_biases);
 
-    const gu_variant: bf16_md.GateUpVariant = if (spec.g_w_bf16 != null) .folded_q8g128_gate_bf16 else .folded_q8g128_gate_q8g64;
+    const gu_variant = bf16_md.gateUpVariantOf(shared_gu, spec.m_rows);
     const dn_variant: bf16_md.DownVariant = if ((spec.inter % 512) == 0) .fast_folded_rps4 else .gen_folded_rps4;
     const gu_bundle = bf16_md.gateUpBundle(gu_variant);
     const dn_bundle = bf16_md.downBundle(dn_variant);

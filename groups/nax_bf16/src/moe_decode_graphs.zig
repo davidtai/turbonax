@@ -3,17 +3,19 @@
 //!
 //! Two composable `MapCore`s cover every oQ4e decode / verify-window variant (`M = 1..16`)
 //! via swappable loader, policy, and combine-store hooks:
-//!   - Launch 1 (`MlxAffineMoeDecodeGateUpCore`, 0 B SMEM, `.mlx_safe`):
-//!       1. `nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_bf16` (routed Q4-G64 + shared Q8-G128 + gate Q8-G64)
-//!       2. `nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_bf16_bf16`  (routed Q4-G64 + shared Q8-G128 + gate BF16 split-8)
-//!       3. `nax_bf16_moe_dec_gu_q4g64_routed_bf16`            (routed Q4-G64 only, external shared & gate)
+//!   - Launch 1 (`MlxAffineMoeDecodeGateUpCore` / `MlxAffineMoeDecodeGateUpM4Core`, 0 B SMEM, `.mlx_safe`):
+//!       1. `nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_bf16`    (routed Q4-G64 + shared Q8-G128 + gate Q8-G64, M < border)
+//!       2. `nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_m4_bf16` (routed Q4-G64 + shared Q8-G128 + gate Q8-G64, M >= border)
+//!       3. `nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_bf16_bf16`     (routed Q4-G64 + shared Q8-G128 + gate BF16 split-8, M < border)
+//!       4. `nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_bf16_m4_bf16`  (routed Q4-G64 + shared Q8-G128 + gate BF16 split-8, M >= border)
+//!       5. `nax_bf16_moe_dec_gu_q4g64_routed_bf16`               (routed Q4-G64 only, external shared & gate, all M)
 //!   - Launch 2 (`MlxAffineMoeDecodeDownCombineCore`, 32..80 B SMEM, `.mlx_safe`):
-//!       4. `nax_bf16_moe_dec_dn_q4g64_fast_sh_q8g128_rps2_bf16` (`M=1`, `NI%512==0`, folded shared + inline gate)
-//!       5. `nax_bf16_moe_dec_dn_q4g64_fast_sh_q8g128_rps4_bf16` (`M=2..16`, `NI%512==0`, folded shared + inline gate)
-//!       6. `nax_bf16_moe_dec_dn_q4g64_fast_ext_rps2_bf16`       (`M=1`, `NI%512==0`, external shared + gate)
-//!       7. `nax_bf16_moe_dec_dn_q4g64_fast_ext_rps4_bf16`       (`M=2..16`, `NI%512==0`, external shared + gate)
-//!       8. `nax_bf16_moe_dec_dn_q4g64_gen_sh_q8g128_rps2_bf16`  (`M=1`, `NI%512!=0`, folded shared + inline gate)
-//!       9. `nax_bf16_moe_dec_dn_q4g64_gen_sh_q8g128_rps4_bf16`  (`M=2..16`, `NI%512!=0`, folded shared + inline gate)
+//!       6. `nax_bf16_moe_dec_dn_q4g64_fast_sh_q8g128_rps2_bf16` (`M=1`, `NI%512==0`, folded shared + inline gate)
+//!       7. `nax_bf16_moe_dec_dn_q4g64_fast_sh_q8g128_rps4_bf16` (`M=2..16`, `NI%512==0`, folded shared + inline gate)
+//!       8. `nax_bf16_moe_dec_dn_q4g64_fast_ext_rps2_bf16`       (`M=1`, `NI%512==0`, external shared + gate)
+//!       9. `nax_bf16_moe_dec_dn_q4g64_fast_ext_rps4_bf16`       (`M=2..16`, `NI%512==0`, external shared + gate)
+//!      10. `nax_bf16_moe_dec_dn_q4g64_gen_sh_q8g128_rps2_bf16`  (`M=1`, `NI%512!=0`, folded shared + inline gate)
+//!      11. `nax_bf16_moe_dec_dn_q4g64_gen_sh_q8g128_rps4_bf16`  (`M=2..16`, `NI%512!=0`, folded shared + inline gate)
 
 const std = @import("std");
 const fusion = @import("quickgroup_fusion");
@@ -272,6 +274,7 @@ fn makeGateUpGraph(
     comptime id: []const u8,
     comptime fold_shared: bool,
     comptime gate_node: *const tree.KernelNode,
+    comptime enable_m4: bool,
 ) tree.Graph {
     const Chain = struct {
         const shared_node = tree.KernelNode.init(
@@ -388,7 +391,7 @@ fn makeGateUpGraph(
             .load_schedule = .default,
             .block_m = 1,
             .block_k = 64,
-            .cpp_symbol = "MlxAffineMoeDecodeGateUpCore",
+            .cpp_symbol = if (enable_m4) "MlxAffineMoeDecodeGateUpM4Core" else "MlxAffineMoeDecodeGateUpCore",
             .cpp_header = MOE_DEC_HDR,
         },
         ROOT_CONSTRAINTS,
@@ -407,18 +410,35 @@ pub const graph_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_bf16 = makeGateUpGraph(
     "nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_bf16",
     true,
     &node_gate_q8_g64,
+    false,
+);
+
+pub const graph_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_m4_bf16 = makeGateUpGraph(
+    "nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_m4_bf16",
+    true,
+    &node_gate_q8_g64,
+    true,
 );
 
 pub const graph_moe_dec_gu_q4g64_sh_q8g128_g_bf16_bf16 = makeGateUpGraph(
     "nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_bf16_bf16",
     true,
     &node_gate_bf16_split8,
+    false,
+);
+
+pub const graph_moe_dec_gu_q4g64_sh_q8g128_g_bf16_m4_bf16 = makeGateUpGraph(
+    "nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_bf16_m4_bf16",
+    true,
+    &node_gate_bf16_split8,
+    true,
 );
 
 pub const graph_moe_dec_gu_q4g64_routed_bf16 = makeGateUpGraph(
     "nax_bf16_moe_dec_gu_q4g64_routed_bf16",
     false,
     &node_gate_none,
+    false,
 );
 
 // ── Launch 2 Nodes ──
@@ -651,7 +671,9 @@ pub const GraphItem = struct {
 
 pub const GRAPHS = [_]GraphItem{
     .{ .graph = graph_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_bf16 },
+    .{ .graph = graph_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_m4_bf16 },
     .{ .graph = graph_moe_dec_gu_q4g64_sh_q8g128_g_bf16_bf16 },
+    .{ .graph = graph_moe_dec_gu_q4g64_sh_q8g128_g_bf16_m4_bf16 },
     .{ .graph = graph_moe_dec_gu_q4g64_routed_bf16 },
     .{ .graph = graph_moe_dec_dn_q4g64_fast_sh_q8g128_rps2_bf16 },
     .{ .graph = graph_moe_dec_dn_q4g64_fast_sh_q8g128_rps4_bf16 },

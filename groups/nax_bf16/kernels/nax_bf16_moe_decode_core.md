@@ -4,12 +4,14 @@
 
 ## Graphs
 
-Nine graphs in `groups/nax_bf16/src/moe_decode_graphs.zig`:
+Eleven graphs in `groups/nax_bf16/src/moe_decode_graphs.zig`:
 
-- **Launch 1 (`MlxAffineMoeDecodeGateUpCore`, 0 B SMEM, `.in = QsChain(MlxAffineQ4G64WeightLoader -> Shared)`, `.store = QsChain(MlxMoeDecodeSwigluStore -> Gate)`):**
-  - `nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_bf16`
-  - `nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_bf16_bf16`
-  - `nax_bf16_moe_dec_gu_q4g64_routed_bf16`
+- **Launch 1 (`MlxAffineMoeDecodeGateUpCore` / `MlxAffineMoeDecodeGateUpM4Core`, 0 B SMEM, `.in = QsChain(MlxAffineQ4G64WeightLoader -> Shared)`, `.store = QsChain(MlxMoeDecodeSwigluStore -> Gate)`):**
+  - `nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_bf16` (`M < MULTI_ROW_SHARED_MIN_M`, lean single-row PSO)
+  - `nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_m4_bf16` (`M >= MULTI_ROW_SHARED_MIN_M`, 4-row shared PSO)
+  - `nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_bf16_bf16` (`M < MULTI_ROW_SHARED_MIN_M`, lean single-row PSO)
+  - `nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_bf16_m4_bf16` (`M >= MULTI_ROW_SHARED_MIN_M`, 4-row shared PSO)
+  - `nax_bf16_moe_dec_gu_q4g64_routed_bf16` (external shared & gate, all `M`)
 - **Launch 2 (`MlxAffineMoeDecodeDownCombineCore`, `.in = QsChain(MlxAffineQ4G64WeightLoader -> Shared)`, `.store = QsChain(CombineStore -> Policy)`):**
   - `nax_bf16_moe_dec_dn_q4g64_fast_sh_q8g128_rps{2,4}_bf16` (SMEM `48 / 80 B`)
   - `nax_bf16_moe_dec_dn_q4g64_fast_ext_rps{2,4}_bf16` (SMEM `32 / 64 B`)
@@ -17,10 +19,10 @@ Nine graphs in `groups/nax_bf16/src/moe_decode_graphs.zig`:
 
 ```mermaid
 flowchart LR
-  subgraph L1["Launch 1: MlxAffineMoeDecodeGateUpCore (3 graphs)"]
+  subgraph L1["Launch 1: MlxAffineMoeDecodeGateUpCore / M4Core (5 graphs)"]
     x1["x_in BF16 [M, K], rhs U32 [M, 8]<br/>routed Q4-G64 + optional shared Q8-G128 & gate"]
     in1["in slot<br/>MlxAffineQ4G64WeightLoader -> SharedLoader"]
-    c1["MlxAffineMoeDecodeGateUpCore<br/>TG (32, 2, 1), 0 B SMEM"]
+    c1["MlxAffineMoeDecodeGateUpCore / M4Core<br/>TG (32, 2, 1), 0 B SMEM"]
     st1["store slot<br/>MlxMoeDecodeSwigluStore -> GateLoader"]
     y1["y_out BF16 [M, stride]"]
     x1 --> in1 --> c1 --> st1 --> y1
@@ -42,8 +44,8 @@ flowchart LR
 
 ## Dispatch
 
-- Dispatcher (`groups/nax_bf16/src/moe_decode_dispatch.zig`): `encodeGateUp{,WithPso}` (`GATE_UP_CONTRACT`), `encodeDownCombine{,WithPso}` (`DOWN_CONTRACT`), `allServedBundles`, `scratchStride`, `downRowsPerSimdgroup`.
-- Launch 1: grid `(1, total_blocks * M, 1)` where `total_blocks = (topk * ni) / 4 + (folded ? 1 + ns / 4 : 0)`, TG `(32, 2, 1)` (64 threads, `NSG = 2, RPS = 2`), SMEM `0 B`.
+- Dispatcher (`groups/nax_bf16/src/moe_decode_dispatch.zig`): `useMultiRowSharedM4`, `encodeGateUp{,WithPso}` (`GATE_UP_CONTRACT`), `encodeDownCombine{,WithPso}` (`DOWN_CONTRACT`), `allServedBundles`, `scratchStride`, `downRowsPerSimdgroup`.
+- Launch 1: single-owner border `useMultiRowSharedM4(m)` (`m >= MULTI_ROW_SHARED_MIN_M`, default `4`). Below the border (or routed-only): grid `(1, total_blocks * M, 1)` where `total_blocks = (topk * ni) / 4 + (folded ? 1 + ns / 4 : 0)` on `MlxAffineMoeDecodeGateUpCore`. At or above the border (folded): grid `(1, shared_blocks * ceil(M / 4) + routed_blocks * M, 1)` on `MlxAffineMoeDecodeGateUpM4Core`. TG `(32, 2, 1)` (64 threads, `NSG = 2, RPS = 2`), SMEM `0 B`.
 - Launch 2: grid `(1, (N / rps) * M, 1)` (`rps = 2` for `M = 1`, `rps = 4` for `M = 2..16`), TG `(32, npart, 1)` (`npart = 9` folded / `8` external -> `288 / 256` threads), SMEM `roundUp16(npart * rps * 2)` (`32..80 B`), 1 barrier.
 
 ## Exactness and limits
