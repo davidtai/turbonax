@@ -3511,5 +3511,97 @@ test "gpu-attn-nonfinite: All 9 split/dense producers obey QsSplitAttnRule (+Inf
             for (got[0 .. ql_nax * dk_nax]) |b| try std.testing.expect(!isBf16NonFinite(b));
             for (1..4) |hh| for (0..ql_nax) |rr| try expectRowNaN(got, (hh * ql_nax + rr) * dk_nax, dk_nax, "P9 AttnDenseNax 2-pass +Inf/-Inf/NaN Q");
         }
+
+        // 9d) Window > 0 (single-pass & two-pass): rows whose sliding window lies completely outside the pass
+        //     must produce exact 0.0 even with +Inf/-Inf/NaN Q (and canonical (-Inf, 0.0) in pass-1 state_out).
+        {
+            try arena.reset();
+            const ql_w: u32 = 96;
+            const kl_w: u32 = 96;
+            const qw = try arena.allocTensor(&.{ 1, @intCast(h_nax), @intCast(ql_w), @intCast(dk_nax) }, .bfloat16);
+            const kw = try arena.allocTensor(&.{ 1, @intCast(hkv_nax), @intCast(kl_w), @intCast(dk_nax) }, .bfloat16);
+            const vw = try arena.allocTensor(&.{ 1, @intCast(hkv_nax), @intCast(kl_w), @intCast(dk_nax) }, .bfloat16);
+            const sw = try arena.allocTensor(&.{@intCast(h_nax)}, .bfloat16);
+            const sa = try arena.allocTensor(&.{@intCast(h_nax * ql_w * (dk_nax + 2))}, .float32);
+            const sb = try arena.allocTensor(&.{@intCast(h_nax * ql_w * (dk_nax + 2))}, .float32);
+            const ow = try arena.allocTensor(&.{ 1, @intCast(h_nax), @intCast(ql_w), @intCast(dk_nax) }, .bfloat16);
+            fillBf16Small(qw.hostSlice(u16).?, 0xA9_9101);
+            fillBf16Small(kw.hostSlice(u16).?, 0xA9_9102);
+            fillBf16Small(vw.hostSlice(u16).?, 0xA9_9103);
+            @memset(sw.hostSlice(u16).?, 0);
+            @memset(sa.hostSlice(f32).?, 0.0);
+            @memset(sb.hostSlice(f32).?, 0.0);
+            for (0..(hkv_nax * kl_w)) |r| kw.hostSlice(u16).?[r * dk_nax + 3] = BF16_POS_QUARTER;
+            for (0..ql_w) |rr| for (0..3) |qi| {
+                qw.hostSlice(u16).?[((qi + 1) * ql_w + rr) * dk_nax + 3] = q_bad_vals[qi];
+            };
+
+            const win_meta: attn.nax_attention.DenseNaxMeta = .{
+                .B = 1,
+                .H = h_nax,
+                .HKV = hkv_nax,
+                .DK = dk_nax,
+                .qL = ql_w,
+                .kL = kl_w,
+                .wn = 1,
+                .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(dk_nax))),
+                .window = 8,
+                .do_causal = true,
+                .has_sinks = false,
+                .first_pass = true,
+                .last_pass = true,
+                .kb_begin = 0,
+                .kb_end = 1,
+                .q_strides = .{ @intCast(h_nax * ql_w * dk_nax), @intCast(ql_w * dk_nax), @intCast(dk_nax) },
+                .k_strides = .{ @intCast(hkv_nax * kl_w * dk_nax), @intCast(kl_w * dk_nax), @intCast(dk_nax) },
+                .v_strides = .{ @intCast(hkv_nax * kl_w * dk_nax), @intCast(kl_w * dk_nax), @intCast(dk_nax) },
+                .o_strides = .{ @intCast(h_nax * ql_w * dk_nax), @intCast(ql_w * dk_nax), @intCast(dk_nax) },
+            };
+
+            // Single-pass over keys [0..32) with window=8: rows 40..95 have window >= [33..40] outside [0..32) -> 0.0; rows 0..31 active -> NaN
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try attn.nax_attention.encodeDenseNax(ctx.dev, &ctx.pipelines, &enc, .{ .q = qw, .k = kw, .v = vw, .sinks = sw, .state_in = sa, .out = ow, .state_out = sb }, win_meta);
+                enc.end();
+                _ = try cb.commitAndWait();
+                const got = ow.hostSlice(u16).?;
+                for (0..32) |rr| for (got[rr * dk_nax .. (rr + 1) * dk_nax]) |b| try std.testing.expect(!isBf16NonFinite(b));
+                for (1..4) |hh| for (0..32) |rr| try expectRowNaN(got, (hh * ql_w + rr) * dk_nax, dk_nax, "P9 AttnDenseNax window 1-pass active -> NaN");
+                for (0..4) |hh| for (40..ql_w) |rr| try expectRowZero(got, (hh * ql_w + rr) * dk_nax, dk_nax, "P9 AttnDenseNax window 1-pass outside -> 0");
+            }
+
+            // Two-pass over keys [0..32) then [32..64) with window=8: rows 72..95 lie outside BOTH passes -> 0.0; rows 0..63 active -> NaN
+            {
+                var wm1 = win_meta;
+                wm1.first_pass = true;
+                wm1.last_pass = false;
+                wm1.kb_begin = 0;
+                wm1.kb_end = 1;
+                var wm2 = win_meta;
+                wm2.first_pass = false;
+                wm2.last_pass = true;
+                wm2.kb_begin = 1;
+                wm2.kb_end = 2;
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try attn.nax_attention.encodeDenseNax(ctx.dev, &ctx.pipelines, &enc, .{ .q = qw, .k = kw, .v = vw, .sinks = sw, .state_in = sa, .out = ow, .state_out = sb }, wm1);
+                enc.memoryBarrierBuffers();
+                _ = try attn.nax_attention.encodeDenseNax(ctx.dev, &ctx.pipelines, &enc, .{ .q = qw, .k = kw, .v = vw, .sinks = sw, .state_in = sb, .out = ow, .state_out = sa }, wm2);
+                enc.end();
+                _ = try cb.commitAndWait();
+                const got = ow.hostSlice(u16).?;
+                const sb_s = sb.hostSlice(f32).?;
+                const sw_stride: usize = dk_nax + 2;
+                for (1..4) |hh| for (40..ql_w) |rr| {
+                    const r_idx = (hh * ql_w + rr) * sw_stride;
+                    try std.testing.expectEqual(-std.math.inf(f32), sb_s[r_idx + dk_nax]);
+                    try std.testing.expectEqual(@as(f32, 0.0), sb_s[r_idx + dk_nax + 1]);
+                };
+                for (0..64) |rr| for (got[rr * dk_nax .. (rr + 1) * dk_nax]) |b| try std.testing.expect(!isBf16NonFinite(b));
+                for (1..4) |hh| for (0..64) |rr| try expectRowNaN(got, (hh * ql_w + rr) * dk_nax, dk_nax, "P9 AttnDenseNax window 2-pass active -> NaN");
+                for (0..4) |hh| for (72..ql_w) |rr| try expectRowZero(got, (hh * ql_w + rr) * dk_nax, dk_nax, "P9 AttnDenseNax window 2-pass outside -> 0");
+            }
+        }
     }
 }

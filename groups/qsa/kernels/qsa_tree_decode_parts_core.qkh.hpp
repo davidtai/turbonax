@@ -295,10 +295,11 @@ struct QsaTreeDecodePartsCore {
         float4 acc_lo = float4(0.0f);
         float4 acc_hi = float4(0.0f);
         bool any_vis_lane = false;
+        ::qs_qsa_decode_detail::F32x8 qf = { float4(0.0f), float4(0.0f) };
 
         if (j_lo < j_hi) {
             const long q_base = (long)head * (long)p.qs__op_q_s1 + (long)s * (long)p.qs__op_q_s2;
-            ::qs_qsa_decode_detail::F32x8 qf = LoaderT::load_q8(
+            qf = LoaderT::load_q8(
                 b, q_base, (long)p.qs__op_q_s1, (long)p.qs__op_q_s2, (long)p.qs__op_q_s3, lane);
             qf.lo *= scale_log2e;
             qf.hi *= scale_log2e;
@@ -426,22 +427,21 @@ struct QsaTreeDecodePartsCore {
                     acc_hi = metal::fma(float4(pi), vf.hi, acc_hi);
                 }
             }
-            const bool any_visible = metal::simd_any(any_vis_lane);
-            const ::qs_hooks::QsSplitAttnRule::MlPair ml =
-                ::qs_hooks::QsSplitAttnRule::canonical_ml_simd(
-                    ::qs_hooks::QsSplitAttnRule::reduced_ml(m_acc, l_acc),
-                    any_visible,
-                    [&]() __attribute__((always_inline)) {
-                        return ::qs_hooks::QsSplitAttnRule::q_nonfinite_f32x8(qf.lo, qf.hi);
-                    });
-            m_acc = ml.m;
-            l_acc = ml.l;
         }
+
+        const bool any_visible = metal::simd_any(any_vis_lane);
+        const ::qs_hooks::QsSplitAttnRule::MlPair ml =
+            ::qs_hooks::QsSplitAttnRule::canonical_ml_simd(
+                ::qs_hooks::QsSplitAttnRule::reduced_ml(m_acc, l_acc),
+                any_visible,
+                [&]() __attribute__((always_inline)) {
+                    return ::qs_hooks::QsSplitAttnRule::q_nonfinite_f32x8(qf.lo, qf.hi);
+                });
 
         const long pidx = ((long)head * (long)qL + (long)s) * (long)NS + (long)split;
         StoreT::store_pacc8(b, pidx, lane, acc_lo, acc_hi);
         if (lane == 0u) {
-            StoreT::store_pml(b, pidx, m_acc, l_acc);
+            StoreT::store_pml(b, pidx, ml.m, ml.l);
         }
 #else
         (void)b;

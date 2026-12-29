@@ -477,11 +477,7 @@ struct AttnDenseNaxCore {
                                 const int r = base_row + iq * kU + ii * stile_t::kFragRowsJump + sm;
                                 const int c = base_col + ik * kU + jj + sn;
                                 const short loc = ii * stile_t::kFragThrCols + jj;
-                                if (do_causal) {
-                                    fg[loc] = ScoreHook::mask_score(fg[loc], r, c, eff_window);
-                                } else if (has_window && c <= r - eff_window) {
-                                    fg[loc] = TileOps::neg_inf();
-                                }
+                                fg[loc] = ScoreHook::mask_score(fg[loc], r, c, do_causal, eff_window);
                             }
                         }
                     }
@@ -572,9 +568,9 @@ struct AttnDenseNaxCore {
             const bool q_ok = align_Q || !is_last_q || (r_local < lim_rows_q);
             if (!q_ok) return false;
             const int q_pos = int(tid.x) * BQ + tm + int(r_local) + p.qs__op_qL_off;
-            const int vis_hi = (do_causal && q_pos + 1 < k_pass_end) ? (q_pos + 1) : k_pass_end;
-            const int vis_lo = (has_window && q_pos - eff_window + 1 > k_pass_start) ? (q_pos - eff_window + 1) : k_pass_start;
-            return vis_lo < vis_hi;
+            const typename ScoreHook::VisibleRange vr =
+                ScoreHook::visible_range(q_pos, k_pass_start, k_pass_end, do_causal, eff_window);
+            return vr.lo < vr.hi;
         };
 
         if (!last_pass) {

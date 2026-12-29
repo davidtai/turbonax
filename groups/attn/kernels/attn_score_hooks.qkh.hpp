@@ -11,6 +11,31 @@
 
 namespace qs_hooks {
 
+#if defined(__METAL_VERSION__)
+/// Single owner of the causal + sliding-window key-visibility range and score masking rule.
+struct AttnCausalWindowMask {
+    struct VisibleRange {
+        int lo;
+        int hi;
+    };
+
+    static QS_DEVICE QS_FORCEINLINE VisibleRange visible_range(
+        int q_pos, int k_start, int k_end, bool do_causal, int window
+    ) {
+        const int hi = (do_causal && q_pos + 1 < k_end) ? (q_pos + 1) : k_end;
+        const int lo = (window > 0 && q_pos - window + 1 > k_start) ? (q_pos - window + 1) : k_start;
+        return { lo, hi };
+    }
+
+    static QS_DEVICE QS_FORCEINLINE float mask_score(
+        float score, int q_pos, int k_pos, bool do_causal, int window
+    ) {
+        const VisibleRange vr = visible_range(q_pos, k_pos, k_pos + 1, do_causal, window);
+        return (vr.lo < vr.hi) ? score : metal::numeric_limits<float>::lowest();
+    }
+};
+#endif
+
 /// BF16-typed causal + optional sliding-window score hook.
 struct AttnCausalWindowScoreBf16Hook {
     template <typename CtxT>
@@ -20,11 +45,22 @@ struct AttnCausalWindowScoreBf16Hook {
     }
 
 #if defined(__METAL_VERSION__)
+    using VisibleRange = AttnCausalWindowMask::VisibleRange;
+
+    static QS_DEVICE QS_FORCEINLINE VisibleRange visible_range(
+        int q_pos, int k_start, int k_end, bool do_causal, int window
+    ) {
+        return AttnCausalWindowMask::visible_range(q_pos, k_start, k_end, do_causal, window);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE float mask_score(
+        float score, int q_pos, int k_pos, bool do_causal, int window
+    ) {
+        return AttnCausalWindowMask::mask_score(score, q_pos, k_pos, do_causal, window);
+    }
+
     static QS_DEVICE QS_FORCEINLINE float mask_score(float score, int q_pos, int k_pos, int window) {
-        const float neg_inf = metal::numeric_limits<float>::lowest();
-        if (q_pos < k_pos) return neg_inf;
-        if (window > 0 && k_pos <= q_pos - window) return neg_inf;
-        return score;
+        return AttnCausalWindowMask::mask_score(score, q_pos, k_pos, true, window);
     }
 #endif
 };
@@ -38,11 +74,22 @@ struct AttnCausalWindowScoreF16Hook {
     }
 
 #if defined(__METAL_VERSION__)
+    using VisibleRange = AttnCausalWindowMask::VisibleRange;
+
+    static QS_DEVICE QS_FORCEINLINE VisibleRange visible_range(
+        int q_pos, int k_start, int k_end, bool do_causal, int window
+    ) {
+        return AttnCausalWindowMask::visible_range(q_pos, k_start, k_end, do_causal, window);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE float mask_score(
+        float score, int q_pos, int k_pos, bool do_causal, int window
+    ) {
+        return AttnCausalWindowMask::mask_score(score, q_pos, k_pos, do_causal, window);
+    }
+
     static QS_DEVICE QS_FORCEINLINE float mask_score(float score, int q_pos, int k_pos, int window) {
-        const float neg_inf = metal::numeric_limits<float>::lowest();
-        if (q_pos < k_pos) return neg_inf;
-        if (window > 0 && k_pos <= q_pos - window) return neg_inf;
-        return score;
+        return AttnCausalWindowMask::mask_score(score, q_pos, k_pos, true, window);
     }
 #endif
 };
@@ -56,11 +103,22 @@ struct AttnCausalWindowScoreI8Hook {
     }
 
 #if defined(__METAL_VERSION__)
+    using VisibleRange = AttnCausalWindowMask::VisibleRange;
+
+    static QS_DEVICE QS_FORCEINLINE VisibleRange visible_range(
+        int q_pos, int k_start, int k_end, bool do_causal, int window
+    ) {
+        return AttnCausalWindowMask::visible_range(q_pos, k_start, k_end, do_causal, window);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE float mask_score(
+        float score, int q_pos, int k_pos, bool do_causal, int window
+    ) {
+        return AttnCausalWindowMask::mask_score(score, q_pos, k_pos, do_causal, window);
+    }
+
     static QS_DEVICE QS_FORCEINLINE float mask_score(float score, int q_pos, int k_pos, int window) {
-        const float neg_inf = metal::numeric_limits<float>::lowest();
-        if (q_pos < k_pos) return neg_inf;
-        if (window > 0 && k_pos <= q_pos - window) return neg_inf;
-        return score;
+        return AttnCausalWindowMask::mask_score(score, q_pos, k_pos, true, window);
     }
 #endif
 };
