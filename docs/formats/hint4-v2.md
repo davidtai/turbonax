@@ -1,33 +1,31 @@
-# HINT4 v2: table-free 4-bit formula weight formats
+# HINT4 v2: table-free 4-bit formula weight format
 
 [Documentation](../README.md) · [HINT8](hint8.md) · [HINT4](hint4.md) · [Expert kernels](../kernels/hint4-moe.md) · [Quantizer](../../tools/quantize/README.md)
 
-Date: 2026-12-28. Status: **Draft (`#268`)** — two unified candidates (`4s x 4d` and `16s x 16d`) are evaluated below until full end-to-end server timing locks the final variant.
+Date: 2026-12-28. Status: **Locked (`#268`)** — single unified **`16s × 16d`** (`halfbits-s384-o192-ns16-nd16-b13-d18-abs`, `4.625` bits/weight) format for both routed experts and PLE n-gram tables.
 
 ## Summary
 
 HINT4 v2 replaces [HINT4](hint4.md)'s lookup tables (`HINT4_LUT_G16`, `HINT4_LUT_G16_M8`) with a small register-only formula built from the bit pattern of an IEEE-754 half-precision float plus a per-group scale and additive shift.
 
-Like HINT4, every 4-bit code decodes to a signed `int8` level in `[−127, 127]` inside a 256-value `H256`-rotated block that shares one `f32` block scale (`B256F`, see [hint8.md](hint8.md)). Decoded blocks therefore match `HINT8` exactly: prefill keeps `int8 × int8 -> int32` NAX matrix math, decode/verify matches prefill bit for bit, and a single model mixes a `HINT8` trunk with HINT4 v2 routed experts and HINT4 v2 PLE n-gram tables using the same formula.
+Like HINT4, every 4-bit code decodes to a signed `int8` level in `[−127, 127]` inside a 256-value `H256`-rotated block that shares one `f32` block scale (`B256F`, see [hint8.md](hint8.md)). Decoded blocks therefore match `HINT8` exactly: prefill keeps `int8 × int8 -> int32` NAX matrix math, decode/verify matches prefill bit for bit, and a single model mixes a `HINT8` trunk with HINT4 v2 routed experts and HINT4 v2 PLE n-gram tables using the exact same formula.
 
 ## Why a formula instead of a lookup table
 
-In HINT4L and HINT4XL, decoding each weight requires an indexed gather from a 256-byte or 4,096-byte lookup table in threadgroup memory or constant cache. At decode and speculative-verify widths (`M = 1..16`), those table gathers and threadgroup memory footprints limit occupancy and stall the inner loop.
+In HINT4L and HINT4XL, decoding each weight requires an indexed gather from a 256-byte or 4,096-byte lookup table in threadgroup memory or constant cache. On Apple Silicon M5 Ultra, even a 16-entry constant Lloyd-Max LUT is `+7.5%` slower at `M = 1`, `+28.0%` slower at `M = 4`, and `+17.5%` slower at `M = 8` than HINT4 v2's register-only decoder, while HINT4L's SMEM LUT is `+22%` to `+42%` slower and HINT4XL's 4 KB LUT is `+41%` to `+135%` slower (see the full comparison table below).
 
 HINT4 v2 eliminates the lookup table completely:
 
 - **Zero lookup table and zero Stage-1 threadgroup memory:** every 4-bit code maps directly to a non-uniform magnitude via one integer multiply-add reinterpreted as an IEEE `half`.
-- **Per-group scale and shift in one FMA:** each 16-weight group carries a compact selector encoding a scale `m` and shift `k`, evaluated as `rint(fma(float(h), s, d))`.
-- **Exact `int8` levels:** `rint` rounds every decoded level to an integer in `[−127, 127]`, keeping exact parity between the `f64` quantizer, `f32` decode/verify kernels, and `int8` NAX prefill kernels.
+- **Byte-aligned 8-bit selector (`16s × 16d`):** each 16-weight group carries one `u8` byte encoding a 4-bit scale `m` and a 4-bit independent additive shift `k`, evaluated as `rint(fma(float(h), s, d))` with zero 64-bit nibble unpacking.
+- **Exact `int8` levels:** `rint` rounds every decoded level to an integer in `[−127, 127]`, keeping exact parity between the `f64` quantizer, `f32` decode/verify kernels, `bf16` PLE/prompt staging, and `int8` NAX prefill kernels.
 
-## Unified candidates and names
+## Locked format identifiers
 
-Both candidates use the same formula for routed expert banks and PLE n-gram tables:
-
-| Candidate | Bits / weight (experts) | Selector | `expert_format` | `hint4_v2.table` / `ple_ngram_quant.lut` | Scale `s(m)` | Shift `d(k)` | PLE row format (bytes) |
-|---|---:|---|---|---|---|---|---|
-| `4s x 4d` | `4.375` | 4-bit (`u64` / 16 groups) | `hint4v2-g16` | `halfbits-s384-o192-ns4-nd4-b3-d08-rel` | `(m + 3) / 6` | `s(m) * 0.08 * (2k - 3) / 3` | `L4G16-B128F-V2` (`72 B`) |
-| `16s x 16d` | `4.625` | 8-bit (`u8` / group) | `hint4v2-g16-m8` | `halfbits-s384-o192-ns16-nd16-b13-d18-abs` | `(m + 13) / 28` | `0.18 * (2k - 15) / 15` | `L4G16M8-B128F-V2` (`76 B`) |
+| Component | Bits / weight | Selector | Container format | Canonical table name | Row / block layout |
+|---|---:|---|---|---|---|
+| Routed experts | `4.625` | 8-bit (`u8` / 16-wt group) | `hint4v2-g16-m8` | `halfbits-s384-o192-ns16-nd16-b13-d18-abs` | `H256` rotated, `B256F` (`F32` scale / 256 wts) |
+| PLE n-gram table | `4.750` | 8-bit (`u8` / 16-wt group) | `L4G16M8-B128F-V2` | `halfbits-s384-o192-ns16-nd16-b13-d18-abs` | Unrotated, `76 B` / 128-value row |
 
 ## Decoding formula
 
@@ -57,26 +55,25 @@ Reinterpreting `t * 384 + 192` as an IEEE-754 `half` exploits gradual underflow 
 
 Here `h_max = h(7) = 29 / 131072` (`0x1.d000000000000p-13`, `0.00022125244140625`). Codes `0..7` are positive and `8..15` are negative.
 
-### 2. Per-group scale and shift
+### 2. Per-group scale and shift (`16s × 16d`)
 
-Each 16-weight group stores a selector `sel` split into a low scale index `m` and a high shift index `k` (`row = k * n_scale + m`), with overall amplitude `A = 126.8 / (1 + dm)`:
-
-- **`4s x 4d` (`rel`, `n_scale = 4`, `n_shift = 4`, `b = 3`, `dm = 0.08`):**
-  - `m = sel & 3`, `k = sel >> 2`
-  - `s_scaled = (m + 3) * (A / (6 * h_max))`
-  - `d_scaled = (m + 3) * (2k - 3) * (A * 0.08 / (6 * 3))`
-- **`16s x 16d` (`abs`, `n_scale = 16`, `n_shift = 16`, `b = 13`, `dm = 0.18`):**
-  - `m = sel & 15`, `k = sel >> 4`
-  - `s_scaled = (m + 13) * (A / (28 * h_max))`
-  - `d_scaled = (2k - 15) * (A * 0.18 / 15)`
-
-The decoded `int8` level is:
+Each 16-weight group stores one `u8` selector `sel` split into a low scale nibble `m = sel & 15` (`0..15`) and a high shift nibble `k = sel >> 4` (`0..15`), indexing `row = k * 16 + m` (`0..255`), with overall amplitude `A = 126.8 / 1.18`:
 
 ```
+k_scale = float32(126.8 / 1.18 / 28 / h(7)) = 0x1.0f06b0p+14f
+k_shift = float32(126.8 / 1.18 * 0.18 / 15) = 0x1.4a1c1ep+0f
+
+s_scaled = float(m + 13) * k_scale
+d_scaled = fma(float(k), 2.0f * k_shift, -15.0f * k_shift)
+
 q = int8(rint(fma(h, s_scaled, d_scaled)))
 ```
 
-Because `A = 126.8 / (1 + dm)` bounds `|fma(h, s_scaled, d_scaled)| <= 126.8`, every rounded level stays within `[−127, 127]` without clamping. `HalfBitsShiftLut.table` refuses any parameter set where an `f64` level lies within `1e-4` of a half-integer tie; the smallest distance from a tie is `4.38e-3` for `4s x 4d` and `2.59e-4` for `16s x 16d`, guaranteeing zero rounding mismatches between `f64` table generation and `f32` GPU FMA evaluation across all `256` and `4,096` `(selector, code)` pairs.
+All runtime decoders (Metal and Zig) must use the literal `f64`-rounded-once hex-float constants `0x1.0f06b0p+14f` and `0x1.4a1c1ep+0f`.
+
+- **No clamping needed:** `A = 126.8 / 1.18` bounds `|fma(h, s_scaled, d_scaled)| <= 126.8`, so every rounded level stays within `[−127, 127]`.
+- **Zero f64-vs-f32 rounding drift:** `HalfBitsShiftLut.table` refuses any parameter set where an `f64` level lies within `1e-4` of a half-integer tie; for `16s × 16d`, the smallest distance from a tie across all `4,096` `(selector, code)` pairs is `2.59e-4`, giving `0` rounding mismatches between `f64` table generation and `f32` GPU FMA evaluation.
+- **Integer zero sign for `bf16` staging:** 16 of the 4,096 `(selector, code)` pairs lie in `(-0.5, 0.0)`, where `metal::rint` returns `-0.0f`. Any path that casts decoded levels directly to `bfloat` (PLE gather or BF16 prompt staging) must pass through `int` (`float(int(metal::rint(...)))`) so zero carries `+0.0` (`0x0000`), matching the `int8` table bit for bit.
 
 ### 3. Block fold
 
@@ -94,62 +91,118 @@ Prefill multiplies `q` against `HINT8` activations on int8 matrix units and fold
 
 Codes pack two to a byte with the even column in the low nibble (`c_even = byte & 0xF`, `c_odd = byte >> 4`).
 
-| Tensor | `4s x 4d` (`hint4v2-g16`) | `16s x 16d` (`hint4v2-g16-m8`) | Alignment |
+| Tensor | Dtype & Shape | Meaning | Alignment |
 |---|---|---|---|
-| `weight` (codes) | `U8 [E, N, K/2]` | `U8 [E, N, K/2]` | 16 B |
-| `mscales` (selectors) | `U64 [E, N, K/256]` (nibble `g` = group `g` of 256-block) | `U8 [E, N, K/16]` (byte `blk*16 + g` = group `g`) | `8 B` (`U64`) / `16 B` (`U8`) |
-| `scales` (block scales) | `F32 [E, N, K/256]` | `F32 [E, N, K/256]` | 4 B |
+| `weight` | `U8 [E, N, K/2]` | Packed 4-bit codes (low nibble even, high nibble odd) | 16 B |
+| `mscales` | `U8 [E, N, K/16]` | One selector byte per 16-weight group (`low = m`, `high = k`) | 16 B |
+| `scales` | `F32 [E, N, K/256]` | Outer block scale per 256-weight `H256` block | 4 B |
 
 ### PLE n-gram table (unrotated 128-value rows)
 
-Each table row holds 128 values (8 groups of 16, no Hadamard rotation) packed as `U8 [rows_in_shard, row_bytes]`:
+Each table row holds 128 values (8 groups of 16, no Hadamard rotation) packed as `U8 [rows_in_shard, 76]`:
 
-| Format | `row_bytes` | `[0..64)` codes | `[64..64+sel)` selectors | `[64+sel..row_bytes)` scale |
-|---|---:|---|---|---|
-| `L4G16-B128F-V2` (`4s x 4d`) | `72` | 128 × 4-bit (low nibble even) | LE `u32` (nibble `g` = group `g`) | LE `f32` row scale `s_row` |
-| `L4G16M8-B128F-V2` (`16s x 16d`) | `76` | 128 × 4-bit (low nibble even) | 8 × `u8` (byte `64 + g` = group `g`) | LE `f32` row scale `s_row` |
+| Byte range | Size | Contents |
+|---|---:|---|
+| `[0..64)` | `64 B` | 128 × 4-bit codes (even column in low nibble) |
+| `[64..72)` | `8 B` | 8 × `u8` selectors (`byte 64 + g` for group `g`, `low = m`, `high = k`) |
+| `[72..76)` | `4 B` | Little-endian `f32` row scale `s_row` |
 
 Decoded element `j` in `0..127` (`g = j >> 4`) is `bf16_rne(f32(s_row) * f32(q(sel[g], code[j])))`.
 
 ## Pack metadata and fail-closed dispatch
 
-A HINT4 v2 pack records both the container format and the exact canonical formula name in `config.json`:
+A HINT4 v2 pack records both the container format and the canonical formula name in `config.json`:
 
 - Experts:
-  - `hint4l_quant.expert_format`: `"hint4v2-g16"` (`4s x 4d`) or `"hint4v2-g16-m8"` (`16s x 16d`)
-  - `hint4_v2.table`: canonical table name (`"halfbits-s384-o192-ns4-nd4-b3-d08-rel"` or `"halfbits-s384-o192-ns16-nd16-b13-d18-abs"`)
-  - `hint4_v2.levels`: the materialised `int8` table (`16 × 16` or `256 × 16`) for offline verification
+  - `hint4l_quant.expert_format`: `"hint4v2-g16-m8"`
+  - `hint4_v2.table`: `"halfbits-s384-o192-ns16-nd16-b13-d18-abs"`
+  - `hint4_v2.levels`: the materialised `256 × 16` `int8` level table for offline verification
 - PLE n-gram table:
-  - `ple_ngram_quant.format`: `"L4G16-B128F-V2"` or `"L4G16M8-B128F-V2"`
-  - `ple_ngram_quant.lut`: canonical table name (matching `hint4_v2.table`)
+  - `ple_ngram_quant.format`: `"L4G16M8-B128F-V2"`
+  - `ple_ngram_quant.lut`: `"halfbits-s384-o192-ns16-nd16-b13-d18-abs"`
   - `ple_ngram_quant.lut_sha256`: SHA-256 of the contiguous `int8` level table
 
-**Fail-closed rule:** because `"hint4v2-g16"` and `"hint4v2-g16-m8"` describe the container layout rather than one fixed table, every engine loader must dispatch on the pair `(expert_format, hint4_v2.table)` (and `(ple_ngram_quant.format, ple_ngram_quant.lut)`) and refuse any unknown, non-canonical, missing, or mismatched table name by name. `parse` in `tools/quantize/formats/formula_lut.py` enforces canonical names (`parse(name).name == name`).
+**Fail-closed rule:** every engine loader must dispatch on the exact pair `(expert_format, hint4_v2.table)` and `(ple_ngram_quant.format, ple_ngram_quant.lut)`, and refuse any unknown, non-canonical, missing, or mismatched table name by name. `parse` in `tools/quantize/formats/formula_lut.py` enforces canonical names (`parse(name).name == name`).
 
-## Measured quality (Qwen4-35B-A3B complete packs)
+## Measured quality & M5 Ultra benchmarks
 
-Measured against the BF16 reference across 294,876 positions on complete packs (routed experts + PLE n-gram table quantized in the named format; `HINT8` trunk, shared experts, and MTP unchanged from published `HINT4L`):
+### 1. Complete-pack accuracy (Qwen4-35B-A3B, `H256` + GPTQ, BF16 reference)
+
+Measured across 294,876 positions on complete packs (`HINT8` trunk, shared experts, and MTP unchanged from published `HINT4L`):
 
 | Pack | Total size | `sel-rp` KLD (top-1) | `sel-code` KLD (top-1) | `wikitext-2` KLD (top-1) |
 |---|---:|---:|---:|---:|
+| `HINT8` (with BF16 engrams) | `78.8 GB` | — | — | `0.024627` (`93.70%`) |
+| **`HINT4 v2 16s × 16d` (locked)** | **`33.3 GiB`** | **`0.029105`** (`93.09%`, **`-13.2%`**) | **`0.040650`** (`95.73%`, **`-15.0%`**) | **`0.035070`** (`92.60%`, **`-12.8%`**) |
+| `HINT4 v2 4s × 4d` *(evaluated, not shipped)* | `31.7 GiB` | `0.033832` (`92.66%`) | `0.049531` (`95.29%`) | `0.039876` (`92.08%`) |
 | Published `HINT4L` (`4.375` experts + `4.625` HINT4XL engrams) | `32.3 GiB` | `0.033528` (`92.70%`) | `0.047800` (`95.37%`) | `0.040220` (`92.15%`) |
-| `4s x 4d` (`4.375` + `4.375`) | `31.7 GiB` | `0.033832` (`92.66%`) | `0.049531` (`95.29%`) | `0.039876` (`92.08%`) |
-| **`16s x 16d` (`4.625` + `4.625`)** | **`33.3 GiB`** | **`0.029105` (`93.09%`, -13.2%)** | **`0.040650` (`95.73%`, -15.0%)** | **`0.035070` (`92.60%`, -12.8%)** |
 
-On Apple Silicon M5 Ultra, `16s x 16d` (`u8` selectors + `abs` shift) also avoids 64-bit selector bit-unpacking and the extra relative-shift multiply, enabling coalesced `ushort`/`uchar` loads and independent `s`/`d` evaluation that outperform both `HINT4L` and `4s x 4d` at decode width (`M = 1`) despite the extra `0.25` bits per weight.
+### 2. End-to-end `16K/1024` server benchmarks (Apple M5 Ultra, cold prefill, 3 coding prompts)
+
+| Run / Mode | Arm | Prefill tok/s | Decode tok/s | TTFT (s) | Wall time (s) | Spec-decode hit rate (%) | Peak memory (GiB) | Tok/round |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `chunk 18432` + DFlash2 | `HINT4L` | `19,794.2` | `263.32` | `0.90` | `4.79` | `58.3%` | `36.38` | `3.06` |
+| `chunk 18432` + DFlash2 | **`HINT4 v2 16s×16d`** | `19,559.6` (`-1.2%`) | **`267.37`** (`+1.5%`, `+5.1%`/rnd) | `0.91` | **`4.74`** (`-1.2%`) | `56.3%` | `37.32` (`+0.94`) | `2.96` |
+| `chunk 4096` + DFlash2 | `HINT4L` | `15,220.5` | `274.63` | `1.17` | `4.91` | `60.5%` | `35.40` | `3.25` |
+| `chunk 4096` + DFlash2 | **`HINT4 v2 16s×16d`** | `15,118.5` (`-0.7%`) | **`290.87`** (`+5.9%`) | `1.17` | **`4.69`** (`-4.3%`) | **`61.2%`** | `35.76` | **`3.28`** |
+| `chunk 4096` Plain | `HINT4L` | `15,220.6` | `151.36` | `1.17` | `7.93` | `-` | `34.94` | `1.00` |
+| `chunk 4096` Plain | **`HINT4 v2 16s×16d`** | `15,130.4` (`-0.6%`) | **`158.99`** (`+5.0%`, 3/3) | `1.17` | **`7.61`** (`-4.0%`) | `-` | `35.31` | `1.00` |
+
+### 3. Paired M5 Ultra MoE kernel timings (`M = 1..16`, 40 cold-DRAM layers, `n = 10`, controls `≤ 0.03%`)
+
+Widths: `16s × 16d` uses `c2` at `M = 1` and `c4` at `M = 2..16`; beats `HINT4L` across all 12/12 cases and beats `4s × 4d` on 10/12 cases:
+
+| Case | `HINT4L` (µs / GB/s) | `4s×4d` vs `HINT4L` (GB/s) | **`16s×16d` vs `HINT4L` (GB/s)** | **`16s×16d` vs `4s×4d`** |
+|---|---:|---:|---:|---:|
+| `plain_m1` | `1,217.3` (`557.2`) | `-7.31%` (`601.2`) | **`-9.65%`** (`645.4`) | **`-2.53%`** |
+| `router_m1` | `1,264.4` (`536.4`) | `-4.12%` (`559.5`) | **`-5.04%`** (`591.1`) | **`-0.96%`** |
+| `router_m2` | `1,807.3` (`476.2`) | `-17.15%` (`574.8`) | **`-16.20%`** (`595.9`) | `+1.15%` |
+| `router_m3` | `2,370.7` (`389.9`) | `-18.45%` (`478.1`) | **`-18.43%`** (`501.5`) | `+0.06%` |
+| `router_m4` | `2,999.0` (`313.4`) | `-19.01%` (`386.9`) | **`-19.46%`** (`408.3`) | **`-0.55%`** |
+| `router_m5` | `3,643.0` (`261.7`) | `-18.54%` (`321.3`) | **`-19.38%`** (`340.7`) | **`-1.02%`** |
+| `router_m6` | `4,205.0` (`226.8`) | `-19.79%` (`282.7`) | **`-20.85%`** (`300.7`) | **`-1.31%`** |
+| `router_m7` | `4,781.8` (`199.4`) | `-19.83%` (`248.7`) | **`-21.26%`** (`265.8`) | **`-1.78%`** |
+| `router_m8` | `5,386.6` (`177.0`) | `-20.16%` (`221.7`) | **`-21.16%`** (`235.6`) | **`-1.25%`** |
+| `router_m9` | `5,985.4` (`159.3`) | `-20.38%` (`200.1`) | **`-21.76%`** (`213.7`) | **`-1.72%`** |
+| `router_m12` | `7,823.4` (`121.9`) | `-20.65%` (`153.6`) | **`-22.12%`** (`164.2`) | **`-1.86%`** |
+| `router_m16` | `10,268.7` (`92.9`) | `-20.93%` (`117.4`) | **`-22.41%`** (`125.6`) | **`-1.90%`** |
+
+### 4. Alternatives evaluated: LUTs vs. scalar pseudo-Gaussians
+
+Post-`H256` Hadamard SQNR (RTN on `Student-t(5)` and `2%@8×` channel-outlier blocks; MXFP4 `g=32` scores `18.62 / 18.75 dB` and Affine-4 `g=64` scores `20.95 / 21.93 dB`), Metal 4.0 LLVM AIR op counts (`M = 1`, `alloca = 0`, `outl = 0`), and M5 Ultra microbenchmarks (`480` cold-DRAM banks × `[1024, 2048]`, ~600 MB, `n = 16` rotating rounds, controls `≤ 0.08%`):
+
+| Arm | Kind / SMEM | `H256` SQNR (`t5`/`Out` dB) | AIR (`M=1`: ops/ld/i2f/h2f/fma/sfu) | `M=1` µs (`GB/s`, vs `H4L`) | `M=4` µs (vs `H4L`) | `M=8` µs (vs `H4L`) |
+|---|---|---:|---|---:|---:|---:|
+| `lut_hint4l_smem` | LUT `1KB` f32 SMEM | `23.24 / 23.43` | `194 / 26 / 1 / 0 / 1 / 0` | `752.1` (`732`, `+0.0%`) | `1,562.4` (`+0.0%`) | `2,356.3` (`+0.0%`) |
+| `lut_hint4l_dev` | LUT `256B` dev i8 | `23.24 / 23.43` | `197 / 25 / 16 / 0 / 1 / 0` | `664.4` (`829`, `-11.7%`) | `1,476.0` (`-5.5%`) | `2,336.5` (`-0.8%`) |
+| `lut_hint4xl_smem` | LUT `16KB` f32 SMEM | `24.86 / 24.98` | `189 / 26 / 1 / 0 / 1 / 0` | `1,323.6` (`440`, `+76.0%`) | `2,043.4` (`+30.8%`) | `2,931.4` (`+24.4%`) |
+| `lut_hint4xl_smem_i8` | LUT `4KB` i8 SMEM | `24.86 / 24.98` | `204 / 26 / 16 / 0 / 1 / 0` | `1,131.3` (`514`, `+50.4%`) | `1,989.9` (`+27.4%`) | `2,789.4` (`+18.4%`) |
+| `lut_hint4xl_dev` | LUT `4KB` dev i8 | `24.86 / 24.98` | `192 / 25 / 16 / 0 / 1 / 0` | `1,049.1` (`555`, `+39.5%`) | `1,843.5` (`+18.0%`) | `2,734.7` (`+16.1%`) |
+| `lut_lloydmax_16` | LUT `16`-entry const | `25.12 / 25.42` | `178 / 25 / 2 / 0 / 6 / 0` | `606.9` (`959`, `-19.3%`) | `1,409.7` (`-9.8%`) | `2,271.8` (`-3.6%`) |
+| `pg_halfbits_s4d4` | `half`-bits `4s×4d` | `23.44 / 23.63` | `121 / 9 / 2 / 4 / 6 / 0` | `532.4` (`1034`, `-29.2%`) | `1,073.8` (`-31.3%`) | `1,850.5` (`-21.5%`) |
+| **`pg_halfbits_s16d16`** | **`half`-bits `16s×16d`** | **`25.05 / 25.39`** | **`114 / 9 / 2 / 4 / 6 / 0`** | **`564.4` (`1031`, `-25.0%`)** | **`1,101.2` (`-29.5%`)** | **`1,933.6` (`-17.9%`)** |
+| `pg_halfbits_s16d16_ctrl` | Control (copy) | `25.05 / 25.39` | `114 / 9 / 2 / 4 / 6 / 0` | `564.8` (`+0.07%` ctrl) | `1,101.3` (`+0.02%` ctrl) | `1,935.2` (`+0.08%` ctrl) |
+| `pg_halfbits_2shape` | `2-shape 8s×16d` | `25.09 / 25.38` | `123 / 9 / 2 / 4 / 6 / 0` | `565.2` (`1030`, `-24.8%`) | `1,011.3` (`-35.3%`)* | `1,933.9` (`-17.9%`) |
+| `pg_halfbits_4shape` | `4-shape 8s×8d` | `25.05 / 25.42` | `127 / 12 / 2 / 4 / 6 / 0` | `564.8` (`1030`, `-24.9%`) | `1,007.1` (`-35.5%`)* | `1,934.8` (`-17.9%`) |
+| `pg_quad_s16d16` | Quadratic | `~24.9 / ~25.2` | `126 / 9 / 6 / 0 / 14 / 0` | `568.8` (`1023`, `-24.4%`) | `1,085.3` (`-30.5%`) | `1,899.7` (`-19.4%`) |
+| `pg_pwl2_s16d16` | 2-piece PWL | `25.05 / 25.35` | `130 / 9 / 6 / 0 / 14 / 0` | `573.0` (`1016`, `-23.8%`) | `1,109.4` (`-29.0%`) | `1,927.4` (`-18.2%`) |
+| `pg_cubic_s16d16` | Cubic (`2`-FMA) | `25.02 / 25.39` | `130 / 9 / 6 / 0 / 14 / 0` | `578.9` (`1005`, `-23.0%`) | `1,112.5` (`-28.8%`) | `1,928.7` (`-18.1%`) |
+| `pg_rcp_s16d16` | Reciprocal (SFU) | `25.05 / 25.36` | `130 / 9 / 6 / 0 / 14 / 4` | `592.7` (`982`, `-21.2%`) | `1,102.4` (`-29.4%`) | `1,943.1` (`-17.5%`) |
+| `pg_rsqrt_s16d16` | Inv-sqrt (SFU) | `25.09 / 25.38` | `134 / 9 / 6 / 0 / 14 / 4` | `594.2` (`979`, `-21.0%`) | `1,102.6` (`-29.4%`) | `1,942.4` (`-17.6%`) |
+
+*\*At `M = 4` only, `2-shape`/`4-shape` lower their runtime `step`/`off` operands to register-operand `imad` rather than constant `* 384`, shifting AGX `M = 4` scheduling (`0.60–0.72%` spread vs `0.07–0.12%` for other arms); at `M = 1` and `M = 8` they match `s16d16` within `0.14%`.*
+
+After `H256` Hadamard rotation, every alternative formula and even an ideal 16-entry Lloyd-Max LUT lands within `±0.06 dB` of `pg_halfbits_s16d16`, while `pg_halfbits_s16d16` has the lowest AIR instruction count (`114` ops, `0 B` SMEM, `0` SFU) and beats every LUT and every non-`half` formula at `M = 1` (`1,031 GB/s`).
 
 ## Quantizer and verification
 
 All quantizer code lives in [`tools/quantize/`](../../tools/quantize/README.md):
 
-- `tools/quantize/formats/formula_lut.py`: `HalfBitsShiftLut`, tie-margin enforcement, and canonical-only `parse`.
-- `tools/quantize/hint4_v2.py`: `probe` (GPTQ sweep on real expert Hessians), `build` (`U64` and `U8` selector banks), `expand` (lossless decode to `HINT8` for offline parity/KLD checks), and `check` (verifies untouched tensors match the base pack and expanded banks match the packed codes).
-- `tools/quantize/quantize_ple_ngram.py`: `Fmt`, `fmt_of`, `convert`, `table`, and `assemble` for the `L4G16-B128F-V2` and `L4G16M8-B128F-V2` PLE n-gram formats.
-- `tools/quantize/tests/hint4_v2_test.py`: f32-vs-f64 exactness over every `(row, code)` pair, canonical `parse` refusal tests, 4-bit round-trip, hand-built non-circular 8-bit single-selector layout verification, and planted-fault checks.
+- `tools/quantize/formats/formula_lut.py`: `HalfBitsShiftLut`, locked `HINT4V2_TABLE` (`16s × 16d`), hex-float constants (`0x1.0f06b0p+14`, `0x1.4a1c1ep+0`), tie-margin enforcement, and canonical-only `parse`.
+- `tools/quantize/hint4_v2.py`: `probe` (GPTQ sweep on real expert Hessians), `build` (`U8` selector banks), `expand` (lossless decode to `HINT8` for offline parity/KLD checks), and `check` (verifies untouched tensors match the base pack and expanded banks match the packed codes).
+- `tools/quantize/quantize_ple_ngram.py`: `Fmt`, `fmt_of("hint4v2")`, `convert`, `table`, `expand`, and `assemble` for `L4G16M8-B128F-V2`.
+- `tools/quantize/tests/hint4_v2_test.py`: f32-vs-f64 exactness over all `4,096` `(row, code)` pairs using the literal hex-float constants, canonical `parse` refusal tests, `HINT4L` baseline round-trip, hand-built non-circular 8-bit single-selector layout verification, and planted-fault checks.
 
-## Open items
+## Scope
 
-| Item | What closes it |
-|---|---|
-| Two candidates (`4s x 4d` and `16s x 16d`) are currently kept in parallel. | Full end-to-end server timing (`16K/1024`, plain and speculative) on both packs, followed by pruning the non-chosen variant before merge. |
-| Like HINT4, HINT4 v2 covers routed expert banks (`B256F`, `K` multiple of 256) and 128-value PLE n-gram rows, not 2-D dense trunk tensors. | Trunk tensors stay `HINT8`. |
+Like HINT4, HINT4 v2 covers routed expert banks (`B256F`, `K` multiple of 256) and 128-value PLE n-gram rows. Dense 2-D trunk tensors remain `HINT8`.

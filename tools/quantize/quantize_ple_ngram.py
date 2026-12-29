@@ -12,8 +12,8 @@ The row formats (--format), each one table row of 128 values in one block, no ro
     bytes  0..63  codes, as above
     bytes 64..71  selectors, one u8 per group: byte 64 + g is the table row of values 16g..16g+15
     bytes 72..75  scale s, f32 little-endian
-    hint4v2  HINT4L's 72-byte row, and hint4v2-m8-b<b>, HINT4XL's 76-byte row: the levels come from the bits of a half
-           (formats/formula_lut.py HalfBitsLut, the experts' HINT4v2 levels), so a reader needs no table
+    hint4v2  L4G16M8-B128F-V2, 76 bytes (4.75 bits per value), locked 16s x 16d half-bits formula
+             (formats/formula_lut.py HINT4V2_TABLE, identical to the experts' HINT4 v2 levels, zero lookup table)
   value k = bf16_rne(f32(s) * f32(TABLE[selector of k // 16][code k]))
 
 Objective. The PLE reads the gathered embedding e (16 heads x 128 values) only through key = Wk e and value = Wv e
@@ -144,14 +144,7 @@ class Fmt:
 
 
 _FMTS: Dict[str, Fmt] = {}
-_V2_SHIFT_KEYS = {
-    "hint4v2-s4d4-b3-d08-rel": (384, 192, 4, 4, 3, 8, True),
-    "hint4v2-s4d4-b3-d08-abs": (384, 192, 4, 4, 3, 8, False),
-    "hint4v2-s8d2-b6-d08-rel": (384, 192, 8, 2, 6, 8, True),
-    "hint4v2-s16d16-b11-d16-abs": (384, 192, 16, 16, 11, 16, False),
-    "hint4v2-s16d16-b13-d18-abs": (384, 192, 16, 16, 13, 18, False),
-}
-FORMAT_KEYS = ("hint4l", "hint4xl", "hint4v2", "hint4v2-m8-b63", "hint4v2-m8-b103", "hint4v2-m8-b137", *_V2_SHIFT_KEYS)
+FORMAT_KEYS = ("hint4l", "hint4xl", "hint4v2")
 
 
 def load_hint4xl_lut() -> np.ndarray:
@@ -172,20 +165,10 @@ def fmt_of(key: str) -> Fmt:
             _FMTS[key] = Fmt("hint4l", "L4G16-B128F", "HINT4_LUT_G16", HINT4_LUT_G16, 4, ALPHAS)
         elif key == "hint4xl":
             _FMTS[key] = Fmt("hint4xl", "L4G16M8-B128F", "HINT4_LUT_G16_M8", load_hint4xl_lut(), 8, M8_ALPHAS)
-        elif key in _V2_SHIFT_KEYS:
-            from formats.formula_lut import HalfBitsShiftLut
+        elif key == "hint4v2":
+            from formats.formula_lut import HINT4V2_TABLE
 
-            t = HalfBitsShiftLut(*_V2_SHIFT_KEYS[key])
-            m8 = t.rows == 256
-            _FMTS[key] = Fmt(key, "L4G16M8-B128F-V2" if m8 else "L4G16-B128F-V2", t.name, t.table(), 8 if m8 else 4,
-                             M8_ALPHAS if m8 else ALPHAS)
-        elif key in FORMAT_KEYS:
-            from formats.formula_lut import HalfBitsLut
-
-            m8 = key.startswith("hint4v2-m8-b")
-            t = HalfBitsLut(384, 192, int(key.rsplit("b", 1)[1]), 256) if m8 else HalfBitsLut(384, 192, 11)
-            _FMTS[key] = Fmt(key, "L4G16M8-B128F-V2" if m8 else "L4G16-B128F-V2", t.name, t.table(), 8 if m8 else 4,
-                             M8_ALPHAS if m8 else ALPHAS)
+            _FMTS[key] = Fmt("hint4v2", "L4G16M8-B128F-V2", HINT4V2_TABLE.name, HINT4V2_TABLE.table(), 8, M8_ALPHAS)
         else:
             raise SystemExit(f"STOP format {key}: want one of {FORMAT_KEYS}")
     return _FMTS[key]
@@ -536,13 +519,9 @@ def cmd_proxy(args) -> int:
         print("PROXY_XL " + ("CLEARLY_LOWER" if clear else "NOT_CLEARLY_LOWER"))
     v2 = [k for k in keys if k.startswith("hint4v2")]
     if v2 and "hint4xl" in keys:
-        # HINT4v2 against today's published HINT4XL table: the worst of the key, value and normed-key errors. The 72-byte
-        # layout is the experts' own, so it wins when it stays within 5 % of HINT4XL; else the best v2 layout does.
         worst = {k: max(rel["gptq-" + k][m] / rel["gptq-hint4xl"][m] for m in ("key", "value", "keynorm")) for k in v2}
-        pick = "hint4v2" if worst.get("hint4v2", 9.0) <= 1.05 else min(worst, key=worst.get)
-        out["hint4v2_over_hint4xl_worst"], out["pick"] = worst, pick
+        out["hint4v2_over_hint4xl_worst"] = worst
         print("  HINT4v2 / HINT4XL (GPTQ), worst of key, value, keynorm: " + " ".join(f"{k} {x:.3f}" for k, x in worst.items()))
-        print("PICK " + pick)
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "proxy.json").write_text(json.dumps(out, indent=1))
     return 0

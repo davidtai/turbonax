@@ -1,13 +1,20 @@
-"""HINT4 v2 tables from a formula (turbonax #268): 16 rows of 16 int8 levels that a decoder computes instead of loading.
+"""HINT4 v2 formula tables (turbonax #268): 256 rows of 16 int8 levels that a decoder computes instead of loading.
 
-    level(m, n) = rint(A * (m + b) * u * (1 + c * u^2)),   u = n - 7.5,   A = 126.8 / ((15 + b) * 7.5 * (1 + c * 7.5^2))
+Locked HINT4 v2 format (`HINT4V2_TABLE`, `16s x 16d`, 4.625 bpw):
+    name = "halfbits-s384-o192-ns16-nd16-b13-d18-abs"
 
-126.8 and not 127: the outermost level still rounds to 127, and row (15 - b) / 2 stays clear of the tie at 63.5.
+Each 4-bit code `c` in `0..15` carries a sign bit (bit 3: 0 positive, 1 negative) and a 3-bit magnitude `t = c & 7`:
+    bits = ((c & 7) * 384 + 192) | ((c & 8) << 12)
+    h    = float(half_from_bits(uint16(bits)))
 
-m is the 4-bit selector of a 16-weight group and n the 4-bit code. c > 0 is HINT4-cubic (levels denser near zero, as
-Gaussian weights want them), c = 0 is HINT4-affine (evenly spaced levels). The pack layout is HINT4L's own
-(L4G16-H256-B256F: codes, 4-bit selectors, one f32 scale per 256 weights); only the 256 int8 values differ. So every
-rounder and checker that takes a table takes these.
+Each 16-weight group carries an 8-bit selector `sel` split into low nibble `m = sel & 15` (16 scales) and high nibble
+`k = sel >> 4` (16 additive shifts, `row = k * 16 + m`):
+    level(row, c) = rint(fma(h, (m + 13) * k_scale, (2*k - 15) * k_shift))
+    k_scale = float32(126.8 / 1.18 / 28 / h(7))  = 0x1.0f06b0p+14f
+    k_shift = float32(126.8 / 1.18 * 0.18 / 15)  = 0x1.4a1c1ep+0f
+
+126.8 / (1 + dm) bounds |fma(...)| <= 126.8 so every rounded level stays in [-127, 127] without clamping, and every
+(row, code) pair stays at least 2.59e-4 clear of any half-integer rounding tie (zero f64 vs GPU f32 FMA drift).
 """
 
 from __future__ import annotations
@@ -19,71 +26,18 @@ import numpy as np
 
 
 @dataclass(frozen=True)
-class FormulaLut:
-    c: float  # the cubic coefficient; 0 is affine
-    b: int  # the offset of the selector's linear scale: row 0 is b / (b + 15) as wide as row 15
-
-    @property
-    def name(self) -> str:
-        return f"cubic-c{self.c:g}-b{self.b}" if self.c else f"affine-b{self.b}"
-
-    @property
-    def amp(self) -> float:
-        return 126.8 / ((15 + self.b) * 7.5 * (1.0 + self.c * 56.25))
-
-    def levels(self) -> np.ndarray:
-        """The levels before rounding, float64 [16, 16]."""
-        if not (0.0 <= self.c <= 0.05 and 1 <= self.b <= 64):
-            raise ValueError(f"FormulaLut(c={self.c}, b={self.b}): c in [0, 0.05], b in [1, 64]")
-        u = np.arange(16, dtype=np.float64) - 7.5
-        return self.amp * (np.arange(16)[:, None] + self.b) * (u * (1.0 + self.c * u * u))
-
-    def table(self) -> np.ndarray:
-        """int8 [16, 16]. Refused when a level is so near a rounding tie that an f32 decoder could round it the other way."""
-        x = self.levels()
-        if np.min(np.abs(np.abs(x - np.floor(x)) - 0.5)) < 1e-4:
-            raise ValueError(f"{self.name}: a level lies within 1e-4 of a rounding tie")
-        return np.rint(x).astype(np.int8)
-
-
-@dataclass(frozen=True)
-class HalfBitsLut:
-    """The levels an IEEE half gives for free: a code is a sign bit (bit 3) and a 3-bit magnitude t, and
-    level(m, n) = rint(A * (m + b) * +-half_from_bits(t * step + off)). The half's exponent spaces the levels unevenly, so
-    the decoder needs one integer multiply-add and no int-to-float conversion. Codes 0..7 are positive, 8..15 negative."""
-    step: int
-    off: int
-    b: int
-    rows: int = 16  # 16 scales (a 4-bit selector), or 256 (an 8-bit one, HINT4XL's layout)
-
-    @property
-    def name(self) -> str:
-        return f"halfbits-s{self.step}-o{self.off}-b{self.b}" + ("-m8" if self.rows == 256 else "")
-
-    def table(self) -> np.ndarray:
-        """int8 [rows, 16] indexed by the stored code (not sorted: the rounders take any row order)."""
-        if not (1 <= self.off and self.off + 7 * self.step < 0x7C00 and 1 <= self.b <= 256 and self.rows in (16, 256)):
-            raise ValueError(f"{self.name}: the bits must stay finite and positive")
-        h = (np.arange(8) * self.step + self.off).astype(np.uint16).view(np.float16).astype(np.float64)
-        x = 126.8 * ((np.arange(self.rows) + self.b) / (self.rows - 1 + self.b))[:, None] * (np.concatenate([h, -h]) / h[-1])
-        if np.min(np.abs(np.abs(x - np.floor(x)) - 0.5)) < 1e-4:
-            raise ValueError(f"{self.name}: a level lies within 1e-4 of a rounding tie")
-        return np.rint(x).astype(np.int8)
-
-
-@dataclass(frozen=True)
 class HalfBitsShiftLut:
     """Half-bits levels with a split scale + additive shift selector (row = k * n_scale + m):
     low bits select scale m in 0..n_scale-1, high bits select shift k in 0..n_shift-1 evenly in [-dm, +dm].
       - rel=False (abs): level = rint(A * ((m + b) / (n_scale - 1 + b) * u + d)),  A = 126.8 / (1 + dm)
       - rel=True  (rel): level = rint(A * ((m + b) / (n_scale - 1 + b) * (u + d))), A = 126.8 / (1 + dm)
-    Both evaluate in one FMA + rint per weight in Metal/Zig (level = rint(fma(half, s, shift))) with zero table."""
+    Evaluates in one FMA + rint per weight in Metal/Zig with zero lookup table."""
     step: int
     off: int
     n_scale: int
     n_shift: int
     b: int
-    dm_bp: int  # shift half-range in hundredths (e.g. 8 -> 0.08, 16 -> 0.16, 18 -> 0.18)
+    dm_bp: int  # shift half-range in hundredths (e.g. 18 -> 0.18)
     rel: bool = False
 
     @property
@@ -122,22 +76,16 @@ class HalfBitsShiftLut:
         return np.rint(x).astype(np.int8)
 
 
-def parse(name: str):
-    """The inverse of FormulaLut.name, HalfBitsLut.name, and HalfBitsShiftLut.name (canonical names only)."""
-    lut = None
+# Locked HINT4 v2 format (16s x 16d, 4.625 bpw, unified across routed experts and PLE n-gram tables).
+HINT4V2_TABLE = HalfBitsShiftLut(384, 192, 16, 16, 13, 18, rel=False)
+HINT4V2_K_SCALE_HEX = "0x1.0f06b0p+14"
+HINT4V2_K_SHIFT_HEX = "0x1.4a1c1ep+0"
+
+
+def parse(name: str) -> HalfBitsShiftLut:
+    """Parse a canonical HalfBitsShiftLut name (non-canonical or unknown names raise ValueError)."""
     ms = re.fullmatch(r"halfbits-s(\d+)-o(\d+)-ns(\d+)-nd(\d+)-b(\d+)-d(\d+)-(abs|rel)", name)
-    if ms:
-        lut = HalfBitsShiftLut(*map(int, ms.groups()[:6]), rel=(ms[7] == "rel"))
-    else:
-        m = re.fullmatch(r"halfbits-s(\d+)-o(\d+)-b(\d+)(-m8)?", name)
-        if m:
-            lut = HalfBitsLut(*map(int, m.groups()[:3]), rows=256 if m[4] else 16)
-        else:
-            kind, *rest = name.split("-")
-            if kind == "cubic" and len(rest) == 2 and rest[0].startswith("c") and rest[1].startswith("b"):
-                lut = FormulaLut(float(rest[0][1:]), int(rest[1][1:]))
-            elif kind == "affine" and len(rest) == 1 and rest[0].startswith("b"):
-                lut = FormulaLut(0.0, int(rest[0][1:]))
+    lut = HalfBitsShiftLut(*map(int, ms.groups()[:6]), rel=(ms[7] == "rel")) if ms else None
     if lut is None or lut.name != name:
         raise ValueError(f"{name!r} is not a known canonical formula LUT name")
     return lut
