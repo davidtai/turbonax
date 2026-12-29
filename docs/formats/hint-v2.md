@@ -164,12 +164,12 @@ of a HINT8 trunk are.
   `relative_h_error`, and `kept`.
 - **Uniform scopes:** `hint4l_quant.expert_format` / `expert_layout` (or `trunk_format` / `trunk_layout`) match
   `hint_v2.<scope>.format` and `layout`.
-- **Mixed expert projections (`--down-bits != --bits`):** `hint_v2.experts` records the primary (`gate_up_proj`) width
-  plus a `down_proj` sub-record (`bits`, `format`, `layout`, `packing`, `table`, `k_scale_hex`, `k_shift_hex`, `levels`,
-  `tensors` matching all and only `*.down_proj` expert banks). Packed mixed expert packs set
-  `hint4l_quant.expert_format = "hint{B}+down{D}v2-g16-m8"` (or `"hint2+down{D}v2-g8-m5"`) and
-  `expert_layout = "L{B}+D{D}G16M8-H256-B256F-V2"` (or `"L2+D{D}G8M5-H256-B256F-V2"`) so readers that only support
-  uniform experts fail closed.
+- **Mixed expert projections (`--down-bits != --bits`, `3..6`-bit `G16M8` widths only):** `hint_v2.experts` records the
+  primary (`gate_up_proj`) width plus a `down_proj` sub-record (`bits`, `format`, `layout`, `packing`, `table`,
+  `k_scale_hex`, `k_shift_hex`, `levels`, `tensors` matching all and only `*.down_proj` expert banks). Packed mixed
+  expert packs set `hint4l_quant.expert_format = "hint{B}+down{D}v2-g16-m8"` and
+  `expert_layout = "L{B}+D{D}G16M8-H256-B256F-V2"` so readers that only support uniform experts fail closed. Mixing
+  2-bit (`G8M5`) with `3..6`-bit (`G16M8`) via `--down-bits` is refused.
 - **Legacy mirror:** A pack with **uniform** 4-bit experts (`--bits 4` and no `--down-bits != 4`) also writes the
   `hint4_v2` record of the [HINT4 v2 page](hint4-v2.md#pack-metadata-and-fail-closed-dispatch). Rebuilding experts at any
   other width or with `--down-bits != 4` drops any inherited `hint4_v2` record.
@@ -280,10 +280,9 @@ takes optional `--trunk-bits 2|3|4|5|6` (independent width for 2D trunk linears 
 `--down-bits 2|3|4|5|6` (independent width for routed expert `*.down_proj` banks when `--scope` includes `experts`),
 enabling one-pass mixed-width packs such as:
 
-- `HINT4/2` (`HINT4 v2` trunk + `HINT2 v2` routed experts, keeping `HINT4 v2` engrams): `--scope all --bits 2 --trunk-bits 4`
-- `HINT5` trunk + `HINT3` routed experts: `--scope all --bits 3 --trunk-bits 5`
-- `HINT6` trunk + `HINT4 v2` routed experts: `--scope all --bits 4 --trunk-bits 6`
-- `HINT4` `down_proj` + `HINT2` `gate_up_proj`: `--scope experts --bits 2 --down-bits 4` (`hint2+down4v2-g8-m5`)
+- `HINT4-E2-P4` (`HINT4 v2` trunk + `HINT2 v2` routed experts, keeping `HINT4 v2` engrams): `--scope all --bits 2 --trunk-bits 4`
+- `HINT5-E3-P4` (`HINT5` trunk + `HINT3` routed experts): `--scope all --bits 3 --trunk-bits 5`
+- `HINT6-E4-P4` (`HINT6` trunk + `HINT4 v2` routed experts): `--scope all --bits 4 --trunk-bits 6`
 - `HINT5` `down_proj` + `HINT3` `gate_up_proj`: `--scope experts --bits 3 --down-bits 5` (`hint3+down5v2-g16-m8`)
 - `HINT6` `down_proj` + `HINT4 v2` `gate_up_proj`: `--scope experts --bits 4 --down-bits 6` (`hint4+down6v2-g16-m8`)
 

@@ -524,20 +524,29 @@ def mixed_width_roundtrip_and_guards():
                 "--bits", "2", "--trunk-bits", "4", "--scope", "all",
             ]) == 0
 
-            p_42d = root / "mix-h4d-h2gu"
-            x_42d = root / "mix-h4d-h2gu-i8"
-            assert hv2.main([
-                "build", "--src", str(base_src), "--hessians", td, "--base", str(base), "--dst", str(p_42d),
-                "--bits", "2", "--down-bits", "4", "--scope", "experts",
-            ]) == 0
-            cfg42d = config(p_42d)
-            assert cfg42d["hint4l_quant"]["expert_format"] == "hint2+down4v2-g8-m5"
-            assert cfg42d["hint4l_quant"]["expert_layout"] == "L2+D4G8M5-H256-B256F-V2"
-            assert hv2.main(["expand", "--pack", str(p_42d), "--dst", str(x_42d), "--scope", "experts"]) == 0
-            assert hv2.main([
-                "check", "--base", str(base), "--pack", str(p_42d), "--expanded", str(x_42d),
-                "--bits", "2", "--down-bits", "4", "--scope", "experts",
-            ]) == 0
+            # Mixing 2-bit (G8M5) with 3..6-bit (G16M8) via --down-bits is refused before begin().
+            for b_e, b_d, nm in ((2, 4, "bad-2d4"), (3, 2, "bad-3d2")):
+                try:
+                    hv2.main([
+                        "build", "--src", str(base_src), "--hessians", td, "--base", str(base),
+                        "--dst", str(root / nm), "--bits", str(b_e), "--down-bits", str(b_d), "--scope", "experts",
+                    ])
+                except SystemExit as exc:
+                    assert "2-bit" in str(exc) and "--down-bits" in str(exc), str(exc)
+                else:
+                    raise AssertionError(f"must refuse --bits {b_e} --down-bits {b_d}")
+                assert not (root / nm).exists() and not (root / f"{nm}.partial").exists()
+            for fn in (
+                lambda: hv2.expert_format_id(2, 4),
+                lambda: hv2.expert_format_id(3, 2),
+                lambda: hv2.expert_layout_id(2, 4),
+                lambda: hv2.expert_layout_id(3, 2),
+            ):
+                try:
+                    fn()
+                except ValueError:
+                    continue
+                raise AssertionError("expert_format_id/expert_layout_id must refuse mixing 2-bit with 3..6-bit")
 
             # 4. Fail-closed CLI flag guards across build, expand, AND check (must leave no .partial or dst).
             for label, bad_argv in (
@@ -809,6 +818,107 @@ def build_input_and_check_completeness_guards() -> None:
                 assert "NaN" in str(exc), f"got {exc}"
             else:
                 raise AssertionError("check must refuse non-strict JSON NaN in config.json")
+
+            # 7. Post-rounding non-finite scale refusal (hint_v2.py build).
+            def _nan_scale_round(rot, h, form):
+                c, m, sc, q = _fake_round(rot, h, form)
+                sc = sc.copy()
+                sc.flat[0] = np.float32("nan")
+                return c, m, sc, q
+
+            with mock.patch.object(hv2, "round_tensor", side_effect=_nan_scale_round):
+                dst_nsc = root / "out-nan-scale"
+                try:
+                    hv2.main([
+                        "build", "--src", str(src_ok), "--hessians", td, "--base", str(base),
+                        "--dst", str(dst_nsc), "--bits", "5", "--scope", "trunk",
+                    ])
+                except SystemExit as exc:
+                    assert "non-finite scale" in str(exc), f"got {exc}"
+                else:
+                    raise AssertionError("build must refuse non-finite scale after rounding")
+                assert not dst_nsc.exists()
+
+            # 8. Post-rounding non-finite h_error refusal (hint_v2.py build).
+            with mock.patch.object(hv2, "h_error", return_value=float("nan")):
+                dst_nerr = root / "out-nan-err"
+                try:
+                    hv2.main([
+                        "build", "--src", str(src_ok), "--hessians", td, "--base", str(base),
+                        "--dst", str(dst_nerr), "--bits", "5", "--scope", "trunk",
+                    ])
+                except SystemExit as exc:
+                    assert "non-finite relative_h_error" in str(exc), f"got {exc}"
+                else:
+                    raise AssertionError("build must refuse non-finite h_error after rounding")
+                assert not dst_nerr.exists()
+
+            # 9. finish() allow_nan=False rejects NaN in metadata before writing config.json.
+            part_nan = root / "fin-nan.partial"
+            part_nan.mkdir()
+            try:
+                hv2.finish(
+                    base, part_nan, root / "fin-nan",
+                    {"trunk_format": "hint5v2-g16-m8"},
+                    {"trunk": {"relative_h_error": {Q_PROJ: float("nan")}}},
+                    json.loads((base / "model.safetensors.index.json").read_text())["weight_map"],
+                )
+            except ValueError as exc:
+                assert "NaN" in str(exc) or "Out of range" in str(exc), f"got {exc}"
+            else:
+                raise AssertionError("finish must refuse NaN via allow_nan=False")
+            assert not (root / "fin-nan").exists()
+
+            # 10. check() catches logical shape mismatch vs base on BOTH packed U8 and emit-as-hint8 I8 packs.
+            bad_sh_pack = root / "bad-shape-packed"
+            bad_sh_pack.mkdir()
+            for p in dst_ok.iterdir():
+                if p.is_file():
+                    (bad_sh_pack / p.name).write_bytes(p.read_bytes())
+            # Replace Q_PROJ in bad_sh_pack with N_Q + 1 rows (internally consistent 5-bit U8/mscales/scales, wrong vs base!).
+            hdr_ok, off_ok = hv2.qh.read_safetensors_header(dst_ok / "a.safetensors")
+            meta_ok = hdr_ok.pop("__metadata__", None)
+            ents_sh = []
+            for k in sorted(hdr_ok):
+                if k.startswith(f"{Q_PROJ}."):
+                    continue
+                o0, o1 = hdr_ok[k]["data_offsets"]
+                ents_sh.append((k, hdr_ok[k]["dtype"], hdr_ok[k]["shape"], hv2.read_range(dst_ok / "a.safetensors", off_ok + o0, o1 - o0)))
+            n_bad = N_Q + 1
+            ents_sh += [
+                (f"{Q_PROJ}.weight", "U8", [n_bad, (K_Q * 5) // 8], np.zeros((n_bad, (K_Q * 5) // 8), dtype=np.uint8).tobytes()),
+                (f"{Q_PROJ}.mscales", "U8", [16, n_bad], np.zeros((16, n_bad), dtype=np.uint8).tobytes()),
+                (f"{Q_PROJ}.scales", "F32", [1, n_bad], np.ones((1, n_bad), dtype=np.float32).tobytes()),
+            ]
+            st.write_shard(bad_sh_pack / "a.safetensors", meta_ok, ents_sh)
+            assert hv2.main(["check", "--base", str(base), "--pack", str(bad_sh_pack), "--bits", "5", "--scope", "trunk"]) == 1
+
+            # Also verify emit-as-hint8 I8 logical shape mismatch caught by check().
+            dst_ok_i8 = root / "out-ok-i8"
+            assert hv2.main([
+                "build", "--src", str(src_ok), "--hessians", td, "--base", str(base),
+                "--dst", str(dst_ok_i8), "--bits", "5", "--scope", "trunk", "--emit-as-hint8",
+            ]) == 0
+            bad_sh_i8 = root / "bad-shape-i8"
+            bad_sh_i8.mkdir()
+            for p in dst_ok_i8.iterdir():
+                if p.is_file():
+                    (bad_sh_i8 / p.name).write_bytes(p.read_bytes())
+            hdr_i8, off_i8 = hv2.qh.read_safetensors_header(dst_ok_i8 / "a.safetensors")
+            meta_i8 = hdr_i8.pop("__metadata__", None)
+            ents_i8 = []
+            for k in sorted(hdr_i8):
+                if k.startswith(f"{Q_PROJ}."):
+                    continue
+                o0, o1 = hdr_i8[k]["data_offsets"]
+                ents_i8.append((k, hdr_i8[k]["dtype"], hdr_i8[k]["shape"], hv2.read_range(dst_ok_i8 / "a.safetensors", off_i8 + o0, o1 - o0)))
+            lvl0 = int(HINT_V2_TABLES[5].table()[0, 0])
+            ents_i8 += [
+                (f"{Q_PROJ}.weight", "I8", [n_bad, K_Q], np.full((n_bad, K_Q), lvl0, dtype=np.int8).tobytes()),
+                (f"{Q_PROJ}.scales", "F32", [n_bad], np.ones((n_bad,), dtype=np.float32).tobytes()),
+            ]
+            st.write_shard(bad_sh_i8 / "a.safetensors", meta_i8, ents_i8)
+            assert hv2.main(["check", "--base", str(base), "--pack", str(bad_sh_i8), "--bits", "5", "--scope", "trunk"]) == 1
 
 
 if __name__ == "__main__":

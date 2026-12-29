@@ -96,8 +96,9 @@ def expert_format_id(bits: int, down_bits: Optional[int] = None) -> str:
         return format_id(bits)
     if bits not in HINT_V2_TABLES or down_bits not in HINT_V2_TABLES:
         raise ValueError(f"unsupported bits={bits}, down_bits={down_bits}; expected one of {VALID_BITS}")
-    suf = "g8-m5" if bits == 2 else "g16-m8"
-    return f"hint{bits}+down{down_bits}v2-{suf}"
+    if (bits == 2) != (down_bits == 2):
+        raise ValueError("cannot mix 2-bit (G8M5) with 3..6-bit (G16M8) in --down-bits")
+    return f"hint{bits}+down{down_bits}v2-g16-m8"
 
 
 def expert_layout_id(bits: int, down_bits: Optional[int] = None) -> str:
@@ -105,8 +106,9 @@ def expert_layout_id(bits: int, down_bits: Optional[int] = None) -> str:
         return layout_id(bits)
     if bits not in HINT_V2_TABLES or down_bits not in HINT_V2_TABLES:
         raise ValueError(f"unsupported bits={bits}, down_bits={down_bits}; expected one of {VALID_BITS}")
-    suf = "G8M5" if bits == 2 else "G16M8"
-    return f"L{bits}+D{down_bits}{suf}-H256-B256F-V2"
+    if (bits == 2) != (down_bits == 2):
+        raise ValueError("cannot mix 2-bit (G8M5) with 3..6-bit (G16M8) in --down-bits")
+    return f"L{bits}+D{down_bits}G16M8-H256-B256F-V2"
 
 
 def is_down_expert_bank(base: str) -> bool:
@@ -568,6 +570,8 @@ def resolve_pack_specs(
                 d_bits, _, _ = _table_record_validate(down_rec, expect_bits=expect_down_bits, strict_v2=True)
                 if d_bits == bits:
                     raise SystemExit(f"config.json: hint_v2.experts.down_proj bits={d_bits} duplicates experts bits={bits}")
+                if (bits == 2) != (d_bits == 2):
+                    raise SystemExit("config.json: hint_v2.experts cannot mix 2-bit (G8M5) with 3..6-bit (G16M8) in down_proj")
                 all_t = set(rec["tensors"])
                 d_t = set(down_rec["tensors"])
                 want_d = {x for x in all_t if is_down_expert_bank(x)}
@@ -781,6 +785,8 @@ def build(a: argparse.Namespace) -> int:
     down_bits = int(down_bits_arg) if down_bits_arg is not None else expert_bits
     trunk_bits = int(trunk_bits_arg) if trunk_bits_arg is not None else bits
     split_experts = ("experts" in scopes) and (down_bits != expert_bits)
+    if split_experts and ((expert_bits == 2) != (down_bits == 2)):
+        raise SystemExit("build: cannot mix 2-bit (G8M5) with 3..6-bit (G16M8) in --down-bits")
 
     tables_by_bits = {
         b: (HINT_V2_TABLES[b], HINT_V2_TABLES[b].table(), HINT_V2_CONSTANTS_HEX[b])
@@ -795,7 +801,12 @@ def build(a: argparse.Namespace) -> int:
         "hint4l-g16",
         "hint8",
         *(format_id(b) for b in VALID_BITS),
-        *(expert_format_id(b1, b2) for b1 in VALID_BITS for b2 in VALID_BITS if b1 != b2),
+        *(
+            expert_format_id(b1, b2)
+            for b1 in VALID_BITS
+            for b2 in VALID_BITS
+            if b1 != b2 and (b1 == 2) == (b2 == 2)
+        ),
     }
     if "experts" in scopes and h4q_base.get("expert_format") not in valid_base_fmts:
         raise SystemExit(f"{a.base}/config.json: unsupported base expert_format {h4q_base.get('expert_format')!r}")
