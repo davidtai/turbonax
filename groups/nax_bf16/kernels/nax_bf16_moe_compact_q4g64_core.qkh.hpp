@@ -12,21 +12,21 @@
 //        Reads contiguous `act [TA, I]`, computes Q4-G64 `down [E, H, I]`, writes contiguous
 //        `[TA, H]` `down_out` (zero `DET_I32` zero-fill, zero atomic scatter!).
 //
-// Tile geometry (parameterized by `Loader::kBm` = 128 or 64 in ONE core):
+// Tile geometry (parameterized by `Loader::kBm` = 64 or 128 in ONE core):
 //   - `BM=128, BN=64, BK=64`: `TG=256` (8 simdgroups `4x2`), `BKP=72`, double-buffered weight
 //     tile `SMEM = 2 * 64 * 72 * 2 = 18,432 B <= 32 KiB`, 1 `threadgroup_barrier` per K=64 step
-//     (prefetch next Q4-G64 block overlapped with NAX MMA). Used by `GateUpSwiglu` at all row
-//     counts and `Down` up to `DOWN_BM128_MAX_TOKENS`.
+//     (prefetch next Q4-G64 block overlapped with NAX MMA). Used for both `GateUpSwiglu` and
+//     `Down` when `num_tokens <= COMPACT_BM128_MAX_TOKENS` (`1024`).
 //   - `BM=64, BN=64, BK=64`: `TG=128` (4 simdgroups `2x2`), `BKP=72`, single-buffered weight
 //     tile `SMEM = 64 * 72 * 2 = 9,216 B`, 2 `threadgroup_barrier`s per K=64 step (verbatim
-//     main kernel + dense `BM=64` active tiles emitted by `RouteScanTiles` for `M > border`).
+//     main kernels for both `GateUpSwiglu` and `Down` when `num_tokens > COMPACT_BM128_MAX_TOKENS`,
+//     verified 0-byte LLVM AIR diff vs main `9dbc4e5b`).
 // All accumulators, fragments, and row offsets stay in explicit named SSA registers
 // (0 LLVM AIR stack allocas across all graphs).
 //
 // Grid:
-//   - Gate+Up SwiGLU (`BM=128`): `(half_n / 32, max_active_tiles_bm128, 1)`
-//   - Down (`BM=128`):           `(n_dim / 64,  max_active_tiles_bm128, 1)`
-//   - Down (`BM=64`):            `(n_dim / 64,  max_active_tiles_bm64,  1)`
+//   - Gate+Up SwiGLU: `(half_n / 32, max_active_tiles_for_bm, 1)`
+//   - Down:           `(n_dim / 64,  max_active_tiles_for_bm, 1)`
 //   Threadgroups with `gid.y >= tile_count[0]` exit immediately in 1 cycle.
 
 #ifndef QS_NAX_BF16_MOE_COMPACT_Q4G64_CORE_QKH_HPP
@@ -307,15 +307,19 @@ struct NaxBf16MoeCompactQ4Store {
 };
 
 struct NaxBf16MoeCompactQ4GateUpSwigluLoader {
+    typedef NaxBf16MoeCompactQ4Loader<true, true, 64> Impl;
+    template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); }
+};
+struct NaxBf16MoeCompactQ4GateUpSwigluBm128Loader {
     typedef NaxBf16MoeCompactQ4Loader<true, true, 128> Impl;
     template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); }
 };
 struct NaxBf16MoeCompactQ4DownLoader {
-    typedef NaxBf16MoeCompactQ4Loader<false, false, 128> Impl;
+    typedef NaxBf16MoeCompactQ4Loader<false, false, 64> Impl;
     template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); }
 };
-struct NaxBf16MoeCompactQ4DownBm64Loader {
-    typedef NaxBf16MoeCompactQ4Loader<false, false, 64> Impl;
+struct NaxBf16MoeCompactQ4DownBm128Loader {
+    typedef NaxBf16MoeCompactQ4Loader<false, false, 128> Impl;
     template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); }
 };
 struct NaxBf16MoeCompactQ4GateUpSwigluStore {
@@ -569,10 +573,17 @@ struct NaxBf16MoeCompactQ4G64Core {
             const int lr11 = 24 + int(fc.y);
             const int out_col = out_col_base + int(fc.x);
 
-            storeDownRow<Store>(b, row_start, tm, lr00, rows_left, ldy, out_col, c00_lo, c01_lo);
-            storeDownRow<Store>(b, row_start, tm, lr01, rows_left, ldy, out_col, c00_hi, c01_hi);
-            storeDownRow<Store>(b, row_start, tm, lr10, rows_left, ldy, out_col, c10_lo, c11_lo);
-            storeDownRow<Store>(b, row_start, tm, lr11, rows_left, ldy, out_col, c10_hi, c11_hi);
+            if constexpr (Loader::kPairSwiglu) {
+                storeSwigluRow<Loader, Store>(b, row_start, tm, lr00, rows_left, ldy, out_col, c00_lo, c01_lo);
+                storeSwigluRow<Loader, Store>(b, row_start, tm, lr01, rows_left, ldy, out_col, c00_hi, c01_hi);
+                storeSwigluRow<Loader, Store>(b, row_start, tm, lr10, rows_left, ldy, out_col, c10_lo, c11_lo);
+                storeSwigluRow<Loader, Store>(b, row_start, tm, lr11, rows_left, ldy, out_col, c10_hi, c11_hi);
+            } else {
+                storeDownRow<Store>(b, row_start, tm, lr00, rows_left, ldy, out_col, c00_lo, c01_lo);
+                storeDownRow<Store>(b, row_start, tm, lr01, rows_left, ldy, out_col, c00_hi, c01_hi);
+                storeDownRow<Store>(b, row_start, tm, lr10, rows_left, ldy, out_col, c10_lo, c11_lo);
+                storeDownRow<Store>(b, row_start, tm, lr11, rows_left, ldy, out_col, c10_hi, c11_hi);
+            }
             return;
         }
 

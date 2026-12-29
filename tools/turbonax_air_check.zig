@@ -1929,7 +1929,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_hc_affine_q8g64_pf_upmix_dir.metal",
         .file_mut = "air_hc_affine_q8g64_pf_upmix_mut.metal",
     },
-    // Proof 44: MoE Prefill Route Scan + Active-Tile Builder (`NaxBf16MoePrefillRouteScanTilesCore`).
+    // Proof 44: MoE Prefill Route Scan + Active-Tile Builder BM=64 (`NaxBf16MoePrefillRouteScanTilesCore`, verbatim main).
     .{
         .name = "nax_bf16_moe_prefill_route_scan_tiles",
         .filename = "nax_bf16_moe_prefill_route_scan_tiles_metal.metal",
@@ -1962,7 +1962,40 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_moe_pf_scan_dir.metal",
         .file_mut = "air_moe_pf_scan_mut.metal",
     },
-    // Proof 41: MoE Compact Active-Tile Q4-G64 Gate+Up SwiGLU (`NaxBf16MoeCompactQ4G64Core`).
+    // Proof 44b: MoE Prefill Route Scan + Active-Tile Builder BM=128 (`NaxBf16MoePrefillRouteScanTilesCore`).
+    .{
+        .name = "nax_bf16_moe_prefill_route_scan_tiles_bm128",
+        .filename = "nax_bf16_moe_prefill_route_scan_tiles_bm128_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_bf16_moe_prefill_route_scan_tiles_bm128(",
+        .gen_fn = "qs_fus__nax_bf16_moe_prefill_route_scan_tiles_bm128",
+        .dir_fn = "qs_direct__nax_bf16_moe_prefill_route_scan_tiles_bm128",
+        .direct_tail =
+        \\struct QsDirectMoeRouteScanTilesBm128Binding {
+        \\    typedef ::qs_hooks::NaxBf16MoeRouteScanTilesBm128Loader in_t;
+        \\    typedef ::qs_hooks::NaxBf16MoeRouteScanTilesStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_bf16_moe_prefill_route_scan_tiles_bm128(
+        \\    QS_BUF_IN(qs_u32, qs__op_counts, 0),
+        \\    QS_BUF_OUT(qs_u32, qs__op_offsets, 1),
+        \\    QS_BUF_OUT(qs_u32, qs__op_tiles, 2),
+        \\    QS_BUF_OUT(qs_u32, qs__op_tile_count, 3),
+        \\    QS_PARAM(::qs_gen__nax_bf16_moe_prefill_route_scan_tiles_bm128__metal::Params, qs__params, 4)
+        \\    QS_METAL_MIN_TIDX_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_bf16_moe_prefill_route_scan_tiles_bm128__metal::Bindings qs__b = { qs__op_counts, qs__op_offsets, qs__op_tiles, qs__op_tile_count };
+        \\    QS_SHARED(qs_u32, qs__tg_totals, 256u) __attribute__((aligned(16)));
+        \\    QS_SHARED(qs_u32, qs__tg_ntiles, 256u) __attribute__((aligned(16)));
+        \\    ::qs_cores::NaxBf16MoePrefillRouteScanTilesCore::template run<QsDirectMoeRouteScanTilesBm128Binding>(qs__b, qs__params, qs__tg_totals, qs__tg_ntiles QS_METAL_MIN_TIDX_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "Store::storeTileCount(b, total_tiles);",
+        .mut_replacement = "Store::storeTileCount(b, total_tiles + 1u);",
+        .file_gen = "air_moe_pf_scan128_gen.metal",
+        .file_dir = "air_moe_pf_scan128_dir.metal",
+        .file_mut = "air_moe_pf_scan128_mut.metal",
+    },
+    // Proof 41: MoE Compact Active-Tile Q4-G64 Gate+Up SwiGLU BM=64 (`NaxBf16MoeCompactQ4G64Core`, verbatim main).
     .{
         .name = "nax_bf16_moe_compact_q4_g64_gateup_swiglu",
         .filename = "nax_bf16_moe_compact_q4_g64_gateup_swiglu_metal.metal",
@@ -1988,7 +2021,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\    QS_METAL_MIN_TIDX_ATTRS
         \\) {
         \\    ::qs_gen__nax_bf16_moe_compact_q4_g64_gateup_swiglu__metal::Bindings qs__b = { qs__op_x, qs__op_w_q, qs__op_w_s, qs__op_w_b, qs__op_tiles, qs__op_tile_count, qs__op_row_map, qs__op_sigtab, qs__op_y };
-        \\    QS_SHARED(qs_native_bf16, qs__tg_ws, 9216u) __attribute__((aligned(16)));
+        \\    QS_SHARED(qs_native_bf16, qs__tg_ws, 4608u) __attribute__((aligned(16)));
         \\    ::qs_cores::NaxBf16MoeCompactQ4G64Core::template run<QsDirectMoeCompactQ4GateUpBinding>(qs__b, qs__params, qs__tg_ws QS_METAL_MIN_TIDX_PASS_ATTRS);
         \\}
         \\
@@ -1999,7 +2032,44 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_moe_pf_gu_dir.metal",
         .file_mut = "air_moe_pf_gu_mut.metal",
     },
-    // Proof 42: MoE Compact Active-Tile Q4-G64 Down (`NaxBf16MoeCompactQ4G64Core`).
+    // Proof 41b: MoE Compact Active-Tile Q4-G64 Gate+Up SwiGLU BM=128 (`NaxBf16MoeCompactQ4G64Core`).
+    .{
+        .name = "nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128",
+        .filename = "nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128(",
+        .gen_fn = "qs_fus__nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128",
+        .dir_fn = "qs_direct__nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128",
+        .direct_tail =
+        \\struct QsDirectMoeCompactQ4GateUpBm128Binding {
+        \\    typedef ::qs_hooks::NaxBf16MoeCompactQ4GateUpSwigluBm128Loader in_t;
+        \\    typedef ::qs_hooks::NaxBf16MoeCompactQ4GateUpSwigluStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128(
+        \\    QS_BUF_IN(qs_bf16, qs__op_x, 0),
+        \\    QS_BUF_IN(qs_u32, qs__op_w_q, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_w_s, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_w_b, 3),
+        \\    QS_BUF_IN(qs_u32, qs__op_tiles, 4),
+        \\    QS_BUF_IN(qs_u32, qs__op_tile_count, 5),
+        \\    QS_BUF_IN(qs_u32, qs__op_row_map, 6),
+        \\    QS_BUF_IN(qs_bf16, qs__op_sigtab, 7),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_y, 8),
+        \\    QS_PARAM(::qs_gen__nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128__metal::Params, qs__params, 9)
+        \\    QS_METAL_MIN_TIDX_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128__metal::Bindings qs__b = { qs__op_x, qs__op_w_q, qs__op_w_s, qs__op_w_b, qs__op_tiles, qs__op_tile_count, qs__op_row_map, qs__op_sigtab, qs__op_y };
+        \\    QS_SHARED(qs_native_bf16, qs__tg_ws, 9216u) __attribute__((aligned(16)));
+        \\    ::qs_cores::NaxBf16MoeCompactQ4G64Core::template run<QsDirectMoeCompactQ4GateUpBm128Binding>(qs__b, qs__params, qs__tg_ws QS_METAL_MIN_TIDX_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "bfloat(a0 * bfloat(u4[0]))",
+        .mut_replacement = "bfloat(a0 * bfloat(u4[0]) + bfloat(1.0f))",
+        .file_gen = "air_moe_pf_gu128_gen.metal",
+        .file_dir = "air_moe_pf_gu128_dir.metal",
+        .file_mut = "air_moe_pf_gu128_mut.metal",
+    },
+    // Proof 42: MoE Compact Active-Tile Q4-G64 Down BM=64 (`NaxBf16MoeCompactQ4G64Core`, verbatim main).
     .{
         .name = "nax_bf16_moe_compact_q4_g64_down",
         .filename = "nax_bf16_moe_compact_q4_g64_down_metal.metal",
@@ -2023,7 +2093,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\    QS_METAL_MIN_TIDX_ATTRS
         \\) {
         \\    ::qs_gen__nax_bf16_moe_compact_q4_g64_down__metal::Bindings qs__b = { qs__op_x, qs__op_w_q, qs__op_w_s, qs__op_w_b, qs__op_tiles, qs__op_tile_count, qs__op_y };
-        \\    QS_SHARED(qs_native_bf16, qs__tg_ws, 9216u) __attribute__((aligned(16)));
+        \\    QS_SHARED(qs_native_bf16, qs__tg_ws, 4608u) __attribute__((aligned(16)));
         \\    ::qs_cores::NaxBf16MoeCompactQ4G64Core::template run<QsDirectMoeCompactQ4DownBinding>(qs__b, qs__params, qs__tg_ws QS_METAL_MIN_TIDX_PASS_ATTRS);
         \\}
         \\
@@ -2034,19 +2104,19 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_moe_pf_dn_dir.metal",
         .file_mut = "air_moe_pf_dn_mut.metal",
     },
-    // Proof 42b: MoE Compact Active-Tile Q4-G64 Down BM=64 (`NaxBf16MoeCompactQ4G64Core`).
+    // Proof 42b: MoE Compact Active-Tile Q4-G64 Down BM=128 (`NaxBf16MoeCompactQ4G64Core`).
     .{
-        .name = "nax_bf16_moe_compact_q4_g64_down_bm64",
-        .filename = "nax_bf16_moe_compact_q4_g64_down_bm64_metal.metal",
-        .k_marker = "QS_KERNEL qs_fus__nax_bf16_moe_compact_q4_g64_down_bm64(",
-        .gen_fn = "qs_fus__nax_bf16_moe_compact_q4_g64_down_bm64",
-        .dir_fn = "qs_direct__nax_bf16_moe_compact_q4_g64_down_bm64",
+        .name = "nax_bf16_moe_compact_q4_g64_down_bm128",
+        .filename = "nax_bf16_moe_compact_q4_g64_down_bm128_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_bf16_moe_compact_q4_g64_down_bm128(",
+        .gen_fn = "qs_fus__nax_bf16_moe_compact_q4_g64_down_bm128",
+        .dir_fn = "qs_direct__nax_bf16_moe_compact_q4_g64_down_bm128",
         .direct_tail =
-        \\struct QsDirectMoeCompactQ4DownBm64Binding {
-        \\    typedef ::qs_hooks::NaxBf16MoeCompactQ4DownBm64Loader in_t;
+        \\struct QsDirectMoeCompactQ4DownBm128Binding {
+        \\    typedef ::qs_hooks::NaxBf16MoeCompactQ4DownBm128Loader in_t;
         \\    typedef ::qs_hooks::NaxBf16MoeCompactQ4DownStore store_t;
         \\};
-        \\QS_KERNEL qs_direct__nax_bf16_moe_compact_q4_g64_down_bm64(
+        \\QS_KERNEL qs_direct__nax_bf16_moe_compact_q4_g64_down_bm128(
         \\    QS_BUF_IN(qs_bf16, qs__op_x, 0),
         \\    QS_BUF_IN(qs_u32, qs__op_w_q, 1),
         \\    QS_BUF_IN(qs_bf16, qs__op_w_s, 2),
@@ -2054,20 +2124,20 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\    QS_BUF_IN(qs_u32, qs__op_tiles, 4),
         \\    QS_BUF_IN(qs_u32, qs__op_tile_count, 5),
         \\    QS_BUF_OUT(qs_bf16, qs__op_y, 6),
-        \\    QS_PARAM(::qs_gen__nax_bf16_moe_compact_q4_g64_down_bm64__metal::Params, qs__params, 7)
+        \\    QS_PARAM(::qs_gen__nax_bf16_moe_compact_q4_g64_down_bm128__metal::Params, qs__params, 7)
         \\    QS_METAL_MIN_TIDX_ATTRS
         \\) {
-        \\    ::qs_gen__nax_bf16_moe_compact_q4_g64_down_bm64__metal::Bindings qs__b = { qs__op_x, qs__op_w_q, qs__op_w_s, qs__op_w_b, qs__op_tiles, qs__op_tile_count, qs__op_y };
-        \\    QS_SHARED(qs_native_bf16, qs__tg_ws, 4608u) __attribute__((aligned(16)));
-        \\    ::qs_cores::NaxBf16MoeCompactQ4G64Core::template run<QsDirectMoeCompactQ4DownBm64Binding>(qs__b, qs__params, qs__tg_ws QS_METAL_MIN_TIDX_PASS_ATTRS);
+        \\    ::qs_gen__nax_bf16_moe_compact_q4_g64_down_bm128__metal::Bindings qs__b = { qs__op_x, qs__op_w_q, qs__op_w_s, qs__op_w_b, qs__op_tiles, qs__op_tile_count, qs__op_y };
+        \\    QS_SHARED(qs_native_bf16, qs__tg_ws, 9216u) __attribute__((aligned(16)));
+        \\    ::qs_cores::NaxBf16MoeCompactQ4G64Core::template run<QsDirectMoeCompactQ4DownBm128Binding>(qs__b, qs__params, qs__tg_ws QS_METAL_MIN_TIDX_PASS_ATTRS);
         \\}
         \\
         ,
         .mut_needle = "bfloat(v0[0])",
         .mut_replacement = "bfloat(v0[0] + 1.0f)",
-        .file_gen = "air_moe_pf_dn64_gen.metal",
-        .file_dir = "air_moe_pf_dn64_dir.metal",
-        .file_mut = "air_moe_pf_dn64_mut.metal",
+        .file_gen = "air_moe_pf_dn128_gen.metal",
+        .file_dir = "air_moe_pf_dn128_dir.metal",
+        .file_mut = "air_moe_pf_dn128_mut.metal",
     },
     // Proof 43: MoE Deterministic Gather-Reduce + Shared Gate (`NaxBf16MoeGatherReduceCore`).
     .{
@@ -3436,6 +3506,151 @@ fn runProof(
 }
 
 // ---------------------------------------------------------------------------
+// Phase 1b: 0-Byte Verbatim-Main Metal 4.0 AIR Proofs for MoE Prefill BM=64
+// ---------------------------------------------------------------------------
+
+const VerbatimMainAirProof = struct {
+    name: []const u8,
+    filename: []const u8,
+    fn_name: []const u8,
+    guard_start: []const u8,
+    guard_end: []const u8,
+    ref_header: []const u8,
+    mut_needle: []const u8,
+    mut_replacement: []const u8,
+    file_gen: []const u8,
+    file_ref: []const u8,
+    file_mut: []const u8,
+};
+
+const MAIN_9DBC4E5B_MOE_ROUTE_HDR = @embedFile("air_refs/main_9dbc4e5b_nax_bf16_moe_prefill_route_core.qkh.hpp");
+const MAIN_9DBC4E5B_MOE_COMPACT_HDR = @embedFile("air_refs/main_9dbc4e5b_nax_bf16_moe_compact_q4g64_core.qkh.hpp");
+
+const MOE_BM64_VERBATIM_MAIN_PROOFS = [_]VerbatimMainAirProof{
+    .{
+        .name = "main_9dbc4e5b_verbatim_moe_route_scan_tiles_bm64",
+        .filename = "nax_bf16_moe_prefill_route_scan_tiles_metal.metal",
+        .fn_name = "qs_fus__nax_bf16_moe_prefill_route_scan_tiles",
+        .guard_start = "#ifndef QS_NAX_BF16_MOE_PREFILL_ROUTE_CORE_QKH_HPP",
+        .guard_end = "#endif // QS_NAX_BF16_MOE_PREFILL_ROUTE_CORE_QKH_HPP",
+        .ref_header = MAIN_9DBC4E5B_MOE_ROUTE_HDR,
+        .mut_needle = "Store::storeTileCount(b, total_tiles);",
+        .mut_replacement = "Store::storeTileCount(b, total_tiles + 1u);",
+        .file_gen = "air_moe_main_scan64_gen.metal",
+        .file_ref = "air_moe_main_scan64_ref.metal",
+        .file_mut = "air_moe_main_scan64_mut.metal",
+    },
+    .{
+        .name = "main_9dbc4e5b_verbatim_moe_compact_gateup_swiglu_bm64",
+        .filename = "nax_bf16_moe_compact_q4_g64_gateup_swiglu_metal.metal",
+        .fn_name = "qs_fus__nax_bf16_moe_compact_q4_g64_gateup_swiglu",
+        .guard_start = "#ifndef QS_NAX_BF16_MOE_COMPACT_Q4G64_CORE_QKH_HPP",
+        .guard_end = "#endif // QS_NAX_BF16_MOE_COMPACT_Q4G64_CORE_QKH_HPP",
+        .ref_header = MAIN_9DBC4E5B_MOE_COMPACT_HDR,
+        .mut_needle = "bfloat(a0 * bfloat(u4[0]))",
+        .mut_replacement = "bfloat(a0 * bfloat(u4[0]) + bfloat(1.0f))",
+        .file_gen = "air_moe_main_gu64_gen.metal",
+        .file_ref = "air_moe_main_gu64_ref.metal",
+        .file_mut = "air_moe_main_gu64_mut.metal",
+    },
+    .{
+        .name = "main_9dbc4e5b_verbatim_moe_compact_down_bm64",
+        .filename = "nax_bf16_moe_compact_q4_g64_down_metal.metal",
+        .fn_name = "qs_fus__nax_bf16_moe_compact_q4_g64_down",
+        .guard_start = "#ifndef QS_NAX_BF16_MOE_COMPACT_Q4G64_CORE_QKH_HPP",
+        .guard_end = "#endif // QS_NAX_BF16_MOE_COMPACT_Q4G64_CORE_QKH_HPP",
+        .ref_header = MAIN_9DBC4E5B_MOE_COMPACT_HDR,
+        .mut_needle = "bfloat(v0[0])",
+        .mut_replacement = "bfloat(v0[0] + 1.0f)",
+        .file_gen = "air_moe_main_dn64_gen.metal",
+        .file_ref = "air_moe_main_dn64_ref.metal",
+        .file_mut = "air_moe_main_dn64_mut.metal",
+    },
+};
+
+fn spliceGuardedHeader(
+    allocator: std.mem.Allocator,
+    generated_src: []const u8,
+    guard_start: []const u8,
+    guard_end: []const u8,
+    replacement_header: []const u8,
+) ![]u8 {
+    const start_pos = std.mem.indexOf(u8, generated_src, guard_start) orelse return error.MissingVerbatimHeaderStart;
+    const end_pos = std.mem.indexOfPos(u8, generated_src, start_pos + guard_start.len, guard_end) orelse return error.MissingVerbatimHeaderEnd;
+    const ref_start = std.mem.indexOf(u8, replacement_header, guard_start) orelse return error.MissingVerbatimRefStart;
+    const ref_end = std.mem.indexOfPos(u8, replacement_header, ref_start + guard_start.len, guard_end) orelse return error.MissingVerbatimRefEnd;
+    return std.mem.concat(allocator, u8, &.{
+        generated_src[0..start_pos],
+        replacement_header[ref_start .. ref_end + guard_end.len],
+        generated_src[end_pos + guard_end.len ..],
+    });
+}
+
+fn runVerbatimMainAirProof(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cwd: std.Io.Dir,
+    tc: MetalToolchain,
+    generated_dir: []const u8,
+    work_dir: []const u8,
+    proof: VerbatimMainAirProof,
+) !void {
+    const src_path = try std.fs.path.join(allocator, &.{ generated_dir, proof.filename });
+    defer allocator.free(src_path);
+
+    const src = cwd.readFileAlloc(io, src_path, allocator, .limited(MAX_SRC_BYTES)) catch |err| {
+        std.debug.print(
+            "[turbonax-air-check] FAIL ({s}): cannot read generated shader '{s}': {s}\n",
+            .{ proof.name, src_path, @errorName(err) },
+        );
+        return err;
+    };
+    defer allocator.free(src);
+
+    const ref_src = try spliceGuardedHeader(allocator, src, proof.guard_start, proof.guard_end, proof.ref_header);
+    defer allocator.free(ref_src);
+
+    if (std.mem.indexOf(u8, proof.ref_header, proof.mut_needle) == null) {
+        std.debug.print(
+            "[turbonax-air-check] FAIL ({s}): missing mutant anchor '{s}' in embedded main reference\n",
+            .{ proof.name, proof.mut_needle },
+        );
+        return error.MissingMutantAnchor;
+    }
+    const mut_hdr = try std.mem.replaceOwned(u8, allocator, proof.ref_header, proof.mut_needle, proof.mut_replacement);
+    defer allocator.free(mut_hdr);
+    const mut_src = try spliceGuardedHeader(allocator, src, proof.guard_start, proof.guard_end, mut_hdr);
+    defer allocator.free(mut_src);
+
+    const p_gen = try std.fs.path.join(allocator, &.{ work_dir, proof.file_gen });
+    defer allocator.free(p_gen);
+    const p_ref = try std.fs.path.join(allocator, &.{ work_dir, proof.file_ref });
+    defer allocator.free(p_ref);
+    const p_mut = try std.fs.path.join(allocator, &.{ work_dir, proof.file_mut });
+    defer allocator.free(p_mut);
+
+    try cwd.writeFile(io, .{ .sub_path = p_gen, .data = src });
+    try cwd.writeFile(io, .{ .sub_path = p_ref, .data = ref_src });
+    try cwd.writeFile(io, .{ .sub_path = p_mut, .data = mut_src });
+
+    var out_g = try compileMetal4TextAirStdout(allocator, io, tc, p_gen, .mlx_safe, false, false, false);
+    defer out_g.deinit(allocator);
+    var out_r = try compileMetal4TextAirStdout(allocator, io, tc, p_ref, .mlx_safe, false, false, false);
+    defer out_r.deinit(allocator);
+    var out_m = try compileMetal4TextAirStdout(allocator, io, tc, p_mut, .mlx_safe, false, false, false);
+    defer out_m.deinit(allocator);
+
+    const ng = try extractNormalizedFnAndAttrsIr(allocator, out_g.stdout, proof.fn_name);
+    defer allocator.free(ng);
+    const nr = try extractNormalizedFnAndAttrsIr(allocator, out_r.stdout, proof.fn_name);
+    defer allocator.free(nr);
+    const nm = try extractNormalizedFnAndAttrsIr(allocator, out_m.stdout, proof.fn_name);
+    defer allocator.free(nm);
+
+    try checkPairAndMutant(proof.name, ng, nr, nm);
+}
+
+// ---------------------------------------------------------------------------
 // Phase 2: Parallel All-Shader Metal 4.0 AIR Lint
 // ---------------------------------------------------------------------------
 
@@ -4074,9 +4289,14 @@ pub fn main(init: std.process.Init) !void {
     defer maybe_tc.?.deinit(allocator);
     const tc = maybe_tc.?;
 
-    // Phase 1: 3 byte-for-byte DAG == direct + +1.0f mutant proofs.
+    // Phase 1: byte-for-byte DAG == direct + mutant proofs.
     for (TURBONAX_AIR_PROOFS) |proof| {
         try runProof(allocator, io, cwd, tc, gen_dir, work_dir, proof);
+    }
+
+    // Phase 1b: 0-byte verbatim-main (9dbc4e5b) Metal 4.0 AIR proofs for MoE prefill BM=64 (>1024 rows).
+    for (MOE_BM64_VERBATIM_MAIN_PROOFS) |vproof| {
+        try runVerbatimMainAirProof(allocator, io, cwd, tc, gen_dir, work_dir, vproof);
     }
 
     // Phase 2: Parallel all-shader Metal 4.0 AIR lint across every shader in turbonax_fusion_generated.zig.
@@ -4732,4 +4952,38 @@ test "turbonax-air-check: NONFINITE_ALLOWLIST is sorted, unique, and enforces re
         error.StaleNonfiniteAllowlist,
         runNonFiniteSourceLint(a, io, cwd, tmp_path, &stale_missing, true, true),
     );
+}
+
+test "turbonax-air-check: spliceGuardedHeader replaces guarded region and fails closed on missing guards" {
+    const a = std.testing.allocator;
+    const gen =
+        \\// prefix
+        \\#ifndef MY_HDR
+        \\#define MY_HDR
+        \\int v = 2;
+        \\#endif // MY_HDR
+        \\// suffix
+        \\
+    ;
+    const ref =
+        \\// ref comment
+        \\#ifndef MY_HDR
+        \\#define MY_HDR
+        \\int v = 1;
+        \\#endif // MY_HDR
+        \\
+    ;
+    const spliced = try spliceGuardedHeader(a, gen, "#ifndef MY_HDR", "#endif // MY_HDR", ref);
+    defer a.free(spliced);
+    try std.testing.expectEqualStrings(
+        \\// prefix
+        \\#ifndef MY_HDR
+        \\#define MY_HDR
+        \\int v = 1;
+        \\#endif // MY_HDR
+        \\// suffix
+        \\
+    , spliced);
+    try std.testing.expectError(error.MissingVerbatimHeaderStart, spliceGuardedHeader(a, gen, "#ifndef MISSING", "#endif // MY_HDR", ref));
+    try std.testing.expectError(error.MissingVerbatimHeaderEnd, spliceGuardedHeader(a, gen, "#ifndef MY_HDR", "#endif // MISSING", ref));
 }

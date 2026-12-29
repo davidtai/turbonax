@@ -2,15 +2,17 @@
 //! Composable Metal 4.0 KGDAG graphs for Compact Active-Tile Affine Q4-G64 MoE Prefill
 //! (`turbonax_nax_bf16`).
 //!
-//! Eight composable graphs spanning 5 cores with zero silent fallback and 0 stack allocas:
-//!   1. `graph_nax_bf16_moe_prefill_route_hist`           (`NaxBf16MoePrefillRouteHistCore`)
-//!   2. `graph_nax_bf16_moe_prefill_route_scan_tiles`     (`NaxBf16MoePrefillRouteScanTilesCore`)
-//!   3. `graph_nax_bf16_moe_prefill_route_scatter`        (`NaxBf16MoePrefillRouteScatterCore`)
-//!   4. `graph_nax_bf16_moe_compact_q4_g64_gateup_swiglu` (`NaxBf16MoeCompactQ4G64Core`, Mapped+PairSwiglu, BM=128)
-//!   5. `graph_nax_bf16_moe_compact_q4_g64_down`          (`NaxBf16MoeCompactQ4G64Core`, Direct, BM=128)
-//!   6. `graph_nax_bf16_moe_compact_q4_g64_down_bm64`     (`NaxBf16MoeCompactQ4G64Core`, Direct, BM=64)
-//!   7. `graph_nax_bf16_moe_gather_reduce_plain_bf16`     (`NaxBf16MoeGatherReduceCore`, Plain)
-//!   8. `graph_nax_bf16_moe_gather_reduce_shared_bf16`    (`NaxBf16MoeGatherReduceCore`, SharedGate)
+//! Ten composable graphs spanning 5 cores with zero silent fallback and 0 stack allocas:
+//!   1.  `graph_nax_bf16_moe_prefill_route_hist`                 (`NaxBf16MoePrefillRouteHistCore`)
+//!   2.  `graph_nax_bf16_moe_prefill_route_scan_tiles`           (`NaxBf16MoePrefillRouteScanTilesCore`, BM=64 verbatim main)
+//!   3.  `graph_nax_bf16_moe_prefill_route_scan_tiles_bm128`     (`NaxBf16MoePrefillRouteScanTilesCore`, BM=128)
+//!   4.  `graph_nax_bf16_moe_prefill_route_scatter`              (`NaxBf16MoePrefillRouteScatterCore`)
+//!   5.  `graph_nax_bf16_moe_compact_q4_g64_gateup_swiglu`       (`NaxBf16MoeCompactQ4G64Core`, Mapped+PairSwiglu, BM=64 verbatim main)
+//!   6.  `graph_nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128` (`NaxBf16MoeCompactQ4G64Core`, Mapped+PairSwiglu, BM=128)
+//!   7.  `graph_nax_bf16_moe_compact_q4_g64_down`                (`NaxBf16MoeCompactQ4G64Core`, Direct, BM=64 verbatim main)
+//!   8.  `graph_nax_bf16_moe_compact_q4_g64_down_bm128`          (`NaxBf16MoeCompactQ4G64Core`, Direct, BM=128)
+//!   9.  `graph_nax_bf16_moe_gather_reduce_plain_bf16`           (`NaxBf16MoeGatherReduceCore`, Plain)
+//!   10. `graph_nax_bf16_moe_gather_reduce_shared_bf16`          (`NaxBf16MoeGatherReduceCore`, SharedGate)
 
 const std = @import("std");
 const fusion = @import("quickgroup_fusion");
@@ -275,31 +277,6 @@ pub const graph_nax_bf16_moe_prefill_route_hist: tree.Graph = .{
     },
 };
 
-const node_route_scan_tiles_loader = tree.KernelNode.init(
-    "nax_bf16_moe_route_scan_tiles_loader",
-    .{
-        .role = .source_loader,
-        .in_arity = 0,
-        .out_arity = 1,
-        .granularity = .row_segment,
-        .supported_tiles = &TILES_ROUTE,
-        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &.{roBuf("counts", VT_U32)},
-        .needs_context = ROW_COL_CONTEXT,
-        .load_schedule = .default,
-        .block_m = 1,
-        .block_k = ROUTE_BLOCK_SIZE,
-        .cpp_symbol = "NaxBf16MoeRouteScanTilesLoader",
-        .cpp_header = ROUTE_HDR,
-    },
-    refStub("nax_bf16_moe_route_scan_tiles_loader"),
-    METAL_ONLY_BACKEND,
-    null,
-    null,
-);
-
 const node_route_scan_tiles_store = tree.KernelNode.init(
     "nax_bf16_moe_route_scan_tiles_store",
     .{
@@ -329,37 +306,80 @@ const node_route_scan_tiles_store = tree.KernelNode.init(
     null,
 );
 
-pub const graph_nax_bf16_moe_prefill_route_scan_tiles: tree.Graph = .{
-    .single = .{
-        .map = tree.MapCore.initTypedSmem(
-            "nax_bf16_moe_prefill_route_scan_tiles",
-            .{
-                .role = .core_map,
-                .in_arity = 1,
-                .out_arity = 1,
-                .granularity = .row_segment,
-                .supported_tiles = &TILES_ROUTE,
-                .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
-                .width_ratio = RATIO_1_1,
-                .output_transform = .none,
-                .operands = &.{ scalarU32("num_blocks"), scalarU32("num_experts"), scalarU32("bm64_tiles_base") },
-                .needs_context = c.ContextMask.empty,
-                .load_schedule = .default,
-                .block_m = 1,
-                .block_k = ROUTE_BLOCK_SIZE,
-                .cpp_symbol = "NaxBf16MoePrefillRouteScanTilesCore",
-                .cpp_header = ROUTE_HDR,
-            },
-            ROOT_OPERAND_CONSTRAINTS,
-            &SMEM_ROUTE_SCAN_TILES,
-            .minimal_tidx,
-            refStub("nax_bf16_moe_prefill_route_scan_tiles"),
-            METAL_ONLY_BACKEND,
-            .{ .in = &node_route_scan_tiles_loader, .store = &node_route_scan_tiles_store },
-            makeMapSlots(&TILES_ROUTE, VT_U32, VT_U32, VT_U32),
-        ),
-    },
-};
+fn makeRouteScanTilesGraph(comptime id: []const u8, comptime bm: u32) tree.Graph {
+    comptime {
+        if (bm != COMPACT_BM and bm != COMPACT_BM64) @compileError("route scan_tiles bm must be 64 or 128");
+    }
+    const loader_sym = if (bm == COMPACT_BM)
+        "NaxBf16MoeRouteScanTilesBm128Loader"
+    else
+        "NaxBf16MoeRouteScanTilesLoader";
+    const loader_node = comptime tree.KernelNode.init(
+        id ++ "_loader",
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_ROUTE,
+            .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{roBuf("counts", VT_U32)},
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = ROUTE_BLOCK_SIZE,
+            .cpp_symbol = loader_sym,
+            .cpp_header = ROUTE_HDR,
+        },
+        refStub(id ++ "_loader"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+    return .{
+        .single = .{
+            .map = tree.MapCore.initTypedSmem(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_ROUTE,
+                    .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{ scalarU32("num_blocks"), scalarU32("num_experts") },
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = ROUTE_BLOCK_SIZE,
+                    .cpp_symbol = "NaxBf16MoePrefillRouteScanTilesCore",
+                    .cpp_header = ROUTE_HDR,
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                &SMEM_ROUTE_SCAN_TILES,
+                .minimal_tidx,
+                refStub(id),
+                METAL_ONLY_BACKEND,
+                .{ .in = &loader_node, .store = &node_route_scan_tiles_store },
+                makeMapSlots(&TILES_ROUTE, VT_U32, VT_U32, VT_U32),
+            ),
+        },
+    };
+}
+
+pub const graph_nax_bf16_moe_prefill_route_scan_tiles: tree.Graph = makeRouteScanTilesGraph(
+    "nax_bf16_moe_prefill_route_scan_tiles",
+    COMPACT_BM64,
+);
+
+pub const graph_nax_bf16_moe_prefill_route_scan_tiles_bm128: tree.Graph = makeRouteScanTilesGraph(
+    "nax_bf16_moe_prefill_route_scan_tiles_bm128",
+    COMPACT_BM,
+);
 
 const node_route_scatter_loader = tree.KernelNode.init(
     "nax_bf16_moe_route_scatter_loader",
@@ -473,7 +493,6 @@ fn makeCompactQ4Graph(
 ) tree.Graph {
     comptime {
         if (bm != COMPACT_BM and bm != COMPACT_BM64) @compileError("compact Q4 bm must be 64 or 128");
-        if (mapped_swiglu and bm != COMPACT_BM) @compileError("compact Q4 gateup_swiglu only uses BM=128");
     }
     const tiles: []const c.TileShape = if (bm == COMPACT_BM) &TILES_COMPACT_BM128 else &TILES_COMPACT_BM64;
     const smem: []const c.SmemArrayDecl = if (bm == COMPACT_BM) &SMEM_COMPACT_Q4_BM128 else &SMEM_COMPACT_Q4_BM64;
@@ -491,11 +510,9 @@ fn makeCompactQ4Graph(
     };
     const in_ops: []const c.OperandDecl = if (mapped_swiglu) &ops_mapped_swiglu else &ops_base;
     const loader_sym = if (mapped_swiglu)
-        "NaxBf16MoeCompactQ4GateUpSwigluLoader"
-    else if (bm == COMPACT_BM)
-        "NaxBf16MoeCompactQ4DownLoader"
+        (if (bm == COMPACT_BM) "NaxBf16MoeCompactQ4GateUpSwigluBm128Loader" else "NaxBf16MoeCompactQ4GateUpSwigluLoader")
     else
-        "NaxBf16MoeCompactQ4DownBm64Loader";
+        (if (bm == COMPACT_BM) "NaxBf16MoeCompactQ4DownBm128Loader" else "NaxBf16MoeCompactQ4DownLoader");
     const store_sym = if (mapped_swiglu) "NaxBf16MoeCompactQ4GateUpSwigluStore" else "NaxBf16MoeCompactQ4DownStore";
 
     const loader_node = comptime tree.KernelNode.init(
@@ -584,19 +601,25 @@ fn makeCompactQ4Graph(
 pub const graph_nax_bf16_moe_compact_q4_g64_gateup_swiglu: tree.Graph = makeCompactQ4Graph(
     "nax_bf16_moe_compact_q4_g64_gateup_swiglu",
     true,
+    COMPACT_BM64,
+);
+
+pub const graph_nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128: tree.Graph = makeCompactQ4Graph(
+    "nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128",
+    true,
     COMPACT_BM,
 );
 
 pub const graph_nax_bf16_moe_compact_q4_g64_down: tree.Graph = makeCompactQ4Graph(
     "nax_bf16_moe_compact_q4_g64_down",
     false,
-    COMPACT_BM,
+    COMPACT_BM64,
 );
 
-pub const graph_nax_bf16_moe_compact_q4_g64_down_bm64: tree.Graph = makeCompactQ4Graph(
-    "nax_bf16_moe_compact_q4_g64_down_bm64",
+pub const graph_nax_bf16_moe_compact_q4_g64_down_bm128: tree.Graph = makeCompactQ4Graph(
+    "nax_bf16_moe_compact_q4_g64_down_bm128",
     false,
-    COMPACT_BM64,
+    COMPACT_BM,
 );
 
 // =============================================================================
@@ -721,10 +744,12 @@ pub const graph_nax_bf16_moe_gather_reduce_shared_bf16: tree.Graph = makeGatherR
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_nax_bf16_moe_prefill_route_hist },
     .{ .graph = graph_nax_bf16_moe_prefill_route_scan_tiles },
+    .{ .graph = graph_nax_bf16_moe_prefill_route_scan_tiles_bm128 },
     .{ .graph = graph_nax_bf16_moe_prefill_route_scatter },
     .{ .graph = graph_nax_bf16_moe_compact_q4_g64_gateup_swiglu },
+    .{ .graph = graph_nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128 },
     .{ .graph = graph_nax_bf16_moe_compact_q4_g64_down },
-    .{ .graph = graph_nax_bf16_moe_compact_q4_g64_down_bm64 },
+    .{ .graph = graph_nax_bf16_moe_compact_q4_g64_down_bm128 },
     .{ .graph = graph_nax_bf16_moe_gather_reduce_plain_bf16, .math_mode = "precise" },
     .{ .graph = graph_nax_bf16_moe_gather_reduce_shared_bf16, .math_mode = "precise" },
 };
@@ -734,10 +759,12 @@ comptime {
     const param_checks = [_]struct { g: tree.Graph, sz: usize }{
         .{ .g = graph_nax_bf16_moe_prefill_route_hist, .sz = @sizeOf(MoePrefillRouteHistParams) },
         .{ .g = graph_nax_bf16_moe_prefill_route_scan_tiles, .sz = @sizeOf(MoePrefillRouteScanTilesParams) },
+        .{ .g = graph_nax_bf16_moe_prefill_route_scan_tiles_bm128, .sz = @sizeOf(MoePrefillRouteScanTilesParams) },
         .{ .g = graph_nax_bf16_moe_prefill_route_scatter, .sz = @sizeOf(MoePrefillRouteScatterParams) },
         .{ .g = graph_nax_bf16_moe_compact_q4_g64_gateup_swiglu, .sz = @sizeOf(MoeCompactQ4G64Params) },
+        .{ .g = graph_nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128, .sz = @sizeOf(MoeCompactQ4G64Params) },
         .{ .g = graph_nax_bf16_moe_compact_q4_g64_down, .sz = @sizeOf(MoeCompactQ4G64Params) },
-        .{ .g = graph_nax_bf16_moe_compact_q4_g64_down_bm64, .sz = @sizeOf(MoeCompactQ4G64Params) },
+        .{ .g = graph_nax_bf16_moe_compact_q4_g64_down_bm128, .sz = @sizeOf(MoeCompactQ4G64Params) },
         .{ .g = graph_nax_bf16_moe_gather_reduce_plain_bf16, .sz = @sizeOf(MoeGatherReduceParams) },
         .{ .g = graph_nax_bf16_moe_gather_reduce_shared_bf16, .sz = @sizeOf(MoeGatherReduceParams) },
     };
