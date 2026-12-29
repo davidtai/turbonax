@@ -15,6 +15,7 @@
 #include <metal_stdlib>
 #include <metal_simdgroup>
 #endif
+#include "nax_int8/hint4v2_halfbits_decode.qkh.hpp"
 
 #ifndef TNX_H4_DECODE_S1_K
 #error "TNX_H4_DECODE_S1_K must be defined by turbonax-fusion-gen from graphs.H4_DECODE_S1_K"
@@ -56,6 +57,7 @@ struct Hint4lGroupedS1Bf16Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool is_cold_offset = false;
+    QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 0u;
 
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE qs_u32 expert_u(QS_CONST_REF(Bindings) b, qs_u32 z) {
@@ -73,6 +75,41 @@ struct Hint4lColdS1Bf16Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool is_cold_offset = true;
+    QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 0u;
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE qs_u32 expert_u(QS_CONST_REF(Bindings) b, qs_u32 z) {
+        return z + b.qs__op_hot_meta[0];
+    }
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_rot[(size_t)ctx.row_idx * (size_t)TNX_H4_DECODE_S1_K + (size_t)ctx.col_idx];
+    }
+};
+
+struct Hint4v2S4D4ColdS1Bf16Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool is_cold_offset = true;
+    QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 1u;
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE qs_u32 expert_u(QS_CONST_REF(Bindings) b, qs_u32 z) {
+        return z + b.qs__op_hot_meta[0];
+    }
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_rot[(size_t)ctx.row_idx * (size_t)TNX_H4_DECODE_S1_K + (size_t)ctx.col_idx];
+    }
+};
+
+struct Hint4v2S16D16ColdS1Bf16Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool is_cold_offset = true;
+    QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 2u;
 
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE qs_u32 expert_u(QS_CONST_REF(Bindings) b, qs_u32 z) {
@@ -182,6 +219,62 @@ struct Hint4lMoeGroupedS1Core {
                        + metal::dot(float4(row[(w1 >> 16) & 0xFu], row[(w1 >> 20) & 0xFu], row[(w1 >> 24) & 0xFu], row[w1 >> 28]), x3);
         return d0 + d1;
     }
+
+    template <qs_u32 Fmt>
+    static QS_DEVICE QS_FORCEINLINE void decode16_fmt(
+        uint2 pw,
+        uint sel,
+        thread float4& w0,
+        thread float4& w1,
+        thread float4& w2,
+        thread float4& w3
+    ) {
+        if constexpr (Fmt == 0u) {
+            decode16_const_f32(pw, sel, w0, w1, w2, w3);
+        } else if constexpr (Fmt == 1u) {
+            float s, d;
+            ::qs_hooks::Hint4v2S4D4Params::decode_sd(sel, s, d);
+            ::qs_hooks::HalfBitsDecode::decode16_scale_shift(pw, s, d, w0, w1, w2, w3);
+        } else {
+            float s, d;
+            ::qs_hooks::Hint4v2S16D16Params::decode_sd(sel, s, d);
+            ::qs_hooks::HalfBitsDecode::decode16_scale_shift(pw, s, d, w0, w1, w2, w3);
+        }
+    }
+
+    template <qs_u32 Fmt>
+    static QS_DEVICE QS_FORCEINLINE float dot16_fmt_regs(
+        uint2 pw, uint sel, float4 x0, float4 x1, float4 x2, float4 x3
+    ) {
+        if constexpr (Fmt == 0u) {
+            return dot16_const_f32_regs(pw, sel, x0, x1, x2, x3);
+        } else {
+            float4 w0, w1, w2, w3;
+            decode16_fmt<Fmt>(pw, sel, w0, w1, w2, w3);
+            return dot16_wregs_f32(w0, w1, w2, w3, x0, x1, x2, x3);
+        }
+    }
+
+    template <qs_u32 Fmt, typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void load_sel_pair(
+        QS_CONST_REF(Bindings) b,
+        size_t g_idx,
+        uint chunk32,
+        uint m_sh0,
+        uint m_sh1,
+        thread uint& sel0,
+        thread uint& sel1
+    ) {
+        if constexpr (Fmt == 2u) {
+            const ushort ms16 = reinterpret_cast<const device ushort*>(b.qs__op_ms)[g_idx * 8u + size_t(chunk32)];
+            sel0 = uint(ms16 & 0xFFu);
+            sel1 = uint(ms16 >> 8u);
+        } else {
+            const ulong m64 = b.qs__op_ms[g_idx];
+            sel0 = uint((m64 >> m_sh0) & 0xFul);
+            sel1 = uint((m64 >> m_sh1) & 0xFul);
+        }
+    }
 #endif
 
     template <typename Binding, typename Bindings, typename Params>
@@ -219,7 +312,6 @@ struct Hint4lMoeGroupedS1Core {
 
         const device bfloat* X_ROT = reinterpret_cast<const device bfloat*>(b.qs__op_x_rot);
         device bfloat* Y = reinterpret_cast<device bfloat*>(b.qs__op_y);
-        const device ulong* MS = b.qs__op_ms;
         const device float* WS = b.qs__op_ws;
         const device uint* SORTED_PAIR = b.qs__op_sorted_pair;
 
@@ -242,18 +334,19 @@ struct Hint4lMoeGroupedS1Core {
                 const size_t g_idx1 = ms_base1 + size_t(g0) + size_t(blk4);
                 const uint4 pw0 = *reinterpret_cast<const device uint4*>(w_row0 + size_t(g0) * 128u + w_lane_off);
                 const uint4 pw1 = *reinterpret_cast<const device uint4*>(w_row1 + size_t(g0) * 128u + w_lane_off);
-                const ulong m64_0 = MS[g_idx0];
-                const ulong m64_1 = MS[g_idx1];
+                uint m00, m10, m01, m11;
+                load_sel_pair<Loader::kHint4Format>(b, g_idx0, chunk32, m_sh0, m_sh1, m00, m10);
+                load_sel_pair<Loader::kHint4Format>(b, g_idx1, chunk32, m_sh0, m_sh1, m01, m11);
                 const float ws0 = WS[g_idx0];
                 const float ws1 = WS[g_idx1];
                 const device bfloat* xp = x_ptr0 + size_t(g0) * 256u + x_lane_off;
                 float4 x0, x1, x2, x3;
                 load_x16_bf16(xp, x0, x1, x2, x3);
-                const float d0_0 = dot16_const_f32_regs(pw0.xy, uint((m64_0 >> m_sh0) & 0xFul), x0, x1, x2, x3);
-                const float d0_1 = dot16_const_f32_regs(pw1.xy, uint((m64_1 >> m_sh0) & 0xFul), x0, x1, x2, x3);
+                const float d0_0 = dot16_fmt_regs<Loader::kHint4Format>(pw0.xy, m00, x0, x1, x2, x3);
+                const float d0_1 = dot16_fmt_regs<Loader::kHint4Format>(pw1.xy, m01, x0, x1, x2, x3);
                 load_x16_bf16(xp + 16u, x0, x1, x2, x3);
-                const float d1_0 = dot16_const_f32_regs(pw0.zw, uint((m64_0 >> m_sh1) & 0xFul), x0, x1, x2, x3);
-                const float d1_1 = dot16_const_f32_regs(pw1.zw, uint((m64_1 >> m_sh1) & 0xFul), x0, x1, x2, x3);
+                const float d1_0 = dot16_fmt_regs<Loader::kHint4Format>(pw0.zw, m10, x0, x1, x2, x3);
+                const float d1_1 = dot16_fmt_regs<Loader::kHint4Format>(pw1.zw, m11, x0, x1, x2, x3);
                 a00 = fma(d0_0 + d1_0, ws0, a00);
                 a01 = fma(d0_1 + d1_1, ws1, a01);
             }
@@ -299,20 +392,17 @@ struct Hint4lMoeGroupedS1Core {
                 const size_t ms_off = size_t(g0) + size_t(blk4);
                 const uint4 pw0 = *reinterpret_cast<const device uint4*>(w_row0 + size_t(g0) * 128u + w_lane_off);
                 const uint4 pw1 = *reinterpret_cast<const device uint4*>(w_row1 + size_t(g0) * 128u + w_lane_off);
-                const ulong m64_0 = MS[ms_base0 + ms_off];
-                const ulong m64_1 = MS[ms_base1 + ms_off];
+                uint m00, m10, m01, m11;
+                load_sel_pair<Loader::kHint4Format>(b, ms_base0 + ms_off, chunk32, m_sh0, m_sh1, m00, m10);
+                load_sel_pair<Loader::kHint4Format>(b, ms_base1 + ms_off, chunk32, m_sh0, m_sh1, m01, m11);
                 const float ws0 = WS[ms_base0 + ms_off];
                 const float ws1 = WS[ms_base1 + ms_off];
-                const uint m00 = uint((m64_0 >> m_sh0) & 0xFul);
-                const uint m01 = uint((m64_1 >> m_sh0) & 0xFul);
-                const uint m10 = uint((m64_0 >> m_sh1) & 0xFul);
-                const uint m11 = uint((m64_1 >> m_sh1) & 0xFul);
                 const size_t xk = size_t(g0) * 256u + size_t(x_lane_off);
 
                 float4 w0_0, w0_1, w0_2, w0_3;
                 float4 w1_0, w1_1, w1_2, w1_3;
-                decode16_const_f32(pw0.xy, m00, w0_0, w0_1, w0_2, w0_3);
-                decode16_const_f32(pw1.xy, m01, w1_0, w1_1, w1_2, w1_3);
+                decode16_fmt<Loader::kHint4Format>(pw0.xy, m00, w0_0, w0_1, w0_2, w0_3);
+                decode16_fmt<Loader::kHint4Format>(pw1.xy, m01, w1_0, w1_1, w1_2, w1_3);
                 float4 x0, x1, x2, x3;
 
                 load_x16_bf16(x_ptr0 + xk, x0, x1, x2, x3);
@@ -340,8 +430,8 @@ struct Hint4lMoeGroupedS1Core {
                 const float d70_0 = dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3);
                 const float d71_0 = dot16_wregs_f32(w1_0, w1_1, w1_2, w1_3, x0, x1, x2, x3);
 
-                decode16_const_f32(pw0.zw, m10, w0_0, w0_1, w0_2, w0_3);
-                decode16_const_f32(pw1.zw, m11, w1_0, w1_1, w1_2, w1_3);
+                decode16_fmt<Loader::kHint4Format>(pw0.zw, m10, w0_0, w0_1, w0_2, w0_3);
+                decode16_fmt<Loader::kHint4Format>(pw1.zw, m11, w1_0, w1_1, w1_2, w1_3);
 
                 load_x16_bf16(x_ptr0 + xk + 16u, x0, x1, x2, x3);
                 a00 = fma(d00_0 + dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3), ws0, a00);
@@ -420,64 +510,112 @@ struct Hint4lMoeGroupedS1Core {
                 const size_t g_idx1 = ms_base1 + size_t(g0) + size_t(blk4);
                 const uint4 pw0 = *reinterpret_cast<const device uint4*>(w_row0 + size_t(g0) * 128u + w_lane_off);
                 const uint4 pw1 = *reinterpret_cast<const device uint4*>(w_row1 + size_t(g0) * 128u + w_lane_off);
-                const ulong m64_0 = MS[g_idx0];
-                const ulong m64_1 = MS[g_idx1];
+                uint m00, m10, m01, m11;
+                load_sel_pair<Loader::kHint4Format>(b, g_idx0, chunk32, m_sh0, m_sh1, m00, m10);
+                load_sel_pair<Loader::kHint4Format>(b, g_idx1, chunk32, m_sh0, m_sh1, m01, m11);
                 const float ws0 = WS[g_idx0];
                 const float ws1 = WS[g_idx1];
-                const uint m00 = uint((m64_0 >> m_sh0) & 0xFul);
-                const uint m01 = uint((m64_1 >> m_sh0) & 0xFul);
-                const uint m10 = uint((m64_0 >> m_sh1) & 0xFul);
-                const uint m11 = uint((m64_1 >> m_sh1) & 0xFul);
                 const size_t xk = size_t(g0) * 256u + size_t(x_lane_off);
                 float4 x0, x1, x2, x3;
 
-                load_x16_bf16(x_ptr0 + xk, x0, x1, x2, x3);
-                const float d00_0 = dot16_const_f32_regs(pw0.xy, m00, x0, x1, x2, x3);
-                const float d01_0 = dot16_const_f32_regs(pw1.xy, m01, x0, x1, x2, x3);
-                float d10_0 = 0.0f, d11_0 = 0.0f;
-                if (p_cnt > 1u) {
-                    load_x16_bf16(x_ptr1 + xk, x0, x1, x2, x3);
-                    d10_0 = dot16_const_f32_regs(pw0.xy, m00, x0, x1, x2, x3);
-                    d11_0 = dot16_const_f32_regs(pw1.xy, m01, x0, x1, x2, x3);
-                }
-                float d20_0 = 0.0f, d21_0 = 0.0f;
-                if (p_cnt > 2u) {
-                    load_x16_bf16(x_ptr2 + xk, x0, x1, x2, x3);
-                    d20_0 = dot16_const_f32_regs(pw0.xy, m00, x0, x1, x2, x3);
-                    d21_0 = dot16_const_f32_regs(pw1.xy, m01, x0, x1, x2, x3);
-                }
-                float d30_0 = 0.0f, d31_0 = 0.0f;
-                if (p_cnt > 3u) {
-                    load_x16_bf16(x_ptr3 + xk, x0, x1, x2, x3);
-                    d30_0 = dot16_const_f32_regs(pw0.xy, m00, x0, x1, x2, x3);
-                    d31_0 = dot16_const_f32_regs(pw1.xy, m01, x0, x1, x2, x3);
-                }
+                if constexpr (Loader::kHint4Format == 0u) {
+                    load_x16_bf16(x_ptr0 + xk, x0, x1, x2, x3);
+                    const float d00_0 = dot16_const_f32_regs(pw0.xy, m00, x0, x1, x2, x3);
+                    const float d01_0 = dot16_const_f32_regs(pw1.xy, m01, x0, x1, x2, x3);
+                    float d10_0 = 0.0f, d11_0 = 0.0f;
+                    if (p_cnt > 1u) {
+                        load_x16_bf16(x_ptr1 + xk, x0, x1, x2, x3);
+                        d10_0 = dot16_const_f32_regs(pw0.xy, m00, x0, x1, x2, x3);
+                        d11_0 = dot16_const_f32_regs(pw1.xy, m01, x0, x1, x2, x3);
+                    }
+                    float d20_0 = 0.0f, d21_0 = 0.0f;
+                    if (p_cnt > 2u) {
+                        load_x16_bf16(x_ptr2 + xk, x0, x1, x2, x3);
+                        d20_0 = dot16_const_f32_regs(pw0.xy, m00, x0, x1, x2, x3);
+                        d21_0 = dot16_const_f32_regs(pw1.xy, m01, x0, x1, x2, x3);
+                    }
+                    float d30_0 = 0.0f, d31_0 = 0.0f;
+                    if (p_cnt > 3u) {
+                        load_x16_bf16(x_ptr3 + xk, x0, x1, x2, x3);
+                        d30_0 = dot16_const_f32_regs(pw0.xy, m00, x0, x1, x2, x3);
+                        d31_0 = dot16_const_f32_regs(pw1.xy, m01, x0, x1, x2, x3);
+                    }
 
-                load_x16_bf16(x_ptr0 + xk + 16u, x0, x1, x2, x3);
-                const float d00_1 = dot16_const_f32_regs(pw0.zw, m10, x0, x1, x2, x3);
-                const float d01_1 = dot16_const_f32_regs(pw1.zw, m11, x0, x1, x2, x3);
-                a00 = fma(d00_0 + d00_1, ws0, a00);
-                a01 = fma(d01_0 + d01_1, ws1, a01);
-                if (p_cnt > 1u) {
-                    load_x16_bf16(x_ptr1 + xk + 16u, x0, x1, x2, x3);
-                    const float d10_1 = dot16_const_f32_regs(pw0.zw, m10, x0, x1, x2, x3);
-                    const float d11_1 = dot16_const_f32_regs(pw1.zw, m11, x0, x1, x2, x3);
-                    a10 = fma(d10_0 + d10_1, ws0, a10);
-                    a11 = fma(d11_0 + d11_1, ws1, a11);
-                }
-                if (p_cnt > 2u) {
-                    load_x16_bf16(x_ptr2 + xk + 16u, x0, x1, x2, x3);
-                    const float d20_1 = dot16_const_f32_regs(pw0.zw, m10, x0, x1, x2, x3);
-                    const float d21_1 = dot16_const_f32_regs(pw1.zw, m11, x0, x1, x2, x3);
-                    a20 = fma(d20_0 + d20_1, ws0, a20);
-                    a21 = fma(d21_0 + d21_1, ws1, a21);
-                }
-                if (p_cnt > 3u) {
-                    load_x16_bf16(x_ptr3 + xk + 16u, x0, x1, x2, x3);
-                    const float d30_1 = dot16_const_f32_regs(pw0.zw, m10, x0, x1, x2, x3);
-                    const float d31_1 = dot16_const_f32_regs(pw1.zw, m11, x0, x1, x2, x3);
-                    a30 = fma(d30_0 + d30_1, ws0, a30);
-                    a31 = fma(d31_0 + d31_1, ws1, a31);
+                    load_x16_bf16(x_ptr0 + xk + 16u, x0, x1, x2, x3);
+                    const float d00_1 = dot16_const_f32_regs(pw0.zw, m10, x0, x1, x2, x3);
+                    const float d01_1 = dot16_const_f32_regs(pw1.zw, m11, x0, x1, x2, x3);
+                    a00 = fma(d00_0 + d00_1, ws0, a00);
+                    a01 = fma(d01_0 + d01_1, ws1, a01);
+                    if (p_cnt > 1u) {
+                        load_x16_bf16(x_ptr1 + xk + 16u, x0, x1, x2, x3);
+                        const float d10_1 = dot16_const_f32_regs(pw0.zw, m10, x0, x1, x2, x3);
+                        const float d11_1 = dot16_const_f32_regs(pw1.zw, m11, x0, x1, x2, x3);
+                        a10 = fma(d10_0 + d10_1, ws0, a10);
+                        a11 = fma(d11_0 + d11_1, ws1, a11);
+                    }
+                    if (p_cnt > 2u) {
+                        load_x16_bf16(x_ptr2 + xk + 16u, x0, x1, x2, x3);
+                        const float d20_1 = dot16_const_f32_regs(pw0.zw, m10, x0, x1, x2, x3);
+                        const float d21_1 = dot16_const_f32_regs(pw1.zw, m11, x0, x1, x2, x3);
+                        a20 = fma(d20_0 + d20_1, ws0, a20);
+                        a21 = fma(d21_0 + d21_1, ws1, a21);
+                    }
+                    if (p_cnt > 3u) {
+                        load_x16_bf16(x_ptr3 + xk + 16u, x0, x1, x2, x3);
+                        const float d30_1 = dot16_const_f32_regs(pw0.zw, m10, x0, x1, x2, x3);
+                        const float d31_1 = dot16_const_f32_regs(pw1.zw, m11, x0, x1, x2, x3);
+                        a30 = fma(d30_0 + d30_1, ws0, a30);
+                        a31 = fma(d31_0 + d31_1, ws1, a31);
+                    }
+                } else {
+                    float4 w0_0, w0_1, w0_2, w0_3;
+                    float4 w1_0, w1_1, w1_2, w1_3;
+                    decode16_fmt<Loader::kHint4Format>(pw0.xy, m00, w0_0, w0_1, w0_2, w0_3);
+                    decode16_fmt<Loader::kHint4Format>(pw1.xy, m01, w1_0, w1_1, w1_2, w1_3);
+
+                    load_x16_bf16(x_ptr0 + xk, x0, x1, x2, x3);
+                    const float d00_0 = dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3);
+                    const float d01_0 = dot16_wregs_f32(w1_0, w1_1, w1_2, w1_3, x0, x1, x2, x3);
+                    float d10_0 = 0.0f, d11_0 = 0.0f;
+                    if (p_cnt > 1u) {
+                        load_x16_bf16(x_ptr1 + xk, x0, x1, x2, x3);
+                        d10_0 = dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3);
+                        d11_0 = dot16_wregs_f32(w1_0, w1_1, w1_2, w1_3, x0, x1, x2, x3);
+                    }
+                    float d20_0 = 0.0f, d21_0 = 0.0f;
+                    if (p_cnt > 2u) {
+                        load_x16_bf16(x_ptr2 + xk, x0, x1, x2, x3);
+                        d20_0 = dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3);
+                        d21_0 = dot16_wregs_f32(w1_0, w1_1, w1_2, w1_3, x0, x1, x2, x3);
+                    }
+                    float d30_0 = 0.0f, d31_0 = 0.0f;
+                    if (p_cnt > 3u) {
+                        load_x16_bf16(x_ptr3 + xk, x0, x1, x2, x3);
+                        d30_0 = dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3);
+                        d31_0 = dot16_wregs_f32(w1_0, w1_1, w1_2, w1_3, x0, x1, x2, x3);
+                    }
+
+                    decode16_fmt<Loader::kHint4Format>(pw0.zw, m10, w0_0, w0_1, w0_2, w0_3);
+                    decode16_fmt<Loader::kHint4Format>(pw1.zw, m11, w1_0, w1_1, w1_2, w1_3);
+
+                    load_x16_bf16(x_ptr0 + xk + 16u, x0, x1, x2, x3);
+                    a00 = fma(d00_0 + dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3), ws0, a00);
+                    a01 = fma(d01_0 + dot16_wregs_f32(w1_0, w1_1, w1_2, w1_3, x0, x1, x2, x3), ws1, a01);
+                    if (p_cnt > 1u) {
+                        load_x16_bf16(x_ptr1 + xk + 16u, x0, x1, x2, x3);
+                        a10 = fma(d10_0 + dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3), ws0, a10);
+                        a11 = fma(d11_0 + dot16_wregs_f32(w1_0, w1_1, w1_2, w1_3, x0, x1, x2, x3), ws1, a11);
+                    }
+                    if (p_cnt > 2u) {
+                        load_x16_bf16(x_ptr2 + xk + 16u, x0, x1, x2, x3);
+                        a20 = fma(d20_0 + dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3), ws0, a20);
+                        a21 = fma(d21_0 + dot16_wregs_f32(w1_0, w1_1, w1_2, w1_3, x0, x1, x2, x3), ws1, a21);
+                    }
+                    if (p_cnt > 3u) {
+                        load_x16_bf16(x_ptr3 + xk + 16u, x0, x1, x2, x3);
+                        a30 = fma(d30_0 + dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3), ws0, a30);
+                        a31 = fma(d31_0 + dot16_wregs_f32(w1_0, w1_1, w1_2, w1_3, x0, x1, x2, x3), ws1, a31);
+                    }
                 }
             }
 

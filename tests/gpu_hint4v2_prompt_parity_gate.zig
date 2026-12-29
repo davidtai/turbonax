@@ -1,0 +1,2341 @@
+// SPDX-License-Identifier: Apache-2.0
+//! GPU 0-ULP Parity, Exact Level Pin, One-Level Mutant, Reduction-Order, and Prewarm Gate
+//! for HINT4v2 Scale+Shift Prompt Expert Kernels (`M = 17..4096`):
+//!   - `hint4v2_s4d4`   (`halfbits-s384-o192-ns4-nd4-b3-d08-rel`, 4.375 bpw, `u64` `[E, N, K/256]`)
+//!   - `hint4v2_s16d16` (`halfbits-s384-o192-ns16-nd16-b13-d18-abs`, 4.625 bpw, `u8` `[E, N, K/16]`)
+//!
+//! Covers all 8 served prompt expert graphs per format (16 new graphs total):
+//!   1. Hybrid W4A16 BF16 (`M = 17..511`, `E = 256, K = 2048, INTER = 512, TOPK = 8`):
+//!        Cold S1, Hot S1, Cold S2, Hot S2 -> 0-ULP vs independent direct-`int8` Metal reference
+//!        consuming CPU `f64`-decoded `w_ref_i8`, PLUS independent CPU `f64` matmul oracle.
+//!   2. Inline 4-bit Coop B256 NAX INT8 (`M = 512..4096`, `K = 2048, INTER = 512, TOPK = 8`):
+//!        Stage-1 (`ko32_f2` `512..2048`, `ko64_f1` `2049..4096`) -> 0-ULP vs `encodeMoeCoopStage1DirectB256`
+//!        Stage-2 DET5 (`bm32` `512..1004`, `bm64` `1005..4096`) -> 0-ULP vs `encodeMoeCoopStage2Det5B256`
+//!   3. GPU exact level pin across ALL 256 (`s4d4`) and ALL 4096 (`s16d16`) `(sel, code)` pairs
+//!      on all 6 prompt cores, shown red with a single-level mutant (`(sel_max, code=7)` `-1`)
+//!      and a selector-bit swap mutant.
+//!   4. S2 cancelling-sum reduction-order parity matching HINT4L (Cold S2 paired dot16 order +
+//!      Coop S2 DET5 deterministic i32 accumulation & overflow).
+//!   5. Zero-late-compile prewarm (`prewarmHint4Prompt`: 16 distinct PSOs, `rt_jit == 0`).
+
+const std = @import("std");
+const qs = @import("quicksilver");
+const qmlx = @import("quickmlx");
+const nax_int8 = @import("turbonax_nax_int8");
+const hyb = nax_int8.hint4l_moe_hybrid;
+const coop = nax_int8.moe_coop_b256;
+const route = nax_int8.moe_route_gate;
+const harness = @import("gpu_gate_harness.zig");
+
+const v1_mpp_src = @embedFile("v1_mpp_metal");
+
+const f32ToBf16Bits = harness.f32ToBf16Bits;
+const bf16BitsToF32 = harness.bf16BitsToF32;
+const splitmix64 = harness.splitmix64;
+
+const E_FULL: usize = 256;
+const K_DIM: usize = coop.K_DIM; // 2048
+const INTER: usize = coop.INTER_DIM; // 512
+const S1_N: usize = hyb.S1_N; // 1024
+const S2_N: usize = hyb.S2_N; // 2048
+const TOPK: usize = coop.TOPK; // 8
+const S1_NB: usize = hyb.S1_NB; // 8
+const S2_NB: usize = hyb.S2_NB; // 2
+const S2_MAX_OVF: usize = coop.S2_MAX_OVF; // 262144
+
+// ── Independent CPU f64 Half-Bits Shift LUT Reference ───────────────────────
+
+const H4L_LUT_G16 = [256]f64{
+    -36,  -27, -21, -16, -12, -9,  -5,  -2, 2, 5,  9,  12, 16, 21, 27, 36,
+    -42,  -32, -25, -19, -14, -10, -6,  -2, 2, 6,  10, 14, 19, 25, 32, 42,
+    -48,  -36, -28, -22, -16, -11, -7,  -2, 2, 7,  11, 16, 22, 28, 36, 48,
+    -54,  -41, -32, -25, -19, -13, -8,  -3, 3, 8,  13, 19, 25, 32, 41, 54,
+    -60,  -45, -35, -28, -21, -14, -9,  -3, 3, 9,  14, 21, 28, 35, 45, 60,
+    -66,  -50, -39, -30, -23, -16, -9,  -3, 3, 9,  16, 23, 30, 39, 50, 66,
+    -72,  -55, -43, -33, -25, -17, -10, -3, 3, 10, 17, 25, 33, 43, 55, 72,
+    -78,  -59, -46, -36, -27, -19, -11, -4, 4, 11, 19, 27, 36, 46, 59, 78,
+    -83,  -64, -50, -39, -29, -20, -12, -4, 4, 12, 20, 29, 39, 50, 64, 83,
+    -90,  -68, -54, -42, -31, -22, -13, -4, 4, 13, 22, 31, 42, 54, 68, 90,
+    -100, -71, -57, -44, -33, -23, -14, -5, 5, 14, 23, 33, 44, 57, 71, 100,
+    -94,  -78, -61, -47, -35, -25, -15, -5, 5, 15, 25, 35, 47, 61, 78, 94,
+    -110, -76, -64, -50, -37, -26, -15, -5, 5, 15, 26, 37, 50, 64, 76, 110,
+    -104, -84, -68, -53, -40, -28, -16, -5, 5, 16, 28, 40, 53, 68, 84, 104,
+    -117, -88, -73, -56, -42, -29, -17, -6, 6, 17, 29, 42, 56, 73, 88, 117,
+    -127, -91, -75, -58, -44, -31, -18, -6, 6, 18, 31, 44, 58, 75, 91, 127,
+};
+
+fn cpuHalfBitsShiftF64(sel: usize, nib: usize, n_scale: usize, n_shift: usize, b: usize, dm: f64, rel: bool) f64 {
+    const t: u16 = @intCast(nib & 7);
+    const hbits: u16 = (t * 384 + 192) | (if ((nib & 8) != 0) @as(u16, 0x8000) else @as(u16, 0));
+    const hv: f64 = @floatCast(@as(f16, @bitCast(hbits)));
+    const h7: f64 = 3712.0 / 16777216.0;
+    const m: f64 = @floatFromInt(sel % n_scale);
+    const k: f64 = @floatFromInt(sel / n_scale);
+    const s_frac = (m + @as(f64, @floatFromInt(b))) / @as(f64, @floatFromInt(b + n_scale - 1));
+    const u_shift = if (n_shift > 1) (2.0 * k / @as(f64, @floatFromInt(n_shift - 1)) - 1.0) else 0.0;
+    const a_max = 126.8 / (1.0 + dm);
+    const shift_val = dm * u_shift * (if (rel) s_frac else 1.0);
+    return @round(a_max * (s_frac * (hv / h7) + shift_val));
+}
+
+fn cpuHint4LevelF64(fmt: hyb.Hint4PromptFormat, sel: usize, nib: usize) f64 {
+    return switch (fmt) {
+        .hint4l => H4L_LUT_G16[(sel & 0xF) * 16 + (nib & 0xF)],
+        .hint4v2_s4d4 => cpuHalfBitsShiftF64(sel & 0xF, nib & 0xF, 4, 4, 3, 0.08, true),
+        .hint4v2_s16d16 => cpuHalfBitsShiftF64(sel & 0xFF, nib & 0xF, 16, 16, 13, 0.18, false),
+    };
+}
+
+fn cpuHint4LevelI8(fmt: hyb.Hint4PromptFormat, sel: usize, nib: usize) i8 {
+    const v = cpuHint4LevelF64(fmt, sel, nib);
+    std.debug.assert(v >= -127.0 and v <= 127.0);
+    return @intFromFloat(v);
+}
+
+/// Independent CPU f64 decode of packed 4-bit HINT4v2 weights into `[rows, k_dim] i8`.
+fn decodePackedWeightsToI8(
+    fmt: hyb.Hint4PromptFormat,
+    w_pack: []const u8,
+    ms_u64: ?[]const u64,
+    ms_u8: ?[]const u8,
+    rows: usize,
+    k_dim: usize,
+    dst_i8: []i8,
+) void {
+    const k_half = k_dim / 2;
+    const nb = k_dim / 256;
+    const chunks16 = k_dim / 16;
+
+    // Precompute exact CPU f64 -> i8 lookup table (256 entries for s4d4, 4096 for s16d16).
+    var lut: [4096]i8 = undefined;
+    const n_sel: usize = if (fmt.isMs8Bit()) 256 else 16;
+    for (0..n_sel) |sel| {
+        for (0..16) |nib| {
+            lut[sel * 16 + nib] = cpuHint4LevelI8(fmt, sel, nib);
+        }
+    }
+
+    for (0..rows) |r| {
+        const w_row = w_pack[r * k_half ..][0..k_half];
+        const out_row = dst_i8[r * k_dim ..][0..k_dim];
+        if (fmt.isMs8Bit()) {
+            const m_row = ms_u8.?[r * chunks16 ..][0..chunks16];
+            for (0..chunks16) |c| {
+                const base = @as(usize, m_row[c]) * 16;
+                const b0 = c * 8;
+                const k0 = c * 16;
+                for (0..8) |j| {
+                    const byte = w_row[b0 + j];
+                    out_row[k0 + j * 2 + 0] = lut[base + (byte & 0xF)];
+                    out_row[k0 + j * 2 + 1] = lut[base + (byte >> 4)];
+                }
+            }
+        } else {
+            const m_row = ms_u64.?[r * nb ..][0..nb];
+            for (0..nb) |g| {
+                const m64 = m_row[g];
+                for (0..16) |sub| {
+                    const sel: usize = @intCast((m64 >> @as(u6, @intCast(sub * 4))) & 0xF);
+                    const base = sel * 16;
+                    const b0 = g * 128 + sub * 8;
+                    const k0 = g * 256 + sub * 16;
+                    for (0..8) |j| {
+                        const byte = w_row[b0 + j];
+                        out_row[k0 + j * 2 + 0] = lut[base + (byte & 0xF)];
+                        out_row[k0 + j * 2 + 1] = lut[base + (byte >> 4)];
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── Host Exact-Level Expression Tests ───────────────────────────────────────
+
+test "hint4v2 prompt parity: s4d4 f32 FMA level expression == f64 int8 levels, all 256 pairs" {
+    const k_a: f32 = 126.8 / 1.08;
+    const k_scale: f32 = k_a / 6.0 / (3712.0 / 16777216.0);
+    const k_shift: f32 = k_a * (0.08 / 3.0) / 6.0;
+    for (0..16) |sel| {
+        const s_int: f32 = @floatFromInt((sel & 3) + 3);
+        const k_int: f32 = @mulAdd(f32, @floatFromInt(sel >> 2), 2.0, -3.0);
+        const s = s_int * k_scale;
+        const d = (s_int * k_int) * k_shift;
+        for (0..16) |nib| {
+            const hbits: u16 = @intCast(((nib & 7) * 384 + 192) | (if ((nib & 8) != 0) @as(usize, 0x8000) else 0));
+            const h: f32 = @floatCast(@as(f16, @bitCast(hbits)));
+            const got = @round(@mulAdd(f32, h, s, d));
+            const want: f32 = @floatCast(cpuHint4LevelF64(.hint4v2_s4d4, sel, nib));
+            try std.testing.expectEqual(want, got);
+            try std.testing.expect(got >= -127.0 and got <= 127.0);
+        }
+    }
+}
+
+test "hint4v2 prompt parity: s16d16 f32 FMA level expression == f64 int8 levels, all 4096 pairs" {
+    const k_a: f32 = 126.8 / 1.18;
+    const k_scale: f32 = k_a / 28.0 / (3712.0 / 16777216.0);
+    const k_shift: f32 = k_a * (0.18 / 15.0);
+    for (0..256) |sel| {
+        const s: f32 = @as(f32, @floatFromInt((sel & 0xF) + 13)) * k_scale;
+        const d: f32 = @mulAdd(f32, @floatFromInt(sel >> 4), 2.0 * k_shift, -15.0 * k_shift);
+        for (0..16) |nib| {
+            const hbits: u16 = @intCast(((nib & 7) * 384 + 192) | (if ((nib & 8) != 0) @as(usize, 0x8000) else 0));
+            const h: f32 = @floatCast(@as(f16, @bitCast(hbits)));
+            const got = @round(@mulAdd(f32, h, s, d));
+            const want: f32 = @floatCast(cpuHint4LevelF64(.hint4v2_s16d16, sel, nib));
+            try std.testing.expectEqual(want, got);
+            try std.testing.expect(got >= -127.0 and got <= 127.0);
+        }
+    }
+}
+
+// ── Guarded Buffers & Deterministic Generators ──────────────────────────────
+
+const OwnedGuarded = struct {
+    buf: qs.Buffer,
+    gt: harness.GuardedTensor,
+    t: qs.Tensor,
+
+    fn slice(self: OwnedGuarded, comptime T: type) []T {
+        return self.buf.sliceAs(T, self.gt.elems).?;
+    }
+
+    fn deinit(self: *OwnedGuarded) void {
+        self.buf.deinit();
+    }
+};
+
+fn allocGuarded(ctx: *qs.Context, shape: []const i32, dt: qs.DType, is_v2: bool) !OwnedGuarded {
+    var elems: usize = 1;
+    for (shape) |d| {
+        if (d < 0) return error.InvalidShape;
+        elems *= @intCast(d);
+    }
+    const total = elems + harness.GUARD_ELEMS;
+    const total_bytes = @max(@as(usize, 16), total * dt.byteSize());
+    var buf = try ctx.allocBuffer(total_bytes);
+    errdefer buf.deinit();
+    const raw = try buf.asTensor(&.{@intCast(total)}, dt);
+    var view = try qs.Tensor.initContiguous(raw.mtlBuf(), raw.byteOffset(), raw.hostPtr(), shape, dt);
+    view.owner = raw.owner;
+    const gt: harness.GuardedTensor = .{
+        .raw = raw,
+        .view = view,
+        .elems = elems,
+        .dtype = dt,
+        .is_v2 = is_v2,
+    };
+    if (dt != .bool_ and dt != .uint64) {
+        try gt.resetSentinel();
+    } else if (buf.sliceAs(u8, total_bytes)) |b| {
+        @memset(b, 0);
+    }
+    return .{ .buf = buf, .gt = gt, .t = view };
+}
+
+fn fillU8(dst: []u8, seed: u64) void {
+    var s = seed;
+    for (dst) |*v| {
+        s = splitmix64(s +% 0x9E3779B97F4A7C15);
+        v.* = @truncate(s);
+    }
+}
+
+fn fillI8(dst: []i8, seed: u64) void {
+    var s = seed;
+    for (dst) |*v| {
+        s = splitmix64(s +% 0x9E3779B97F4A7C15);
+        const r: i32 = @intCast(s & 0xFF);
+        v.* = @intCast(if (r == 0) @as(i32, -127) else r - 128);
+    }
+}
+
+fn fillU64(dst: []u64, seed: u64) void {
+    var s = seed;
+    for (dst) |*v| {
+        s = splitmix64(s +% 0x9E3779B97F4A7C15);
+        v.* = s;
+    }
+}
+
+fn fillF32(dst: []f32, seed: u64, mag: f32) void {
+    var s = seed;
+    for (dst) |*v| {
+        s = splitmix64(s +% 0x9E3779B97F4A7C15);
+        const u: f32 = @as(f32, @floatFromInt(s & 0xFFFF)) / 65535.0;
+        v.* = (u * 2.0 - 1.0) * mag;
+    }
+}
+
+fn fillBf16(dst: []u16, seed: u64, mag: f32) void {
+    var s = seed;
+    for (dst) |*v| {
+        s = splitmix64(s +% 0x9E3779B97F4A7C15);
+        const u: f32 = @as(f32, @floatFromInt(s & 0xFFFF)) / 65535.0;
+        v.* = f32ToBf16Bits((u * 2.0 - 1.0) * mag);
+    }
+}
+
+fn fillHybridInds(inds: []u32, mode: enum { all_cold, all_hot, zipf, exact_64, multi_tile_tail }, e_cnt: u32, seed: u64) void {
+    var s = seed;
+    switch (mode) {
+        .all_cold => {
+            for (inds, 0..) |*dst, i| dst.* = @intCast((i / 3) % e_cnt);
+        },
+        .all_hot => {
+            for (inds) |*dst| {
+                s = splitmix64(s +% 0x9E3779B97F4A7C15);
+                dst.* = @intCast(s % 16);
+            }
+        },
+        .exact_64 => {
+            for (inds, 0..) |*dst, i| {
+                if (i < 64) {
+                    dst.* = 0;
+                } else if (i < 192) {
+                    dst.* = 255;
+                } else {
+                    dst.* = @intCast(1 + ((i - 192) / 2) % (e_cnt - 2));
+                }
+            }
+        },
+        .multi_tile_tail => {
+            for (inds, 0..) |*dst, i| {
+                if (i < 193) {
+                    dst.* = 0;
+                } else if (i < 260) {
+                    dst.* = 255;
+                } else {
+                    s = splitmix64(s +% 0x9E3779B97F4A7C15);
+                    dst.* = @intCast(1 + (s % (e_cnt - 2)));
+                }
+            }
+        },
+        .zipf => {
+            for (inds, 0..) |*dst, i| {
+                if (i < 8) {
+                    dst.* = 0;
+                } else if (i < 16) {
+                    dst.* = 255;
+                } else {
+                    s = splitmix64(s +% 0x9E3779B97F4A7C15);
+                    if ((s & 15) < 7) {
+                        dst.* = @intCast((s >> 8) % 24);
+                    } else {
+                        dst.* = @intCast((s >> 8) % e_cnt);
+                    }
+                }
+            }
+        },
+    }
+}
+
+const CoopDist = enum { zipf, all_hot, edge_counts };
+
+fn fillCoopInds(inds: []u32, e_cnt: usize, dist: CoopDist, seed: u64) void {
+    var rng = seed;
+    switch (dist) {
+        .all_hot => {
+            for (inds, 0..) |*dst, p| dst.* = @intCast((p * 7) % @min(e_cnt, 8));
+        },
+        .edge_counts => {
+            const pinned = [_]struct { ex: u32, cnt: usize }{
+                .{ .ex = 0, .cnt = 0 },
+                .{ .ex = 1, .cnt = 1 },
+                .{ .ex = 2, .cnt = 31 },
+                .{ .ex = 3, .cnt = 32 },
+                .{ .ex = 4, .cnt = 33 },
+                .{ .ex = 5, .cnt = 64 },
+            };
+            var p: usize = 0;
+            for (pinned) |pin| {
+                for (0..pin.cnt) |_| {
+                    if (p < inds.len) {
+                        inds[p] = pin.ex;
+                        p += 1;
+                    }
+                }
+            }
+            const rem_e = e_cnt - 6;
+            while (p < inds.len) : (p += 1) {
+                rng = splitmix64(rng +% 0x9E3779B97F4A7C15);
+                if ((rng >> 32) % 100 < 45 and rem_e >= 24) {
+                    inds[p] = @intCast(6 + ((rng >> 48) % 24));
+                } else {
+                    inds[p] = @intCast(6 + ((rng >> 48) % rem_e));
+                }
+            }
+        },
+        .zipf => {
+            const m_rows = (inds.len + TOPK - 1) / TOPK;
+            for (0..m_rows) |tok| {
+                var used: [TOPK]u32 = undefined;
+                const k_lim = @min(TOPK, inds.len - tok * TOPK);
+                for (0..k_lim) |k| {
+                    var ex: u32 = 0;
+                    while (true) {
+                        rng = splitmix64(rng +% 0x9E3779B97F4A7C15);
+                        if (tok == 0 and k == 0) {
+                            ex = 0;
+                        } else if (tok == 0 and k == 1) {
+                            ex = @intCast(e_cnt - 1);
+                        } else if ((rng >> 32) % 100 < 45 and e_cnt >= 24) {
+                            ex = @intCast((rng >> 48) % 24);
+                        } else {
+                            ex = @intCast((rng >> 48) % e_cnt);
+                        }
+                        var dup = false;
+                        for (0..k) |j| if (used[j] == ex) {
+                            dup = true;
+                            break;
+                        };
+                        if (!dup) break;
+                    }
+                    used[k] = ex;
+                    inds[tok * TOPK + k] = ex;
+                }
+            }
+        },
+    }
+}
+
+fn buildCoopTiles(
+    alloc: std.mem.Allocator,
+    inds: []const u32,
+    e_cnt: usize,
+    tile_bm: u32,
+    tiles_out: []u32,
+    tcount_out: []u32,
+    rmap_out: ?[]u32,
+    order_out: ?[]u32,
+) !u32 {
+    var counts = try alloc.alloc(u32, e_cnt);
+    defer alloc.free(counts);
+    @memset(counts, 0);
+    for (inds) |ex| if (ex < e_cnt) {
+        counts[ex] += 1;
+    };
+
+    var offs = try alloc.alloc(u32, e_cnt + 1);
+    defer alloc.free(offs);
+    var cur: u32 = 0;
+    for (0..e_cnt) |e| {
+        offs[e] = cur;
+        cur += counts[e];
+    }
+    offs[e_cnt] = cur;
+
+    var curs = try alloc.alloc(u32, e_cnt);
+    defer alloc.free(curs);
+    @memcpy(curs, offs[0..e_cnt]);
+
+    for (inds, 0..) |ex, p| {
+        if (ex >= e_cnt) continue;
+        const pos = curs[ex];
+        curs[ex] += 1;
+        if (rmap_out) |rm| rm[pos] = @intCast(p / TOPK);
+        if (order_out) |ord| ord[pos] = @intCast(p);
+    }
+
+    var n_tiles: u32 = 0;
+    for (0..e_cnt) |e| {
+        const cnt = counts[e];
+        if (cnt == 0) continue;
+        var st: u32 = 0;
+        while (st < cnt) : (st += tile_bm) {
+            const len = @min(tile_bm, cnt - st);
+            const base = @as(usize, n_tiles) * 4;
+            if (base + 4 > tiles_out.len) return error.TileOverflow;
+            tiles_out[base + 0] = @intCast(e);
+            tiles_out[base + 1] = offs[e] + st;
+            tiles_out[base + 2] = len;
+            tiles_out[base + 3] = 0;
+            n_tiles += 1;
+        }
+    }
+    tcount_out[0] = n_tiles;
+    return n_tiles;
+}
+
+// ── Independent Direct-Int8 Metal Reference Shaders for Hybrid W4A16 BF16 ───
+// Consume CPU f64-decoded `W_I8` (`[E, N, K]` int8) directly — zero 4-bit unpacking,
+// zero `HalfBitsDecode`, zero `Hint4v2*Params` — matching exact Hybrid arithmetic order.
+
+const REF_COLD_S1_I8_SRC =
+    \\const uint lane = thread_position_in_threadgroup.x;
+    \\const uint sgid = thread_position_in_threadgroup.y;
+    \\const uint n_blk = threadgroup_position_in_grid.y;
+    \\const uint u_idx = threadgroup_position_in_grid.z;
+    \\const uint u_eff = u_idx + HOT_META[0];
+    \\if (u_eff >= NUM_ACTIVE[0]) return;
+    \\const uint ex = ACTIVE_EXP[u_eff];
+    \\const uint start = EXP_OFF[u_eff];
+    \\const uint cnt = EXP_OFF[u_eff + 1] - start;
+    \\if (cnt == 0u) return;
+    \\const uint row0 = n_blk * 16u + sgid * 2u;
+    \\const uint row1 = row0 + 1u;
+    \\const uint chunk32 = lane & 7u;
+    \\const uint blk4 = lane >> 3u;
+    \\const size_t w0_base = (size_t(ex) * 1024u + size_t(row0)) * 2048u;
+    \\const size_t w1_base = (size_t(ex) * 1024u + size_t(row1)) * 2048u;
+    \\const size_t ws0_base = (size_t(ex) * 1024u + size_t(row0)) * 8u;
+    \\const size_t ws1_base = (size_t(ex) * 1024u + size_t(row1)) * 8u;
+    \\for (uint r = 0u; r < cnt; ++r) {
+    \\    const uint pair_id = SORTED_PAIR[start + r];
+    \\    const uint tok = pair_id / 8u;
+    \\    const device bfloat* xr = X_ROT + size_t(tok) * 2048u;
+    \\    float acc0 = 0.0f;
+    \\    float acc1 = 0.0f;
+    \\    for (uint g_hi = 0u; g_hi < 8u; g_hi += 4u) {
+    \\        const uint g = g_hi + blk4;
+    \\        const uint k_off = g * 256u + chunk32 * 32u;
+    \\        const device uint4* xu0 = reinterpret_cast<const device uint4*>(xr + k_off);
+    \\        const device uint4* xu1 = reinterpret_cast<const device uint4*>(xr + k_off + 16u);
+    \\        float4 x00 = float4(as_type<metal::vec<bfloat, 4>>(xu0[0].xy));
+    \\        float4 x01 = float4(as_type<metal::vec<bfloat, 4>>(xu0[0].zw));
+    \\        float4 x02 = float4(as_type<metal::vec<bfloat, 4>>(xu0[1].xy));
+    \\        float4 x03 = float4(as_type<metal::vec<bfloat, 4>>(xu0[1].zw));
+    \\        float4 x10 = float4(as_type<metal::vec<bfloat, 4>>(xu1[0].xy));
+    \\        float4 x11 = float4(as_type<metal::vec<bfloat, 4>>(xu1[0].zw));
+    \\        float4 x12 = float4(as_type<metal::vec<bfloat, 4>>(xu1[1].xy));
+    \\        float4 x13 = float4(as_type<metal::vec<bfloat, 4>>(xu1[1].zw));
+    \\        const device char* wp0 = W_I8 + w0_base + k_off;
+    \\        const device char* wp1 = W_I8 + w1_base + k_off;
+    \\        float d0a = (metal::dot(float4(wp0[0],wp0[1],wp0[2],wp0[3]), x00) + metal::dot(float4(wp0[4],wp0[5],wp0[6],wp0[7]), x01))
+    \\                  + (metal::dot(float4(wp0[8],wp0[9],wp0[10],wp0[11]), x02) + metal::dot(float4(wp0[12],wp0[13],wp0[14],wp0[15]), x03));
+    \\        float d0b = (metal::dot(float4(wp0[16],wp0[17],wp0[18],wp0[19]), x10) + metal::dot(float4(wp0[20],wp0[21],wp0[22],wp0[23]), x11))
+    \\                  + (metal::dot(float4(wp0[24],wp0[25],wp0[26],wp0[27]), x12) + metal::dot(float4(wp0[28],wp0[29],wp0[30],wp0[31]), x13));
+    \\        float d1a = (metal::dot(float4(wp1[0],wp1[1],wp1[2],wp1[3]), x00) + metal::dot(float4(wp1[4],wp1[5],wp1[6],wp1[7]), x01))
+    \\                  + (metal::dot(float4(wp1[8],wp1[9],wp1[10],wp1[11]), x02) + metal::dot(float4(wp1[12],wp1[13],wp1[14],wp1[15]), x03));
+    \\        float d1b = (metal::dot(float4(wp1[16],wp1[17],wp1[18],wp1[19]), x10) + metal::dot(float4(wp1[20],wp1[21],wp1[22],wp1[23]), x11))
+    \\                  + (metal::dot(float4(wp1[24],wp1[25],wp1[26],wp1[27]), x12) + metal::dot(float4(wp1[28],wp1[29],wp1[30],wp1[31]), x13));
+    \\        acc0 = metal::fma(d0a + d0b, WS[ws0_base + g], acc0);
+    \\        acc1 = metal::fma(d1a + d1b, WS[ws1_base + g], acc1);
+    \\    }
+    \\    acc0 = metal::simd_sum(acc0);
+    \\    acc1 = metal::simd_sum(acc1);
+    \\    if (lane == 0u) {
+    \\        const size_t y_base = size_t(start + r) * 1024u;
+    \\        Y[y_base + row0] = bfloat(acc0);
+    \\        Y[y_base + row1] = bfloat(acc1);
+    \\    }
+    \\}
+;
+
+const REF_COLD_S2_I8_SRC =
+    \\const uint lane = thread_position_in_threadgroup.x;
+    \\const uint sgid = thread_position_in_threadgroup.y;
+    \\const uint n_blk = threadgroup_position_in_grid.y;
+    \\const uint u_idx = threadgroup_position_in_grid.z;
+    \\const uint u_eff = u_idx + HOT_META[0];
+    \\if (u_eff >= NUM_ACTIVE[0]) return;
+    \\const uint ex = ACTIVE_EXP[u_eff];
+    \\const uint start = EXP_OFF[u_eff];
+    \\const uint cnt = EXP_OFF[u_eff + 1] - start;
+    \\if (cnt == 0u) return;
+    \\const uint g = lane >> 4u;
+    \\const uint sub = lane & 15u;
+    \\const uint k_off = g * 256u + sub * 16u;
+    \\for (uint it = 0u; it < 2u; ++it) {
+    \\    const uint row0 = n_blk * 32u + (sgid * 2u + it) * 2u;
+    \\    const uint row1 = row0 + 1u;
+    \\    const device char* wp0 = W_I8 + (size_t(ex) * 2048u + size_t(row0)) * 512u + k_off;
+    \\    const device char* wp1 = W_I8 + (size_t(ex) * 2048u + size_t(row1)) * 512u + k_off;
+    \\    const float ws0 = WS[(size_t(ex) * 2048u + size_t(row0)) * 2u + g];
+    \\    const float ws1 = WS[(size_t(ex) * 2048u + size_t(row1)) * 2u + g];
+    \\    const float4 w00 = float4(wp0[0],wp0[1],wp0[2],wp0[3]);
+    \\    const float4 w01 = float4(wp0[4],wp0[5],wp0[6],wp0[7]);
+    \\    const float4 w02 = float4(wp0[8],wp0[9],wp0[10],wp0[11]);
+    \\    const float4 w03 = float4(wp0[12],wp0[13],wp0[14],wp0[15]);
+    \\    const float4 w10 = float4(wp1[0],wp1[1],wp1[2],wp1[3]);
+    \\    const float4 w11 = float4(wp1[4],wp1[5],wp1[6],wp1[7]);
+    \\    const float4 w12 = float4(wp1[8],wp1[9],wp1[10],wp1[11]);
+    \\    const float4 w13 = float4(wp1[12],wp1[13],wp1[14],wp1[15]);
+    \\    for (uint r = 0u; r < cnt; ++r) {
+    \\        const uint sorted_idx = start + r;
+    \\        const uint pair_id = SORTED_PAIR[sorted_idx];
+    \\        const device uint4* xu = reinterpret_cast<const device uint4*>(X_ROT + size_t(sorted_idx) * 512u + k_off);
+    \\        const float4 x0 = float4(as_type<metal::vec<bfloat, 4>>(xu[0].xy));
+    \\        const float4 x1 = float4(as_type<metal::vec<bfloat, 4>>(xu[0].zw));
+    \\        const float4 x2 = float4(as_type<metal::vec<bfloat, 4>>(xu[1].xy));
+    \\        const float4 x3 = float4(as_type<metal::vec<bfloat, 4>>(xu[1].zw));
+    \\        float s0 = metal::simd_sum(((metal::dot(w00, x0) + metal::dot(w01, x1)) + (metal::dot(w02, x2) + metal::dot(w03, x3))) * ws0);
+    \\        float s1 = metal::simd_sum(((metal::dot(w10, x0) + metal::dot(w11, x1)) + (metal::dot(w12, x2) + metal::dot(w13, x3))) * ws1);
+    \\        if (lane == 0u) {
+    \\            const float sc = float(SCORES[pair_id]);
+    \\            const size_t y_base = size_t(sorted_idx) * 2048u;
+    \\            Y[y_base + row0] = bfloat(s0 * sc);
+    \\            Y[y_base + row1] = bfloat(s1 * sc);
+    \\        }
+    \\    }
+    \\}
+;
+
+const REF_HOT_S1_I8_SRC =
+    \\const uint tid = thread_position_in_threadgroup.x;
+    \\const uint n_tile = threadgroup_position_in_grid.x;
+    \\const uint tile_idx = threadgroup_position_in_grid.y;
+    \\if (tile_idx >= HOT_META[1]) return;
+    \\const uint4 meta = reinterpret_cast<const device uint4*>(HOT_TILES)[tile_idx];
+    \\const uint ex = meta.x;
+    \\const uint st = meta.y;
+    \\const uint cnt = meta.z;
+    \\if (cnt == 0u) return;
+    \\const uint n_base = n_tile * 64u;
+    \\const uint n_msteps = (cnt + 15u) >> 4u;
+    \\threadgroup bfloat x_tg[64 * 64];
+    \\threadgroup bfloat w_tg[64 * 64];
+    \\threadgroup uint s_tok[64];
+    \\if (tid < 64u) {
+    \\    const uint r = (tid < cnt) ? tid : (cnt - 1u);
+    \\    s_tok[tid] = SORTED_PAIR[st + r] / 8u;
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\const uint x_r0 = tid >> 3u;
+    \\const uint x_c0 = (tid & 7u) * 8u;
+    \\const uint tok_r0 = s_tok[x_r0];
+    \\const uint tok_r1 = s_tok[16u + x_r0];
+    \\const uint tok_r2 = s_tok[32u + x_r0];
+    \\const uint tok_r3 = s_tok[48u + x_r0];
+    \\const uint r_w = tid >> 1u;
+    \\const uint h_w = tid & 1u;
+    \\const device char* w_row = W_I8 + (size_t(ex) * 1024u + size_t(n_base + r_w)) * 2048u;
+    \\auto tX = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(x_tg, dextents<int, 2>(64, 64));
+    \\auto tW = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(w_tg, dextents<int, 2>(64, 64));
+    \\auto sX0 = tX.template slice<64, 16>(0, 0);
+    \\auto sX1 = tX.template slice<64, 16>(0, 16);
+    \\auto sX2 = tX.template slice<64, 16>(0, 32);
+    \\auto sX3 = tX.template slice<64, 16>(0, 48);
+    \\auto sW  = tW.template slice<64, 64>(0, 0);
+    \\constexpr auto desc_m = matmul2d_descriptor(16, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+    \\constexpr auto desc_a = matmul2d_descriptor(16, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    \\matmul2d<desc_m, execution_simdgroups<4>> op_m;
+    \\matmul2d<desc_a, execution_simdgroups<4>> op_a;
+    \\auto cT0 = op_m.template get_destination_cooperative_tensor<decltype(sX0), decltype(sW), float>();
+    \\auto cT1 = op_m.template get_destination_cooperative_tensor<decltype(sX0), decltype(sW), float>();
+    \\auto cT2 = op_m.template get_destination_cooperative_tensor<decltype(sX0), decltype(sW), float>();
+    \\auto cT3 = op_m.template get_destination_cooperative_tensor<decltype(sX0), decltype(sW), float>();
+    \\constexpr int CAP = 16;
+    \\bool over = false;
+    \\const uint hm = tnx_held_mask<CAP>(cT0, over);
+    \\float acc0[CAP], acc1[CAP], acc2[CAP], acc3[CAP];
+    \\for (uint sl = 0u; sl < 32u; ++sl) {
+    \\    const uint g = sl >> 2u;
+    \\    const uint hk = sl & 3u;
+    \\    const device char* wp = w_row + size_t(sl) * 64u + size_t(h_w) * 32u;
+    \\    threadgroup bfloat* wd = w_tg + size_t(r_w) * 64u + size_t(h_w) * 32u;
+    \\    for (uint j = 0u; j < 32u; ++j) wd[j] = bfloat(float(wp[j]));
+    \\    const size_t k_off = size_t(sl) * 64u + size_t(x_c0);
+    \\    *reinterpret_cast<threadgroup uint4*>(x_tg + size_t(x_r0) * 64u + size_t(x_c0)) =
+    \\        *reinterpret_cast<const device uint4*>(X_ROT + size_t(tok_r0) * 2048u + k_off);
+    \\    if (n_msteps > 1u) *reinterpret_cast<threadgroup uint4*>(x_tg + size_t(16u + x_r0) * 64u + size_t(x_c0)) =
+    \\        *reinterpret_cast<const device uint4*>(X_ROT + size_t(tok_r1) * 2048u + k_off);
+    \\    if (n_msteps > 2u) *reinterpret_cast<threadgroup uint4*>(x_tg + size_t(32u + x_r0) * 64u + size_t(x_c0)) =
+    \\        *reinterpret_cast<const device uint4*>(X_ROT + size_t(tok_r2) * 2048u + k_off);
+    \\    if (n_msteps > 3u) *reinterpret_cast<threadgroup uint4*>(x_tg + size_t(48u + x_r0) * 64u + size_t(x_c0)) =
+    \\        *reinterpret_cast<const device uint4*>(X_ROT + size_t(tok_r3) * 2048u + k_off);
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if (hk == 0u) {
+    \\        op_m.run(sX0, sW, cT0);
+    \\        if (n_msteps > 1u) op_m.run(sX1, sW, cT1);
+    \\        if (n_msteps > 2u) op_m.run(sX2, sW, cT2);
+    \\        if (n_msteps > 3u) op_m.run(sX3, sW, cT3);
+    \\    } else {
+    \\        op_a.run(sX0, sW, cT0);
+    \\        if (n_msteps > 1u) op_a.run(sX1, sW, cT1);
+    \\        if (n_msteps > 2u) op_a.run(sX2, sW, cT2);
+    \\        if (n_msteps > 3u) op_a.run(sX3, sW, cT3);
+    \\    }
+    \\    if (hk == 3u) {
+    \\        const size_t ws_g_off = (size_t(ex) * 1024u + size_t(n_base)) * 8u + size_t(g);
+    \\        TNX_FOR_HELD_IN(hm, CAP, cT0, i, r_c, n_c) {
+    \\            (void)r_c;
+    \\            const float ws_v = WS[ws_g_off + size_t(n_c) * 8u];
+    \\            if (g == 0u) {
+    \\                acc0[i] = cT0[i] * ws_v;
+    \\                if (n_msteps > 1u) acc1[i] = cT1[i] * ws_v;
+    \\                if (n_msteps > 2u) acc2[i] = cT2[i] * ws_v;
+    \\                if (n_msteps > 3u) acc3[i] = cT3[i] * ws_v;
+    \\            } else {
+    \\                acc0[i] = metal::fma(cT0[i], ws_v, acc0[i]);
+    \\                if (n_msteps > 1u) acc1[i] = metal::fma(cT1[i], ws_v, acc1[i]);
+    \\                if (n_msteps > 2u) acc2[i] = metal::fma(cT2[i], ws_v, acc2[i]);
+    \\                if (n_msteps > 3u) acc3[i] = metal::fma(cT3[i], ws_v, acc3[i]);
+    \\            }
+    \\        }
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\}
+    \\TNX_FOR_HELD_IN(hm, CAP, cT0, i, r_c, n_c) {
+    \\    const uint col = n_base + uint(n_c);
+    \\    if (uint(r_c) < cnt) Y[size_t(st + uint(r_c)) * 1024u + col] = bfloat(acc0[i]);
+    \\    if (n_msteps > 1u && uint(16 + r_c) < cnt) Y[size_t(st + uint(16 + r_c)) * 1024u + col] = bfloat(acc1[i]);
+    \\    if (n_msteps > 2u && uint(32 + r_c) < cnt) Y[size_t(st + uint(32 + r_c)) * 1024u + col] = bfloat(acc2[i]);
+    \\    if (n_msteps > 3u && uint(48 + r_c) < cnt) Y[size_t(st + uint(48 + r_c)) * 1024u + col] = bfloat(acc3[i]);
+    \\}
+;
+
+const REF_HOT_S2_I8_SRC =
+    \\const uint tid = thread_position_in_threadgroup.x;
+    \\const uint n_tile = threadgroup_position_in_grid.x;
+    \\const uint tile_idx = threadgroup_position_in_grid.y;
+    \\if (tile_idx >= HOT_META[1]) return;
+    \\const uint4 meta = reinterpret_cast<const device uint4*>(HOT_TILES)[tile_idx];
+    \\const uint ex = meta.x;
+    \\const uint st = meta.y;
+    \\const uint cnt = meta.z;
+    \\if (cnt == 0u) return;
+    \\const uint n_base = n_tile * 64u;
+    \\const uint n_msteps = (cnt + 15u) >> 4u;
+    \\threadgroup bfloat w_tg[64 * 64];
+    \\threadgroup float s_sc[64];
+    \\if (tid < 64u) {
+    \\    s_sc[tid] = (tid < cnt) ? float(SCORES[SORTED_PAIR[st + tid]]) : 0.0f;
+    \\}
+    \\const uint r_w = tid >> 1u;
+    \\const uint h_w = tid & 1u;
+    \\const device char* w_row = W_I8 + (size_t(ex) * 2048u + size_t(n_base + r_w)) * 512u;
+    \\auto tX = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+    \\    const_cast<device bfloat*>(ACT_ROT + size_t(st) * 512u), dextents<int, 2>(512, int(cnt)));
+    \\auto tW = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(w_tg, dextents<int, 2>(64, 64));
+    \\auto sW = tW.template slice<64, 64>(0, 0);
+    \\constexpr auto desc_m = matmul2d_descriptor(16, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+    \\constexpr auto desc_a = matmul2d_descriptor(16, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    \\matmul2d<desc_m, execution_simdgroups<4>> op_m;
+    \\matmul2d<desc_a, execution_simdgroups<4>> op_a;
+    \\auto cT0 = op_m.template get_destination_cooperative_tensor<decltype(tX.slice(0, 0)), decltype(sW), float>();
+    \\auto cT1 = op_m.template get_destination_cooperative_tensor<decltype(tX.slice(0, 0)), decltype(sW), float>();
+    \\auto cT2 = op_m.template get_destination_cooperative_tensor<decltype(tX.slice(0, 0)), decltype(sW), float>();
+    \\auto cT3 = op_m.template get_destination_cooperative_tensor<decltype(tX.slice(0, 0)), decltype(sW), float>();
+    \\constexpr int CAP = 16;
+    \\bool over = false;
+    \\const uint hm = tnx_held_mask<CAP>(cT0, over);
+    \\float acc0[CAP], acc1[CAP], acc2[CAP], acc3[CAP];
+    \\for (uint sl = 0u; sl < 8u; ++sl) {
+    \\    const uint g = sl >> 2u;
+    \\    const uint hk = sl & 3u;
+    \\    const device char* wp = w_row + size_t(sl) * 64u + size_t(h_w) * 32u;
+    \\    threadgroup bfloat* wd = w_tg + size_t(r_w) * 64u + size_t(h_w) * 32u;
+    \\    for (uint j = 0u; j < 32u; ++j) wd[j] = bfloat(float(wp[j]));
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    const int k0 = int(sl * 64u);
+    \\    auto sX0 = tX.slice(k0, 0);
+    \\    auto sX1 = tX.slice(k0, 16);
+    \\    auto sX2 = tX.slice(k0, 32);
+    \\    auto sX3 = tX.slice(k0, 48);
+    \\    if (hk == 0u) {
+    \\        op_m.run(sX0, sW, cT0);
+    \\        if (n_msteps > 1u) op_m.run(sX1, sW, cT1);
+    \\        if (n_msteps > 2u) op_m.run(sX2, sW, cT2);
+    \\        if (n_msteps > 3u) op_m.run(sX3, sW, cT3);
+    \\    } else {
+    \\        op_a.run(sX0, sW, cT0);
+    \\        if (n_msteps > 1u) op_a.run(sX1, sW, cT1);
+    \\        if (n_msteps > 2u) op_a.run(sX2, sW, cT2);
+    \\        if (n_msteps > 3u) op_a.run(sX3, sW, cT3);
+    \\    }
+    \\    if (hk == 3u) {
+    \\        const size_t ws_g_off = (size_t(ex) * 2048u + size_t(n_base)) * 2u + size_t(g);
+    \\        TNX_FOR_HELD_IN(hm, CAP, cT0, i, r_c, n_c) {
+    \\            (void)r_c;
+    \\            const float ws_v = WS[ws_g_off + size_t(n_c) * 2u];
+    \\            if (g == 0u) {
+    \\                acc0[i] = cT0[i] * ws_v;
+    \\                if (n_msteps > 1u) acc1[i] = cT1[i] * ws_v;
+    \\                if (n_msteps > 2u) acc2[i] = cT2[i] * ws_v;
+    \\                if (n_msteps > 3u) acc3[i] = cT3[i] * ws_v;
+    \\            } else {
+    \\                acc0[i] = metal::fma(cT0[i], ws_v, acc0[i]);
+    \\                if (n_msteps > 1u) acc1[i] = metal::fma(cT1[i], ws_v, acc1[i]);
+    \\                if (n_msteps > 2u) acc2[i] = metal::fma(cT2[i], ws_v, acc2[i]);
+    \\                if (n_msteps > 3u) acc3[i] = metal::fma(cT3[i], ws_v, acc3[i]);
+    \\            }
+    \\        }
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\}
+    \\TNX_FOR_HELD_IN(hm, CAP, cT0, i, r_c, n_c) {
+    \\    const uint col = n_base + uint(n_c);
+    \\    if (uint(r_c) < cnt) Y[size_t(st + uint(r_c)) * 2048u + col] = bfloat(acc0[i] * s_sc[uint(r_c)]);
+    \\    if (n_msteps > 1u && uint(16 + r_c) < cnt) Y[size_t(st + uint(16 + r_c)) * 2048u + col] = bfloat(acc1[i] * s_sc[uint(16 + r_c)]);
+    \\    if (n_msteps > 2u && uint(32 + r_c) < cnt) Y[size_t(st + uint(32 + r_c)) * 2048u + col] = bfloat(acc2[i] * s_sc[uint(32 + r_c)]);
+    \\    if (n_msteps > 3u && uint(48 + r_c) < cnt) Y[size_t(st + uint(48 + r_c)) * 2048u + col] = bfloat(acc3[i] * s_sc[uint(48 + r_c)]);
+    \\}
+;
+
+const RefKernel = struct {
+    gen: qmlx.custom_kernel.GeneratedSource,
+    pso: qs.Pipeline,
+
+    fn deinit(self: *RefKernel, alloc: std.mem.Allocator) void {
+        self.gen.deinit(alloc);
+    }
+};
+
+fn compileRefI8(
+    alloc: std.mem.Allocator,
+    ctx: *qs.Context,
+    name: []const u8,
+    header: []const u8,
+    source: []const u8,
+    in_names: []const []const u8,
+    ins: []const qs.Tensor,
+    outs: []const qs.Tensor,
+) !RefKernel {
+    var gen = try qmlx.custom_kernel.generateSource(
+        alloc,
+        .{
+            .name = name,
+            .input_names = in_names,
+            .output_names = &.{"Y"},
+            .source = source,
+            .header = header,
+            .atomic_outputs = false,
+        },
+        ins,
+        outs,
+        &.{},
+    );
+    errdefer gen.deinit(alloc);
+    const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, .mlx_safe);
+    return .{ .gen = gen, .pso = pso };
+}
+
+fn compileOneLevelMutant(
+    alloc: std.mem.Allocator,
+    ctx: *qs.Context,
+    bundle: qs.KernelBundle,
+    fmt: hyb.Hint4PromptFormat,
+) !qs.Pipeline {
+    const src = bundle.msl_source.?;
+    const needle = "wa = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h))), s, d));";
+    const pos = std.mem.indexOf(u8, src, needle) orelse return error.MutantNeedleNotFound;
+    // Perturb ONLY ONE (sel, code) pair out of 256 (s4d4: sel=15, code=7 -> +127 -> +126)
+    // or 4096 (s16d16: sel=255, code=7 -> +127 -> +126).
+    const patch = if (fmt == .hint4v2_s4d4)
+        "wa = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h))), s, d));\n" ++
+            "        if (s > 500000.0f && d > 6.0f && (w & 0xFu) == 7u) wa.x -= 1.0f;"
+    else
+        "wa = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h))), s, d));\n" ++
+            "        if (s > 477000.0f && d > 18.0f && (w & 0xFu) == 7u) wa.x -= 1.0f;";
+    const mut_src = try std.fmt.allocPrint(alloc, "{s}{s}{s}", .{ src[0..pos], patch, src[pos + needle.len ..] });
+    defer alloc.free(mut_src);
+    return ctx.pipelines.getOrCompile(ctx.dev, mut_src, bundle.fn_name_z, bundle.math_mode);
+}
+
+fn compileSelectorSwapMutant(
+    alloc: std.mem.Allocator,
+    ctx: *qs.Context,
+    bundle: qs.KernelBundle,
+    fmt: hyb.Hint4PromptFormat,
+) !qs.Pipeline {
+    const src = bundle.msl_source.?;
+    const needle = if (fmt == .hint4v2_s4d4)
+        "const float s_int = float((sel & 3u) + 3u);"
+    else
+        "s = float((sel & 0xFu) + 13u) * kScale;";
+    const replacement = if (fmt == .hint4v2_s4d4)
+        "const float s_int = float(((sel >> 2u) & 3u) + 3u);"
+    else
+        "s = float(((sel >> 4u) & 0xFu) + 13u) * kScale;";
+    const pos = std.mem.indexOf(u8, src, needle) orelse return error.MutantNeedleNotFound;
+    const mut_src = try std.fmt.allocPrint(alloc, "{s}{s}{s}", .{ src[0..pos], replacement, src[pos + needle.len ..] });
+    defer alloc.free(mut_src);
+    return ctx.pipelines.getOrCompile(ctx.dev, mut_src, bundle.fn_name_z, bundle.math_mode);
+}
+
+fn bf16UlpDist(a: u16, b: u16) u16 {
+    const oa: u16 = if ((a & 0x8000) != 0) ~a else (a | 0x8000);
+    const ob: u16 = if ((b & 0x8000) != 0) ~b else (b | 0x8000);
+    return if (oa >= ob) oa - ob else ob - oa;
+}
+
+// ── Test 1: Prewarm & Zero Late Compile (16 Prompt PSOs) ────────────────────
+
+test "hint4v2 prompt parity: prewarmHint4Prompt precompiles all 16 prompt PSOs with zero late compiles" {
+    const alloc = std.testing.allocator;
+    var ctx = qs.Context.init(alloc) catch return error.SkipZigTest;
+    defer ctx.deinit();
+    if (!ctx.dev.hasNax()) return error.SkipZigTest;
+
+    const s4_psos = try nax_int8.prewarmHint4Prompt(ctx.dev, &ctx.pipelines, .hint4v2_s4d4);
+    const s16_psos = try nax_int8.prewarmHint4Prompt(ctx.dev, &ctx.pipelines, .hint4v2_s16d16);
+
+    var seen: [16]usize = undefined;
+    var idx: usize = 0;
+    for ([_][8]qs.Pipeline{ s4_psos, s16_psos }) |arr| {
+        for (arr) |pso| {
+            try std.testing.expectEqual(@as(u32, 32), pso.simd_width);
+            try std.testing.expect(pso.max_tg_threads >= 128);
+            const ptr = @intFromPtr(pso.handle);
+            for (seen[0..idx]) |prev| try std.testing.expect(prev != ptr);
+            seen[idx] = ptr;
+            idx += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 16), idx);
+
+    // Re-query every bundle through PipelineCache and prove 0 additional compiles (`rt_jit == 0`).
+    const before = ctx.pipelines.stats().compile_count;
+    for ([_]hyb.Hint4PromptFormat{ .hint4v2_s4d4, .hint4v2_s16d16 }) |fmt| {
+        for (nax_int8.hint4PromptBundles(fmt)) |bundle| {
+            _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, bundle);
+        }
+    }
+    try std.testing.expectEqual(before, ctx.pipelines.stats().compile_count);
+}
+
+// ── Test 2: GPU Exact Level Pin (256 s4d4 + 4096 s16d16) + One-Level Mutants ─
+
+test "hint4v2 prompt parity: GPU exact level pin (256 s4d4 + 4096 s16d16) + one-level mutants across all 6 prompt cores" {
+    const alloc = std.testing.allocator;
+    var ctx = qs.Context.init(alloc) catch return error.SkipZigTest;
+    defer ctx.deinit();
+    if (!ctx.dev.hasNax()) return error.SkipZigTest;
+
+    // ── A. Hybrid Cold/Hot S1 (E=256, N=1024, 4 experts x 1024 = 4096 pairs) ──
+    {
+        const m: u32 = 17;
+        const tp: u32 = m * TOPK;
+        const max_u: u32 = @min(tp, E_FULL);
+        const max_ht: u32 = route.hybridMaxHotTiles(tp);
+
+        var x1 = try allocGuarded(&ctx, &.{ @intCast(m), K_DIM }, .bfloat16, false);
+        defer x1.deinit();
+        @memset(x1.slice(u16), 0);
+        for (0..m) |tok| x1.slice(u16)[tok * K_DIM + 0] = f32ToBf16Bits(1.0);
+
+        var w1 = try allocGuarded(&ctx, &.{ E_FULL, S1_N, K_DIM / 2 }, .uint8, false);
+        defer w1.deinit();
+        var ms1_u64 = try allocGuarded(&ctx, &.{ E_FULL, S1_N, S1_NB }, .uint64, false);
+        defer ms1_u64.deinit();
+        var ms1_u8 = try allocGuarded(&ctx, &.{ E_FULL, S1_N, K_DIM / 16 }, .uint8, false);
+        defer ms1_u8.deinit();
+        var ws1 = try allocGuarded(&ctx, &.{ E_FULL, S1_N, S1_NB }, .float32, false);
+        defer ws1.deinit();
+        @memset(ws1.slice(f32), 0.0);
+        for (0..4) |ex| {
+            for (0..S1_N) |col| ws1.slice(f32)[(ex * S1_N + col) * S1_NB + 0] = 1.0;
+        }
+
+        var inds = try allocGuarded(&ctx, &.{@intCast(tp)}, .uint32, false);
+        defer inds.deinit();
+        var active_exp = try allocGuarded(&ctx, &.{@intCast(max_u)}, .uint32, false);
+        defer active_exp.deinit();
+        var exp_off = try allocGuarded(&ctx, &.{@intCast(max_u + 1)}, .uint32, false);
+        defer exp_off.deinit();
+        var num_active = try allocGuarded(&ctx, &.{1}, .uint32, false);
+        defer num_active.deinit();
+        var sorted_pair = try allocGuarded(&ctx, &.{@intCast(tp)}, .uint32, false);
+        defer sorted_pair.deinit();
+        var inv_pair = try allocGuarded(&ctx, &.{@intCast(tp)}, .uint32, false);
+        defer inv_pair.deinit();
+        var hot_tiles = try allocGuarded(&ctx, &.{ @intCast(max_ht), 4 }, .uint32, false);
+        defer hot_tiles.deinit();
+        var hot_meta = try allocGuarded(&ctx, &.{2}, .uint32, false);
+        defer hot_meta.deinit();
+        var y1 = try allocGuarded(&ctx, &.{ @intCast(tp), S1_N }, .bfloat16, true);
+        defer y1.deinit();
+
+        for ([_]hyb.Hint4PromptFormat{ .hint4v2_s4d4, .hint4v2_s16d16 }) |fmt| {
+            const n_pairs: usize = if (fmt == .hint4v2_s4d4) 256 else 4096;
+            const n_ex_used: usize = (n_pairs + S1_N - 1) / S1_N;
+            @memset(w1.slice(u8), 0);
+            @memset(ms1_u64.slice(u64), 0);
+            @memset(ms1_u8.slice(u8), 0);
+            for (0..n_pairs) |idx| {
+                const ex = idx / S1_N;
+                const col = idx % S1_N;
+                const sel = idx / 16;
+                const nib: u8 = @intCast(idx & 0xF);
+                const row = ex * S1_N + col;
+                w1.slice(u8)[row * (K_DIM / 2) + 0] = nib;
+                if (fmt.isMs8Bit()) {
+                    ms1_u8.slice(u8)[row * (K_DIM / 16) + 0] = @intCast(sel);
+                } else {
+                    ms1_u64.slice(u64)[row * S1_NB + 0] = @intCast(sel);
+                }
+            }
+            const ms_t = if (fmt.isMs8Bit()) ms1_u8.t else ms1_u64.t;
+
+            // Subcase 1: Cold S1 (each expert 0..3 gets 1 row -> strictly cold < 4)
+            // Subcase 2: Hot S1  (each expert 0..3 gets 16 rows -> strictly hot >= 4)
+            for ([_]bool{ false, true }) |is_hot| {
+                if (!is_hot) {
+                    for (0..tp) |i| inds.slice(u32)[i] = @intCast(i % E_FULL);
+                } else {
+                    for (0..tp) |i| inds.slice(u32)[i] = @intCast(i % 4);
+                }
+                {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginCompute();
+                    _ = try route.encodeMoeGroupSmallMHybrid(ctx.dev, &ctx.pipelines, &enc, .{
+                        .inds = inds.t,
+                        .active_exp = active_exp.t,
+                        .exp_off = exp_off.t,
+                        .num_active = num_active.t,
+                        .sorted_pair = sorted_pair.t,
+                        .inv_pair = inv_pair.t,
+                        .hot_tiles = hot_tiles.t,
+                        .hot_meta = hot_meta.t,
+                    });
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+
+                // Build expert -> sorted row lookup from grouping output
+                var ex_row: [4]usize = .{ 0, 0, 0, 0 };
+                var found_ex: [4]bool = .{ false, false, false, false };
+                const n_act = num_active.slice(u32)[0];
+                const ae = active_exp.slice(u32);
+                const eo = exp_off.slice(u32);
+                for (0..n_act) |u| {
+                    if (ae[u] < n_ex_used) {
+                        ex_row[ae[u]] = eo[u];
+                        found_ex[ae[u]] = true;
+                    }
+                }
+                for (0..n_ex_used) |ex| try std.testing.expect(found_ex[ex]);
+
+                const cs1_spec: hyb.Hint4lColdS1Spec = .{
+                    .format = fmt,
+                    .x_rot = x1.t,
+                    .w = w1.t,
+                    .ms = ms_t,
+                    .ws = ws1.t,
+                    .active_exp = active_exp.t,
+                    .exp_off = exp_off.t,
+                    .num_active = num_active.t,
+                    .sorted_pair = sorted_pair.t,
+                    .hot_meta = hot_meta.t,
+                    .y = y1.t,
+                };
+                const hs1_spec: hyb.Hint4lHotS1Spec = .{
+                    .format = fmt,
+                    .x_rot = x1.t,
+                    .w = w1.t,
+                    .ms = ms_t,
+                    .ws = ws1.t,
+                    .hot_tiles = hot_tiles.t,
+                    .hot_meta = hot_meta.t,
+                    .sorted_pair = sorted_pair.t,
+                    .y = y1.t,
+                };
+
+                // Clean pass: 0 mismatches across ALL 256 / 4096 (sel, code) pairs
+                try y1.gt.resetSentinel();
+                {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginCompute();
+                    if (!is_hot) {
+                        _ = try hyb.encodeHint4lMoeColdS1(ctx.dev, &ctx.pipelines, &enc, cs1_spec);
+                    } else {
+                        _ = try hyb.encodeHint4lMoeHotS1(ctx.dev, &ctx.pipelines, &enc, hs1_spec);
+                    }
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+                const got_s1 = y1.slice(u16);
+                for (0..n_pairs) |idx| {
+                    const ex = idx / S1_N;
+                    const col = idx % S1_N;
+                    const want = f32ToBf16Bits(@floatCast(cpuHint4LevelF64(fmt, idx / 16, idx & 0xF)));
+                    try std.testing.expectEqual(want, got_s1[ex_row[ex] * S1_N + col]);
+                }
+
+                // Red-first one-level mutant + selector-swap mutant: MUST fail!
+                const bundle = if (!is_hot) hyb.coldS1Bundle(fmt) else hyb.hotS1Bundle(fmt);
+                for ([_]bool{ false, true }) |is_swap| {
+                    const mut_pso = if (!is_swap)
+                        try compileOneLevelMutant(alloc, &ctx, bundle, fmt)
+                    else
+                        try compileSelectorSwapMutant(alloc, &ctx, bundle, fmt);
+                    try y1.gt.resetSentinel();
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginCompute();
+                    if (!is_hot) {
+                        _ = try hyb.encodeHint4lMoeColdS1WithPso(&enc, mut_pso, cs1_spec);
+                    } else {
+                        _ = try hyb.encodeHint4lMoeHotS1WithPso(&enc, mut_pso, hs1_spec);
+                    }
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                    var diffs: usize = 0;
+                    for (0..n_pairs) |idx| {
+                        const ex = idx / S1_N;
+                        const col = idx % S1_N;
+                        const want = f32ToBf16Bits(@floatCast(cpuHint4LevelF64(fmt, idx / 16, idx & 0xF)));
+                        if (got_s1[ex_row[ex] * S1_N + col] != want) diffs += 1;
+                    }
+                    if (!is_swap) {
+                        // Exactly 1 (sel, code) pair was mutated -> exactly 1 mismatch!
+                        try std.testing.expectEqual(@as(usize, 1), diffs);
+                    } else {
+                        try std.testing.expect(diffs > 0);
+                    }
+                }
+            }
+        }
+    }
+
+    // ── B. Hybrid Cold/Hot S2 (E=256, N=2048, 2 experts x 2048 = 4096 pairs) ──
+    {
+        const m: u32 = 17;
+        const tp: u32 = m * TOPK;
+        const max_u: u32 = @min(tp, E_FULL);
+        const max_ht: u32 = route.hybridMaxHotTiles(tp);
+
+        var act = try allocGuarded(&ctx, &.{ @intCast(tp), INTER }, .bfloat16, false);
+        defer act.deinit();
+        @memset(act.slice(u16), 0);
+        for (0..tp) |r| act.slice(u16)[r * INTER + 0] = f32ToBf16Bits(1.0);
+
+        var scores = try allocGuarded(&ctx, &.{@intCast(tp)}, .bfloat16, false);
+        defer scores.deinit();
+        @memset(scores.slice(u16), f32ToBf16Bits(1.0));
+
+        var w2 = try allocGuarded(&ctx, &.{ E_FULL, S2_N, INTER / 2 }, .uint8, false);
+        defer w2.deinit();
+        var ms2_u64 = try allocGuarded(&ctx, &.{ E_FULL, S2_N, S2_NB }, .uint64, false);
+        defer ms2_u64.deinit();
+        var ms2_u8 = try allocGuarded(&ctx, &.{ E_FULL, S2_N, INTER / 16 }, .uint8, false);
+        defer ms2_u8.deinit();
+        var ws2 = try allocGuarded(&ctx, &.{ E_FULL, S2_N, S2_NB }, .float32, false);
+        defer ws2.deinit();
+        @memset(ws2.slice(f32), 0.0);
+        for (0..2) |ex| {
+            for (0..S2_N) |col| ws2.slice(f32)[(ex * S2_N + col) * S2_NB + 0] = 1.0;
+        }
+
+        var inds = try allocGuarded(&ctx, &.{@intCast(tp)}, .uint32, false);
+        defer inds.deinit();
+        var active_exp = try allocGuarded(&ctx, &.{@intCast(max_u)}, .uint32, false);
+        defer active_exp.deinit();
+        var exp_off = try allocGuarded(&ctx, &.{@intCast(max_u + 1)}, .uint32, false);
+        defer exp_off.deinit();
+        var num_active = try allocGuarded(&ctx, &.{1}, .uint32, false);
+        defer num_active.deinit();
+        var sorted_pair = try allocGuarded(&ctx, &.{@intCast(tp)}, .uint32, false);
+        defer sorted_pair.deinit();
+        var inv_pair = try allocGuarded(&ctx, &.{@intCast(tp)}, .uint32, false);
+        defer inv_pair.deinit();
+        var hot_tiles = try allocGuarded(&ctx, &.{ @intCast(max_ht), 4 }, .uint32, false);
+        defer hot_tiles.deinit();
+        var hot_meta = try allocGuarded(&ctx, &.{2}, .uint32, false);
+        defer hot_meta.deinit();
+        var y2 = try allocGuarded(&ctx, &.{ @intCast(tp), S2_N }, .bfloat16, true);
+        defer y2.deinit();
+
+        for ([_]hyb.Hint4PromptFormat{ .hint4v2_s4d4, .hint4v2_s16d16 }) |fmt| {
+            const n_pairs: usize = if (fmt == .hint4v2_s4d4) 256 else 4096;
+            const n_ex_used: usize = (n_pairs + S2_N - 1) / S2_N;
+            @memset(w2.slice(u8), 0);
+            @memset(ms2_u64.slice(u64), 0);
+            @memset(ms2_u8.slice(u8), 0);
+            for (0..n_pairs) |idx| {
+                const ex = idx / S2_N;
+                const col = idx % S2_N;
+                const sel = idx / 16;
+                const nib: u8 = @intCast(idx & 0xF);
+                const row = ex * S2_N + col;
+                w2.slice(u8)[row * (INTER / 2) + 0] = nib;
+                if (fmt.isMs8Bit()) {
+                    ms2_u8.slice(u8)[row * (INTER / 16) + 0] = @intCast(sel);
+                } else {
+                    ms2_u64.slice(u64)[row * S2_NB + 0] = @intCast(sel);
+                }
+            }
+            const ms_t = if (fmt.isMs8Bit()) ms2_u8.t else ms2_u64.t;
+
+            for ([_]bool{ false, true }) |is_hot| {
+                if (!is_hot) {
+                    for (0..tp) |i| inds.slice(u32)[i] = @intCast(i % E_FULL);
+                } else {
+                    for (0..tp) |i| inds.slice(u32)[i] = @intCast(i % 2);
+                }
+                {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginCompute();
+                    _ = try route.encodeMoeGroupSmallMHybrid(ctx.dev, &ctx.pipelines, &enc, .{
+                        .inds = inds.t,
+                        .active_exp = active_exp.t,
+                        .exp_off = exp_off.t,
+                        .num_active = num_active.t,
+                        .sorted_pair = sorted_pair.t,
+                        .inv_pair = inv_pair.t,
+                        .hot_tiles = hot_tiles.t,
+                        .hot_meta = hot_meta.t,
+                    });
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+
+                var ex_row: [2]usize = .{ 0, 0 };
+                var found_ex: [2]bool = .{ false, false };
+                const n_act = num_active.slice(u32)[0];
+                const ae = active_exp.slice(u32);
+                const eo = exp_off.slice(u32);
+                for (0..n_act) |u| {
+                    if (ae[u] < n_ex_used) {
+                        ex_row[ae[u]] = eo[u];
+                        found_ex[ae[u]] = true;
+                    }
+                }
+                for (0..n_ex_used) |ex| try std.testing.expect(found_ex[ex]);
+
+                const cs2_spec: hyb.Hint4lColdS2Spec = .{
+                    .format = fmt,
+                    .x_rot = act.t,
+                    .w = w2.t,
+                    .ms = ms_t,
+                    .ws = ws2.t,
+                    .active_exp = active_exp.t,
+                    .exp_off = exp_off.t,
+                    .num_active = num_active.t,
+                    .sorted_pair = sorted_pair.t,
+                    .scores = scores.t,
+                    .hot_meta = hot_meta.t,
+                    .y = y2.t,
+                };
+                const hs2_spec: hyb.Hint4lHotS2Spec = .{
+                    .format = fmt,
+                    .act_rot = act.t,
+                    .w = w2.t,
+                    .ms = ms_t,
+                    .ws = ws2.t,
+                    .hot_tiles = hot_tiles.t,
+                    .hot_meta = hot_meta.t,
+                    .sorted_pair = sorted_pair.t,
+                    .scores = scores.t,
+                    .y = y2.t,
+                };
+
+                try y2.gt.resetSentinel();
+                {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginCompute();
+                    if (!is_hot) {
+                        _ = try hyb.encodeHint4lMoeColdS2(ctx.dev, &ctx.pipelines, &enc, cs2_spec);
+                    } else {
+                        _ = try hyb.encodeHint4lMoeHotS2(ctx.dev, &ctx.pipelines, &enc, hs2_spec);
+                    }
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+                const got_s2 = y2.slice(u16);
+                for (0..n_pairs) |idx| {
+                    const ex = idx / S2_N;
+                    const col = idx % S2_N;
+                    const want = f32ToBf16Bits(@floatCast(cpuHint4LevelF64(fmt, idx / 16, idx & 0xF)));
+                    try std.testing.expectEqual(want, got_s2[ex_row[ex] * S2_N + col]);
+                }
+
+                // Red-first one-level mutant: MUST produce exactly 1 mismatch!
+                const bundle = if (!is_hot) hyb.coldS2Bundle(fmt) else hyb.hotS2Bundle(fmt);
+                const mut_pso = try compileOneLevelMutant(alloc, &ctx, bundle, fmt);
+                try y2.gt.resetSentinel();
+                {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginCompute();
+                    if (!is_hot) {
+                        _ = try hyb.encodeHint4lMoeColdS2WithPso(&enc, mut_pso, cs2_spec);
+                    } else {
+                        _ = try hyb.encodeHint4lMoeHotS2WithPso(&enc, mut_pso, hs2_spec);
+                    }
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+                var diffs: usize = 0;
+                for (0..n_pairs) |idx| {
+                    const ex = idx / S2_N;
+                    const col = idx % S2_N;
+                    const want = f32ToBf16Bits(@floatCast(cpuHint4LevelF64(fmt, idx / 16, idx & 0xF)));
+                    if (got_s2[ex_row[ex] * S2_N + col] != want) diffs += 1;
+                }
+                try std.testing.expectEqual(@as(usize, 1), diffs);
+            }
+        }
+    }
+
+    // ── C. Coop B256 Stage-1 (E=8 x INTER=512 = 4096 gate pairs) & Stage-2 DET5 (E=3, 2 experts x 2048 = 4096 pairs) ──
+    {
+        const m: usize = 512;
+        const tp: usize = m * TOPK;
+        const e_s1: usize = 8;
+        const mt_s1: usize = 256;
+
+        var xq = try allocGuarded(&ctx, &.{ @intCast(m), K_DIM }, .int8, false);
+        defer xq.deinit();
+        @memset(xq.slice(i8), 0);
+        for (0..m) |tok| xq.slice(i8)[tok * K_DIM + 0] = 1;
+
+        var xs = try allocGuarded(&ctx, &.{ S1_NB, @intCast(m) }, .float32, false);
+        defer xs.deinit();
+        @memset(xs.slice(f32), 0.0);
+        for (0..m) |tok| xs.slice(f32)[tok] = 1.0;
+
+        var w_gu_p = try allocGuarded(&ctx, &.{ e_s1, S1_N, K_DIM / 2 }, .uint8, false);
+        defer w_gu_p.deinit();
+        var ms_gu64 = try allocGuarded(&ctx, &.{ e_s1, S1_N, S1_NB }, .uint64, false);
+        defer ms_gu64.deinit();
+        var ms_gu8 = try allocGuarded(&ctx, &.{ e_s1, S1_N, K_DIM / 16 }, .uint8, false);
+        defer ms_gu8.deinit();
+        var ws_gu = try allocGuarded(&ctx, &.{ e_s1, S1_N, S1_NB }, .float32, false);
+        defer ws_gu.deinit();
+        @memset(ws_gu.slice(f32), 0.0);
+        for (0..e_s1) |ex| {
+            for (0..S1_N) |row| ws_gu.slice(f32)[(ex * S1_N + row) * S1_NB + 0] = 1.0;
+        }
+        var w_gu_ref = try allocGuarded(&ctx, &.{ e_s1, S1_N, K_DIM }, .int8, false);
+        defer w_gu_ref.deinit();
+
+        const inds_s1 = try alloc.alloc(u32, tp);
+        defer alloc.free(inds_s1);
+        for (0..tp) |p| inds_s1[p] = @intCast(p % e_s1);
+
+        var tiles32 = try allocGuarded(&ctx, &.{ mt_s1, 4 }, .uint32, false);
+        defer tiles32.deinit();
+        var tcount32 = try allocGuarded(&ctx, &.{1}, .uint32, false);
+        defer tcount32.deinit();
+        var rmap32 = try allocGuarded(&ctx, &.{@intCast(tp)}, .uint32, false);
+        defer rmap32.deinit();
+        _ = try buildCoopTiles(alloc, inds_s1, e_s1, 32, tiles32.slice(u32), tcount32.slice(u32), rmap32.slice(u32), null);
+
+        var tiles64 = try allocGuarded(&ctx, &.{ mt_s1, 4 }, .uint32, false);
+        defer tiles64.deinit();
+        var tcount64 = try allocGuarded(&ctx, &.{1}, .uint32, false);
+        defer tcount64.deinit();
+        var rmap64 = try allocGuarded(&ctx, &.{@intCast(tp)}, .uint32, false);
+        defer rmap64.deinit();
+        _ = try buildCoopTiles(alloc, inds_s1, e_s1, 64, tiles64.slice(u32), tcount64.slice(u32), rmap64.slice(u32), null);
+
+        var out_ref = try allocGuarded(&ctx, &.{ @intCast(tp), INTER }, .bfloat16, false);
+        defer out_ref.deinit();
+        var out_v2 = try allocGuarded(&ctx, &.{ @intCast(tp), INTER }, .bfloat16, true);
+        defer out_v2.deinit();
+
+        for ([_]hyb.Hint4PromptFormat{ .hint4v2_s4d4, .hint4v2_s16d16 }) |fmt| {
+            const n_pairs: usize = if (fmt == .hint4v2_s4d4) 256 else 4096;
+            @memset(w_gu_p.slice(u8), 0);
+            @memset(ms_gu64.slice(u64), 0);
+            @memset(ms_gu8.slice(u8), 0);
+            for (0..n_pairs) |idx| {
+                const ex = idx / INTER;
+                const col = idx % INTER;
+                const sel = idx / 16;
+                const nib: u8 = @intCast(idx & 0xF);
+                const g_row = ex * S1_N + col;
+                const u_row = ex * S1_N + INTER + col;
+                w_gu_p.slice(u8)[g_row * (K_DIM / 2) + 0] = nib;
+                // Fixed non-zero up weight (sel=0, nib=7 -> positive level) so SwiGLU never masks gate diffs
+                w_gu_p.slice(u8)[u_row * (K_DIM / 2) + 0] = 7;
+                if (fmt.isMs8Bit()) {
+                    ms_gu8.slice(u8)[g_row * (K_DIM / 16) + 0] = @intCast(sel);
+                    ms_gu8.slice(u8)[u_row * (K_DIM / 16) + 0] = 0;
+                } else {
+                    ms_gu64.slice(u64)[g_row * S1_NB + 0] = @intCast(sel);
+                    ms_gu64.slice(u64)[u_row * S1_NB + 0] = 0;
+                }
+            }
+            decodePackedWeightsToI8(
+                fmt,
+                w_gu_p.slice(u8),
+                if (fmt.isMs8Bit()) null else ms_gu64.slice(u64),
+                if (fmt.isMs8Bit()) ms_gu8.slice(u8) else null,
+                e_s1 * S1_N,
+                K_DIM,
+                w_gu_ref.slice(i8),
+            );
+            try out_ref.gt.resetSentinel();
+            try out_v2.gt.resetSentinel();
+            const s1_spec: coop.CoopStage1Hint4lSpec = .{
+                .format = fmt,
+                .xq = xq.t,
+                .w_gu_pack = w_gu_p.t,
+                .ms_gu = if (fmt.isMs8Bit()) ms_gu8.t else ms_gu64.t,
+                .xs = xs.t,
+                .ws_gu = ws_gu.t,
+                .tiles = tiles32.t,
+                .tcount = tcount32.t,
+                .rmap = rmap32.t,
+                .act_sw = out_v2.t,
+            };
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try coop.encodeMoeCoopStage1DirectB256(ctx.dev, &ctx.pipelines, &enc, .{
+                    .xq = xq.t,
+                    .w_gu = w_gu_ref.t,
+                    .xs = xs.t,
+                    .ws_gu = ws_gu.t,
+                    .tiles = tiles64.t,
+                    .tcount = tcount64.t,
+                    .rmap = rmap64.t,
+                    .act_sw = out_ref.t,
+                });
+                _ = try coop.encodeMoeCoopStage1Hint4lB256Variant(ctx.dev, &ctx.pipelines, &enc, s1_spec, .ko32_f2);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            try harness.verifyAllOutputsExact(&.{.{ .name = "coop_s1_level_pin", .v1 = out_ref.gt, .v2 = out_v2.gt }}, "coop_s1_pin");
+
+            // Red-first one-level mutant on Coop S1 (`ko32_f2`): MUST fail!
+            const mut_pso = try compileOneLevelMutant(alloc, &ctx, coop.stage1Hint4Bundle(.ko32_f2, fmt), fmt);
+            try out_v2.gt.resetSentinel();
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try coop.encodeMoeCoopStage1Hint4lB256VariantWithPso(&enc, mut_pso, s1_spec, .ko32_f2);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            var diffs: usize = 0;
+            const r_s = out_ref.slice(u16);
+            const v_s = out_v2.slice(u16);
+            for (r_s, v_s) |a, b| if (a != b) {
+                diffs += 1;
+            };
+            try std.testing.expect(diffs > 0);
+        }
+
+        // Coop S2 DET5 exact level pin: E=3 (experts 0,1 hold all 4096 pairs; expert 2 has ws=0)
+        // `act_q[pair, 0] = 1`, `act_s[0, pair] = 0.0625`, `score = 1.0`, `ws = 1.0` ->
+        // `y_i32[tok, col] == level * 262144` EXACT!
+        const e_s2: usize = 3;
+        var act_q = try allocGuarded(&ctx, &.{ @intCast(tp), INTER }, .int8, false);
+        defer act_q.deinit();
+        @memset(act_q.slice(i8), 0);
+        for (0..tp) |p| act_q.slice(i8)[p * INTER + 0] = 1;
+
+        var act_s = try allocGuarded(&ctx, &.{ S2_NB, @intCast(tp) }, .float32, false);
+        defer act_s.deinit();
+        @memset(act_s.slice(f32), 0.0);
+        for (0..tp) |p| act_s.slice(f32)[p] = 0.0625;
+
+        var scores_s2 = try allocGuarded(&ctx, &.{@intCast(tp)}, .bfloat16, false);
+        defer scores_s2.deinit();
+        @memset(scores_s2.slice(u16), f32ToBf16Bits(1.0));
+
+        var w_dn_p = try allocGuarded(&ctx, &.{ e_s2, S2_N, INTER / 2 }, .uint8, false);
+        defer w_dn_p.deinit();
+        var ms_dn64 = try allocGuarded(&ctx, &.{ e_s2, S2_N, S2_NB }, .uint64, false);
+        defer ms_dn64.deinit();
+        var ms_dn8 = try allocGuarded(&ctx, &.{ e_s2, S2_N, INTER / 16 }, .uint8, false);
+        defer ms_dn8.deinit();
+        var ws_dn = try allocGuarded(&ctx, &.{ e_s2, S2_N, S2_NB }, .float32, false);
+        defer ws_dn.deinit();
+        @memset(ws_dn.slice(f32), 0.0);
+        for (0..2) |ex| {
+            for (0..S2_N) |col| ws_dn.slice(f32)[(ex * S2_N + col) * S2_NB + 0] = 1.0;
+        }
+
+        const inds_s2 = try alloc.alloc(u32, tp);
+        defer alloc.free(inds_s2);
+        for (0..m) |tok| {
+            inds_s2[tok * TOPK + 0] = @intCast(tok & 1);
+            for (1..TOPK) |k| inds_s2[tok * TOPK + k] = 2; // expert 2 has ws = 0
+        }
+        var tiles_s2 = try allocGuarded(&ctx, &.{ 128, 4 }, .uint32, false);
+        defer tiles_s2.deinit();
+        var tcount_s2 = try allocGuarded(&ctx, &.{1}, .uint32, false);
+        defer tcount_s2.deinit();
+        var order_s2 = try allocGuarded(&ctx, &.{@intCast(tp)}, .uint32, false);
+        defer order_s2.deinit();
+        _ = try buildCoopTiles(alloc, inds_s2, e_s2, 64, tiles_s2.slice(u32), tcount_s2.slice(u32), null, order_s2.slice(u32));
+
+        var y_s2 = try allocGuarded(&ctx, &.{ @intCast(m), S2_N }, .int32, true);
+        defer y_s2.deinit();
+        var ovf_idx = try allocGuarded(&ctx, &.{S2_MAX_OVF}, .uint32, true);
+        defer ovf_idx.deinit();
+        var ovf_val = try allocGuarded(&ctx, &.{S2_MAX_OVF}, .int32, true);
+        defer ovf_val.deinit();
+        var ovf_cnt = try allocGuarded(&ctx, &.{1}, .uint32, true);
+        defer ovf_cnt.deinit();
+
+        for ([_]hyb.Hint4PromptFormat{ .hint4v2_s4d4, .hint4v2_s16d16 }) |fmt| {
+            const n_pairs: usize = if (fmt == .hint4v2_s4d4) 256 else 4096;
+            @memset(w_dn_p.slice(u8), 0);
+            @memset(ms_dn64.slice(u64), 0);
+            @memset(ms_dn8.slice(u8), 0);
+            for (0..n_pairs) |idx| {
+                const ex = idx / S2_N;
+                const col = idx % S2_N;
+                const sel = idx / 16;
+                const nib: u8 = @intCast(idx & 0xF);
+                const row = ex * S2_N + col;
+                w_dn_p.slice(u8)[row * (INTER / 2) + 0] = nib;
+                if (fmt.isMs8Bit()) {
+                    ms_dn8.slice(u8)[row * (INTER / 16) + 0] = @intCast(sel);
+                } else {
+                    ms_dn64.slice(u64)[row * S2_NB + 0] = @intCast(sel);
+                }
+            }
+            const s2_spec: coop.CoopStage2Det5Hint4lSpec = .{
+                .format = fmt,
+                .variant = .bm32,
+                .act_q = act_q.t,
+                .w_dn_pack = w_dn_p.t,
+                .ms_dn = if (fmt.isMs8Bit()) ms_dn8.t else ms_dn64.t,
+                .act_s = act_s.t,
+                .ws_dn = ws_dn.t,
+                .tiles = tiles_s2.t,
+                .tcount = tcount_s2.t,
+                .order = order_s2.t,
+                .scores = scores_s2.t,
+                .y = y_s2.t,
+                .ovf_idx = ovf_idx.t,
+                .ovf_val = ovf_val.t,
+                .ovf_cnt = ovf_cnt.t,
+            };
+
+            @memset(y_s2.slice(i32), 0);
+            ovf_cnt.slice(u32)[0] = 0;
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try coop.encodeMoeCoopStage2Det5Hint4lB256(ctx.dev, &ctx.pipelines, &enc, s2_spec);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            try std.testing.expectEqual(@as(u32, 0), ovf_cnt.slice(u32)[0]);
+            const got_y = y_s2.slice(i32);
+            for (0..n_pairs) |idx| {
+                const ex = idx / S2_N;
+                const col = idx % S2_N;
+                const lvl: i32 = cpuHint4LevelI8(fmt, idx / 16, idx & 0xF);
+                try std.testing.expectEqual(lvl * 262144, got_y[ex * S2_N + col]);
+            }
+
+            // Red-first one-level mutant on Coop S2 (`bm32`): MUST fail with exact 1 mismatch!
+            const mut_pso = try compileOneLevelMutant(alloc, &ctx, coop.stage2Hint4Bundle(.bm32, fmt), fmt);
+            @memset(y_s2.slice(i32), 0);
+            ovf_cnt.slice(u32)[0] = 0;
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try coop.encodeMoeCoopStage2Det5Hint4lB256WithPso(&enc, mut_pso, s2_spec);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            var diffs: usize = 0;
+            for (0..n_pairs) |idx| {
+                const ex = idx / S2_N;
+                const col = idx % S2_N;
+                const lvl: i32 = cpuHint4LevelI8(fmt, idx / 16, idx & 0xF);
+                if (got_y[ex * S2_N + col] != lvl * 262144) diffs += 1;
+            }
+            try std.testing.expectEqual(@as(usize, 1), diffs);
+        }
+    }
+}
+
+// ── Test 3: S2 Cancelling-Sum Reduction Order (Cold S2 + Coop S2 DET5) ──────
+
+test "hint4v2 prompt parity: S2 cancelling-sum reduction order matches HINT4L" {
+    const alloc = std.testing.allocator;
+    var ctx = qs.Context.init(alloc) catch return error.SkipZigTest;
+    defer ctx.deinit();
+    if (!ctx.dev.hasNax()) return error.SkipZigTest;
+
+    // Part A: Cold S2 sub-group 0 cancelling sum:
+    //   d0 = +2^24, d1 = +1.0, d2 = +1.0, d3 = -2^24
+    //   Paired ((d0 + d1) + (d2 + d3)) == +1.0 (0x3F80), matching HINT4L Cold S2.
+    //   Left-to-right (((d0 + d1) + d2) + d3) == 0.0 (0x0000).
+    const m: u32 = 17;
+    const tp: u32 = m * TOPK;
+    const max_u: u32 = @min(tp, E_FULL);
+    const max_ht: u32 = route.hybridMaxHotTiles(tp);
+
+    var act = try allocGuarded(&ctx, &.{ @intCast(tp), INTER }, .bfloat16, false);
+    defer act.deinit();
+    @memset(act.slice(u16), 0);
+    var scores = try allocGuarded(&ctx, &.{@intCast(tp)}, .bfloat16, false);
+    defer scores.deinit();
+    @memset(scores.slice(u16), f32ToBf16Bits(1.0));
+    var w2 = try allocGuarded(&ctx, &.{ E_FULL, S2_N, INTER / 2 }, .uint8, false);
+    defer w2.deinit();
+    var ms2_u64 = try allocGuarded(&ctx, &.{ E_FULL, S2_N, S2_NB }, .uint64, false);
+    defer ms2_u64.deinit();
+    var ms2_u8 = try allocGuarded(&ctx, &.{ E_FULL, S2_N, INTER / 16 }, .uint8, false);
+    defer ms2_u8.deinit();
+    var ws2 = try allocGuarded(&ctx, &.{ E_FULL, S2_N, S2_NB }, .float32, false);
+    defer ws2.deinit();
+    var inds = try allocGuarded(&ctx, &.{@intCast(tp)}, .uint32, false);
+    defer inds.deinit();
+    for (0..tp) |i| inds.slice(u32)[i] = @intCast(i % E_FULL); // 1 row per expert -> strictly cold
+
+    var active_exp = try allocGuarded(&ctx, &.{@intCast(max_u)}, .uint32, false);
+    defer active_exp.deinit();
+    var exp_off = try allocGuarded(&ctx, &.{@intCast(max_u + 1)}, .uint32, false);
+    defer exp_off.deinit();
+    var num_active = try allocGuarded(&ctx, &.{1}, .uint32, false);
+    defer num_active.deinit();
+    var sorted_pair = try allocGuarded(&ctx, &.{@intCast(tp)}, .uint32, false);
+    defer sorted_pair.deinit();
+    var inv_pair = try allocGuarded(&ctx, &.{@intCast(tp)}, .uint32, false);
+    defer inv_pair.deinit();
+    var hot_tiles = try allocGuarded(&ctx, &.{ @intCast(max_ht), 4 }, .uint32, false);
+    defer hot_tiles.deinit();
+    var hot_meta = try allocGuarded(&ctx, &.{2}, .uint32, false);
+    defer hot_meta.deinit();
+    var y2 = try allocGuarded(&ctx, &.{ @intCast(tp), S2_N }, .bfloat16, true);
+    defer y2.deinit();
+
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try route.encodeMoeGroupSmallMHybrid(ctx.dev, &ctx.pipelines, &enc, .{
+            .inds = inds.t,
+            .active_exp = active_exp.t,
+            .exp_off = exp_off.t,
+            .num_active = num_active.t,
+            .sorted_pair = sorted_pair.t,
+            .inv_pair = inv_pair.t,
+            .hot_tiles = hot_tiles.t,
+            .hot_meta = hot_meta.t,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    var ex0_row: usize = 0;
+    var found_ex0 = false;
+    for (0..num_active.slice(u32)[0]) |u| {
+        if (active_exp.slice(u32)[u] == 0) {
+            ex0_row = exp_off.slice(u32)[u];
+            found_ex0 = true;
+            break;
+        }
+    }
+    try std.testing.expect(found_ex0);
+
+    const act_row = act.slice(u16)[ex0_row * INTER ..][0..INTER];
+    act_row[0] = f32ToBf16Bits(4194304.0); // 2^22 * (+4) = +2^24
+    act_row[4] = f32ToBf16Bits(0.25); // 0.25 * (+4) = +1.0
+    act_row[8] = f32ToBf16Bits(0.25); // 0.25 * (+4) = +1.0
+
+    for ([_]hyb.Hint4PromptFormat{ .hint4l, .hint4v2_s4d4, .hint4v2_s16d16 }) |fmt| {
+        const sel: usize = switch (fmt) {
+            .hint4l => 7,
+            .hint4v2_s4d4 => 0,
+            .hint4v2_s16d16 => 24,
+        };
+        const pos4: u8 = switch (fmt) {
+            .hint4l => 8,
+            .hint4v2_s4d4 => 1,
+            .hint4v2_s16d16 => 2,
+        };
+        const neg_c: u8 = switch (fmt) {
+            .hint4l => 7, // -4
+            .hint4v2_s4d4 => 8, // -8
+            .hint4v2_s16d16 => 1, // -4
+        };
+        act_row[12] = f32ToBf16Bits(if (fmt == .hint4v2_s4d4) 2097152.0 else 4194304.0);
+        try std.testing.expectEqual(@as(f64, 4.0), cpuHint4LevelF64(fmt, sel, pos4));
+        try std.testing.expectEqual(@as(f64, if (fmt == .hint4v2_s4d4) -8.0 else -4.0), cpuHint4LevelF64(fmt, sel, neg_c));
+
+        @memset(w2.slice(u8), 0);
+        @memset(ms2_u64.slice(u64), 0);
+        @memset(ms2_u8.slice(u8), 0);
+        @memset(ws2.slice(f32), 0.0);
+
+        const d0: f32 = @as(f32, @floatCast(cpuHint4LevelF64(fmt, sel, pos4))) * bf16BitsToF32(act_row[0]);
+        const d1: f32 = @as(f32, @floatCast(cpuHint4LevelF64(fmt, sel, pos4))) * bf16BitsToF32(act_row[4]);
+        const d2: f32 = @as(f32, @floatCast(cpuHint4LevelF64(fmt, sel, pos4))) * bf16BitsToF32(act_row[8]);
+        const d3: f32 = @as(f32, @floatCast(cpuHint4LevelF64(fmt, sel, neg_c))) * bf16BitsToF32(act_row[12]);
+        const paired: f32 = (d0 + d1) + (d2 + d3);
+        const ltr: f32 = ((d0 + d1) + d2) + d3;
+        try std.testing.expect(f32ToBf16Bits(paired) != f32ToBf16Bits(ltr));
+
+        for (0..32) |col| {
+            const w_row = w2.slice(u8)[col * (INTER / 2) ..][0 .. INTER / 2];
+            w_row[0] = pos4;
+            w_row[2] = pos4;
+            w_row[4] = pos4;
+            w_row[6] = neg_c;
+            ws2.slice(f32)[col * S2_NB + 0] = 1.0;
+            if (fmt.isMs8Bit()) {
+                ms2_u8.slice(u8)[col * (INTER / 16) + 0] = @intCast(sel);
+            } else {
+                ms2_u64.slice(u64)[col * S2_NB + 0] = @intCast(sel);
+            }
+        }
+
+        try y2.gt.resetSentinel();
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try hyb.encodeHint4lMoeColdS2(ctx.dev, &ctx.pipelines, &enc, .{
+                .format = fmt,
+                .x_rot = act.t,
+                .w = w2.t,
+                .ms = if (fmt.isMs8Bit()) ms2_u8.t else ms2_u64.t,
+                .ws = ws2.t,
+                .active_exp = active_exp.t,
+                .exp_off = exp_off.t,
+                .num_active = num_active.t,
+                .sorted_pair = sorted_pair.t,
+                .scores = scores.t,
+                .hot_meta = hot_meta.t,
+                .y = y2.t,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const got = y2.slice(u16)[ex0_row * S2_N ..][0..32];
+        for (got) |g| try std.testing.expectEqual(f32ToBf16Bits(paired), g);
+    }
+}
+
+// ── Test 4 & 5: Hybrid M = 17..511 0-ULP Parity + f64 Oracle + NaN/Inf ──────
+
+fn runHybridFormatParity(alloc: std.mem.Allocator, fmt: hyb.Hint4PromptFormat) !void {
+    var ctx = qs.Context.init(alloc) catch return error.SkipZigTest;
+    defer ctx.deinit();
+    if (!ctx.dev.hasNax()) return error.SkipZigTest;
+
+    const fmt_tag = @tagName(fmt);
+
+    // Stage-1 weights: E=256, N=1024, K=2048 (`w1_ref_i8` = 512 MiB, freed before Stage-2)
+    {
+        var w1 = try allocGuarded(&ctx, &.{ E_FULL, S1_N, K_DIM / 2 }, .uint8, false);
+        defer w1.deinit();
+        var ms1_u64 = try allocGuarded(&ctx, &.{ E_FULL, S1_N, S1_NB }, .uint64, false);
+        defer ms1_u64.deinit();
+        var ms1_u8 = try allocGuarded(&ctx, &.{ E_FULL, S1_N, K_DIM / 16 }, .uint8, false);
+        defer ms1_u8.deinit();
+        var ws1 = try allocGuarded(&ctx, &.{ E_FULL, S1_N, S1_NB }, .float32, false);
+        defer ws1.deinit();
+        var w1_ref = try allocGuarded(&ctx, &.{ E_FULL, S1_N, K_DIM }, .int8, false);
+        defer w1_ref.deinit();
+
+        fillU8(w1.slice(u8), 0x4101 ^ @backingInt(fmt));
+        fillU64(ms1_u64.slice(u64), 0x4102 ^ @backingInt(fmt));
+        fillU8(ms1_u8.slice(u8), 0x4103 ^ @backingInt(fmt));
+        fillF32(ws1.slice(f32), 0x4104 ^ @backingInt(fmt), 0.008);
+        decodePackedWeightsToI8(
+            fmt,
+            w1.slice(u8),
+            if (fmt.isMs8Bit()) null else ms1_u64.slice(u64),
+            if (fmt.isMs8Bit()) ms1_u8.slice(u8) else null,
+            E_FULL * S1_N,
+            K_DIM,
+            w1_ref.slice(i8),
+        );
+        const ms1_t = if (fmt.isMs8Bit()) ms1_u8.t else ms1_u64.t;
+
+        const Cases = [_]struct { m: u32, mode: enum { all_cold, all_hot, zipf, exact_64, multi_tile_tail }, oracle: bool }{
+            .{ .m = 17, .mode = .all_cold, .oracle = true },
+            .{ .m = 17, .mode = .all_hot, .oracle = true },
+            .{ .m = 32, .mode = .zipf, .oracle = true },
+            .{ .m = 64, .mode = .exact_64, .oracle = false },
+            .{ .m = 187, .mode = .multi_tile_tail, .oracle = false },
+            .{ .m = 511, .mode = .zipf, .oracle = false },
+        };
+
+        for (Cases) |c| {
+            const tp: u32 = c.m * TOPK;
+            const max_u: u32 = @min(tp, E_FULL);
+            const max_ht: u32 = route.hybridMaxHotTiles(tp);
+
+            var x1 = try allocGuarded(&ctx, &.{ @intCast(c.m), K_DIM }, .bfloat16, false);
+            defer x1.deinit();
+            var inds = try allocGuarded(&ctx, &.{@intCast(tp)}, .uint32, false);
+            defer inds.deinit();
+            fillBf16(x1.slice(u16), 0x5100 +% c.m, 0.35);
+            if (c.m == 32) {
+                // Inject NaN and +Inf on token 31 to verify non-finite parity too
+                x1.slice(u16)[31 * K_DIM + 0] = 0x7FC0;
+                x1.slice(u16)[31 * K_DIM + 16] = 0x7F80;
+            }
+            fillHybridInds(inds.slice(u32), c.mode, E_FULL, 0x6100 +% c.m);
+
+            var active_exp = try allocGuarded(&ctx, &.{@intCast(max_u)}, .uint32, false);
+            defer active_exp.deinit();
+            var exp_off = try allocGuarded(&ctx, &.{@intCast(max_u + 1)}, .uint32, false);
+            defer exp_off.deinit();
+            var num_active = try allocGuarded(&ctx, &.{1}, .uint32, false);
+            defer num_active.deinit();
+            var sorted_pair = try allocGuarded(&ctx, &.{@intCast(tp)}, .uint32, false);
+            defer sorted_pair.deinit();
+            var inv_pair = try allocGuarded(&ctx, &.{@intCast(tp)}, .uint32, false);
+            defer inv_pair.deinit();
+            var hot_tiles = try allocGuarded(&ctx, &.{ @intCast(max_ht), 4 }, .uint32, false);
+            defer hot_tiles.deinit();
+            var hot_meta = try allocGuarded(&ctx, &.{2}, .uint32, false);
+            defer hot_meta.deinit();
+            var y1_ref = try allocGuarded(&ctx, &.{ @intCast(tp), S1_N }, .bfloat16, false);
+            defer y1_ref.deinit();
+            var y1_v2 = try allocGuarded(&ctx, &.{ @intCast(tp), S1_N }, .bfloat16, true);
+            defer y1_v2.deinit();
+
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try route.encodeMoeGroupSmallMHybrid(ctx.dev, &ctx.pipelines, &enc, .{
+                    .inds = inds.t,
+                    .active_exp = active_exp.t,
+                    .exp_off = exp_off.t,
+                    .num_active = num_active.t,
+                    .sorted_pair = sorted_pair.t,
+                    .inv_pair = inv_pair.t,
+                    .hot_tiles = hot_tiles.t,
+                    .hot_meta = hot_meta.t,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+
+            const cs1_ins = [_]qs.Tensor{ x1.t, w1_ref.t, ws1.t, active_exp.t, exp_off.t, num_active.t, sorted_pair.t, hot_meta.t };
+            const hs1_ins = [_]qs.Tensor{ x1.t, w1_ref.t, ws1.t, hot_tiles.t, hot_meta.t, sorted_pair.t };
+            const y1_outs = [_]qs.Tensor{y1_ref.t};
+            var ref_cs1 = try compileRefI8(alloc, &ctx, "ref_cold_s1_i8", "", REF_COLD_S1_I8_SRC, &.{ "X_ROT", "W_I8", "WS", "ACTIVE_EXP", "EXP_OFF", "NUM_ACTIVE", "SORTED_PAIR", "HOT_META" }, &cs1_ins, &y1_outs);
+            defer ref_cs1.deinit(alloc);
+            var ref_hs1 = try compileRefI8(alloc, &ctx, "ref_hot_s1_i8", v1_mpp_src, REF_HOT_S1_I8_SRC, &.{ "X_ROT", "W_I8", "WS", "HOT_TILES", "HOT_META", "SORTED_PAIR" }, &hs1_ins, &y1_outs);
+            defer ref_hs1.deinit(alloc);
+
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, ref_cs1.pso, ref_cs1.gen.shape_infos, &cs1_ins, &y1_outs, .{ 32, S1_N / 2, max_u }, .{ 32, 8, 1 }, null);
+                try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, ref_hs1.pso, ref_hs1.gen.shape_infos, &hs1_ins, &y1_outs, .{ (S1_N / 64) * 128, max_ht, 1 }, .{ 128, 1, 1 }, null);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try hyb.encodeHint4lMoeColdS1(ctx.dev, &ctx.pipelines, &enc, .{
+                    .format = fmt,
+                    .x_rot = x1.t,
+                    .w = w1.t,
+                    .ms = ms1_t,
+                    .ws = ws1.t,
+                    .active_exp = active_exp.t,
+                    .exp_off = exp_off.t,
+                    .num_active = num_active.t,
+                    .sorted_pair = sorted_pair.t,
+                    .hot_meta = hot_meta.t,
+                    .y = y1_v2.t,
+                });
+                _ = try hyb.encodeHint4lMoeHotS1(ctx.dev, &ctx.pipelines, &enc, .{
+                    .format = fmt,
+                    .x_rot = x1.t,
+                    .w = w1.t,
+                    .ms = ms1_t,
+                    .ws = ws1.t,
+                    .hot_tiles = hot_tiles.t,
+                    .hot_meta = hot_meta.t,
+                    .sorted_pair = sorted_pair.t,
+                    .y = y1_v2.t,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            try harness.verifyAllOutputsExact(&.{.{ .name = "hybrid_s1", .v1 = y1_ref.gt, .v2 = y1_v2.gt }}, fmt_tag);
+
+            // Independent CPU f64 matmul oracle on sampled hot + cold rows (finite tokens only)
+            if (c.oracle) {
+                const n_act = num_active.slice(u32)[0];
+                const ae = active_exp.slice(u32);
+                const eo = exp_off.slice(u32);
+                const sp = sorted_pair.slice(u32);
+                const xs_h = x1.slice(u16);
+                const wi8 = w1_ref.slice(i8);
+                const wsh = ws1.slice(f32);
+                const got_h = y1_v2.slice(u16);
+                const u_sample = @min(n_act, 6);
+                for (0..u_sample) |u| {
+                    const ex = ae[u];
+                    const row_idx = eo[u];
+                    const tok = sp[row_idx] / TOPK;
+                    if (tok == 31 and c.m == 32) continue;
+                    for ([_]usize{ 0, 17, 511, 1023 }) |col| {
+                        var sum: f64 = 0.0;
+                        const w_base = (@as(usize, ex) * S1_N + col) * K_DIM;
+                        const ws_base = (@as(usize, ex) * S1_N + col) * S1_NB;
+                        for (0..S1_NB) |g| {
+                            var blk: f64 = 0.0;
+                            for (0..256) |j| {
+                                const k = g * 256 + j;
+                                blk += @as(f64, @floatFromInt(wi8[w_base + k])) * @as(f64, bf16BitsToF32(xs_h[tok * K_DIM + k]));
+                            }
+                            sum += blk * @as(f64, wsh[ws_base + g]);
+                        }
+                        const want = f32ToBf16Bits(@floatCast(sum));
+                        try std.testing.expect(bf16UlpDist(want, got_h[row_idx * S1_N + col]) <= 1);
+                    }
+                }
+            }
+        }
+    }
+
+    // Stage-2 weights: E=256, N=2048, K=512 (`w2_ref_i8` = 256 MiB)
+    {
+        var w2 = try allocGuarded(&ctx, &.{ E_FULL, S2_N, INTER / 2 }, .uint8, false);
+        defer w2.deinit();
+        var ms2_u64 = try allocGuarded(&ctx, &.{ E_FULL, S2_N, S2_NB }, .uint64, false);
+        defer ms2_u64.deinit();
+        var ms2_u8 = try allocGuarded(&ctx, &.{ E_FULL, S2_N, INTER / 16 }, .uint8, false);
+        defer ms2_u8.deinit();
+        var ws2 = try allocGuarded(&ctx, &.{ E_FULL, S2_N, S2_NB }, .float32, false);
+        defer ws2.deinit();
+        var w2_ref = try allocGuarded(&ctx, &.{ E_FULL, S2_N, INTER }, .int8, false);
+        defer w2_ref.deinit();
+
+        fillU8(w2.slice(u8), 0x4201 ^ @backingInt(fmt));
+        fillU64(ms2_u64.slice(u64), 0x4202 ^ @backingInt(fmt));
+        fillU8(ms2_u8.slice(u8), 0x4203 ^ @backingInt(fmt));
+        fillF32(ws2.slice(f32), 0x4204 ^ @backingInt(fmt), 0.008);
+        decodePackedWeightsToI8(
+            fmt,
+            w2.slice(u8),
+            if (fmt.isMs8Bit()) null else ms2_u64.slice(u64),
+            if (fmt.isMs8Bit()) ms2_u8.slice(u8) else null,
+            E_FULL * S2_N,
+            INTER,
+            w2_ref.slice(i8),
+        );
+        const ms2_t = if (fmt.isMs8Bit()) ms2_u8.t else ms2_u64.t;
+
+        const Cases = [_]struct { m: u32, mode: enum { all_cold, all_hot, zipf, exact_64, multi_tile_tail }, oracle: bool }{
+            .{ .m = 17, .mode = .all_cold, .oracle = true },
+            .{ .m = 17, .mode = .all_hot, .oracle = true },
+            .{ .m = 32, .mode = .zipf, .oracle = true },
+            .{ .m = 64, .mode = .exact_64, .oracle = false },
+            .{ .m = 187, .mode = .multi_tile_tail, .oracle = false },
+            .{ .m = 511, .mode = .zipf, .oracle = false },
+        };
+
+        for (Cases) |c| {
+            const tp: u32 = c.m * TOPK;
+            const max_u: u32 = @min(tp, E_FULL);
+            const max_ht: u32 = route.hybridMaxHotTiles(tp);
+
+            var act = try allocGuarded(&ctx, &.{ @intCast(tp), INTER }, .bfloat16, false);
+            defer act.deinit();
+            var scores = try allocGuarded(&ctx, &.{@intCast(tp)}, .bfloat16, false);
+            defer scores.deinit();
+            var inds = try allocGuarded(&ctx, &.{@intCast(tp)}, .uint32, false);
+            defer inds.deinit();
+            fillBf16(act.slice(u16), 0x5200 +% c.m, 0.35);
+            fillBf16(scores.slice(u16), 0x5300 +% c.m, 0.5);
+            if (c.m == 32) {
+                act.slice(u16)[(tp - 1) * INTER + 0] = 0x7FC0;
+                act.slice(u16)[(tp - 2) * INTER + 0] = 0xFF80;
+            }
+            fillHybridInds(inds.slice(u32), c.mode, E_FULL, 0x6200 +% c.m);
+
+            var active_exp = try allocGuarded(&ctx, &.{@intCast(max_u)}, .uint32, false);
+            defer active_exp.deinit();
+            var exp_off = try allocGuarded(&ctx, &.{@intCast(max_u + 1)}, .uint32, false);
+            defer exp_off.deinit();
+            var num_active = try allocGuarded(&ctx, &.{1}, .uint32, false);
+            defer num_active.deinit();
+            var sorted_pair = try allocGuarded(&ctx, &.{@intCast(tp)}, .uint32, false);
+            defer sorted_pair.deinit();
+            var inv_pair = try allocGuarded(&ctx, &.{@intCast(tp)}, .uint32, false);
+            defer inv_pair.deinit();
+            var hot_tiles = try allocGuarded(&ctx, &.{ @intCast(max_ht), 4 }, .uint32, false);
+            defer hot_tiles.deinit();
+            var hot_meta = try allocGuarded(&ctx, &.{2}, .uint32, false);
+            defer hot_meta.deinit();
+            var y2_ref = try allocGuarded(&ctx, &.{ @intCast(tp), S2_N }, .bfloat16, false);
+            defer y2_ref.deinit();
+            var y2_v2 = try allocGuarded(&ctx, &.{ @intCast(tp), S2_N }, .bfloat16, true);
+            defer y2_v2.deinit();
+
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try route.encodeMoeGroupSmallMHybrid(ctx.dev, &ctx.pipelines, &enc, .{
+                    .inds = inds.t,
+                    .active_exp = active_exp.t,
+                    .exp_off = exp_off.t,
+                    .num_active = num_active.t,
+                    .sorted_pair = sorted_pair.t,
+                    .inv_pair = inv_pair.t,
+                    .hot_tiles = hot_tiles.t,
+                    .hot_meta = hot_meta.t,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+
+            const cs2_ins = [_]qs.Tensor{ act.t, w2_ref.t, ws2.t, active_exp.t, exp_off.t, num_active.t, sorted_pair.t, scores.t, hot_meta.t };
+            const hs2_ins = [_]qs.Tensor{ act.t, w2_ref.t, ws2.t, hot_tiles.t, hot_meta.t, sorted_pair.t, scores.t };
+            const y2_outs = [_]qs.Tensor{y2_ref.t};
+            var ref_cs2 = try compileRefI8(alloc, &ctx, "ref_cold_s2_i8", "", REF_COLD_S2_I8_SRC, &.{ "X_ROT", "W_I8", "WS", "ACTIVE_EXP", "EXP_OFF", "NUM_ACTIVE", "SORTED_PAIR", "SCORES", "HOT_META" }, &cs2_ins, &y2_outs);
+            defer ref_cs2.deinit(alloc);
+            var ref_hs2 = try compileRefI8(alloc, &ctx, "ref_hot_s2_i8", v1_mpp_src, REF_HOT_S2_I8_SRC, &.{ "ACT_ROT", "W_I8", "WS", "HOT_TILES", "HOT_META", "SORTED_PAIR", "SCORES" }, &hs2_ins, &y2_outs);
+            defer ref_hs2.deinit(alloc);
+
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, ref_cs2.pso, ref_cs2.gen.shape_infos, &cs2_ins, &y2_outs, .{ 32, S2_N / 4, max_u }, .{ 32, 8, 1 }, null);
+                try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, ref_hs2.pso, ref_hs2.gen.shape_infos, &hs2_ins, &y2_outs, .{ (S2_N / 64) * 128, max_ht, 1 }, .{ 128, 1, 1 }, null);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try hyb.encodeHint4lMoeColdS2(ctx.dev, &ctx.pipelines, &enc, .{
+                    .format = fmt,
+                    .x_rot = act.t,
+                    .w = w2.t,
+                    .ms = ms2_t,
+                    .ws = ws2.t,
+                    .active_exp = active_exp.t,
+                    .exp_off = exp_off.t,
+                    .num_active = num_active.t,
+                    .sorted_pair = sorted_pair.t,
+                    .scores = scores.t,
+                    .hot_meta = hot_meta.t,
+                    .y = y2_v2.t,
+                });
+                _ = try hyb.encodeHint4lMoeHotS2(ctx.dev, &ctx.pipelines, &enc, .{
+                    .format = fmt,
+                    .act_rot = act.t,
+                    .w = w2.t,
+                    .ms = ms2_t,
+                    .ws = ws2.t,
+                    .hot_tiles = hot_tiles.t,
+                    .hot_meta = hot_meta.t,
+                    .sorted_pair = sorted_pair.t,
+                    .scores = scores.t,
+                    .y = y2_v2.t,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            try harness.verifyAllOutputsExact(&.{.{ .name = "hybrid_s2", .v1 = y2_ref.gt, .v2 = y2_v2.gt }}, fmt_tag);
+
+            if (c.oracle) {
+                const n_act = num_active.slice(u32)[0];
+                const ae = active_exp.slice(u32);
+                const eo = exp_off.slice(u32);
+                const sp = sorted_pair.slice(u32);
+                const ah = act.slice(u16);
+                const sh = scores.slice(u16);
+                const wi8 = w2_ref.slice(i8);
+                const wsh = ws2.slice(f32);
+                const got_h = y2_v2.slice(u16);
+                const u_sample = @min(n_act, 6);
+                for (0..u_sample) |u| {
+                    const ex = ae[u];
+                    const row_idx = eo[u];
+                    if (c.m == 32 and row_idx >= tp - 2) continue;
+                    const sc: f64 = bf16BitsToF32(sh[sp[row_idx]]);
+                    for ([_]usize{ 0, 19, 1023, 2047 }) |col| {
+                        var sum: f64 = 0.0;
+                        const w_base = (@as(usize, ex) * S2_N + col) * INTER;
+                        const ws_base = (@as(usize, ex) * S2_N + col) * S2_NB;
+                        for (0..S2_NB) |g| {
+                            var blk: f64 = 0.0;
+                            for (0..256) |j| {
+                                const k = g * 256 + j;
+                                blk += @as(f64, @floatFromInt(wi8[w_base + k])) * @as(f64, bf16BitsToF32(ah[row_idx * INTER + k]));
+                            }
+                            sum += blk * @as(f64, wsh[ws_base + g]);
+                        }
+                        const want = f32ToBf16Bits(@floatCast(sum * sc));
+                        try std.testing.expect(bf16UlpDist(want, got_h[row_idx * S2_N + col]) <= 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "hint4v2 prompt parity: Hybrid M=17..511 s4d4 Cold/Hot S1 & S2 0-ULP vs direct int8 + f64 oracle" {
+    try runHybridFormatParity(std.testing.allocator, .hint4v2_s4d4);
+}
+
+test "hint4v2 prompt parity: Hybrid M=17..511 s16d16 Cold/Hot S1 & S2 0-ULP vs direct int8 + f64 oracle" {
+    try runHybridFormatParity(std.testing.allocator, .hint4v2_s16d16);
+}
+
+// ── Test 6 & 7: Coop B256 M = 512..4096 Stage-1 & Stage-2 DET5 0-ULP Parity ─
+
+fn runCoopFormatParity(alloc: std.mem.Allocator, fmt: hyb.Hint4PromptFormat) !void {
+    var ctx = qs.Context.init(alloc) catch return error.SkipZigTest;
+    defer ctx.deinit();
+    if (!ctx.dev.hasNax()) return error.SkipZigTest;
+
+    const fmt_tag = @tagName(fmt);
+
+    // Stage 1: ko32_f2 (512..2048) & ko64_f1 (2049..4096), full E=256
+    {
+        var w_gu_p = try allocGuarded(&ctx, &.{ E_FULL, S1_N, K_DIM / 2 }, .uint8, false);
+        defer w_gu_p.deinit();
+        var ms_gu64 = try allocGuarded(&ctx, &.{ E_FULL, S1_N, S1_NB }, .uint64, false);
+        defer ms_gu64.deinit();
+        var ms_gu8 = try allocGuarded(&ctx, &.{ E_FULL, S1_N, K_DIM / 16 }, .uint8, false);
+        defer ms_gu8.deinit();
+        var ws_gu = try allocGuarded(&ctx, &.{ E_FULL, S1_N, S1_NB }, .float32, false);
+        defer ws_gu.deinit();
+        var w_gu_ref = try allocGuarded(&ctx, &.{ E_FULL, S1_N, K_DIM }, .int8, false);
+        defer w_gu_ref.deinit();
+
+        fillU8(w_gu_p.slice(u8), 0x7101 ^ @backingInt(fmt));
+        fillU64(ms_gu64.slice(u64), 0x7102 ^ @backingInt(fmt));
+        fillU8(ms_gu8.slice(u8), 0x7103 ^ @backingInt(fmt));
+        fillF32(ws_gu.slice(f32), 0x7104 ^ @backingInt(fmt), 0.008);
+        decodePackedWeightsToI8(
+            fmt,
+            w_gu_p.slice(u8),
+            if (fmt.isMs8Bit()) null else ms_gu64.slice(u64),
+            if (fmt.isMs8Bit()) ms_gu8.slice(u8) else null,
+            E_FULL * S1_N,
+            K_DIM,
+            w_gu_ref.slice(i8),
+        );
+        const ms_t = if (fmt.isMs8Bit()) ms_gu8.t else ms_gu64.t;
+
+        const S1Cases = [_]struct { m: usize, dist: CoopDist, variant: coop.Stage1Hint4lVariant }{
+            .{ .m = 512, .dist = .zipf, .variant = .ko32_f2 },
+            .{ .m = 1004, .dist = .all_hot, .variant = .ko32_f2 },
+            .{ .m = 2048, .dist = .zipf, .variant = .ko32_f2 },
+            .{ .m = 2049, .dist = .zipf, .variant = .ko64_f1 },
+            .{ .m = 4096, .dist = .zipf, .variant = .ko64_f1 },
+        };
+
+        for (S1Cases) |c| {
+            const tp: usize = c.m * TOPK;
+            const tile_bm: u32 = if (c.variant == .ko32_f2) 32 else 64;
+            const mt_h4: usize = (tp + tile_bm - 1) / tile_bm + E_FULL;
+            const mt_ref: usize = (tp + 63) / 64 + E_FULL;
+
+            var xq = try allocGuarded(&ctx, &.{ @intCast(c.m), K_DIM }, .int8, false);
+            defer xq.deinit();
+            var xs = try allocGuarded(&ctx, &.{ S1_NB, @intCast(c.m) }, .float32, false);
+            defer xs.deinit();
+            fillI8(xq.slice(i8), 0x8100 +% c.m);
+            fillF32(xs.slice(f32), 0x8200 +% c.m, 0.05);
+            if (c.m == 512) {
+                xs.slice(f32)[0] = std.math.nan(f32);
+                xs.slice(f32)[1] = std.math.inf(f32);
+            }
+
+            const inds = try alloc.alloc(u32, tp);
+            defer alloc.free(inds);
+            fillCoopInds(inds, E_FULL, c.dist, 0x8300 +% c.m);
+
+            var tiles_ref = try allocGuarded(&ctx, &.{ @intCast(mt_ref), 4 }, .uint32, false);
+            defer tiles_ref.deinit();
+            var tcount_ref = try allocGuarded(&ctx, &.{1}, .uint32, false);
+            defer tcount_ref.deinit();
+            var rmap_ref = try allocGuarded(&ctx, &.{@intCast(tp)}, .uint32, false);
+            defer rmap_ref.deinit();
+            _ = try buildCoopTiles(alloc, inds, E_FULL, 64, tiles_ref.slice(u32), tcount_ref.slice(u32), rmap_ref.slice(u32), null);
+
+            var tiles_h4 = try allocGuarded(&ctx, &.{ @intCast(mt_h4), 4 }, .uint32, false);
+            defer tiles_h4.deinit();
+            var tcount_h4 = try allocGuarded(&ctx, &.{1}, .uint32, false);
+            defer tcount_h4.deinit();
+            var rmap_h4 = try allocGuarded(&ctx, &.{@intCast(tp)}, .uint32, false);
+            defer rmap_h4.deinit();
+            _ = try buildCoopTiles(alloc, inds, E_FULL, tile_bm, tiles_h4.slice(u32), tcount_h4.slice(u32), rmap_h4.slice(u32), null);
+
+            var act_ref = try allocGuarded(&ctx, &.{ @intCast(tp), INTER }, .bfloat16, false);
+            defer act_ref.deinit();
+            var act_v2 = try allocGuarded(&ctx, &.{ @intCast(tp), INTER }, .bfloat16, true);
+            defer act_v2.deinit();
+
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try coop.encodeMoeCoopStage1DirectB256(ctx.dev, &ctx.pipelines, &enc, .{
+                    .xq = xq.t,
+                    .w_gu = w_gu_ref.t,
+                    .xs = xs.t,
+                    .ws_gu = ws_gu.t,
+                    .tiles = tiles_ref.t,
+                    .tcount = tcount_ref.t,
+                    .rmap = rmap_ref.t,
+                    .act_sw = act_ref.t,
+                });
+                _ = try coop.encodeMoeCoopStage1Hint4lB256(ctx.dev, &ctx.pipelines, &enc, .{
+                    .format = fmt,
+                    .xq = xq.t,
+                    .w_gu_pack = w_gu_p.t,
+                    .ms_gu = ms_t,
+                    .xs = xs.t,
+                    .ws_gu = ws_gu.t,
+                    .tiles = tiles_h4.t,
+                    .tcount = tcount_h4.t,
+                    .rmap = rmap_h4.t,
+                    .act_sw = act_v2.t,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            try harness.verifyAllOutputsExact(&.{.{ .name = "coop_s1", .v1 = act_ref.gt, .v2 = act_v2.gt }}, fmt_tag);
+        }
+    }
+
+    // Stage 2 DET5: bm32 (512..1004) & bm64 (1005..4096), full E=256, edge counts + overflow + NaN/Inf
+    {
+        var w_dn_p = try allocGuarded(&ctx, &.{ E_FULL, S2_N, INTER / 2 }, .uint8, false);
+        defer w_dn_p.deinit();
+        var ms_dn64 = try allocGuarded(&ctx, &.{ E_FULL, S2_N, S2_NB }, .uint64, false);
+        defer ms_dn64.deinit();
+        var ms_dn8 = try allocGuarded(&ctx, &.{ E_FULL, S2_N, INTER / 16 }, .uint8, false);
+        defer ms_dn8.deinit();
+        var ws_dn = try allocGuarded(&ctx, &.{ E_FULL, S2_N, S2_NB }, .float32, false);
+        defer ws_dn.deinit();
+        var w_dn_ref = try allocGuarded(&ctx, &.{ E_FULL, S2_N, INTER }, .int8, false);
+        defer w_dn_ref.deinit();
+
+        fillU8(w_dn_p.slice(u8), 0x7201 ^ @backingInt(fmt));
+        fillU64(ms_dn64.slice(u64), 0x7202 ^ @backingInt(fmt));
+        fillU8(ms_dn8.slice(u8), 0x7203 ^ @backingInt(fmt));
+        fillF32(ws_dn.slice(f32), 0x7204 ^ @backingInt(fmt), 0.008);
+        decodePackedWeightsToI8(
+            fmt,
+            w_dn_p.slice(u8),
+            if (fmt.isMs8Bit()) null else ms_dn64.slice(u64),
+            if (fmt.isMs8Bit()) ms_dn8.slice(u8) else null,
+            E_FULL * S2_N,
+            INTER,
+            w_dn_ref.slice(i8),
+        );
+        const ms_t = if (fmt.isMs8Bit()) ms_dn8.t else ms_dn64.t;
+
+        const S2Cases = [_]struct { m: usize, dist: CoopDist, variant: coop.Stage2BmVariant, scale_mul: f32 }{
+            .{ .m = 512, .dist = .edge_counts, .variant = .bm32, .scale_mul = 1.0 },
+            .{ .m = 512, .dist = .all_hot, .variant = .bm32, .scale_mul = 30.0 }, // deliberate DET5 overflow
+            .{ .m = 1004, .dist = .zipf, .variant = .bm32, .scale_mul = 1.0 },
+            .{ .m = 1005, .dist = .edge_counts, .variant = .bm64, .scale_mul = 1.0 },
+            .{ .m = 4096, .dist = .zipf, .variant = .bm64, .scale_mul = 1.0 },
+        };
+
+        for (S2Cases) |c| {
+            const tp: usize = c.m * TOPK;
+            const mt: usize = (tp + 63) / 64 + E_FULL;
+
+            var act_q = try allocGuarded(&ctx, &.{ @intCast(tp), INTER }, .int8, false);
+            defer act_q.deinit();
+            var act_s = try allocGuarded(&ctx, &.{ S2_NB, @intCast(tp) }, .float32, false);
+            defer act_s.deinit();
+            var scores = try allocGuarded(&ctx, &.{@intCast(tp)}, .bfloat16, false);
+            defer scores.deinit();
+            fillI8(act_q.slice(i8), 0x9100 +% c.m);
+            fillF32(act_s.slice(f32), 0x9200 +% c.m, 0.02 * c.scale_mul);
+            fillBf16(scores.slice(u16), 0x9300 +% c.m, 0.25);
+
+            const inds = try alloc.alloc(u32, tp);
+            defer alloc.free(inds);
+            fillCoopInds(inds, E_FULL, c.dist, 0x9400 +% c.m);
+
+            var tiles = try allocGuarded(&ctx, &.{ @intCast(mt), 4 }, .uint32, false);
+            defer tiles.deinit();
+            var tcount = try allocGuarded(&ctx, &.{1}, .uint32, false);
+            defer tcount.deinit();
+            var order = try allocGuarded(&ctx, &.{@intCast(tp)}, .uint32, false);
+            defer order.deinit();
+            _ = try buildCoopTiles(alloc, inds, E_FULL, 64, tiles.slice(u32), tcount.slice(u32), null, order.slice(u32));
+
+            var y_ref = try allocGuarded(&ctx, &.{ @intCast(c.m), S2_N }, .int32, false);
+            defer y_ref.deinit();
+            var ovf_idx_ref = try allocGuarded(&ctx, &.{S2_MAX_OVF}, .uint32, false);
+            defer ovf_idx_ref.deinit();
+            var ovf_val_ref = try allocGuarded(&ctx, &.{S2_MAX_OVF}, .int32, false);
+            defer ovf_val_ref.deinit();
+            var ovf_cnt_ref = try allocGuarded(&ctx, &.{1}, .uint32, false);
+            defer ovf_cnt_ref.deinit();
+
+            var y_v2 = try allocGuarded(&ctx, &.{ @intCast(c.m), S2_N }, .int32, true);
+            defer y_v2.deinit();
+            var ovf_idx_v2 = try allocGuarded(&ctx, &.{S2_MAX_OVF}, .uint32, true);
+            defer ovf_idx_v2.deinit();
+            var ovf_val_v2 = try allocGuarded(&ctx, &.{S2_MAX_OVF}, .int32, true);
+            defer ovf_val_v2.deinit();
+            var ovf_cnt_v2 = try allocGuarded(&ctx, &.{1}, .uint32, true);
+            defer ovf_cnt_v2.deinit();
+
+            @memset(y_ref.slice(i32), 0);
+            @memset(y_v2.slice(i32), 0);
+            ovf_cnt_ref.slice(u32)[0] = 0;
+            ovf_cnt_v2.slice(u32)[0] = 0;
+
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try coop.encodeMoeCoopStage2Det5B256(ctx.dev, &ctx.pipelines, &enc, .{
+                    .variant = c.variant,
+                    .act_q = act_q.t,
+                    .w_dn = w_dn_ref.t,
+                    .act_s = act_s.t,
+                    .ws_dn = ws_dn.t,
+                    .tiles = tiles.t,
+                    .tcount = tcount.t,
+                    .order = order.t,
+                    .scores = scores.t,
+                    .y = y_ref.t,
+                    .ovf_idx = ovf_idx_ref.t,
+                    .ovf_val = ovf_val_ref.t,
+                    .ovf_cnt = ovf_cnt_ref.t,
+                });
+                _ = try coop.encodeMoeCoopStage2Det5Hint4lB256(ctx.dev, &ctx.pipelines, &enc, .{
+                    .format = fmt,
+                    .variant = c.variant,
+                    .act_q = act_q.t,
+                    .w_dn_pack = w_dn_p.t,
+                    .ms_dn = ms_t,
+                    .act_s = act_s.t,
+                    .ws_dn = ws_dn.t,
+                    .tiles = tiles.t,
+                    .tcount = tcount.t,
+                    .order = order.t,
+                    .scores = scores.t,
+                    .y = y_v2.t,
+                    .ovf_idx = ovf_idx_v2.t,
+                    .ovf_val = ovf_val_v2.t,
+                    .ovf_cnt = ovf_cnt_v2.t,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+
+            try harness.verifyAllOutputsExact(&.{
+                .{ .name = "coop_s2_y", .v1 = y_ref.gt, .v2 = y_v2.gt },
+                .{ .name = "coop_s2_ovf_cnt", .v1 = ovf_cnt_ref.gt, .v2 = ovf_cnt_v2.gt },
+            }, fmt_tag);
+
+            // DET5 overflow entries can arrive in threadgroup atomic order; sort by idx and compare exact pairs!
+            const n_ovf = ovf_cnt_ref.slice(u32)[0];
+            if (c.scale_mul > 1.0) try std.testing.expect(n_ovf > 0);
+            if (n_ovf > 0) {
+                const Entry = struct { idx: u32, val: i32 };
+                const cnt = @min(@as(usize, n_ovf), S2_MAX_OVF);
+                const a = try alloc.alloc(Entry, cnt);
+                defer alloc.free(a);
+                const b = try alloc.alloc(Entry, cnt);
+                defer alloc.free(b);
+                for (0..cnt) |i| {
+                    a[i] = .{ .idx = ovf_idx_ref.slice(u32)[i], .val = ovf_val_ref.slice(i32)[i] };
+                    b[i] = .{ .idx = ovf_idx_v2.slice(u32)[i], .val = ovf_val_v2.slice(i32)[i] };
+                }
+                const cmp = struct {
+                    fn less(_: void, x: Entry, y: Entry) bool {
+                        return if (x.idx != y.idx) x.idx < y.idx else x.val < y.val;
+                    }
+                }.less;
+                std.mem.sort(Entry, a, {}, cmp);
+                std.mem.sort(Entry, b, {}, cmp);
+                try std.testing.expectEqualSlices(Entry, a, b);
+            }
+        }
+    }
+}
+
+test "hint4v2 prompt parity: Coop B256 M=512..4096 s4d4 Stage-1 & Stage-2 DET5 0-ULP vs direct int8" {
+    try runCoopFormatParity(std.testing.allocator, .hint4v2_s4d4);
+}
+
+test "hint4v2 prompt parity: Coop B256 M=512..4096 s16d16 Stage-1 & Stage-2 DET5 0-ULP vs direct int8" {
+    try runCoopFormatParity(std.testing.allocator, .hint4v2_s16d16);
+}

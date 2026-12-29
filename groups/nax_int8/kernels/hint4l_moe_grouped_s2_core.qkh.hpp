@@ -16,6 +16,7 @@
 #include <metal_stdlib>
 #include <metal_simdgroup>
 #endif
+#include "nax_int8/hint4v2_halfbits_decode.qkh.hpp"
 
 #ifndef TNX_H4_DECODE_S2_K_OUT
 #error "TNX_H4_DECODE_S2_K_OUT must be defined by turbonax-fusion-gen from graphs.H4_DECODE_S2_K_OUT"
@@ -58,6 +59,7 @@ struct Hint4lGroupedS2Bf16Loader {
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool is_cold_offset = false;
     QS_STATIC_CONSTEXPR bool is_sorted_x = false;
+    QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 0u;
 
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE qs_u32 expert_u(QS_CONST_REF(Bindings) b, qs_u32 z) {
@@ -76,6 +78,43 @@ struct Hint4lColdS2Bf16Loader {
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool is_cold_offset = true;
     QS_STATIC_CONSTEXPR bool is_sorted_x = true;
+    QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 0u;
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE qs_u32 expert_u(QS_CONST_REF(Bindings) b, qs_u32 z) {
+        return z + b.qs__op_hot_meta[0];
+    }
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_rot[(size_t)ctx.row_idx * (size_t)TNX_H4_DECODE_S2_INTER + (size_t)ctx.col_idx];
+    }
+};
+
+struct Hint4v2S4D4ColdS2Bf16Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool is_cold_offset = true;
+    QS_STATIC_CONSTEXPR bool is_sorted_x = true;
+    QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 1u;
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE qs_u32 expert_u(QS_CONST_REF(Bindings) b, qs_u32 z) {
+        return z + b.qs__op_hot_meta[0];
+    }
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_rot[(size_t)ctx.row_idx * (size_t)TNX_H4_DECODE_S2_INTER + (size_t)ctx.col_idx];
+    }
+};
+
+struct Hint4v2S16D16ColdS2Bf16Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool is_cold_offset = true;
+    QS_STATIC_CONSTEXPR bool is_sorted_x = true;
+    QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 2u;
 
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE qs_u32 expert_u(QS_CONST_REF(Bindings) b, qs_u32 z) {
@@ -226,6 +265,43 @@ struct Hint4lMoeGroupedS2Core {
                        + metal::dot(float4(row[(w1 >> 16) & 0xFu], row[(w1 >> 20) & 0xFu], row[(w1 >> 24) & 0xFu], row[w1 >> 28]), x3);
         return d0 + d1;
     }
+
+    template <qs_u32 Fmt>
+    static QS_DEVICE QS_FORCEINLINE void decode16_fmt(
+        uint2 pw,
+        uint sel,
+        thread float4& w0,
+        thread float4& w1,
+        thread float4& w2,
+        thread float4& w3
+    ) {
+        if constexpr (Fmt == 0u) {
+            decode16_const_f32(pw, sel, w0, w1, w2, w3);
+        } else if constexpr (Fmt == 1u) {
+            float s, d;
+            ::qs_hooks::Hint4v2S4D4Params::decode_sd(sel, s, d);
+            ::qs_hooks::HalfBitsDecode::decode16_scale_shift(pw, s, d, w0, w1, w2, w3);
+        } else {
+            float s, d;
+            ::qs_hooks::Hint4v2S16D16Params::decode_sd(sel, s, d);
+            ::qs_hooks::HalfBitsDecode::decode16_scale_shift(pw, s, d, w0, w1, w2, w3);
+        }
+    }
+
+    template <qs_u32 Fmt>
+    static QS_DEVICE QS_FORCEINLINE float dot16_fmt_dev(
+        uint2 pw, uint sel, const device bfloat* xp
+    ) {
+        if constexpr (Fmt == 0u) {
+            return dot16_const_f32_dev(pw, sel, xp);
+        } else {
+            float4 w0, w1, w2, w3;
+            decode16_fmt<Fmt>(pw, sel, w0, w1, w2, w3);
+            float4 x0, x1, x2, x3;
+            load_x16_bf16(xp, x0, x1, x2, x3);
+            return dot16_wregs_f32(w0, w1, w2, w3, x0, x1, x2, x3);
+        }
+    }
 #endif
 
     template <typename Binding, typename Bindings, typename Params>
@@ -266,7 +342,6 @@ struct Hint4lMoeGroupedS2Core {
         const device bfloat* X_ROT = reinterpret_cast<const device bfloat*>(b.qs__op_x_rot);
         const device bfloat* SCORES = reinterpret_cast<const device bfloat*>(b.qs__op_scores);
         const device uchar* W = b.qs__op_w;
-        const device ulong* MS = b.qs__op_ms;
         const device float* WS = b.qs__op_ws;
         const device uint* SORTED_PAIR = b.qs__op_sorted_pair;
 
@@ -276,16 +351,23 @@ struct Hint4lMoeGroupedS2Core {
             const size_t row_my = size_t(ex) * size_t(N) + size_t(n0) + size_t(half_sg);
             const uint4 pw = *reinterpret_cast<const device uint4*>(W + row_my * 256u + w_off);
             const size_t ms_idx = row_my * 2u + size_t(g);
-            const ulong m64 = MS[ms_idx];
+            uint m0, m1;
+            if constexpr (Loader::kHint4Format == 2u) {
+                const ushort ms16 = reinterpret_cast<const device ushort*>(b.qs__op_ms)[row_my * 16u + size_t(sub16)];
+                m0 = uint(ms16 & 0xFFu);
+                m1 = uint(ms16 >> 8u);
+            } else {
+                const ulong m64 = b.qs__op_ms[ms_idx];
+                m0 = uint((m64 >> m_sh0) & 0xFul);
+                m1 = uint((m64 >> m_sh1) & 0xFul);
+            }
             const float ws = WS[ms_idx];
-            const uint m0 = uint((m64 >> m_sh0) & 0xFul);
-            const uint m1 = uint((m64 >> m_sh1) & 0xFul);
 
             uint p_idx = p_lo;
             if (p_hi - p_idx >= 2u) {
                 float4 a, b4, c4, d4, e4, f4, g1, h4;
-                decode16_const_f32(pw.xy, m0, a, b4, c4, d4);
-                decode16_const_f32(pw.zw, m1, e4, f4, g1, h4);
+                decode16_fmt<Loader::kHint4Format>(pw.xy, m0, a, b4, c4, d4);
+                decode16_fmt<Loader::kHint4Format>(pw.zw, m1, e4, f4, g1, h4);
 #define H4_M17_S2R2_PAIR(P_IDX_)                                                    \
                 do {                                                                \
                     const uint p_cur_ = (P_IDX_);                                   \
@@ -345,8 +427,8 @@ struct Hint4lMoeGroupedS2Core {
                 const uint id = Loader::is_sorted_x ? 0u : SORTED_PAIR[p_idx];
                 const uint x_row = Loader::is_sorted_x ? p_idx : id;
                 const device bfloat* xp = X_ROT + size_t(x_row) * size_t(K) + x_off;
-                const float d0 = dot16_const_f32_dev(pw.xy, m0, xp);
-                const float d1 = dot16_const_f32_dev(pw.zw, m1, xp + 16u);
+                const float d0 = dot16_fmt_dev<Loader::kHint4Format>(pw.xy, m0, xp);
+                const float d1 = dot16_fmt_dev<Loader::kHint4Format>(pw.zw, m1, xp + 16u);
                 float tot = (d0 + d1) * ws;
                 tot += simd_shuffle_xor(tot, ushort(8));
                 tot += simd_shuffle_xor(tot, ushort(4));

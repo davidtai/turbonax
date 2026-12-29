@@ -24,6 +24,7 @@
 #endif
 
 #include "nax_int8/hint4l_lut_g16.qkh.hpp"
+#include "nax_int8/hint4v2_halfbits_decode.qkh.hpp"
 
 #ifndef TNX_SUPPORTED_INTER
 #error "TNX_SUPPORTED_INTER must be defined by turbonax-fusion-gen from graphs.SUPPORTED_INTER"
@@ -71,6 +72,7 @@ struct Stage2Int8WeightHook {
 struct Stage2Hint4lWeightHook {
     QS_STATIC_CONSTEXPR bool uses_tgp_b = true;
     QS_STATIC_CONSTEXPR int kBK = 128;
+    QS_STATIC_CONSTEXPR bool kMs8Bit = false;
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void unpack_tile(
@@ -116,6 +118,121 @@ struct Stage2Hint4lWeightHook {
 #endif
 };
 
+struct Stage2Hint4v2S4D4WeightHook {
+    QS_STATIC_CONSTEXPR bool uses_tgp_b = true;
+    QS_STATIC_CONSTEXPR int kBK = 128;
+    QS_STATIC_CONSTEXPR bool kMs8Bit = false;
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    static QS_DEVICE QS_FORCEINLINE uint4 unpack_chunk16(uint2 pw, uint sel) {
+        float s, d;
+        Hint4v2S4D4Params::decode_sd(sel, s, d);
+        return HalfBitsDecode::unpack_chunk16_scale_shift_i8(pw, s, d);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void unpack_tile(
+        QS_CONST_REF(Bindings) b,
+        threadgroup int8_t* wb,
+        size_t row0,
+        size_t row1,
+        size_t row2,
+        size_t row3,
+        ulong m64_0,
+        ulong m64_1,
+        ulong m64_2,
+        ulong m64_3,
+        uint r_local,
+        uint c_in_row,
+        int g,
+        int hk,
+        int k_in
+    ) {
+        const size_t k_chunks16 = size_t(k_in >> 4);
+        const size_t chunk_off = size_t(g * 16 + hk * 8) + size_t(c_in_row);
+        const uint sh = (uint(hk * 8) + c_in_row) << 2;
+        const device uint2* w_pack2 = reinterpret_cast<const device uint2*>(b.qs__op_w_dn_pack);
+
+        const uint2 pw0 = w_pack2[row0 * k_chunks16 + chunk_off];
+        const uint sel0 = uint((m64_0 >> sh) & 0xFul);
+        const uint2 pw1 = w_pack2[row1 * k_chunks16 + chunk_off];
+        const uint sel1 = uint((m64_1 >> sh) & 0xFul);
+        const uint2 pw2 = w_pack2[row2 * k_chunks16 + chunk_off];
+        const uint sel2 = uint((m64_2 >> sh) & 0xFul);
+        const uint2 pw3 = w_pack2[row3 * k_chunks16 + chunk_off];
+        const uint sel3 = uint((m64_3 >> sh) & 0xFul);
+
+        *reinterpret_cast<threadgroup uint4*>(wb + size_t(r_local) * size_t(kBK) + size_t(c_in_row) * 16u) =
+            unpack_chunk16(pw0, sel0);
+        *reinterpret_cast<threadgroup uint4*>(wb + size_t(r_local + 32u) * size_t(kBK) + size_t(c_in_row) * 16u) =
+            unpack_chunk16(pw1, sel1);
+        *reinterpret_cast<threadgroup uint4*>(wb + size_t(r_local + 64u) * size_t(kBK) + size_t(c_in_row) * 16u) =
+            unpack_chunk16(pw2, sel2);
+        *reinterpret_cast<threadgroup uint4*>(wb + size_t(r_local + 96u) * size_t(kBK) + size_t(c_in_row) * 16u) =
+            unpack_chunk16(pw3, sel3);
+    }
+#endif
+};
+
+struct Stage2Hint4v2S16D16WeightHook {
+    QS_STATIC_CONSTEXPR bool uses_tgp_b = true;
+    QS_STATIC_CONSTEXPR int kBK = 128;
+    QS_STATIC_CONSTEXPR bool kMs8Bit = true;
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    static QS_DEVICE QS_FORCEINLINE uint4 unpack_chunk16(uint2 pw, uint sel) {
+        float s, d;
+        Hint4v2S16D16Params::decode_sd(sel, s, d);
+        return HalfBitsDecode::unpack_chunk16_scale_shift_i8(pw, s, d);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void unpack_tile(
+        QS_CONST_REF(Bindings) b,
+        threadgroup int8_t* wb,
+        size_t row0,
+        size_t row1,
+        size_t row2,
+        size_t row3,
+        ulong,
+        ulong,
+        ulong,
+        ulong,
+        uint r_local,
+        uint c_in_row,
+        int g,
+        int hk,
+        int k_in
+    ) {
+        const size_t k_chunks16 = size_t(k_in >> 4);
+        const size_t chunk_off = size_t(g * 16 + hk * 8) + size_t(c_in_row);
+        const device uint2* w_pack2 = reinterpret_cast<const device uint2*>(b.qs__op_w_dn_pack);
+        const device uchar* ms_u8 = b.qs__op_ms_dn;
+
+        const size_t idx0 = row0 * k_chunks16 + chunk_off;
+        const size_t idx1 = row1 * k_chunks16 + chunk_off;
+        const size_t idx2 = row2 * k_chunks16 + chunk_off;
+        const size_t idx3 = row3 * k_chunks16 + chunk_off;
+
+        const uint2 pw0 = w_pack2[idx0];
+        const uint sel0 = uint(ms_u8[idx0]);
+        const uint2 pw1 = w_pack2[idx1];
+        const uint sel1 = uint(ms_u8[idx1]);
+        const uint2 pw2 = w_pack2[idx2];
+        const uint sel2 = uint(ms_u8[idx2]);
+        const uint2 pw3 = w_pack2[idx3];
+        const uint sel3 = uint(ms_u8[idx3]);
+
+        *reinterpret_cast<threadgroup uint4*>(wb + size_t(r_local) * size_t(kBK) + size_t(c_in_row) * 16u) =
+            unpack_chunk16(pw0, sel0);
+        *reinterpret_cast<threadgroup uint4*>(wb + size_t(r_local + 32u) * size_t(kBK) + size_t(c_in_row) * 16u) =
+            unpack_chunk16(pw1, sel1);
+        *reinterpret_cast<threadgroup uint4*>(wb + size_t(r_local + 64u) * size_t(kBK) + size_t(c_in_row) * 16u) =
+            unpack_chunk16(pw2, sel2);
+        *reinterpret_cast<threadgroup uint4*>(wb + size_t(r_local + 96u) * size_t(kBK) + size_t(c_in_row) * 16u) =
+            unpack_chunk16(pw3, sel3);
+    }
+#endif
+};
+
 /// Swappable Stage-2 tile-height & weight-source policy hooks (`L187` BM=32 / SUB_N=2, `L213` BM=64 / SUB_N=1).
 struct Stage2Bm32PolicyHook {
     QS_STATIC_CONSTEXPR int kBM = 32;
@@ -143,6 +260,34 @@ struct Stage2Bm64Hint4lPolicyHook {
     QS_STATIC_CONSTEXPR int kBMIn = TNX_COOP_S2_BM_IN;
     QS_STATIC_CONSTEXPR int kSubN = kBMIn / kBM;
     typedef Stage2Hint4lWeightHook weight_t;
+};
+
+struct Stage2Bm32Hint4v2S4D4PolicyHook {
+    QS_STATIC_CONSTEXPR int kBM = 32;
+    QS_STATIC_CONSTEXPR int kBMIn = TNX_COOP_S2_BM_IN;
+    QS_STATIC_CONSTEXPR int kSubN = kBMIn / kBM;
+    typedef Stage2Hint4v2S4D4WeightHook weight_t;
+};
+
+struct Stage2Bm64Hint4v2S4D4PolicyHook {
+    QS_STATIC_CONSTEXPR int kBM = 64;
+    QS_STATIC_CONSTEXPR int kBMIn = TNX_COOP_S2_BM_IN;
+    QS_STATIC_CONSTEXPR int kSubN = kBMIn / kBM;
+    typedef Stage2Hint4v2S4D4WeightHook weight_t;
+};
+
+struct Stage2Bm32Hint4v2S16D16PolicyHook {
+    QS_STATIC_CONSTEXPR int kBM = 32;
+    QS_STATIC_CONSTEXPR int kBMIn = TNX_COOP_S2_BM_IN;
+    QS_STATIC_CONSTEXPR int kSubN = kBMIn / kBM;
+    typedef Stage2Hint4v2S16D16WeightHook weight_t;
+};
+
+struct Stage2Bm64Hint4v2S16D16PolicyHook {
+    QS_STATIC_CONSTEXPR int kBM = 64;
+    QS_STATIC_CONSTEXPR int kBMIn = TNX_COOP_S2_BM_IN;
+    QS_STATIC_CONSTEXPR int kSubN = kBMIn / kBM;
+    typedef Stage2Hint4v2S16D16WeightHook weight_t;
 };
 
 /// Input loader for Coop Stage-2 DET5 B256 (`act_q, w_dn, act_s, ws_dn, tiles, tcount, order, scores`).
@@ -525,10 +670,16 @@ struct MoeCoopStage2Det5B256Core {
             const size_t row3 = row0 + 96u;
 
             // Load g=0 metadata bitmaps once and piggyback (g=0, hk=0) unpack onto the initial barrier.
-            const ulong m64_g0_0 = b.qs__op_ms_dn[row0 * size_t(KG)];
-            const ulong m64_g0_1 = b.qs__op_ms_dn[row1 * size_t(KG)];
-            const ulong m64_g0_2 = b.qs__op_ms_dn[row2 * size_t(KG)];
-            const ulong m64_g0_3 = b.qs__op_ms_dn[row3 * size_t(KG)];
+            ulong m64_g0_0 = 0ul;
+            ulong m64_g0_1 = 0ul;
+            ulong m64_g0_2 = 0ul;
+            ulong m64_g0_3 = 0ul;
+            if constexpr (!WeightHook::kMs8Bit) {
+                m64_g0_0 = b.qs__op_ms_dn[row0 * size_t(KG)];
+                m64_g0_1 = b.qs__op_ms_dn[row1 * size_t(KG)];
+                m64_g0_2 = b.qs__op_ms_dn[row2 * size_t(KG)];
+                m64_g0_3 = b.qs__op_ms_dn[row3 * size_t(KG)];
+            }
             WeightHook::unpack_tile(b, wb, row0, row1, row2, row3, m64_g0_0, m64_g0_1, m64_g0_2, m64_g0_3, r_local, c_in_row, 0, 0, K_IN);
             metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
@@ -563,10 +714,16 @@ struct MoeCoopStage2Det5B256Core {
 
             // Group g=1 (k=256..511): load g=1 metadata once, hk=0 multiply + hk=1 multiply_accumulate.
             metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-            const ulong m64_g1_0 = b.qs__op_ms_dn[row0 * size_t(KG) + 1u];
-            const ulong m64_g1_1 = b.qs__op_ms_dn[row1 * size_t(KG) + 1u];
-            const ulong m64_g1_2 = b.qs__op_ms_dn[row2 * size_t(KG) + 1u];
-            const ulong m64_g1_3 = b.qs__op_ms_dn[row3 * size_t(KG) + 1u];
+            ulong m64_g1_0 = 0ul;
+            ulong m64_g1_1 = 0ul;
+            ulong m64_g1_2 = 0ul;
+            ulong m64_g1_3 = 0ul;
+            if constexpr (!WeightHook::kMs8Bit) {
+                m64_g1_0 = b.qs__op_ms_dn[row0 * size_t(KG) + 1u];
+                m64_g1_1 = b.qs__op_ms_dn[row1 * size_t(KG) + 1u];
+                m64_g1_2 = b.qs__op_ms_dn[row2 * size_t(KG) + 1u];
+                m64_g1_3 = b.qs__op_ms_dn[row3 * size_t(KG) + 1u];
+            }
             WeightHook::unpack_tile(b, wb, row0, row1, row2, row3, m64_g1_0, m64_g1_1, m64_g1_2, m64_g1_3, r_local, c_in_row, 1, 0, K_IN);
             metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
             auto sa10 = tX.template slice<BK, BM>(FG, 0);

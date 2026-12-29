@@ -50,6 +50,25 @@ pub const encodeMoeDetI32FinDet5F32 = moe_det5_finalize.encodeMoeDetI32FinDet5F3
 pub const Det5BuildTableSpec = moe_det5_finalize.Det5BuildTableSpec;
 pub const Det5FinSharedBf16Spec = moe_det5_finalize.Det5FinSharedBf16Spec;
 pub const Det5FinF32Spec = moe_det5_finalize.Det5FinF32Spec;
+pub const Hint4PromptFormat = hint4l_moe_hybrid.Hint4PromptFormat;
+pub const hybridPromptBundles = hint4l_moe_hybrid.hybridPromptBundles;
+pub const prewarmHybridPrompt = hint4l_moe_hybrid.prewarmHybridPrompt;
+pub const coopPromptBundles = moe_coop_b256.coopPromptBundles;
+pub const prewarmCoopPrompt = moe_coop_b256.prewarmCoopPrompt;
+
+/// All 8 served prompt expert PSO bundles (4 Hybrid M=17..511 + 4 Inline Coop B256 M=512..4096+) for `fmt`.
+pub fn hint4PromptBundles(fmt: Hint4PromptFormat) [8]qs.KernelBundle {
+    const h = hybridPromptBundles(fmt);
+    const c = coopPromptBundles(fmt);
+    return .{ h[0], h[1], h[2], h[3], c[0], c[1], c[2], c[3] };
+}
+
+/// Prewarm all 8 served prompt expert PSOs for `fmt` at model load (`rt_jit == 0`).
+pub fn prewarmHint4Prompt(dev: qs.Device, cache: *qs.PipelineCache, fmt: Hint4PromptFormat) dispatch.DispatchError!void {
+    try prewarmHybridPrompt(dev, cache, fmt);
+    try prewarmCoopPrompt(dev, cache, fmt);
+}
+
 pub const encodeHint4lMoeColdS1 = hint4l_moe_hybrid.encodeHint4lMoeColdS1;
 pub const encodeHint4lMoeColdS1WithPso = hint4l_moe_hybrid.encodeHint4lMoeColdS1WithPso;
 pub const encodeHint4lMoeHotS1 = hint4l_moe_hybrid.encodeHint4lMoeHotS1;

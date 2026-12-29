@@ -2225,6 +2225,31 @@ pub fn build(b: *std.Build) void {
     run_moe_unified_parity.has_side_effects = true;
     gpu_moe_unified_parity_step.dependOn(&run_moe_unified_parity.step);
 
+    // HINT4v2 Scale+Shift Prompt Expert Kernels (M=17..4096, s4d4 + s16d16) 0-ULP Parity, Exact Level Pin & Mutant Gate
+    const hint4v2_prompt_parity_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_hint4v2_prompt_parity_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+        },
+    });
+    hint4v2_prompt_parity_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("groups/common/mpp.metal") });
+    const hint4v2_prompt_parity_test = addStrictTest(b, .{
+        .name = "turbonax-hint4v2-prompt-parity",
+        .root_module = hint4v2_prompt_parity_mod,
+        .filters = &.{"hint4v2 prompt parity:"},
+    });
+    const gpu_hint4v2_prompt_compile_step = b.step("gpu-hint4v2-prompt-compile", "Compile HINT4v2 scale+shift prompt expert (M=17..4096) 0-ULP parity gate without touching GPU");
+    gpu_hint4v2_prompt_compile_step.dependOn(&b.addInstallArtifact(hint4v2_prompt_parity_test, .{}).step);
+
+    const gpu_hint4v2_prompt_parity_step = b.step("gpu-hint4v2-prompt-parity", "Run HINT4v2 scale+shift prompt expert (M=17..4096) 0-ULP parity, level-pin, order, and mutant gate");
+    const run_hint4v2_prompt_parity = b.addRunArtifact(hint4v2_prompt_parity_test);
+    run_hint4v2_prompt_parity.has_side_effects = true;
+    gpu_hint4v2_prompt_parity_step.dependOn(&run_hint4v2_prompt_parity.step);
+
     // Split-K dense_int8 + NaxW8A16Core GPU Parity, Mutant & Paired A/B/B/A Gate
     const splitk_w8a16_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_splitk_w8a16_gate.zig"),
