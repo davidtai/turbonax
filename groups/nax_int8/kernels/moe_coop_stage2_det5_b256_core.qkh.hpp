@@ -604,7 +604,8 @@ struct MoeCoopStage2Det5B256Core {
             const size_t row2 = row0 + 64u;
             const size_t row3 = row0 + 96u;
 
-            // Load g=0 metadata bitmaps once and piggyback (g=0, hk=0) unpack onto the initial barrier.
+            // Load g=0 metadata bitmaps once and piggyback (g=0, hk=0) unpack onto the initial barrier
+            // for the unrolled HINT4L path; the rolled `kMs8Bit` (`s16d16`) path runs `(g=0, hk=0)` inside the loop.
             ulong m64_g0_0 = 0ul;
             ulong m64_g0_1 = 0ul;
             ulong m64_g0_2 = 0ul;
@@ -614,9 +615,9 @@ struct MoeCoopStage2Det5B256Core {
                 m64_g0_1 = b.qs__op_ms_dn[row1 * size_t(KG)];
                 m64_g0_2 = b.qs__op_ms_dn[row2 * size_t(KG)];
                 m64_g0_3 = b.qs__op_ms_dn[row3 * size_t(KG)];
+                WeightHook::unpack_tile(b, wb, row0, row1, row2, row3, m64_g0_0, m64_g0_1, m64_g0_2, m64_g0_3, r_local, c_in_row, 0, 0, K_IN);
+                metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
             }
-            WeightHook::unpack_tile(b, wb, row0, row1, row2, row3, m64_g0_0, m64_g0_1, m64_g0_2, m64_g0_3, r_local, c_in_row, 0, 0, K_IN);
-            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
             mat_i8_t tX(
                 const_cast<device int8_t*>(b.qs__op_act_q) + size_t(row_start) * size_t(K_IN),
@@ -624,62 +625,102 @@ struct MoeCoopStage2Det5B256Core {
                 metal::array<int32_t, 2>({1, K_IN}));
 
             float acc[CAP];
-            // Group g=0 (k=0..255): hk=0 multiply + hk=1 multiply_accumulate -> exact int32 sum.
-            auto sa00 = tX.template slice<BK, BM>(0, 0);
-            op_m.run(sa00, sWb, cT);
-            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-            WeightHook::unpack_tile(b, wb, row0, row1, row2, row3, m64_g0_0, m64_g0_1, m64_g0_2, m64_g0_3, r_local, c_in_row, 0, 1, K_IN);
-            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-            auto sa01 = tX.template slice<BK, BM>(BK, 0);
-            op_ma.run(sa01, sWb, cT);
-
-            const threadgroup float* xsg0 = xs_t;
-            const threadgroup float* wsg0 = ws_t;
-            if (hfull) {
+            if constexpr (WeightHook::kMs8Bit) {
+                // Keep the (g, hk) unpack+MMA loop rolled for 8-bit selector decode (`s16d16`)
+                // so a single compact copy of `unpack_tile` executes across all 4 half-groups.
+#pragma clang loop unroll(disable)
+                for (int g = 0; g < KG; ++g) {
+                    if (g > 0) metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+#pragma clang loop unroll(disable)
+                    for (int hk = 0; hk < 2; ++hk) {
+                        if (hk > 0) metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+                        WeightHook::unpack_tile(b, wb, row0, row1, row2, row3, 0ul, 0ul, 0ul, 0ul, r_local, c_in_row, g, hk, K_IN);
+                        metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+                        auto sa = tX.template slice<BK, BM>(g * FG + hk * BK, 0);
+                        if (hk == 0) op_m.run(sa, sWb, cT);
+                        else op_ma.run(sa, sWb, cT);
+                    }
+                    const threadgroup float* xsg = xs_t + g * BM;
+                    const threadgroup float* wsg = ws_t + g * BN;
+                    if (g == 0) {
+                        if (hfull) {
 #pragma clang loop unroll(full)
-                TNX_FOR_ALL_IN(CAP, cT, i, r_c, n_c) {
-                    acc[i] = float(cT[i]) * (xsg0[r_c] * wsg0[n_c]);
+                            TNX_FOR_ALL_IN(CAP, cT, i, r_c, n_c) {
+                                acc[i] = float(cT[i]) * (xsg[r_c] * wsg[n_c]);
+                            }
+                        } else {
+#pragma clang loop unroll(full)
+                            TNX_FOR_HELD_IN(hm, CAP, cT, i, r_c, n_c) {
+                                acc[i] = float(cT[i]) * (xsg[r_c] * wsg[n_c]);
+                            }
+                        }
+                    } else {
+                        if (hfull) {
+#pragma clang loop unroll(full)
+                            TNX_FOR_ALL_IN(CAP, cT, i, r_c, n_c) {
+                                acc[i] = metal::fma(float(cT[i]), xsg[r_c] * wsg[n_c], acc[i]);
+                            }
+                        } else {
+#pragma clang loop unroll(full)
+                            TNX_FOR_HELD_IN(hm, CAP, cT, i, r_c, n_c) {
+                                acc[i] = metal::fma(float(cT[i]), xsg[r_c] * wsg[n_c], acc[i]);
+                            }
+                        }
+                    }
                 }
             } else {
-#pragma clang loop unroll(full)
-                TNX_FOR_HELD_IN(hm, CAP, cT, i, r_c, n_c) {
-                    acc[i] = float(cT[i]) * (xsg0[r_c] * wsg0[n_c]);
-                }
-            }
 
-            // Group g=1 (k=256..511): load g=1 metadata once, hk=0 multiply + hk=1 multiply_accumulate.
-            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-            ulong m64_g1_0 = 0ul;
-            ulong m64_g1_1 = 0ul;
-            ulong m64_g1_2 = 0ul;
-            ulong m64_g1_3 = 0ul;
-            if constexpr (!WeightHook::kMs8Bit) {
-                m64_g1_0 = b.qs__op_ms_dn[row0 * size_t(KG) + 1u];
-                m64_g1_1 = b.qs__op_ms_dn[row1 * size_t(KG) + 1u];
-                m64_g1_2 = b.qs__op_ms_dn[row2 * size_t(KG) + 1u];
-                m64_g1_3 = b.qs__op_ms_dn[row3 * size_t(KG) + 1u];
-            }
-            WeightHook::unpack_tile(b, wb, row0, row1, row2, row3, m64_g1_0, m64_g1_1, m64_g1_2, m64_g1_3, r_local, c_in_row, 1, 0, K_IN);
-            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-            auto sa10 = tX.template slice<BK, BM>(FG, 0);
-            op_m.run(sa10, sWb, cT);
-            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-            WeightHook::unpack_tile(b, wb, row0, row1, row2, row3, m64_g1_0, m64_g1_1, m64_g1_2, m64_g1_3, r_local, c_in_row, 1, 1, K_IN);
-            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-            auto sa11 = tX.template slice<BK, BM>(FG + BK, 0);
-            op_ma.run(sa11, sWb, cT);
+                // Group g=0 (k=0..255): hk=0 multiply + hk=1 multiply_accumulate -> exact int32 sum.
+                auto sa00 = tX.template slice<BK, BM>(0, 0);
+                op_m.run(sa00, sWb, cT);
+                metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+                WeightHook::unpack_tile(b, wb, row0, row1, row2, row3, m64_g0_0, m64_g0_1, m64_g0_2, m64_g0_3, r_local, c_in_row, 0, 1, K_IN);
+                metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+                auto sa01 = tX.template slice<BK, BM>(BK, 0);
+                op_ma.run(sa01, sWb, cT);
 
-            const threadgroup float* xs_g1 = xs_t + BM;
-            const threadgroup float* ws_g1 = ws_t + BN;
-            if (hfull) {
+                const threadgroup float* xsg0 = xs_t;
+                const threadgroup float* wsg0 = ws_t;
+                if (hfull) {
 #pragma clang loop unroll(full)
-                TNX_FOR_ALL_IN(CAP, cT, i, r_c, n_c) {
-                    acc[i] = metal::fma(float(cT[i]), xs_g1[r_c] * ws_g1[n_c], acc[i]);
+                    TNX_FOR_ALL_IN(CAP, cT, i, r_c, n_c) {
+                        acc[i] = float(cT[i]) * (xsg0[r_c] * wsg0[n_c]);
+                    }
+                } else {
+#pragma clang loop unroll(full)
+                    TNX_FOR_HELD_IN(hm, CAP, cT, i, r_c, n_c) {
+                        acc[i] = float(cT[i]) * (xsg0[r_c] * wsg0[n_c]);
+                    }
                 }
-            } else {
+
+                // Group g=1 (k=256..511): load g=1 metadata once, hk=0 multiply + hk=1 multiply_accumulate.
+                metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+                const ulong m64_g1_0 = b.qs__op_ms_dn[row0 * size_t(KG) + 1u];
+                const ulong m64_g1_1 = b.qs__op_ms_dn[row1 * size_t(KG) + 1u];
+                const ulong m64_g1_2 = b.qs__op_ms_dn[row2 * size_t(KG) + 1u];
+                const ulong m64_g1_3 = b.qs__op_ms_dn[row3 * size_t(KG) + 1u];
+                WeightHook::unpack_tile(b, wb, row0, row1, row2, row3, m64_g1_0, m64_g1_1, m64_g1_2, m64_g1_3, r_local, c_in_row, 1, 0, K_IN);
+                metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+                auto sa10 = tX.template slice<BK, BM>(FG, 0);
+                op_m.run(sa10, sWb, cT);
+                metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+                WeightHook::unpack_tile(b, wb, row0, row1, row2, row3, m64_g1_0, m64_g1_1, m64_g1_2, m64_g1_3, r_local, c_in_row, 1, 1, K_IN);
+                metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+                auto sa11 = tX.template slice<BK, BM>(FG + BK, 0);
+                op_ma.run(sa11, sWb, cT);
+
+                const threadgroup float* xs_g1 = xs_t + BM;
+                const threadgroup float* ws_g1 = ws_t + BN;
+                if (hfull) {
 #pragma clang loop unroll(full)
-                TNX_FOR_HELD_IN(hm, CAP, cT, i, r_c, n_c) {
-                    acc[i] = metal::fma(float(cT[i]), xs_g1[r_c] * ws_g1[n_c], acc[i]);
+                    TNX_FOR_ALL_IN(CAP, cT, i, r_c, n_c) {
+                        acc[i] = metal::fma(float(cT[i]), xs_g1[r_c] * ws_g1[n_c], acc[i]);
+                    }
+                } else {
+#pragma clang loop unroll(full)
+                    TNX_FOR_HELD_IN(hm, CAP, cT, i, r_c, n_c) {
+                        acc[i] = metal::fma(float(cT[i]), xs_g1[r_c] * ws_g1[n_c], acc[i]);
+                    }
                 }
             }
 
