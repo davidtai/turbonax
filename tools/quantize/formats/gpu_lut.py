@@ -63,6 +63,22 @@ def build_sorted_lut_u16(lut_i8: np.ndarray) -> np.ndarray:
 _NEAREST_CODE_HEADER = """
 template <uint N_LEVELS>
 inline ushort nearest_code(float wn, device const ushort* row_sorted) {
+    if (!(metal::abs(wn) < 4194304.0f)) {
+        ushort best = row_sorted[0];
+        float best_d = metal::abs(wn - float(as_type<char>(uchar(best >> 8))));
+        uchar best_c = uchar(best & 0xFFu);
+        for (uint i = 1u; i < N_LEVELS; ++i) {
+            ushort e = row_sorted[i];
+            float d = metal::abs(wn - float(as_type<char>(uchar(e >> 8))));
+            uchar c = uchar(e & 0xFFu);
+            if (d < best_d || (!(d > best_d) && c < best_c)) {
+                best = e;
+                best_d = d;
+                best_c = c;
+            }
+        }
+        return best;
+    }
     uint lo = 0u;
     for (uint s = N_LEVELS >> 1; s > 0u; s >>= 1) {
         uint mid = lo + s;
