@@ -4,7 +4,7 @@
 //! Proves on Metal hardware (and proves RED on the old path) for every oQ4e layer op:
 //!   1. MoE Router BF16 GEMV (`[M, 2048] @ [256, 2048]^T`, `N=1` shared gate):
 //!      - RED on `qs.mlx_nax_gemm.bf16GemmMlxNax` (`M=2..8` diverges from stock `M=1`).
-//!      - GREEN 0-ULP on `encodeRowExactBf16Gemv` (`M=1..8` == stock `bf16GemmNt(M=1)` for both `N=256` and `N=1`).
+//!      - GREEN 0-ULP on `encodeRowExactBf16Gemv` (== stock `bf16GemmNt(M=1)` for `N=256`, `M=1..16`, and `N=1`, `M=1..8`).
 //!   2. Dense SDPA `n_keys = 1024` Straddle Split (`kv_pos = 1020`, `M = 2..8` crossing 1024):
 //!      - RED on old `selectDenseSdpaPlan` (refused straddle).
 //!      - GREEN 0-ULP on `encodeOq4eDenseSdpaGate` `.split_1024` vs sequential `M=1`.
@@ -12,7 +12,7 @@
 //!      - GREEN 0-ULP vs exact BF16 `attn_out * gate_sig` reference + negative contract check.
 //!   4. GDN F32 Linear Verify + Non-Aliasing Ping-Pong Partial-Accept Replay (`M = 2..8`, `k = 1..M-1`):
 //!      - GREEN 0-ULP on `out`, `conv_out`, and F32 `state_out` vs sequential `M=1` (separate `live`/`alt` buffers).
-//!   5. Dense Q8-G64 (`PLE`/`GDN`/`Attn`) & Q6-G64 LM Head (`M = 2..8` vs `M = 1`):
+//!   5. Dense Q8-G64 (`PLE`/`GDN`/`Attn`) & Q6-G64 LM Head (`M = 2..16` vs `M = 1`):
 //!      - RED on `affine_matmul` (`M=8` switches to `qmv_nax`).
 //!      - GREEN 0-ULP on `RowExactAffineQmvCore`.
 
@@ -31,6 +31,14 @@ fn firstRows(t: qs.Tensor, count: usize) qs.Tensor {
     var v = t;
     v.shape[0] = @intCast(count);
     return v;
+}
+
+const SERVED_ROWS = [_]usize{ 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+
+/// Weight passes of the row-exact launch for `m` rows. A unit test beside `kernelRowsForM` pins its table.
+fn passes(family: nax_bf16.row_exact_qmv.RowFamily, m: usize) u32 {
+    const rows = nax_bf16.row_exact_qmv.kernelRowsForM(family, @intCast(m));
+    return (@as(u32, @intCast(m)) + rows - 1) / rows;
 }
 
 fn splitmix64(state: *u64) u64 {
@@ -121,7 +129,7 @@ fn diffCountF32Bits(a: []const f32, b: []const f32) usize {
     return diffSummaryF32Bits(a, b).diffs;
 }
 
-test "gpu-oq4e-verify-parity: MoE router & shared-gate BF16 GEMV 0-ULP M=1..8 == stock M=1 (RED on bf16GemmMlxNax)" {
+test "gpu-oq4e-verify-parity: MoE router & shared-gate BF16 GEMV 0-ULP M=1..16 == stock M=1 (RED on bf16GemmMlxNax)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (!nax(&ctx)) return error.SkipZigTest;
@@ -129,7 +137,7 @@ test "gpu-oq4e-verify-parity: MoE router & shared-gate BF16 GEMV 0-ULP M=1..8 ==
     var arena = try ctx.createArena(32 * 1024 * 1024);
     defer arena.deinit();
 
-    const MAX_M: usize = 8;
+    const MAX_M: usize = 16;
     const K: usize = 2048;
     const N: usize = 256;
 
@@ -170,25 +178,25 @@ test "gpu-oq4e-verify-parity: MoE router & shared-gate BF16 GEMV 0-ULP M=1..8 ==
 
     // 1. RowExactBf16Gemv(M=1) matches Stock MLX bf16GemmNt(M=1) 0-ULP!
     const m1_vs_stock = diffSummaryU16(y_ref_re_m1, y_ref_stock_m1);
-    logDiff("router_m1_vs_stock", "8x256", m1_vs_stock);
+    logDiff("router_m1_vs_stock", "16x256", m1_vs_stock);
     try std.testing.expectEqual(@as(usize, 0), m1_vs_stock.diffs);
 
     // 2. RED control on old oQ4e `encodeLinear` path (`qs.mlx_nax_gemm.bf16GemmMlxNax` split-K / NAX,
-    //    which `linear_dispatch.encodeLinear` invokes when `affine_splitk_scratch != null`) AND
-    //    GREEN 0-ULP on `encodeRowExactBf16Gemv(M=2..8)`.
+    //    which `linear_dispatch.encodeLinear` invokes when `affine_splitk_scratch != null`), M=2..8, AND
+    //    GREEN 0-ULP on `encodeRowExactBf16Gemv(M=2..16)`.
     const splitk_sc = try arena.allocTensor(&.{2 * 1024 * 1024}, .float32);
     var old_total: DiffSummary = .{};
     var new_total: DiffSummary = .{};
-    for ([_]usize{ 2, 3, 4, 5, 6, 7, 8 }) |m| {
+    for (SERVED_ROWS) |m| {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs_ops.mlx_nax_gemm.bf16GemmMlxNax(ctx.dev, &ctx.pipelines, &enc, firstRows(x_all, m), w_nk, firstRows(y_batch_old, m), splitk_sc, true, .mlx);
+        if (m <= 8) try qs_ops.mlx_nax_gemm.bf16GemmMlxNax(ctx.dev, &ctx.pipelines, &enc, firstRows(x_all, m), w_nk, firstRows(y_batch_old, m), splitk_sc, true, .mlx);
         const res = try nax_bf16.encodeRowExactBf16Gemv(ctx.dev, &ctx.pipelines, &enc, .{
             .x_in = firstRows(x_all, m),
             .w_nk = w_nk,
             .y_out = firstRows(y_batch_new, m),
         });
-        try std.testing.expectEqual(@as(u32, if (m >= 7) 2 else 1), res.grid[1]);
+        try std.testing.expectEqual(passes(.bf16, m), res.grid[1]);
         // An odd N leaves the last simdgroup with one column.
         const y_odd = try arena.allocTensor(&.{ @intCast(m), N - 1 }, .bfloat16);
         _ = try nax_bf16.encodeRowExactBf16Gemv(ctx.dev, &ctx.pipelines, &enc, .{
@@ -203,13 +211,14 @@ test "gpu-oq4e-verify-parity: MoE router & shared-gate BF16 GEMV 0-ULP M=1..8 ==
             try std.testing.expectEqual(@as(usize, 0), diffCountU16(got, y_ref_stock_m1[r * N ..][0 .. N - 1]));
         }
 
-        const od = diffSummaryU16(y_batch_old.hostSlice(u16).?[0 .. m * N], y_ref_stock_m1[0 .. m * N]);
         const nd = diffSummaryU16(y_batch_new.hostSlice(u16).?[0 .. m * N], y_ref_stock_m1[0 .. m * N]);
-        if (old_total.diffs == 0 and od.diffs > 0) old_total = od else old_total.diffs += od.diffs;
         if (new_total.diffs == 0 and nd.diffs > 0) new_total = nd else new_total.diffs += nd.diffs;
+        if (m > 8) continue;
+        const od = diffSummaryU16(y_batch_old.hostSlice(u16).?[0 .. m * N], y_ref_stock_m1[0 .. m * N]);
+        if (old_total.diffs == 0 and od.diffs > 0) old_total = od else old_total.diffs += od.diffs;
     }
     logDiff("router_old_bf16GemmMlxNax_M2..8", "M=2..8x256", old_total);
-    logDiff("router_new_rowExactBf16Gemv_M2..8", "M=2..8x256", new_total);
+    logDiff("router_new_rowExactBf16Gemv_M2..16", "M=2..16x256", new_total);
     try std.testing.expect(old_total.diffs > 0);
     try std.testing.expectEqual(@as(usize, 0), new_total.diffs);
 
@@ -741,7 +750,7 @@ test "gpu-oq4e-verify-parity: GDN F32 linear verify + non-aliasing partial-accep
     try std.testing.expectEqual(@as(usize, 0), gdn_state_d.diffs);
 }
 
-test "gpu-oq4e-verify-parity: Q8-G64 & Q6-G64 RowExact 0-ULP M=1..8 (RED on affine_matmul M=8)" {
+test "gpu-oq4e-verify-parity: Q8-G64 & Q6-G64 RowExact 0-ULP M=1..16 (RED on affine_matmul M=8)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (!nax(&ctx)) return error.SkipZigTest;
@@ -749,7 +758,7 @@ test "gpu-oq4e-verify-parity: Q8-G64 & Q6-G64 RowExact 0-ULP M=1..8 (RED on affi
     var arena = try ctx.createArena(64 * 1024 * 1024);
     defer arena.deinit();
 
-    const MAX_M: usize = 8;
+    const MAX_M: usize = 16;
     const K: usize = 2048;
     const N: usize = 512;
     const x_all = try arena.allocTensor(&.{ MAX_M, K }, .bfloat16);
@@ -786,27 +795,27 @@ test "gpu-oq4e-verify-parity: Q8-G64 & Q6-G64 RowExact 0-ULP M=1..8 (RED on affi
     {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc, .{ .bits = 8, .group_size = 64 }, x_all, w8, s8, b8, y_old, null);
+        _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc, .{ .bits = 8, .group_size = 64 }, firstRows(x_all, 8), w8, s8, b8, firstRows(y_old, 8), null);
         const r8 = try nax_bf16.row_exact_qmv.encodeQ8G64(ctx.dev, &ctx.pipelines, &enc, .{
-            .x_in = x_all,
+            .x_in = firstRows(x_all, 8),
             .w_q = w8,
             .scales = s8,
             .biases = b8,
-            .y_out = y_new,
+            .y_out = firstRows(y_new, 8),
         });
         try std.testing.expectEqual(@as(u32, 2), r8.grid[1]);
         enc.end();
         _ = try cb.commitAndWait();
     }
-    const q8_old = diffSummaryU16(y_old.hostSlice(u16).?, y_ref);
-    const q8_new = diffSummaryU16(y_new.hostSlice(u16).?, y_ref);
+    const q8_old = diffSummaryU16(y_old.hostSlice(u16).?[0 .. 8 * N], y_ref[0 .. 8 * N]);
+    const q8_new = diffSummaryU16(y_new.hostSlice(u16).?[0 .. 8 * N], y_ref[0 .. 8 * N]);
     logDiff("q8g64_old_affine_matmul_M8", "8x512", q8_old);
     logDiff("q8g64_new_row_exact_qmv_M8", "8x512", q8_new);
     try std.testing.expect(q8_old.diffs > 0);
     try std.testing.expectEqual(@as(usize, 0), q8_new.diffs);
 
-    // Exhaustive M=2..8 0-ULP parity vs M=1 for Single Q8-G64 (one pass up to M=7) + mutant kill.
-    for ([_]usize{ 2, 3, 4, 5, 6, 7, 8 }) |m| {
+    // Exhaustive M=2..16 0-ULP parity vs M=1 for Single Q8-G64 + mutant kill.
+    for (SERVED_ROWS) |m| {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         const r = try nax_bf16.row_exact_qmv.encodeQ8G64(ctx.dev, &ctx.pipelines, &enc, .{
@@ -816,7 +825,7 @@ test "gpu-oq4e-verify-parity: Q8-G64 & Q6-G64 RowExact 0-ULP M=1..8 (RED on affi
             .biases = b8,
             .y_out = firstRows(y_new, m),
         });
-        try std.testing.expectEqual(@as(u32, if (m == 8) 2 else 1), r.grid[1]);
+        try std.testing.expectEqual(passes(.q8_single, m), r.grid[1]);
         enc.end();
         _ = try cb.commitAndWait();
         try std.testing.expectEqual(@as(usize, 0), diffCountU16(y_new.hostSlice(u16).?[0 .. m * N], y_ref[0 .. m * N]));
@@ -840,7 +849,7 @@ test "gpu-oq4e-verify-parity: Q8-G64 & Q6-G64 RowExact 0-ULP M=1..8 (RED on affi
         try std.testing.expect(diffCountU16(y_new.hostSlice(u16).?[0 .. 5 * N], y_ref[0 .. 5 * N]) > 0);
     }
 
-    // Exhaustive M=2..8 single-pass (grid.y == 1) 0-ULP parity vs M=1 for Q6-G64 (BF16 & F32-direct) + odd N=515 tail + mutant kill.
+    // Exhaustive M=2..16 0-ULP parity vs M=1 for Q6-G64 (BF16 & F32-direct) + odd N=515 tail + mutant kill.
     const N6: usize = 515;
     const w6 = try arena.allocTensor(&.{ N6, (K * 6) / 32 }, .uint32);
     const s6 = try arena.allocTensor(&.{ N6, K / 64 }, .bfloat16);
@@ -869,7 +878,7 @@ test "gpu-oq4e-verify-parity: Q8-G64 & Q6-G64 RowExact 0-ULP M=1..8 (RED on affi
     }
     const y6_bf16 = try arena.allocTensor(&.{ MAX_M, N6 }, .bfloat16);
     const y6_f32 = try arena.allocTensor(&.{ MAX_M, N6 }, .float32);
-    for ([_]usize{ 2, 3, 4, 5, 6, 7, 8 }) |m| {
+    for (SERVED_ROWS) |m| {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         const rb = try nax_bf16.row_exact_qmv.encodeQ6G64(ctx.dev, &ctx.pipelines, &enc, .{
@@ -886,8 +895,8 @@ test "gpu-oq4e-verify-parity: Q8-G64 & Q6-G64 RowExact 0-ULP M=1..8 (RED on affi
             .biases = b6,
             .y_out = firstRows(y6_f32, m),
         });
-        try std.testing.expectEqual(@as(u32, 1), rb.grid[1]);
-        try std.testing.expectEqual(@as(u32, 1), rf.grid[1]);
+        try std.testing.expectEqual(passes(.q6_single, m), rb.grid[1]);
+        try std.testing.expectEqual(passes(.q6_single, m), rf.grid[1]);
         enc.end();
         _ = try cb.commitAndWait();
         try std.testing.expectEqual(@as(usize, 0), diffCountU16(y6_bf16.hostSlice(u16).?[0 .. m * N6], y6_ref[0 .. m * N6]));
@@ -914,7 +923,7 @@ test "gpu-oq4e-verify-parity: Q8-G64 & Q6-G64 RowExact 0-ULP M=1..8 (RED on affi
         try std.testing.expect(diffCountU16(y6_bf16.hostSlice(u16).?[0 .. 7 * N6], y6_ref[0 .. 7 * N6]) > 0);
     }
 
-    // Exhaustive M=2..8 0-ULP parity vs M=1 for Group4 Q8-G64 (one pass up to M=7, odd/even N) + mutant kill.
+    // Exhaustive M=2..16 0-ULP parity vs M=1 for Group4 Q8-G64 (odd/even N) + mutant kill.
     const G4_NS = [_]usize{ 513, 256, 35, 32 };
     var g4_w: [4]qs.Tensor = undefined;
     var g4_s: [4]qs.Tensor = undefined;
@@ -956,7 +965,7 @@ test "gpu-oq4e-verify-parity: Q8-G64 & Q6-G64 RowExact 0-ULP M=1..8 (RED on affi
             @memcpy(g4_ref[gi][r * gn ..][0..gn], g4_y1[gi].hostSlice(u16).?);
         }
     }
-    for ([_]usize{ 2, 3, 4, 5, 6, 7, 8 }) |m| {
+    for (SERVED_ROWS) |m| {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         const rg = try nax_bf16.row_exact_qmv.encodeGroup4Q8G64(ctx.dev, &ctx.pipelines, &enc, .{
@@ -970,7 +979,7 @@ test "gpu-oq4e-verify-parity: Q8-G64 & Q6-G64 RowExact 0-ULP M=1..8 (RED on affi
             .y2 = firstRows(g4_ym[2], m),
             .y3 = firstRows(g4_ym[3], m),
         });
-        try std.testing.expectEqual(@as(u32, if (m == 8) 2 else 1), rg.grid[1]);
+        try std.testing.expectEqual(passes(.q8_group4, m), rg.grid[1]);
         enc.end();
         _ = try cb.commitAndWait();
         for (G4_NS, 0..) |gn, gi| {
