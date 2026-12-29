@@ -454,7 +454,6 @@ test "gpu-narrow-rf-paired: 2 served Inkling 2 forms PairedGate speed gate" {
 
     const PairedCase = struct {
         label: []const u8,
-        ctl_label: []const u8,
         m: u32,
         n: u32,
         k: u32,
@@ -462,108 +461,113 @@ test "gpu-narrow-rf-paired: 2 served Inkling 2 forms PairedGate speed gate" {
     };
 
     const cases = [_]PairedCase{
-        .{ .label = "ink2_w6_16x8640x2304_16x64", .ctl_label = "ctl_16x8640x2304_16x64", .m = 16, .n = 8640, .k = 2304, .seed = 0xC101 },
-        .{ .label = "ink2_w6_32x8640x2304_32x64", .ctl_label = "ctl_32x8640x2304_32x64", .m = 32, .n = 8640, .k = 2304, .seed = 0xC201 },
+        .{ .label = "ink2_w6_16x8640x2304_16x64", .m = 16, .n = 8640, .k = 2304, .seed = 0xC101 },
+        .{ .label = "ink2_w6_32x8640x2304_32x64", .m = 32, .n = 8640, .k = 2304, .seed = 0xC201 },
     };
 
     const cfg: mb.GateConfig = .{
         .rounds = 11,
         .min_cb_ns = 2_000_000.0,
-        .max_noise_retries = 3,
+        // No retries: the paired gate counts a noisy row too, and averages over its processes.
+        .max_noise_retries = 0,
     };
 
+    const tc = try harness.pairedCase(PairedCase, &cases);
+    const bm = nrf.selectNarrowBm(tc.m);
+
+    const xq = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(tc.k) }, .int8);
+    const wq = try arena.allocTensor(&.{ @intCast(tc.n), @intCast(tc.k) }, .int8);
+    const xs = try arena.allocTensor(&.{@intCast(tc.m)}, .float32);
+    const ws = try arena.allocTensor(&.{@intCast(tc.n)}, .float32);
+    const y = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(tc.n) }, .bfloat16);
+
+    fillI8(xq, tc.seed);
+    fillI8(wq, tc.seed + 1);
+    fillF32Scales(xs, tc.seed + 2, false);
+    fillF32Scales(ws, tc.seed + 3, false);
+
+    const Arm = struct {
+        ctx: *qs.Context,
+        bm: u32,
+        v1_a: ?V1Compiled = null,
+        v1_b: ?V1Compiled = null,
+        pso_v2: ?qs.Pipeline = null,
+        ins: [4]qs.Tensor,
+        spec: nrf.DenseNarrowRfSpec,
+        grid_th: [3]u32,
+        tg_th: [3]u32,
+
+        /// The kernel's name holds the tag, so "a" and "b" are two programs of one kernel.
+        fn compileV1(a: *@This(), tag: []const u8) !V1Compiled {
+            return compileV1NarrowRf(std.testing.allocator, a.ctx, a.bm, tag, &a.ins, &.{a.spec.y});
+        }
+
+        fn makeOldA(a: *@This()) anyerror!void {
+            a.v1_a = try a.compileV1("a");
+        }
+
+        fn makeOldB(a: *@This()) anyerror!void {
+            a.v1_b = try a.compileV1("b");
+        }
+
+        fn makeNew(a: *@This()) anyerror!void {
+            const bundle = nrf.lookupBundle(a.bm) orelse return error.RowNotFound;
+            a.pso_v2 = try a.ctx.pipelines.getOrCompileBundle(a.ctx.dev, bundle);
+        }
+
+        fn submitV1(a: *@This(), v1: *const V1Compiled, batch: usize) anyerror!void {
+            var cb = try a.ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            const a_outs = [_]qs.Tensor{a.spec.y};
+            for (0..batch) |k| {
+                try qmlx.custom_kernel.dispatchPsoRw(a.ctx.dev, &a.ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &a.ins, &a_outs, a.grid_th, a.tg_th, null);
+                if (k + 1 < batch) enc.memoryBarrierBuffers();
+            }
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        fn runOldA(a: *@This(), batch: usize) anyerror!void {
+            return a.submitV1(&a.v1_a.?, batch);
+        }
+
+        fn runOldB(a: *@This(), batch: usize) anyerror!void {
+            return a.submitV1(&a.v1_b.?, batch);
+        }
+
+        fn runNew(a: *@This(), batch: usize) anyerror!void {
+            var cb = try a.ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            for (0..batch) |k| {
+                _ = try nrf.encodeDenseNarrowRfWithPso(a.ctx.dev, &enc, a.pso_v2.?, a.spec);
+                if (k + 1 < batch) enc.memoryBarrierBuffers();
+            }
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+    };
+
+    var arm: Arm = .{
+        .ctx = &ctx,
+        .bm = bm,
+        .ins = .{ xq, wq, xs, ws },
+        .spec = .{ .xq = xq, .wq = wq, .xs = xs, .ws = ws, .y = y },
+        .grid_th = .{ nrf.narrowRfGridTgs(tc.m, tc.n, bm) * nrf.TG_THREADS, 1, 1 },
+        .tg_th = .{ nrf.TG_THREADS, 1, 1 },
+    };
+    defer if (arm.v1_a) |*v| v.deinit(allocator);
+    defer if (arm.v1_b) |*v| v.deinit(allocator);
+    const pbufs = [_]mb.ParityBuffer{harness.parityBuffer("narrow_rf.y", y)};
+
     var pg: mb.PairedGate = .{};
-
-    for (cases) |tc| {
-        const bm = nrf.selectNarrowBm(tc.m);
-        const bundle = nrf.lookupBundle(bm) orelse return error.RowNotFound;
-
-        try arena.reset();
-        const xq = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(tc.k) }, .int8);
-        const wq = try arena.allocTensor(&.{ @intCast(tc.n), @intCast(tc.k) }, .int8);
-        const xs = try arena.allocTensor(&.{@intCast(tc.m)}, .float32);
-        const ws = try arena.allocTensor(&.{@intCast(tc.n)}, .float32);
-        const y = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(tc.n) }, .bfloat16);
-
-        fillI8(xq, tc.seed);
-        fillI8(wq, tc.seed + 1);
-        fillF32Scales(xs, tc.seed + 2, false);
-        fillF32Scales(ws, tc.seed + 3, false);
-
-        const ins = [_]qs.Tensor{ xq, wq, xs, ws };
-        const outs = [_]qs.Tensor{y};
-
-        // Two independently compiled v1 pipelines (for honest control A vs B) + v2 pipeline.
-        var v1_a = try compileV1NarrowRf(allocator, &ctx, bm, "a", &ins, &outs);
-        defer v1_a.deinit(allocator);
-        var v1_b = try compileV1NarrowRf(allocator, &ctx, bm, "b", &ins, &outs);
-        defer v1_b.deinit(allocator);
-        const pso_v2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, bundle);
-
-        const tgs = nrf.narrowRfGridTgs(tc.m, tc.n, bm);
-        const grid_th: [3]u32 = .{ tgs * nrf.TG_THREADS, 1, 1 };
-        const tg_th: [3]u32 = .{ nrf.TG_THREADS, 1, 1 };
-        const spec: nrf.DenseNarrowRfSpec = .{ .xq = xq, .wq = wq, .xs = xs, .ws = ws, .y = y };
-
-        const Arm = struct {
-            ctx: *qs.Context,
-            v1_a: *const V1Compiled,
-            v1_b: *const V1Compiled,
-            pso_v2: qs.Pipeline,
-            ins: [4]qs.Tensor,
-            spec: nrf.DenseNarrowRfSpec,
-            grid_th: [3]u32,
-            tg_th: [3]u32,
-
-            fn submitV1(a: *const @This(), v1: *const V1Compiled, batch: usize) anyerror!void {
-                var cb = try a.ctx.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                const a_outs = [_]qs.Tensor{a.spec.y};
-                for (0..batch) |k| {
-                    try qmlx.custom_kernel.dispatchPsoRw(a.ctx.dev, &a.ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &a.ins, &a_outs, a.grid_th, a.tg_th, null);
-                    if (k + 1 < batch) enc.memoryBarrierBuffers();
-                }
-                enc.end();
-                _ = try cb.commitAndWait();
-            }
-
-            fn runOldA(a: *const @This(), batch: usize) anyerror!void {
-                return a.submitV1(a.v1_a, batch);
-            }
-
-            fn runOldB(a: *const @This(), batch: usize) anyerror!void {
-                return a.submitV1(a.v1_b, batch);
-            }
-
-            fn runNew(a: *const @This(), batch: usize) anyerror!void {
-                var cb = try a.ctx.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                for (0..batch) |k| {
-                    _ = try nrf.encodeDenseNarrowRfWithPso(a.ctx.dev, &enc, a.pso_v2, a.spec);
-                    if (k + 1 < batch) enc.memoryBarrierBuffers();
-                }
-                enc.end();
-                _ = try cb.commitAndWait();
-            }
-        };
-
-        const arm: Arm = .{
-            .ctx = &ctx,
-            .v1_a = &v1_a,
-            .v1_b = &v1_b,
-            .pso_v2 = pso_v2,
-            .ins = ins,
-            .spec = spec,
-            .grid_th = grid_th,
-            .tg_th = tg_th,
-        };
-        const pbufs = [_]mb.ParityBuffer{harness.parityBuffer("narrow_rf.y", y)};
-
-        _ = try pg.time(allocator, .control, tc.ctl_label, &arm, Arm.runOldA, Arm.runOldB, &pbufs, cfg);
-        _ = try pg.time(allocator, .pair, tc.label, &arm, Arm.runOldA, Arm.runNew, &pbufs, cfg);
-    }
-
-    try pg.finish(cases.len, "narrow_rf");
+    try pg.build(&arm, &.{
+        .{ .name = "v1", .make = Arm.makeOldA },
+        .{ .name = "copy", .make = Arm.makeOldB },
+        .{ .name = "v2", .make = Arm.makeNew },
+    });
+    _ = try pg.time(allocator, .control, tc.label, &arm, Arm.runOldA, Arm.runOldB, &pbufs, cfg);
+    _ = try pg.time(allocator, .pair, tc.label, &arm, Arm.runOldA, Arm.runNew, &pbufs, cfg);
+    try pg.finish(1, "narrow_rf");
     try harness.doneSpeedGate();
     speed_done = true;
 }

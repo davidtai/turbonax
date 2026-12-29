@@ -284,6 +284,19 @@ pub fn doneSpeedGate() !void {
     }
 }
 
+/// The case of a paired gate whose `label` is in `TNX_PAIRED_CASE`. A process times one case, because
+/// `PairedGate.build` makes every program of the process before the first row is timed. Run it with
+/// `TNX_PAIRED_CASE=<label> python3 <microbench>/paired.py --suites 1 --logs <new dir> -- <gate program>`.
+pub fn pairedCase(comptime Case: type, cases: []const Case) !Case {
+    const wanted: []const u8 = if (std.c.getenv("TNX_PAIRED_CASE")) |w| std.mem.span(w) else "";
+    for (cases) |c| {
+        if (std.mem.eql(u8, c.label, wanted)) return c;
+    }
+    std.debug.print("TNX_PAIRED_CASE is \"{s}\"; the cases are:\n", .{wanted});
+    for (cases) |c| std.debug.print("  {s}\n", .{c.label});
+    return error.UnknownPairedCase;
+}
+
 /// Runs one per-row speed check where both arms encode onto a `*qs.Encoder`. Automatically batches
 /// `batch` dispatches into one Metal command buffer (with buffer memory barriers between dispatches)
 /// until CB GPU busy time reaches `cfg.min_cb_ns`, verifies optional same-buffer 0-ULP parity,
