@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Public root module for `turbonax_nax_int8`.
 
+const qs = @import("quicksilver");
 pub const graphs = @import("graphs.zig");
 pub const dispatch = @import("dispatch.zig");
 pub const swiglu_rot = @import("swiglu_rot.zig");

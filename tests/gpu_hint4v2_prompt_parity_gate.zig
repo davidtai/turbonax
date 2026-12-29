@@ -43,6 +43,10 @@ const S1_NB: usize = hyb.S1_NB; // 8
 const S2_NB: usize = hyb.S2_NB; // 2
 const S2_MAX_OVF: usize = coop.S2_MAX_OVF; // 262144
 
+fn isNaxMetal(ctx: *qs.Context) bool {
+    return ctx.dev.vt.kind == .metal and ctx.dev.info.supportsNax();
+}
+
 // ── Independent CPU f64 Half-Bits Shift LUT Reference ───────────────────────
 
 const H4L_LUT_G16 = [256]f64{
@@ -821,7 +825,7 @@ fn compileOneLevelMutant(
             "        if (s > 477000.0f && d > 18.0f && (w & 0xFu) == 7u) wa.x -= 1.0f;";
     const mut_src = try std.fmt.allocPrint(alloc, "{s}{s}{s}", .{ src[0..pos], patch, src[pos + needle.len ..] });
     defer alloc.free(mut_src);
-    return ctx.pipelines.getOrCompile(ctx.dev, mut_src, bundle.fn_name_z, bundle.math_mode);
+    return harness.compileRuntimeMsl(ctx, mut_src, bundle.fn_name_z, bundle.math_mode);
 }
 
 fn compileSelectorSwapMutant(
@@ -842,7 +846,7 @@ fn compileSelectorSwapMutant(
     const pos = std.mem.indexOf(u8, src, needle) orelse return error.MutantNeedleNotFound;
     const mut_src = try std.fmt.allocPrint(alloc, "{s}{s}{s}", .{ src[0..pos], replacement, src[pos + needle.len ..] });
     defer alloc.free(mut_src);
-    return ctx.pipelines.getOrCompile(ctx.dev, mut_src, bundle.fn_name_z, bundle.math_mode);
+    return harness.compileRuntimeMsl(ctx, mut_src, bundle.fn_name_z, bundle.math_mode);
 }
 
 fn bf16UlpDist(a: u16, b: u16) u16 {
@@ -857,33 +861,28 @@ test "hint4v2 prompt parity: prewarmHint4Prompt precompiles all 16 prompt PSOs w
     const alloc = std.testing.allocator;
     var ctx = qs.Context.init(alloc) catch return error.SkipZigTest;
     defer ctx.deinit();
-    if (!ctx.dev.hasNax()) return error.SkipZigTest;
+    if (!isNaxMetal(&ctx)) return error.SkipZigTest;
 
-    const s4_psos = try nax_int8.prewarmHint4Prompt(ctx.dev, &ctx.pipelines, .hint4v2_s4d4);
-    const s16_psos = try nax_int8.prewarmHint4Prompt(ctx.dev, &ctx.pipelines, .hint4v2_s16d16);
+    try nax_int8.prewarmHint4Prompt(ctx.dev, &ctx.pipelines, .hint4v2_s4d4);
+    try nax_int8.prewarmHint4Prompt(ctx.dev, &ctx.pipelines, .hint4v2_s16d16);
 
-    var seen: [16]usize = undefined;
+    const cache_before = ctx.pipelines.map.count();
+    const rt_before = ctx.dev.runtimeCompileCount();
+    var seen: [16]u64 = undefined;
     var idx: usize = 0;
-    for ([_][8]qs.Pipeline{ s4_psos, s16_psos }) |arr| {
-        for (arr) |pso| {
+    for ([_]hyb.Hint4PromptFormat{ .hint4v2_s4d4, .hint4v2_s16d16 }) |fmt| {
+        for (nax_int8.hint4PromptBundles(fmt)) |bundle| {
+            const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, bundle);
             try std.testing.expectEqual(@as(u32, 32), pso.simd_width);
             try std.testing.expect(pso.max_tg_threads >= 128);
-            const ptr = @intFromPtr(pso.handle);
-            for (seen[0..idx]) |prev| try std.testing.expect(prev != ptr);
-            seen[idx] = ptr;
+            for (seen[0..idx]) |prev| try std.testing.expect(prev != pso.kernel_id);
+            seen[idx] = pso.kernel_id;
             idx += 1;
         }
     }
     try std.testing.expectEqual(@as(usize, 16), idx);
-
-    // Re-query every bundle through PipelineCache and prove 0 additional compiles (`rt_jit == 0`).
-    const before = ctx.pipelines.stats().compile_count;
-    for ([_]hyb.Hint4PromptFormat{ .hint4v2_s4d4, .hint4v2_s16d16 }) |fmt| {
-        for (nax_int8.hint4PromptBundles(fmt)) |bundle| {
-            _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, bundle);
-        }
-    }
-    try std.testing.expectEqual(before, ctx.pipelines.stats().compile_count);
+    try std.testing.expectEqual(cache_before, ctx.pipelines.map.count());
+    try std.testing.expectEqual(rt_before, ctx.dev.runtimeCompileCount());
 }
 
 // ── Test 2: GPU Exact Level Pin (256 s4d4 + 4096 s16d16) + One-Level Mutants ─
@@ -892,7 +891,7 @@ test "hint4v2 prompt parity: GPU exact level pin (256 s4d4 + 4096 s16d16) + one-
     const alloc = std.testing.allocator;
     var ctx = qs.Context.init(alloc) catch return error.SkipZigTest;
     defer ctx.deinit();
-    if (!ctx.dev.hasNax()) return error.SkipZigTest;
+    if (!isNaxMetal(&ctx)) return error.SkipZigTest;
 
     // ── A. Hybrid Cold/Hot S1 (E=256, N=1024, 4 experts x 1024 = 4096 pairs) ──
     {
@@ -1536,7 +1535,7 @@ test "hint4v2 prompt parity: S2 cancelling-sum reduction order matches HINT4L" {
     const alloc = std.testing.allocator;
     var ctx = qs.Context.init(alloc) catch return error.SkipZigTest;
     defer ctx.deinit();
-    if (!ctx.dev.hasNax()) return error.SkipZigTest;
+    if (!isNaxMetal(&ctx)) return error.SkipZigTest;
 
     // Part A: Cold S2 sub-group 0 cancelling sum:
     //   d0 = +2^24, d1 = +1.0, d2 = +1.0, d3 = -2^24
@@ -1692,7 +1691,7 @@ test "hint4v2 prompt parity: S2 cancelling-sum reduction order matches HINT4L" {
 fn runHybridFormatParity(alloc: std.mem.Allocator, fmt: hyb.Hint4PromptFormat) !void {
     var ctx = qs.Context.init(alloc) catch return error.SkipZigTest;
     defer ctx.deinit();
-    if (!ctx.dev.hasNax()) return error.SkipZigTest;
+    if (!isNaxMetal(&ctx)) return error.SkipZigTest;
 
     const fmt_tag = @tagName(fmt);
 
@@ -2062,7 +2061,7 @@ test "hint4v2 prompt parity: Hybrid M=17..511 s16d16 Cold/Hot S1 & S2 0-ULP vs d
 fn runCoopFormatParity(alloc: std.mem.Allocator, fmt: hyb.Hint4PromptFormat) !void {
     var ctx = qs.Context.init(alloc) catch return error.SkipZigTest;
     defer ctx.deinit();
-    if (!ctx.dev.hasNax()) return error.SkipZigTest;
+    if (!isNaxMetal(&ctx)) return error.SkipZigTest;
 
     const fmt_tag = @tagName(fmt);
 
