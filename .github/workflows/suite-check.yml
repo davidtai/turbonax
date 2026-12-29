@@ -50,9 +50,17 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
-          # A pull request from before this check does not have the script yet.
-          [ -f scripts/check-zig-fmt.sh ] || git show "$BASE:scripts/check-zig-fmt.sh" > scripts/check-zig-fmt.sh
-          bash scripts/check-zig-fmt.sh "$BASE"
+          # The script of main, so that a pull request is not checked by its own version of it.
+          script="$RUNNER_TEMP/check-zig-fmt.sh"
+          if git cat-file -e "$BASE:scripts/check-zig-fmt.sh"; then
+            git show "$BASE:scripts/check-zig-fmt.sh" > "$script"
+          else
+            cp scripts/check-zig-fmt.sh "$script"
+          fi
+          bash "$script" "$BASE"
+      - name: Test of the format check
+        if: matrix.part == 'tests'
+        run: bash scripts/test-check-zig-fmt.sh
       - name: Table check and host tests
         if: matrix.part == 'tests'
         run: |
