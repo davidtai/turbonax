@@ -602,6 +602,72 @@ def test_round_tensor_and_hint_v2_e2e() -> None:
         else:
             raise AssertionError("expand must fail closed on wrong mscales dtype before begin()")
 
+        # 5f. One-pass mixed-width GPU e2e: --scope all --bits 3 --trunk-bits 5 --down-bits 5 (packed + expand + emit-as-hint8).
+        # Build a two-bank expert + 2D trunk synthetic fixture (gate_up_proj + down_proj).
+        b_gu = "model.layers.0.mlp.experts.gate_up_proj"
+        src2 = root / "src2"
+        base2 = root / "base2"
+        hess2 = root / "hess2"
+        src2.mkdir()
+        base2.mkdir()
+        hess2.mkdir()
+        w_gu = (rng.standard_normal((E, N_exp, K_exp)) * 0.2).astype(np.float32)
+        h_gu = np.tile(np.eye(256, dtype=np.float32), (E, K_exp // 256, 1, 1))
+        for p in hess.iterdir():
+            (hess2 / p.name).write_bytes(p.read_bytes())
+        np.save(hess2 / f"{b_gu}.npy", h_gu)
+        np.save(hess2 / f"{b_gu}.bank.npy", h_gu[0])
+        np.save(hess2 / f"{b_gu}.tokens.npy", np.full((E,), 1024, dtype=np.int64))
+        src2_ents = [
+            (f"{b_gu}.weight", "F32", [E, N_exp, K_exp], w_gu.tobytes()),
+            (f"{b_exp}.weight", "F32", [E, N_exp, K_exp], w_exp.tobytes()),
+            (f"{b_q}.weight", "F32", [N_q, K_q], w_q.tobytes()),
+            (f"{b_sh}.weight", "F32", [N_sh, K_sh], w_sh.tobytes()),
+            ("model.norm.weight", "F32", [16], w_norm.tobytes()),
+        ]
+        st.write_shard(src2 / "a.safetensors", None, src2_ents)
+        (src2 / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {e[0]: "a.safetensors" for e in src2_ents}}))
+        (src2 / "config.json").write_text(json.dumps({"model_type": "qwen4"}))
+        base2_ents = [
+            (f"{b_gu}.weight", "U8", [E, N_exp, K_exp // 2], np.zeros((E, N_exp, K_exp // 2), dtype=np.uint8).tobytes()),
+            (f"{b_gu}.mscales", "U64", [E, N_exp, K_exp // 256], np.zeros((E, N_exp, K_exp // 256), dtype=np.uint64).tobytes()),
+            (f"{b_gu}.scales", "F32", [E, N_exp, K_exp // 256], np.ones((E, N_exp, K_exp // 256), dtype=np.float32).tobytes()),
+            (f"{b_exp}.weight", "U8", [E, N_exp, K_exp // 2], np.zeros((E, N_exp, K_exp // 2), dtype=np.uint8).tobytes()),
+            (f"{b_exp}.mscales", "U64", [E, N_exp, K_exp // 256], np.zeros((E, N_exp, K_exp // 256), dtype=np.uint64).tobytes()),
+            (f"{b_exp}.scales", "F32", [E, N_exp, K_exp // 256], np.ones((E, N_exp, K_exp // 256), dtype=np.float32).tobytes()),
+            (f"{b_q}.weight", "I8", [N_q, K_q], np.zeros((N_q, K_q), dtype=np.int8).tobytes()),
+            (f"{b_q}.scales", "F32", [N_q], np.ones((N_q,), dtype=np.float32).tobytes()),
+            (f"{b_sh}.weight", "I8", [N_sh, K_sh], np.zeros((N_sh, K_sh), dtype=np.int8).tobytes()),
+            (f"{b_sh}.scales", "F32", [K_sh // 256, N_sh], np.ones((K_sh // 256, N_sh), dtype=np.float32).tobytes()),
+            ("model.norm.weight", "F32", [16], w_norm.tobytes()),
+        ]
+        st.write_shard(base2 / "a.safetensors", None, base2_ents)
+        (base2 / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {e[0]: "a.safetensors" for e in base2_ents}}))
+        (base2 / "config.json").write_text(json.dumps({"hint4l_quant": {"expert_format": "hint4l-g16", "trunk_format": "hint8"}}))
+
+        p_mix = root / "v2-mix-h5d-h3gu-h5t"
+        x_mix = root / "v2-mix-h5d-h3gu-h5t-i8"
+        e_mix = root / "v2-mix-h5d-h3gu-h5t-emit"
+        assert hv2.main(["build", "--src", str(src2), "--hessians", str(hess2), "--base", str(base2),
+                         "--dst", str(p_mix), "--bits", "3", "--down-bits", "5", "--trunk-bits", "5", "--scope", "all"]) == 0
+        assert hv2.main(["expand", "--pack", str(p_mix), "--dst", str(x_mix), "--scope", "all"]) == 0
+        assert hv2.main(["check", "--base", str(base2), "--pack", str(p_mix), "--expanded", str(x_mix),
+                         "--bits", "3", "--down-bits", "5", "--trunk-bits", "5", "--scope", "all"]) == 0
+        assert hv2.main(["build", "--src", str(src2), "--hessians", str(hess2), "--base", str(base2),
+                         "--dst", str(e_mix), "--bits", "3", "--down-bits", "5", "--trunk-bits", "5",
+                         "--scope", "all", "--emit-as-hint8"]) == 0
+        assert hv2.main(["check", "--base", str(base2), "--pack", str(e_mix),
+                         "--bits", "3", "--down-bits", "5", "--trunk-bits", "5", "--scope", "all"]) == 0
+        XM, EM = st.Source(x_mix), st.Source(e_mix)
+        assert sorted(XM.wm.keys()) == sorted(EM.wm.keys())
+        for k in sorted(XM.wm.keys()):
+            assert XM.read(k) == EM.read(k), f"mixed-width GPU emit-as-hint8 mismatch on {k}"
+        # Verify packed widths on disk: gate_up_proj is 3-bit (192 B), down_proj is 5-bit (320 B), trunk q_proj is 5-bit (160 B).
+        PM = st.Source(p_mix)
+        assert PM.read(f"{b_gu}.weight")[1] == [E, N_exp, (K_exp // 256) * 96]
+        assert PM.read(f"{b_exp}.weight")[1] == [E, N_exp, (K_exp // 256) * 160]
+        assert PM.read(f"{b_q}.weight")[1] == [N_q, (K_q // 256) * 160]
+
         # 6. Probe across scope=all at bits=3 and bits=5.
         probe_out = root / "probe.json"
         assert hv2.main(["probe", "--src", str(src), "--hessians", str(hess), "--out", str(probe_out),

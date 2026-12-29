@@ -1,4 +1,8 @@
-# tools/quantize: the HINT4 quantizer
+# tools/quantize: the HINT quantizer suite
+
+This directory holds the GPU quantizers, Hessian collector, PLE n-gram table builder, pack splicers, and verification
+tests for `HINT8`, `HINT4` (`HINT4M`/`HINT4L`/`HINT4XL`), and the table-free `HINT v2` family (`HINT3–HINT6 v2`,
+including one-pass mixed-width packs).
 
 ## Standard recipe
 
@@ -131,6 +135,101 @@ Every other option is experimental and off by default. The recipe does not use a
 | Per-layer allocation | `splice_trunk.py layers` builds a pack from a per-layer plan; the tool that makes plans, `alloc_sens.py`, is not on this branch |
 
 These are not on this branch: the calibration mix (`calib_code.py`), sequential GPTAQ and the T1 n-gram table.
+
+## Table-free HINT v2 family (`hint_v2.py` and `hint4_v2.py`)
+
+`hint_v2.py` builds, probes, expands, and verifies the table-free `HINT3–HINT6 v2` format family
+([docs/formats/hint-v2.md](../../docs/formats/hint-v2.md), [docs/formats/hint4-v2.md](../../docs/formats/hint4-v2.md)):
+IEEE half-float bit-formula magnitudes with per-16-weight `16s × 16d` `U8` selectors, single-tensor `b256-plane` code
+packing, and `F32` outer scales per `H256`-rotated 256-weight block (`B256F`). It uses the standard recipe's GPU GPTQ
+settings (`recipe_form`: `passes=2`, `M8_ALPHAS`, `damp=0.01`, `cd_iters=2`) through `round_tensor` and keeps every
+untouched shard as a hard link to `--base`.
+
+`hint4_v2.py` is a thin wrapper over `hint_v2.py` locked to `--bits 4 --scope experts` (`HINT4 v2`, `4.625 bpw`).
+
+### Commands and options
+
+| Command | Options (defaults) | What it does |
+|---|---|---|
+| `hint_v2.py probe` | `--src`, `--hessians`, `--out`, `--bits {3,4,5,6}` (`4`), `--scope {experts,trunk,all}` (`experts`), `--layers` (`5,20,35`), `--experts` (`32`), `--tables` (comma list) | Runs GPU GPTQ on a sample of routed expert banks and/or 2D trunk linears and writes relative Hessian-weighted errors (`geomean_vs_hint4l`) against `HINT4L`. |
+| `hint_v2.py build` | `--src`, `--hessians`, `--base`, `--dst`, `--bits {3,4,5,6}` (`4`), `--trunk-bits {3,4,5,6}` (`None`), `--down-bits {3,4,5,6}` (`None`), `--scope {experts,trunk,all}` (`experts`), `--emit-as-hint8` | Quantizes the targeted scope(s) in one pass, verifies `decode_packed(codes, mscales) == q` for every tensor in RAM, and writes a new pack (atomic `.partial` rename; never overwrites). With `--emit-as-hint8`, writes lossless decoded `I8 + F32` `HINT8` weights directly (no `.mscales`) for offline KLD evaluation. |
+| `hint_v2.py expand` | `--pack`, `--dst`, `--bits {3,4,5,6}` (`None`), `--trunk-bits {3,4,5,6}` (`None`), `--down-bits {3,4,5,6}` (`None`), `--scope {experts,trunk,all}` (`all`) | Validates every target tensor header before creating `.partial`, then losslessly decodes packed `b256-plane` experts (`[E, N, K]`) and/or trunk linears (`[N, K]`, reshaping `K == 256` scales to 1-D `[N]`) to `HINT8`. Also supports legacy `hint4_v2` and `hint4l-g16` expert packs. |
+| `hint_v2.py check` | `--base`, `--pack`, `[--expanded]`, `--bits {3,4,5,6}` (`None`), `--trunk-bits {3,4,5,6}` (`None`), `--down-bits {3,4,5,6}` (`None`), `--scope {experts,trunk,all}` (`all`) | Verifies that only targeted tensors changed vs `--base` (untouched tensors byte-identical), that dtypes/shapes/metadata agree, that `--emit-as-hint8` packs contain only valid table levels per 16-weight group (`groups_off_table == 0`), and that `--expanded` matches `decode_packed` byte for byte. |
+
+### One-pass uniform and mixed-width examples
+
+```bash
+# Uniform HINT4 v2 routed experts (4.625 bpw) on top of a HINT8/HINT4L base pack
+python3 -I tools/quantize/hint_v2.py build \
+    --src /path/to/src --hessians /path/to/h1 --base /path/to/base --dst /path/to/pack-h4v2 \
+    --bits 4 --scope experts
+
+# One-pass HINT5 trunk (5.625 bpw) + HINT3 routed experts (3.625 bpw)
+python3 -I tools/quantize/hint_v2.py build \
+    --src /path/to/src --hessians /path/to/h1 --base /path/to/base --dst /path/to/pack-h5t-h3e \
+    --bits 3 --trunk-bits 5 --scope all
+
+# One-pass HINT6 trunk (6.625 bpw) + HINT4 v2 routed experts (4.625 bpw)
+python3 -I tools/quantize/hint_v2.py build \
+    --src /path/to/src --hessians /path/to/h1 --base /path/to/base --dst /path/to/pack-h6t-h4e \
+    --bits 4 --trunk-bits 6 --scope all
+
+# One-pass projection split: HINT5 down_proj + HINT3 gate_up_proj (4.29 bpw experts)
+python3 -I tools/quantize/hint_v2.py build \
+    --src /path/to/src --hessians /path/to/h1 --base /path/to/base --dst /path/to/pack-h5d-h3gu \
+    --bits 3 --down-bits 5 --scope experts [--emit-as-hint8]
+
+# Expand and verify a mixed-width pack
+python3 -I tools/quantize/hint_v2.py expand --pack /path/to/pack-h5d-h3gu --dst /path/to/pack-h5d-h3gu-i8
+python3 -I tools/quantize/hint_v2.py check --base /path/to/base --pack /path/to/pack-h5d-h3gu \
+    --expanded /path/to/pack-h5d-h3gu-i8 --bits 3 --down-bits 5 --scope experts
+```
+
+### Fail-closed metadata rules (`hint_v2.py`)
+
+- `--trunk-bits` is refused unless `--scope` includes `trunk`; `--down-bits` is refused unless `--scope` includes
+  `experts` and the pack contains both `*.down_proj` and non-`down_proj` (`gate_up_proj`) expert banks.
+- Uniform scopes write `hint_v2.<scope>` (`bits`, `format`, `layout`, `packing: "b256-plane"`, `emit_as_hint8`, `table`,
+  `k_scale_hex`, `k_shift_hex`, `levels`, `tensors`, `tool_commit`, `hessians`, `relative_h_error`) and matching
+  `hint4l_quant.{expert,trunk}_format` (`hint{B}v2-g16-m8`, or `hint8` when `--emit-as-hint8`).
+- Uniform 4-bit experts also mirror the legacy `hint4_v2` block; rebuilding experts at any other width or with
+  `--down-bits != 4` drops any inherited `hint4_v2` block.
+- When `--down-bits != --bits`, `hint_v2.experts.down_proj` records the `down_proj` width, canonical table, levels, and
+  tensor list, and packed packs record `hint4l_quant.expert_format = "hint{B}+down{D}v2-g16-m8"` and
+  `expert_layout = "L{B}+D{D}G16M8-H256-B256F-V2"` so engines that only support uniform experts fail closed.
+
+## PLE n-gram table quantizer (`quantize_ple_ngram.py`)
+
+Quantizes, attaches, expands, and verifies unrotated 128-value PLE n-gram table rows:
+
+| Subcommand | Key options | What it does |
+|---|---|---|
+| `selftest` | — | Runs round-trip and GPTQ-vs-RTN checks across all supported PLE row formats. |
+| `proxy` | `--src`, `--calib`, `--seqs` (`2016:2048`), `--out`, `--gram {raw,balanced}` (`balanced`), `--formats` (`hint4l,hint4xl`) | Scores candidate PLE row formats against calibration n-gram activation Grams. |
+| `convert` | `--src`, `--out`, `--source-name`, `--gram {raw,balanced}` (`balanced`), `--format {hint4l,hint4xl,hint4v2}` (`hint4xl`) | Quantizes the PLE table on GPU (`hint4l`: `L4G16-B128F`, `72 B/row`; `hint4xl`: `L4G16M8-B128F`, `76 B/row`; `hint4v2`: `L4G16M8-B128F-V2` table-free `16s × 16d`, `76 B/row`). |
+| `assemble` | `--pack`, `--dst`, `--table` or `--artifact`, `--expect-sha256` | Attaches a verified PLE n-gram table directory/artifact to a pack and records its metadata in `config.json`. |
+| `expand` | `--pack`, `--dst` | Losslessly expands quantized PLE n-gram table rows back to `BF16` for parity/KLD checks. |
+| `table` | `--artifact`, `--dst`, `--repo` | Packages a converted PLE table artifact into a standalone publishable directory with `ple_ngram_table.json`. |
+
+## Complete CLI reference (`quantize_hint4l.py`, `collect_h1.py`, `splice_trunk.py`)
+
+### `quantize_hint4l.py` options
+
+- **Inputs / outputs:** `--src`, `--dst`, `--pack-name`, `--dry-run`, `--oracle`, `--verify` / `--no-verify` (default on), `--chunk-rows` (`1024`).
+- **Formats & selection:** `--expert-format {hint4l-g8,hint4l-g16b,hint4l-g16-m6,hint4l-g16-m8,hint4l-g16,hint4l-g32,hint8,raw}` (`hint4l-g16`), `--trunk-format {hint8,hint4l-g8,hint4l-g16b,hint4l-g16,hint4l-g32,raw}` (`hint8`), `--emit-as-hint8`, `--bf16-scales`, `--lut-npy`, `--mixed-hint8-layers`, `--include-vision`, `--include` (repeatable regex), `--exclude` (repeatable regex).
+- **Rounding & Hessians:** `--rounding {gptq,yaqa}` (`gptq`), `--hessians`, `--no-hessians`, `--fast`, `--hint8-rounding {gptq,rtn}` (`gptq`), `--gptq-damp` (`0.01`), `--cd-iters` (`2`), `--sweep-only`, `--shared-bank-hessian`, `--min-expert-tokens` (default `K`), `--expert-h-shrink`, `--rtn-without-hessian {none,mtp,all}` (`mtp`), `--sketch`, `--yaqa-row-block` (`64`), `--yaqa-damp-out`, `--sketch-truncated-ok`.
+
+### `collect_h1.py` subcommands
+
+- `collect`: `--model`, `--tokens`, `--out`, `--forward omlx`, `--batch` (`1`), `--seq-start` (`0`), `--max-seqs`, `--max-nll` (`6.0`), `--split-layers`, `--split-at` (`1536`), `--full-k-layers`, `--counts-only`, `--no-nax`, `--mem-limit-gib`, `--cache-limit-gib`.
+- `compare <new> <ref> [--json <path>]`: diffs two collected H1 directories.
+- `selftest`: runs synthetic H1 collection self-checks.
+
+### `splice_trunk.py` subcommands
+
+- `build` / `check`: re-rounds a pack's `HINT8` trunk linears with GPTQ (`--base`, `--src`, `--hessians`, `--dst`, `--gptq-damp`) while hardlinking untouched shards.
+- `donor` / `donor-check`: replaces routed expert banks of `--layers` (e.g. `0-9,20`) byte for byte from `--donor` (`--workers`).
+- `layers` / `layers-check`: applies a per-layer allocation `--plan` across `--pack NAME=DIR` sources (`--pack-name`, `--workers`).
 
 ## Other uses
 

@@ -357,6 +357,201 @@ def rebuild_experts():
             assert hv2.main(["check", "--base", str(root / "base"), "--pack", str(dst)]) == 0
 
 
+GU_BANK = "model.language_model.layers.0.mlp.experts.gate_up_proj"
+
+
+def _two_bank_base(d, rng):
+    """Base pack with both gate_up_proj and down_proj expert banks plus two trunk linears."""
+    r = record(4)
+    entries = []
+    for b in (GU_BANK, BANK):
+        entries += packed_entries(b, random_tensor(rng, BANK, 4))
+    for b in (Q_PROJ, SHARED):
+        entries += hint8_entries(b, hint8_tensor(rng, b))
+    write_pack(d, entries, {
+        "hint4l_quant": {"expert_format": r["format"], "trunk_format": "hint8"},
+        "hint4_v2": {"table": r["table"], "levels": r["levels"]},
+    })
+
+
+def mixed_width_roundtrip_and_guards():
+    """One-pass --trunk-bits and --down-bits builds, expand, check, emit-as-hint8, and fail-closed refusals."""
+    rng = np.random.default_rng(299)
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        base = root / "base"
+        _two_bank_base(base, rng)
+        base_src = root / "base-src"
+        # Minimal 16-bit source stub for trunk shape classification (K=256 and K=512).
+        src_entries = [
+            (f"{b}.weight", "BF16", list(SHAPES[b]), np.zeros(SHAPES[b], dtype=np.uint16).tobytes())
+            for b in (Q_PROJ, SHARED)
+        ] + [
+            (f"{b}.weight", "BF16", [2, 4, 512], np.zeros((2, 4, 512), dtype=np.uint16).tobytes())
+            for b in (GU_BANK, BANK)
+        ]
+        write_pack(base_src, src_entries, {})
+
+        # Pre-generate deterministic mock outputs per (kind, bits) so build+expand == build --emit-as-hint8.
+        fixed = {}
+        for bits in (3, 4, 5, 6):
+            fixed[(GU_BANK, bits)] = random_tensor(rng, BANK, bits)
+            fixed[(BANK, bits)] = random_tensor(rng, BANK, bits)
+            fixed[(Q_PROJ, bits)] = random_tensor(rng, Q_PROJ, bits)
+            fixed[(SHARED, bits)] = random_tensor(rng, SHARED, bits)
+
+        def fake_bank(_src, _hess, b):
+            return b, None, None
+
+        def fake_trunk(_src, _hess, b):
+            return b, None, None
+
+        def fake_round(rot_name, _h, form):
+            b_width = int(form.lut.shape[1]).bit_length() - 1
+            return fixed[(rot_name, b_width)]
+
+        with mock.patch.multiple(
+            hv2, bank_input=fake_bank, trunk_input=fake_trunk, h_error=lambda *_: 0.0, round_tensor=fake_round,
+        ), mock.patch.object(hv2.qh, "hessian_source", lambda *_: {}):
+            # 1. One-pass HINT3 gate_up + HINT5 down_proj + HINT5 trunk (packed + expand + emit-as-hint8).
+            p_53 = root / "mix-53"
+            x_53 = root / "mix-53-i8"
+            e_53 = root / "mix-53-emit"
+            assert hv2.main([
+                "build", "--src", str(base_src), "--hessians", td, "--base", str(base), "--dst", str(p_53),
+                "--bits", "3", "--down-bits", "5", "--trunk-bits", "5", "--scope", "all",
+            ]) == 0
+            cfg53 = config(p_53)
+            assert cfg53["hint4l_quant"]["expert_format"] == "hint3+down5v2-g16-m8"
+            assert cfg53["hint4l_quant"]["expert_layout"] == "L3+D5G16M8-H256-B256F-V2"
+            assert cfg53["hint4l_quant"]["trunk_format"] == "hint5v2-g16-m8"
+            assert "hint4_v2" not in cfg53
+            assert cfg53["hint_v2"]["experts"]["bits"] == 3
+            assert cfg53["hint_v2"]["experts"]["down_proj"]["bits"] == 5
+            assert cfg53["hint_v2"]["experts"]["down_proj"]["tensors"] == [BANK]
+            assert cfg53["hint_v2"]["trunk"]["bits"] == 5
+
+            assert hv2.main(["expand", "--pack", str(p_53), "--dst", str(x_53), "--scope", "all"]) == 0
+            assert hv2.main([
+                "check", "--base", str(base), "--pack", str(p_53), "--expanded", str(x_53),
+                "--bits", "3", "--down-bits", "5", "--trunk-bits", "5", "--scope", "all",
+            ]) == 0
+
+            assert hv2.main([
+                "build", "--src", str(base_src), "--hessians", td, "--base", str(base), "--dst", str(e_53),
+                "--bits", "3", "--down-bits", "5", "--trunk-bits", "5", "--scope", "all", "--emit-as-hint8",
+            ]) == 0
+            assert hv2.main([
+                "check", "--base", str(base), "--pack", str(e_53),
+                "--bits", "3", "--down-bits", "5", "--trunk-bits", "5", "--scope", "all",
+            ]) == 0
+            X53, E53 = st.Source(x_53), st.Source(e_53)
+            assert set(X53.wm) == set(E53.wm)
+            for k in sorted(X53.wm):
+                assert X53.read(k) == E53.read(k), f"mix-53 emit-as-hint8 mismatch on {k}"
+
+            # 2. One-pass HINT4 gate_up + HINT6 down_proj (experts only): must drop base's hint4_v2 record!
+            p_64 = root / "mix-64-exp"
+            assert hv2.main([
+                "build", "--src", str(base_src), "--hessians", td, "--base", str(base), "--dst", str(p_64),
+                "--bits", "4", "--down-bits", "6", "--scope", "experts",
+            ]) == 0
+            cfg64 = config(p_64)
+            assert cfg64["hint4l_quant"]["expert_format"] == "hint4+down6v2-g16-m8"
+            assert "hint4_v2" not in cfg64, "mixed 4+down6 pack must not keep uniform hint4_v2 record"
+            assert hv2.main(["check", "--base", str(base), "--pack", str(p_64), "--scope", "experts"]) == 0
+
+            # 3. One-pass HINT6 trunk + HINT4 uniform experts: keeps hint4_v2 for uniform 4-bit experts.
+            p_t6_e4 = root / "mix-t6-e4"
+            assert hv2.main([
+                "build", "--src", str(base_src), "--hessians", td, "--base", str(base), "--dst", str(p_t6_e4),
+                "--bits", "4", "--trunk-bits", "6", "--scope", "all",
+            ]) == 0
+            cfg_t6e4 = config(p_t6_e4)
+            assert cfg_t6e4["hint4l_quant"]["expert_format"] == "hint4v2-g16-m8"
+            assert cfg_t6e4["hint4l_quant"]["trunk_format"] == "hint6v2-g16-m8"
+            assert "hint4_v2" in cfg_t6e4 and "down_proj" not in cfg_t6e4["hint_v2"]["experts"]
+            assert hv2.main(["check", "--base", str(base), "--pack", str(p_t6_e4), "--scope", "all"]) == 0
+
+            # 4. Fail-closed CLI flag guards (must leave no .partial or dst).
+            for label, bad_argv in (
+                ("trunk-bits with experts scope",
+                 ["build", "--src", str(base_src), "--hessians", td, "--base", str(base),
+                  "--dst", str(root / "bad-tb"), "--bits", "3", "--trunk-bits", "5", "--scope", "experts"]),
+                ("down-bits with trunk scope",
+                 ["build", "--src", str(base_src), "--hessians", td, "--base", str(base),
+                  "--dst", str(root / "bad-db"), "--bits", "3", "--down-bits", "5", "--scope", "trunk"]),
+            ):
+                try:
+                    hv2.main(bad_argv)
+                except SystemExit:
+                    continue
+                raise AssertionError(f"expected refusal for {label}")
+            assert not (root / "bad-tb").exists() and not (root / "bad-tb.partial").exists()
+            assert not (root / "bad-db").exists() and not (root / "bad-db.partial").exists()
+
+            # 5. --down-bits on a single-bank base (no gate_up_proj) fails closed before begin().
+            one_bank = root / "one-bank"
+            base_pack(one_bank, rng)
+            try:
+                hv2.main([
+                    "build", "--src", str(base_src), "--hessians", td, "--base", str(one_bank),
+                    "--dst", str(root / "bad-one"), "--bits", "3", "--down-bits", "5", "--scope", "experts",
+                ])
+            except SystemExit:
+                pass
+            else:
+                raise AssertionError("--down-bits with only down_proj banks must fail closed")
+            assert not (root / "bad-one").exists() and not (root / "bad-one.partial").exists()
+
+        # 6. Metadata fail-closed tests on corrupted down_proj records.
+        good_exp = {**record(3), "tensors": sorted((GU_BANK, BANK)), "down_proj": {**record(5), "tensors": [BANK]}}
+        good_cfg = {"hint_v2": {"experts": good_exp}, "hint4l_quant": {"expert_format": "hint3+down5v2-g16-m8"}}
+        assert hv2.resolve_pack_specs(good_cfg, ("experts",), expect_bits=3, expect_down_bits=5)["experts"][0] == 3
+        for what, bad_cfg in (
+            ("uniform marker on mixed pack", {**good_cfg, "hint4l_quant": {"expert_format": "hint3v2-g16-m8"}}),
+            ("duplicate down_bits == bits", {
+                "hint_v2": {"experts": {**good_exp, "down_proj": {**record(3), "tensors": [BANK]}}},
+                "hint4l_quant": {"expert_format": "hint3v2-g16-m8"},
+            }),
+            ("gate_up_proj listed in down_proj", {
+                "hint_v2": {"experts": {**good_exp, "down_proj": {**record(5), "tensors": [GU_BANK, BANK]}}},
+                "hint4l_quant": {"expert_format": "hint3+down5v2-g16-m8"},
+            }),
+            ("down_proj in trunk scope", {
+                "hint_v2": {"trunk": {**record(5), "tensors": [Q_PROJ], "down_proj": {**record(6), "tensors": [BANK]}}},
+                "hint4l_quant": {"trunk_format": "hint5v2-g16-m8"},
+            }),
+        ):
+            try:
+                hv2.resolve_pack_specs(bad_cfg, ("experts", "trunk"))
+            except SystemExit:
+                continue
+            raise AssertionError(f"resolve_pack_specs accepted {what}")
+
+        # 7. Wrong --down-bits assertion on expand/check must fail closed.
+        try:
+            hv2.resolve_pack_specs(good_cfg, ("experts",), expect_bits=3, expect_down_bits=6)
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError("resolve_pack_specs accepted mismatched expect_down_bits")
+
+        # 8. Swapping 5-bit down_proj weights into 3-bit gate_up_proj on an emit-as-hint8 pack fails check()!
+        swapped = root / "mix-53-swap"
+        swapped.mkdir()
+        for p in e_53.iterdir():
+            (swapped / p.name).write_bytes(p.read_bytes())
+        gu_raw = st.Source(e_53).read(f"{GU_BANK}.weight")[2]
+        dn_raw = st.Source(e_53).read(f"{BANK}.weight")[2]
+        assert gu_raw != dn_raw
+        s_bytes = bytearray((swapped / "a.safetensors").read_bytes())
+        pos = bytes(s_bytes).index(gu_raw)
+        s_bytes[pos : pos + len(gu_raw)] = dn_raw
+        (swapped / "a.safetensors").write_bytes(s_bytes)
+        assert hv2.main(["check", "--base", str(base), "--pack", str(swapped), "--scope", "all"]) == 1
+
+
 if __name__ == "__main__":
     packing()
     decode()
@@ -368,4 +563,5 @@ if __name__ == "__main__":
     unconverted_tensor()
     emitted_pack()
     rebuild_experts()
+    mixed_width_roundtrip_and_guards()
     print("ok")

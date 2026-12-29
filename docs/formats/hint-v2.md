@@ -141,23 +141,99 @@ and `levels` do not agree with each other or with `hint4l_quant`.
 
 ## Accuracy so far
 
-This table shows the signal-to-noise ratio on synthetic data: 2,048 blocks of Gaussian weights after the H256 rotation,
-from [#292](https://github.com/davidtai/turbonax/issues/292). It compares the formulas. It does not show the quality of a model.
+### 1. Synthetic `H256`-rotated Gaussian shootout (`HINT2–HINT6`, `HINT8`, and alternatives)
 
-| Format | Bits per weight | Signal-to-noise ratio (dB) |
-|---|---:|---:|
-| `HINT3 v2` | 3.625 | 18.69 |
-| `HINT4 v2` | 4.625 | 25.19 |
-| `HINT5 v2` | 5.625 | 31.46 |
-| `HINT6 v2` | 6.625 | 37.41 |
-| `HINT8` | 8.125 | 43.24 |
+All numbers below are measured on the same `H256` Sylvester-Hadamard-rotated Gaussian blocks (`N = 512 × 256 = 131,072`
+weights, RTN with `B256F` outer-scale refit, before GPTQ; `HINT3–HINT6` also report their 2,048-block fixed-scale SQNR
+from [#292](https://github.com/davidtai/turbonax/issues/292)). They compare the quantization formats cleanly on rotated
+weights; real model quality is measured via 3-text KLD and GPQA Diamond.
 
-Model quality is measured for `HINT4 v2` only ([results](hint4-v2.md#measured-quality--m5-ultra-benchmarks)). The runs for the
-other widths, and the speed of their decoders, are open in #292. They decide which widths get serving kernels.
+![HINT v2 Family H256-Rotated Synthetic SQNR Shootout](assets/hint-v2-family-sqnr-shootout.png)
+
+| Format | Group / Selector | Bits / weight | `H256` SQNR (dB) | Zero LUT? | Notes |
+|---|---|---:|---:|---|---|
+| `HINT2` *(candidate, G16)* | `G16` `16s × 16d` | `2.625` | `11.87` | Yes | Same `u8`/16w selector as `HINT3–6` |
+| `HINT2` *(candidate, G8 4b)* | `G8` `4s × 4d` (`u4`/8w) | `2.625` | `12.63` | Yes | `+0.76 dB` over `G16` at equal `2.625 bpw` |
+| **`HINT2` *(candidate, G8 5b)*** | **`G8` `4s × 8d` (`5b`/8w)** | **`2.750`** | **`13.28`** | **Yes** | **`+1.41 dB` over `G16`; beats 2D k-means LUT & `D4`** |
+| `I8-MUL1` Trellis (`L=10`, `K=2.500`) | `B256F` integer `MUL1` | `2.654` | **`14.07`** | Yes | Integer-only `cw * 0x83DCD12D` -> `int8` (`tools/quantize/formats/trellis.py`) |
+| `I8-MUL1` Trellis (`L=10`, `K=2.625`) | `B256F` integer `MUL1` | `2.779` | **`14.75`** | Yes | `+1.47 dB` over `HINT2 G8` (`+2.88 dB` over `HINT2 G16`) |
+| **`HINT3 v2`** *(candidate)* | `G16` `16s × 16d` | `3.625` | **`18.62`** (`18.69`*) | Yes | `b256-plane` (2+1), `8/8` unique levels |
+| **`HINT4 v2`** *(locked, #268)* | `G16` `16s × 16d` | `4.625` | **`25.05`** (`25.19`*) | Yes | Beats `HINT4XL` 4 KB LUT (`24.86 dB`) with `0` LUT |
+| **`HINT5 v2`** *(candidate)* | `G16` `16s × 16d` | `5.625` | **`31.22`** (`31.46`*) | Yes | `b256-plane` (4+1), `32/32` unique levels |
+| **`HINT6 v2`** *(candidate)* | `G16` `16s × 16d` | `6.625` | **`37.14`** (`37.41`*) | Yes | `b256-plane` (4+2), `64/64` unique levels |
+| `HINT8` *(reference)* | `B256F` `int8` | `8.125` | `43.16` (`43.24`*) | Yes | Ceiling for all `int8` NAX prefill formats |
+| `Affine-2` (`G16`, `fp16` `s+z`) | `G16` affine | `4.000` | `9.72` | Yes | Reference |
+| `Affine-3` (`G64`, `fp16` `s+z`) | `G64` affine | `3.500` | `14.34` | Yes | `-4.28 dB` behind `HINT3 v2` |
+| `MXFP4` (`E2M1`, `G32`) | `G32` `E8M0` | `4.250` | `18.78` | Yes | `-6.27 dB` behind `HINT4 v2` |
+| `Affine-4` (`G64` / `G32`) | `G64` / `G32` affine | `4.500` / `5.000` | `20.96` / `22.15` | Yes | `-4.09` / `-2.90 dB` behind `HINT4 v2` |
+| `HINT4L` *(reference)* | `G16` `1 KB` SMEM LUT | `4.375` | `23.26` | No (LUT) | `-1.79 dB` behind `HINT4 v2` |
+| `HINT4XL` *(reference)* | `G16` `4 KB` LUT | `4.625` | `24.86` | No (LUT) | `-0.19 dB` behind `HINT4 v2` |
+
+*\*2,048-block Gaussian SQNR reported in [#292](https://github.com/davidtai/turbonax/issues/292).*
+
+### 2. Why `HINT3–HINT6` stay on `G16 16s × 16d` while `HINT2` breaks out
+
+At the exact same `+0.500 bpw` selector budget (`16 B` selectors per 256 weights), comparing `G16 16s × 16d` (`u8`/16w)
+against `G8 4s × 4d` (`u4`/8w) on `H256`-rotated blocks with `B256F` refit shows a clean crossover:
+
+| Width | Effective `bpw` | `G16 16s × 16d` | `G8 4s × 4d` (same `bpw`) | Δ (`G8 − G16`) | Winner |
+|---|---:|---:|---:|---:|---|
+| **`HINT2`** | `2.625` | `11.87 dB` | **`12.63 dB`** | **`+0.76 dB`** | **`G8`** (`+1.41 dB` at `2.750b` `4s×8d`) |
+| **`HINT3`** | `3.625` | **`18.62 dB`** | `18.57 dB` | `-0.05 dB` | **`G16 16s × 16d`** (also beats `32s×8d` `18.41` & `8s×32d` `18.57`) |
+| **`HINT4`** | `4.625` | **`25.05 dB`** | `24.59 dB` | `-0.46 dB` | **`G16 16s × 16d`** (locked) |
+| **`HINT5`** | `5.625` | **`31.22 dB`** | `30.29 dB` | `-0.93 dB` | **`G16 16s × 16d`** |
+| **`HINT6`** | `6.625` | **`37.14 dB`** | `36.57 dB` | `-0.57 dB` | **`G16 16s × 16d`** |
+
+At 3–6 bits, code quantization is fine enough that `16s × 16d`'s finer scale/shift resolution beats shrinking groups to
+`G8` — while keeping byte-aligned `u8` selectors and half the selector ALU (`1` setup per 16 weights). At 2 bits
+(`HINT2`), 4-level code noise dominates, so `G8` (`4s × 8d`, `13.28 dB` at `2.750 bpw`) beats `G16` by `+1.41 dB`, beats
+`5-level` (`5^8 = 19b/8w` `13.18 dB`, `3-in-7` `13.22 dB`), beats `6-level` (`6^8` `11.40 dB`), beats 2D 32-point
+optimal k-means LUT (`12.51–12.85 dB`), and beats the 4D `D4` lattice (`12.23–13.21 dB`). The only zero-LUT `int8`
+`B256F` format that beats `HINT2 G8 4s × 8d` at `≤ 2.78 bpw` is **`I8-MUL1` trellis** (`14.07 dB` at `2.654 bpw`,
+`14.75 dB` at `2.779 bpw`, trading Viterbi quantization + integer `MUL1` decoding).
+
+## Measured M5 Ultra cold-DRAM decode & verify speed (`HINT3–HINT6`)
+
+Measured on Apple M5 Ultra with the 12-arm balanced `PairedGate` microbenchmark (`480` cold-DRAM banks × `[1024, 2048]`,
+`n = 12` balanced build-order processes, disjoint `HINT4 v2` control within `±0.02%`, `36/36` Metal 4.0 AIR checks clean
+with `alloca = 0`, `sfu = 0`, `outl = 0`, `0-ULP` bit-exact across all `30,720` `(selector, code)` pairs):
+
+![HINT3–HINT6 v2 Apple M5 Ultra Cold-DRAM Decode & Verify Speed](assets/hint-v2-family-m5ultra-speed.png)
+
+| Format (`b256-plane`) | `bpw` | `M = 1` Latency | `M = 1` DRAM BW | `M = 1` vs `HINT4 v2` | `M = 4` vs `HINT4 v2` | `M = 8` vs `HINT4 v2` | `M = 1 / 4 / 8` vs `HINT4L` |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **`HINT3 v2`** (2+1) | `3.625` | **`507.6 µs`** | `898.6 GB/s` | **`-17.96%`** | **`-2.21%`** | **`-0.23%`** | **`-41.1%` / `-32.6%` / `-19.4%`** |
+| **`HINT4 v2`** *(locked)* | `4.625` | **`618.8 µs`** | `940.5 GB/s` | `0.00%` (ctrl `+0.00%`) | `0.00%` (ctrl `-0.01%`) | `0.00%` (ctrl `+0.02%`) | **`-28.2%` / `-31.1%` / `-19.2%`** |
+| **`HINT5 v2`** (4+1) | `5.625` | **`768.0 µs`** | `921.6 GB/s` | `+24.11%` | **`-0.35%`** | **`+0.88%`** | **`-10.8%` / `-31.3%` / `-18.5%`** |
+| **`HINT6 v2`** (4+2) | `6.625` | **`882.4 µs`** | `944.7 GB/s` | `+42.61%` | **`-0.27%`** | **`+1.01%`** | `+2.4%` / **`-31.2%` / `-18.4%`** |
+| `HINT8` *(ref)* | `8.125` | `1,089.8 µs` | `938.1 GB/s` | `+76.13%` | `-1.15%` | `+0.13%` | `+26.5%` / `-31.8%` / `-19.1%` |
+| `HINT4L` *(ref, SMEM LUT)* | `4.375` | `861.4 µs` | `639.1 GB/s` | `+39.21%` | `+45.03%` | `+23.72%` | `0.0%` / `0.0%` / `0.0%` |
+
+Head-to-head layout pairs (`0-ULP` same-buffer, negative = `b256-plane` faster):
+
+| Layout Pair | `M = 1` | `M = 4` | `M = 8` | Verdict |
+|---|---:|---:|---:|---|
+| `HINT3`: `b256-plane` vs contiguous 48b (`3×u16`) | `-0.05%` | **`-1.05%`** | **`-0.62%`** | **`b256-plane` wins** |
+| `HINT5`: `b256-plane` vs contiguous 80b (`5×u16`) | `-0.17%` | **`-4.46%`** | **`-2.44%`** | **`b256-plane` wins** |
+| `HINT6`: `b256-plane` vs contiguous 96b (`3×u32`) | `-0.00%` | **`-1.47%`** | **`-0.32%`** | **`b256-plane` wins** |
+| `HINT5`: `b256-plane` vs 2-tensor (`w_lo + w_hi`) | `+0.10%` | `+1.03%` | `+0.27%` | Single-tensor ties within noise |
+| `HINT5`: `u4bcast` vs `b256-plane` | `+16.34%` | `+2.57%` | `+4.55%` | `u4bcast` eliminated |
+
+Model-level KLD and GPQA Diamond are measured for `HINT4 v2` ([results](hint4-v2.md#measured-quality--m5-ultra-benchmarks)).
+Full 3-text KLD runs for `HINT3`, `HINT5`, `HINT6`, and mixed-width `HINT5+HINT3` / `HINT6+HINT4` arms against `oQ4e`
+are tracked in [#292](https://github.com/davidtai/turbonax/issues/292) and decide which widths advance to serving kernels.
 
 ## Quantizer and tests
 
-`tools/quantize/hint_v2.py` has four commands. All take `--bits 3|4|5|6` and `--scope experts|trunk|all`.
+`tools/quantize/hint_v2.py` has four commands. All take `--bits 3|4|5|6` and `--scope experts|trunk|all`. `build`,
+`expand`, and `check` also take optional `--trunk-bits 3|4|5|6` (independent width for 2D trunk linears when `--scope`
+includes `trunk`) and `--down-bits 3|4|5|6` (independent width for routed expert `*.down_proj` banks when `--scope`
+includes `experts`), enabling one-pass mixed-width packs such as:
+
+- `HINT5` trunk + `HINT3` routed experts: `--scope all --bits 3 --trunk-bits 5`
+- `HINT6` trunk + `HINT4 v2` routed experts: `--scope all --bits 4 --trunk-bits 6`
+- `HINT5` `down_proj` + `HINT3` `gate_up_proj`: `--scope experts --bits 3 --down-bits 5` (recorded as `hint3+down5v2-g16-m8` with a validated `hint_v2.experts.down_proj` record)
+- `HINT6` `down_proj` + `HINT4 v2` `gate_up_proj`: `--scope experts --bits 4 --down-bits 6` (recorded as `hint4+down6v2-g16-m8`)
 
 | Command | What it does |
 |---|---|
