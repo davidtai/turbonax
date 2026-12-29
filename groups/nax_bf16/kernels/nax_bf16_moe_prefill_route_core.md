@@ -1,10 +1,10 @@
 # nax_bf16_moe_prefill_route_core
 
-This file holds three KGDAG map cores that build the routing plan for the compact MoE prefill pipeline. Together they do a deterministic counting sort of the `TA = num_tokens * topk` expert assignments in `r_inds` and build a list of active 64-row tiles. `NaxBf16MoePrefillRouteHistCore` counts the assignments per expert in each block of 256 assignments. `NaxBf16MoePrefillRouteScanTilesCore` turns the counts into exclusive prefix sums and writes one tile descriptor for each 64 rows of each expert. `NaxBf16MoePrefillRouteScatterCore` gives each assignment its sorted position: it writes `inv_order[i] = pos` and `row_map[pos] = i / topk`. The compact GEMM core (`nax_bf16_moe_compact_q4g64_core.qkh.hpp`) reads `tiles`, `tile_count` and `row_map`. The gather-reduce core (`nax_bf16_moe_gather_reduce_core.qkh.hpp`) reads `inv_order`.
+This file holds three KGDAG map cores that build the routing plan for the compact MoE prefill pipeline. Together they do a deterministic counting sort of the `TA = num_tokens * topk` expert assignments in `r_inds` and build a single list of active tiles (`BM=128` for `M <= 1024`, verbatim `main` `BM=64` for `M > 1024`). `NaxBf16MoePrefillRouteHistCore` counts the assignments per expert in each block of 256 assignments. `NaxBf16MoePrefillRouteScanTilesCore` turns the counts into exclusive prefix sums and writes one tile descriptor for each `Bm` (`64` or `128`) rows of each expert. `NaxBf16MoePrefillRouteScatterCore` gives each assignment its sorted position: it writes `inv_order[i] = pos` and `row_map[pos] = i / topk`. The compact GEMM core (`nax_bf16_moe_compact_q4g64_core.qkh.hpp`) reads `tiles`, `tile_count` and `row_map`. The gather-reduce core (`nax_bf16_moe_gather_reduce_core.qkh.hpp`) reads `inv_order`.
 
 ## Graph
 
-The three graphs are in `groups/nax_bf16/src/moe_prefill_graphs.zig`. Each is a `MapCore.initTypedSmem` graph with one hook in the `in` slot and one in the `store` slot. Example, `nax_bf16_moe_prefill_route_scatter`:
+The four route graphs are in `groups/nax_bf16/src/moe_prefill_graphs.zig`. Each is a `MapCore.initTypedSmem` graph with one hook in the `in` slot and one in the `store` slot. Example, `nax_bf16_moe_prefill_route_scatter`:
 
 ```mermaid
 flowchart LR
@@ -18,7 +18,7 @@ flowchart LR
   end
 ```
 
-`nax_bf16_moe_prefill_route_hist` uses `NaxBf16MoePrefillRouteHistCore` with `NaxBf16MoeRouteHistLoader` (reads `r_inds`) and `NaxBf16MoeRouteHistStore` (writes `counts`). `nax_bf16_moe_prefill_route_scan_tiles` uses `NaxBf16MoePrefillRouteScanTilesCore` with `NaxBf16MoeRouteScanTilesLoader` (reads `counts`) and `NaxBf16MoeRouteScanTilesStore` (writes `offsets`, `tiles`, `tile_count`).
+`nax_bf16_moe_prefill_route_hist` uses `NaxBf16MoePrefillRouteHistCore` with `NaxBf16MoeRouteHistLoader` (reads `r_inds`) and `NaxBf16MoeRouteHistStore` (writes `counts`). `nax_bf16_moe_prefill_route_scan_tiles` (`BM=64`, verbatim `main`) and `nax_bf16_moe_prefill_route_scan_tiles_bm128` (`BM=128`) use `NaxBf16MoePrefillRouteScanTilesCore` with `NaxBf16MoeRouteScanTilesLoader` / `NaxBf16MoeRouteScanTilesBm128Loader` (reads `counts`, supplying `kBm`/`kBmShift`) and `NaxBf16MoeRouteScanTilesStore` (writes `offsets`, `tiles`, `tile_count`).
 
 The hooks are buffer accessors. The cores call `loadInd`, `loadCount`, `loadOffset`, `storeCount`, `storeOffset`, `storeTile`, `storeTileCount` and `storePair`. The per-element `apply` and `store` members of the hooks are not called by the cores.
 
@@ -36,9 +36,9 @@ The hooks are buffer accessors. The cores call `loadInd`, `loadCount`, `loadOffs
 | scatter | `inv_order` | U32 | at least `[TA]` | Sorted position of assignment `i` |
 | scatter | `row_map` | U32 | at least `[TA]` | Token id of sorted row `pos` |
 
-`max_tiles` is `maxActiveTilesBound(TA, E) = (TA - min(TA, E)) / 64 + min(TA, E)` in `groups/nax_bf16/src/moe_prefill_dispatch.zig`. Sorted rows of one expert are in ascending assignment order (block order first, then lane order in the block).
+`max_tiles` is `maxActiveTilesBound(TA, E)` (`BM=64` upper bound, unchanged from `main` so scratch buffers do not grow; `BM=128` active tiles are strictly fewer and fit inside the same buffer). Sorted rows of one expert are in ascending assignment order (block order first, then lane order in the block).
 
-Params, per graph: `MoePrefillRouteHistParams { ta, num_experts }`; `MoePrefillRouteScanTilesParams { num_blocks, num_experts }`; `MoePrefillRouteScatterParams { ta, num_experts, topk }`. The tile is `m = 1, n = 256, k = 256` (`TILES_ROUTE`).
+Params, per graph: `MoePrefillRouteHistParams { ta, num_experts }`; `MoePrefillRouteScanTilesParams { num_blocks, num_experts }`; `MoePrefillRouteScatterParams { ta, num_experts, topk }`. `encodeMoePrefillRoutePack` selects `scan_tiles_bm128` for `M <= COMPACT_BM128_MAX_TOKENS` (`1024`) and verbatim `main` `scan_tiles` (`BM=64`) above `1024` via `selectCompactTilePolicy(num_tokens)`. The tile is `m = 1, n = 256, k = 256` (`TILES_ROUTE`).
 
 ## Parts that can be swapped
 

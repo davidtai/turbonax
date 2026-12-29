@@ -107,7 +107,12 @@ test "v1 reference: nothing outside tests/ names the folder" {
     const io = std.testing.io;
     var files: usize = 0;
     for ([_][]const u8{ "groups", "tools", "scripts", "docs", ".github" }) |root| {
-        var dir = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
+        var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch |err| {
+            // A package holds only the `.paths` of build.zig.zon, and these two are not among them.
+            const unpackaged = std.mem.eql(u8, root, "docs") or std.mem.eql(u8, root, ".github");
+            if (err == error.FileNotFound and unpackaged) continue;
+            return err;
+        };
         defer dir.close(io);
         var walker = try dir.walk(alloc);
         defer walker.deinit();
