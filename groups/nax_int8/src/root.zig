@@ -126,6 +126,9 @@ pub const encodeMoeCoopStage1Hint4lB256VariantWithPso = moe_coop_b256.encodeMoeC
 pub const Stage1Hint4lVariant = moe_coop_b256.Stage1Hint4lVariant;
 pub const selectStage1Hint4lVariant = moe_coop_b256.selectStage1Hint4lVariant;
 pub const STAGE1_HINT4L_KO32_MAX_M = moe_coop_b256.STAGE1_HINT4L_KO32_MAX_M;
+pub const Stage2BmVariant = moe_coop_b256.Stage2BmVariant;
+pub const selectStage2Hint4lVariant = moe_coop_b256.selectStage2Hint4lVariant;
+pub const STAGE2_HINT4L_BM32_MAX_M = moe_coop_b256.STAGE2_HINT4L_BM32_MAX_M;
 pub const encodeMoeCoopStage2Det5B256 = moe_coop_b256.encodeMoeCoopStage2Det5B256;
 pub const encodeMoeCoopStage2Det5Hint4lB256 = moe_coop_b256.encodeMoeCoopStage2Det5Hint4lB256;
 pub const encodeMoeCoopStage2Det5Hint4lB256WithPso = moe_coop_b256.encodeMoeCoopStage2Det5Hint4lB256WithPso;
@@ -252,13 +255,51 @@ test "nax_int8: HINT4v2 s16d16 exact spec hex literals, safe math mode, and pick
     }
     try std.testing.expectEqual(@as(usize, 3), unified_s16_count);
 
-    // Single-owner picker agrees with Coop S1 variant selector across the entire Coop S1 range.
-    for ([_]u32{ 512, 2048, 2049, 5120 }) |m| {
+    // Single-owner picker agrees with EVERY encoder's domain and variant selector at EVERY border.
+    // 1. Hybrid domain (17..511) for both stages.
+    const hdom = hint4l_moe_hybrid.HINT4L_HYBRID_DOMAIN;
+    try std.testing.expectError(error.InvalidShape, selectHint4PromptPath(.stage1, hdom.min_m - 1));
+    try std.testing.expectError(error.InvalidShape, selectHint4PromptPath(.stage2, hdom.min_m - 1));
+    for ([_]u32{ hdom.min_m, hdom.max_m }) |m| {
+        try std.testing.expectEqual(Hint4PromptPath.hybrid, try selectHint4PromptPath(.stage1, m));
+        try std.testing.expectEqual(Hint4PromptPath.hybrid, try selectHint4PromptPath(.stage2, m));
+    }
+
+    // 2. Coop S1 domain (`STAGE1_HINT4L_DOMAIN`, 512..5120) and `selectStage1Hint4lVariant` (2048/2049).
+    try std.testing.expectEqual(hdom.max_m + 1, STAGE1_HINT4L_DOMAIN.min_m);
+    for ([_]u32{ STAGE1_HINT4L_DOMAIN.min_m, STAGE1_HINT4L_KO32_MAX_M, STAGE1_HINT4L_KO32_MAX_M + 1, STAGE1_HINT4L_DOMAIN.max_m }) |m| {
         const path = try selectHint4PromptPath(.stage1, m);
         const variant = selectStage1Hint4lVariant(m);
         try std.testing.expectEqual(
             if (variant == .ko32_f2) Hint4PromptPath.coop_s1_ko32_f2 else Hint4PromptPath.coop_s1_ko64_f1,
             path,
         );
+    }
+    try std.testing.expectEqual(Hint4PromptPath.unpack_direct, try selectHint4PromptPath(.stage1, STAGE1_HINT4L_DOMAIN.max_m + 1));
+
+    // 3. Coop S2 domains (`STAGE2_HINT4L_BM32_DOMAIN`/`BM64_DOMAIN`, 512..7168) and `selectStage2Hint4lVariant` (1004/1005).
+    try std.testing.expectEqual(hdom.max_m + 1, STAGE2_HINT4L_BM32_DOMAIN.min_m);
+    try std.testing.expectEqual(STAGE2_HINT4L_BM32_DOMAIN.min_m, STAGE2_HINT4L_BM64_DOMAIN.min_m);
+    try std.testing.expectEqual(STAGE2_HINT4L_BM32_DOMAIN.max_m, STAGE2_HINT4L_BM64_DOMAIN.max_m);
+    for ([_]u32{ STAGE2_HINT4L_BM32_DOMAIN.min_m, STAGE2_HINT4L_BM32_MAX_M, STAGE2_HINT4L_BM32_MAX_M + 1, STAGE2_HINT4L_BM64_DOMAIN.max_m }) |m| {
+        const path = try selectHint4PromptPath(.stage2, m);
+        const variant = selectStage2Hint4lVariant(m);
+        try std.testing.expectEqual(
+            if (variant == .bm32) Hint4PromptPath.coop_s2_bm32 else Hint4PromptPath.coop_s2_bm64,
+            path,
+        );
+    }
+    try std.testing.expectEqual(Hint4PromptPath.unpack_direct, try selectHint4PromptPath(.stage2, STAGE2_HINT4L_BM64_DOMAIN.max_m + 1));
+
+    // 4. Direct B256 tile cap (63488 accepted, 63489 refused) matches `STAGE1_DOMAIN` and `STAGE2_BM64_DOMAIN`.
+    const max_m = graphs.COOP_B256_MAX_M;
+    try std.testing.expectEqual(@as(u32, 63488), max_m);
+    try std.testing.expect(prefill_route_sort.b256MaxTiles(max_m * graphs.PREFILL_ROUTER_TOPK) <= moe_coop_b256.STAGE1_DOMAIN.max_max_tiles);
+    try std.testing.expect(prefill_route_sort.b256MaxTiles(max_m * graphs.PREFILL_ROUTER_TOPK) <= moe_coop_b256.STAGE2_BM64_DOMAIN.max_max_tiles);
+    try std.testing.expect(prefill_route_sort.b256MaxTiles((max_m + 1) * graphs.PREFILL_ROUTER_TOPK) > moe_coop_b256.STAGE1_DOMAIN.max_max_tiles);
+    try std.testing.expect(prefill_route_sort.b256MaxTiles((max_m + 1) * graphs.PREFILL_ROUTER_TOPK) > moe_coop_b256.STAGE2_BM64_DOMAIN.max_max_tiles);
+    for ([_]Hint4PromptStage{ .stage1, .stage2 }) |st| {
+        try std.testing.expectEqual(Hint4PromptPath.unpack_direct, try selectHint4PromptPath(st, max_m));
+        try std.testing.expectError(error.InvalidShape, selectHint4PromptPath(st, max_m + 1));
     }
 }

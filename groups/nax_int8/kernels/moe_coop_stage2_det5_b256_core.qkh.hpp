@@ -151,7 +151,7 @@ struct Stage2Hint4v2S16D16WeightHook {
         const size_t half_base = size_t(g * 16 + hk * 8);
         const size_t chunk_off = half_base + size_t(c_in_row);
         const device uint2* w_pack2 = reinterpret_cast<const device uint2*>(b.qs__op_w_dn_pack);
-        const device uint2* ms_u2 = reinterpret_cast<const device uint2*>(b.qs__op_ms_dn);
+        const device uchar* ms_u8 = reinterpret_cast<const device uchar*>(b.qs__op_ms_dn);
 
         const size_t idx0 = row0 * k_chunks16 + chunk_off;
         const size_t idx1 = row1 * k_chunks16 + chunk_off;
@@ -163,22 +163,12 @@ struct Stage2Hint4v2S16D16WeightHook {
         const uint2 pw2 = w_pack2[idx2];
         const uint2 pw3 = w_pack2[idx3];
 
-        // 8 consecutive lanes (`c_in_row = 0..7`) share each row: load 1 x uint2 (8 bytes) on lane 0
-        // of each 8-lane group and shuffle across the group (8x fewer m_scales device loads).
-        const ushort grp_lane0 = ushort((r_local & 3u) << 3u);
-        const bool is_grp0 = (c_in_row == 0u);
-        const size_t k_u2 = k_chunks16 >> 3;
-        const size_t half_u2 = half_base >> 3;
-        const uint2 m0 = metal::simd_shuffle(is_grp0 ? ms_u2[row0 * k_u2 + half_u2] : uint2(0u), grp_lane0);
-        const uint2 m1 = metal::simd_shuffle(is_grp0 ? ms_u2[row1 * k_u2 + half_u2] : uint2(0u), grp_lane0);
-        const uint2 m2 = metal::simd_shuffle(is_grp0 ? ms_u2[row2 * k_u2 + half_u2] : uint2(0u), grp_lane0);
-        const uint2 m3 = metal::simd_shuffle(is_grp0 ? ms_u2[row3 * k_u2 + half_u2] : uint2(0u), grp_lane0);
-        const bool hi_u = (c_in_row & 4u) != 0u;
-        const uint b_sh = (c_in_row & 3u) << 3u;
-        const uint sel0 = ((hi_u ? m0.y : m0.x) >> b_sh) & 0xFFu;
-        const uint sel1 = ((hi_u ? m1.y : m1.x) >> b_sh) & 0xFFu;
-        const uint sel2 = ((hi_u ? m2.y : m2.x) >> b_sh) & 0xFFu;
-        const uint sel3 = ((hi_u ? m3.y : m3.x) >> b_sh) & 0xFFu;
+        // 8 consecutive lanes (`c_in_row = 0..7`) issue one coalesced 8-byte load per row with
+        // full MLP=4 (no branch or simd_shuffle serialization).
+        const uint sel0 = uint(ms_u8[idx0]);
+        const uint sel1 = uint(ms_u8[idx1]);
+        const uint sel2 = uint(ms_u8[idx2]);
+        const uint sel3 = uint(ms_u8[idx3]);
 
         *reinterpret_cast<threadgroup uint4*>(wb + size_t(r_local) * size_t(kBK) + size_t(c_in_row) * 16u) =
             unpack_chunk16(pw0, sel0);

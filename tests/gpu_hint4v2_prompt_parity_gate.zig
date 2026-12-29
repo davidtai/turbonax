@@ -862,9 +862,9 @@ test "hint4v2 prompt parity: prewarmHint4Prompt precompiles all 9 prompt PSOs wi
     try std.testing.expectEqual(rt_before, ctx.dev.runtimeCompileCount());
 }
 
-// ── Test 2: GPU Exact Level Pin (4096 s16d16) + One-Level Mutants ───────────
+// ── Test 2: GPU Exact Level Pin (4096 s16d16) + 1-Level & Selector-Swap Mutants ──
 
-test "hint4v2 prompt parity: GPU exact level pin (4096 s16d16) + one-level mutants across all 6 prompt cores" {
+test "hint4v2 prompt parity: GPU exact level pin (4096 s16d16) + 1-level & selector-swap mutants across all 8 Hybrid/Coop kernels (6 cores)" {
     const alloc = std.testing.allocator;
     var ctx = qs.Context.init(alloc) catch return error.SkipZigTest;
     defer ctx.deinit();
@@ -1210,30 +1210,39 @@ test "hint4v2 prompt parity: GPU exact level pin (4096 s16d16) + one-level mutan
                     try std.testing.expectEqual(f32ToBf16Bits(want_f), got);
                 }
 
-                // Red-first one-level mutant: MUST produce exactly 1 mismatch!
+                // Red-first one-level mutant + selector-swap mutant: MUST fail!
                 const bundle = if (!is_hot) hyb.coldS2Bundle(fmt) else hyb.hotS2Bundle(fmt);
-                const mut_pso = try compileOneLevelMutant(alloc, &ctx, bundle);
-                try y2.gt.resetSentinel();
-                {
-                    var cb = try ctx.beginCommandBuffer(false);
-                    var enc = try cb.beginCompute();
-                    if (!is_hot) {
-                        _ = try hyb.encodeHint4lMoeColdS2WithPso(&enc, mut_pso, cs2_spec);
-                    } else {
-                        _ = try hyb.encodeHint4lMoeHotS2WithPso(&enc, mut_pso, hs2_spec);
+                for ([_]bool{ false, true }) |is_swap| {
+                    const mut_pso = if (!is_swap)
+                        try compileOneLevelMutant(alloc, &ctx, bundle)
+                    else
+                        try compileSelectorSwapMutant(alloc, &ctx, bundle);
+                    try y2.gt.resetSentinel();
+                    {
+                        var cb = try ctx.beginCommandBuffer(false);
+                        var enc = try cb.beginCompute();
+                        if (!is_hot) {
+                            _ = try hyb.encodeHint4lMoeColdS2WithPso(&enc, mut_pso, cs2_spec);
+                        } else {
+                            _ = try hyb.encodeHint4lMoeHotS2WithPso(&enc, mut_pso, hs2_spec);
+                        }
+                        enc.end();
+                        _ = try cb.commitAndWait();
                     }
-                    enc.end();
-                    _ = try cb.commitAndWait();
+                    var diffs: usize = 0;
+                    for (0..n_pairs) |idx| {
+                        const ex = idx / S2_N;
+                        const col = idx % S2_N;
+                        const want_f: f32 = @floatCast(cpuHint4LevelF64(fmt, idx / 16, idx & 0xF));
+                        const got = got_s2[ex_row[ex] * S2_N + col];
+                        if (got != f32ToBf16Bits(want_f)) diffs += 1;
+                    }
+                    if (!is_swap) {
+                        try std.testing.expectEqual(@as(usize, 1), diffs);
+                    } else {
+                        try std.testing.expect(diffs > 100);
+                    }
                 }
-                var diffs: usize = 0;
-                for (0..n_pairs) |idx| {
-                    const ex = idx / S2_N;
-                    const col = idx % S2_N;
-                    const want_f: f32 = @floatCast(cpuHint4LevelF64(fmt, idx / 16, idx & 0xF));
-                    const got = got_s2[ex_row[ex] * S2_N + col];
-                    if (got != f32ToBf16Bits(want_f)) diffs += 1;
-                }
-                try std.testing.expectEqual(@as(usize, 1), diffs);
             }
         }
     }
@@ -1353,23 +1362,33 @@ test "hint4v2 prompt parity: GPU exact level pin (4096 s16d16) + one-level mutan
                 }
                 try harness.verifyAllOutputsExact(&.{.{ .name = "coop_s1_level_pin", .v1 = out_ref.gt, .v2 = out_v2.gt }}, @tagName(variant));
 
-                // Red-first one-level mutant on Coop S1 (`ko32_f2` and `ko64_f1`): MUST fail!
-                const mut_pso = try compileOneLevelMutant(alloc, &ctx, coop.stage1Hint4Bundle(fmt, variant));
-                try out_v2.gt.resetSentinel();
-                {
-                    var cb = try ctx.beginCommandBuffer(false);
-                    var enc = try cb.beginCompute();
-                    _ = try coop.encodeMoeCoopStage1Hint4lB256VariantWithPso(&enc, mut_pso, s1_spec, variant);
-                    enc.end();
-                    _ = try cb.commitAndWait();
+                // Red-first one-level mutant + selector-swap mutant on Coop S1 (`ko32_f2` and `ko64_f1`): MUST fail!
+                const s1_bundle = coop.stage1Hint4Bundle(fmt, variant);
+                for ([_]bool{ false, true }) |is_swap| {
+                    const mut_pso = if (!is_swap)
+                        try compileOneLevelMutant(alloc, &ctx, s1_bundle)
+                    else
+                        try compileSelectorSwapMutant(alloc, &ctx, s1_bundle);
+                    try out_v2.gt.resetSentinel();
+                    {
+                        var cb = try ctx.beginCommandBuffer(false);
+                        var enc = try cb.beginCompute();
+                        _ = try coop.encodeMoeCoopStage1Hint4lB256VariantWithPso(&enc, mut_pso, s1_spec, variant);
+                        enc.end();
+                        _ = try cb.commitAndWait();
+                    }
+                    var diffs: usize = 0;
+                    const r_s = out_ref.slice(u16);
+                    const v_s = out_v2.slice(u16);
+                    for (r_s, v_s) |a, b| if (a != b) {
+                        diffs += 1;
+                    };
+                    if (!is_swap) {
+                        try std.testing.expect(diffs > 0);
+                    } else {
+                        try std.testing.expect(diffs > 100);
+                    }
                 }
-                var diffs: usize = 0;
-                const r_s = out_ref.slice(u16);
-                const v_s = out_v2.slice(u16);
-                for (r_s, v_s) |a, b| if (a != b) {
-                    diffs += 1;
-                };
-                try std.testing.expect(diffs > 0);
             }
         }
 
@@ -1482,25 +1501,35 @@ test "hint4v2 prompt parity: GPU exact level pin (4096 s16d16) + one-level mutan
                     try std.testing.expectEqual(lvl * 262144, got_y[ex * S2_N + col]);
                 }
 
-                // Red-first one-level mutant on Coop S2 (`bm32` and `bm64`): MUST fail with exact 1 mismatch!
-                const mut_pso = try compileOneLevelMutant(alloc, &ctx, coop.stage2Hint4Bundle(fmt, variant));
-                @memset(y_s2.slice(i32), 0);
-                ovf_cnt.slice(u32)[0] = 0;
-                {
-                    var cb = try ctx.beginCommandBuffer(false);
-                    var enc = try cb.beginCompute();
-                    _ = try coop.encodeMoeCoopStage2Det5Hint4lB256WithPso(&enc, mut_pso, s2_spec);
-                    enc.end();
-                    _ = try cb.commitAndWait();
+                // Red-first one-level mutant + selector-swap mutant on Coop S2 (`bm32` and `bm64`): MUST fail!
+                const s2_bundle = coop.stage2Hint4Bundle(fmt, variant);
+                for ([_]bool{ false, true }) |is_swap| {
+                    const mut_pso = if (!is_swap)
+                        try compileOneLevelMutant(alloc, &ctx, s2_bundle)
+                    else
+                        try compileSelectorSwapMutant(alloc, &ctx, s2_bundle);
+                    @memset(y_s2.slice(i32), 0);
+                    ovf_cnt.slice(u32)[0] = 0;
+                    {
+                        var cb = try ctx.beginCommandBuffer(false);
+                        var enc = try cb.beginCompute();
+                        _ = try coop.encodeMoeCoopStage2Det5Hint4lB256WithPso(&enc, mut_pso, s2_spec);
+                        enc.end();
+                        _ = try cb.commitAndWait();
+                    }
+                    var diffs: usize = 0;
+                    for (0..n_pairs) |idx| {
+                        const ex = idx / S2_N;
+                        const col = idx % S2_N;
+                        const lvl: i32 = cpuHint4LevelI8(fmt, idx / 16, idx & 0xF);
+                        if (got_y[ex * S2_N + col] != lvl * 262144) diffs += 1;
+                    }
+                    if (!is_swap) {
+                        try std.testing.expectEqual(@as(usize, 1), diffs);
+                    } else {
+                        try std.testing.expect(diffs > 100);
+                    }
                 }
-                var diffs: usize = 0;
-                for (0..n_pairs) |idx| {
-                    const ex = idx / S2_N;
-                    const col = idx % S2_N;
-                    const lvl: i32 = cpuHint4LevelI8(fmt, idx / 16, idx & 0xF);
-                    if (got_y[ex * S2_N + col] != lvl * 262144) diffs += 1;
-                }
-                try std.testing.expectEqual(@as(usize, 1), diffs);
             }
         }
     }
@@ -2176,6 +2205,7 @@ fn runCoopFormatParity(alloc: std.mem.Allocator, fmt: hyb.Hint4PromptFormat) !vo
         };
 
         for (S2Cases) |c| {
+            try std.testing.expectEqual(c.variant, coop.selectStage2Hint4lVariant(@intCast(c.m)));
             const tp: usize = c.m * TOPK;
             const mt: usize = (tp + 63) / 64 + E_FULL;
 
@@ -2333,6 +2363,7 @@ test "hint4v2 prompt parity: UnpackG16 s16d16 0-ULP + 4096 exact level pin + 1-l
     const fmt = hyb.Hint4PromptFormat.hint4v2_s16d16;
     const bundle = try nax_int8.hint4v2UnpackBundle(fmt);
     const mut_pso = try compileOneLevelMutant(alloc, &ctx, bundle);
+    const swap_pso = try compileSelectorSwapMutant(alloc, &ctx, bundle);
 
     for (Shapes, 0..) |sh, s_idx| {
         const rows: usize = sh.rows;
@@ -2396,23 +2427,32 @@ test "hint4v2 prompt parity: UnpackG16 s16d16 0-ULP + 4096 exact level pin + 1-l
         }
         try harness.verifyAllOutputsExact(&.{.{ .name = "unpack_q_out", .v1 = q_ref.gt, .v2 = q_v2.gt }}, @tagName(fmt));
 
-        // On shape 0 (exact 4096 level pin), prove the 1-level mutant is killed with EXACT 1 mismatch!
+        // On shape 0 (exact 4096 level pin), prove BOTH 1-level (exact 1 mismatch) and selector-swap mutants fail!
         if (s_idx == 0) {
-            try q_v2.gt.resetSentinel();
-            {
-                var cb = try ctx.beginCommandBuffer(false);
-                var enc = try cb.beginCompute();
-                _ = try nax_int8.encodeHint4v2UnpackWithPso(&enc, mut_pso, spec);
-                enc.end();
-                _ = try cb.commitAndWait();
+            for ([_]struct { pso: qs.Pipeline, is_swap: bool }{
+                .{ .pso = mut_pso, .is_swap = false },
+                .{ .pso = swap_pso, .is_swap = true },
+            }) |m_case| {
+                try q_v2.gt.resetSentinel();
+                {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginCompute();
+                    _ = try nax_int8.encodeHint4v2UnpackWithPso(&enc, m_case.pso, spec);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+                var diffs: usize = 0;
+                const ref_s = q_ref.slice(i8);
+                const got_s = q_v2.slice(i8);
+                for (ref_s, got_s) |a, b| if (a != b) {
+                    diffs += 1;
+                };
+                if (!m_case.is_swap) {
+                    try std.testing.expectEqual(@as(usize, 1), diffs);
+                } else {
+                    try std.testing.expect(diffs > 100);
+                }
             }
-            var diffs: usize = 0;
-            const ref_s = q_ref.slice(i8);
-            const got_s = q_v2.slice(i8);
-            for (ref_s, got_s) |a, b| if (a != b) {
-                diffs += 1;
-            };
-            try std.testing.expectEqual(@as(usize, 1), diffs);
         }
     }
 }
@@ -2662,16 +2702,19 @@ test "hint4v2 prompt parity: regime borders 511/512, 2048/2049, 5120/5121, 7168/
         try std.testing.expectEqual(hyb.Hint4PromptPath.hybrid, try hyb.selectHint4PromptPath(st, 17));
         try std.testing.expectEqual(hyb.Hint4PromptPath.hybrid, try hyb.selectHint4PromptPath(st, 511));
         try std.testing.expectEqual(hyb.Hint4PromptPath.unpack_direct, try hyb.selectHint4PromptPath(st, 16383));
-        try std.testing.expectEqual(hyb.Hint4PromptPath.unpack_direct, try hyb.selectHint4PromptPath(st, 65536));
-        try std.testing.expectError(error.InvalidShape, hyb.selectHint4PromptPath(st, 65537));
+        try std.testing.expectEqual(hyb.Hint4PromptPath.unpack_direct, try hyb.selectHint4PromptPath(st, 63488));
+        try std.testing.expectError(error.InvalidShape, hyb.selectHint4PromptPath(st, 63489));
+        try std.testing.expectError(error.InvalidShape, hyb.selectHint4PromptPath(st, 65536));
     }
     try std.testing.expectEqual(hyb.Hint4PromptPath.coop_s1_ko32_f2, try hyb.selectHint4PromptPath(.stage1, 512));
     try std.testing.expectEqual(hyb.Hint4PromptPath.coop_s1_ko32_f2, try hyb.selectHint4PromptPath(.stage1, 2048));
     try std.testing.expectEqual(hyb.Hint4PromptPath.coop_s1_ko64_f1, try hyb.selectHint4PromptPath(.stage1, 2049));
     try std.testing.expectEqual(hyb.Hint4PromptPath.coop_s1_ko64_f1, try hyb.selectHint4PromptPath(.stage1, 5120));
     try std.testing.expectEqual(hyb.Hint4PromptPath.unpack_direct, try hyb.selectHint4PromptPath(.stage1, 5121));
-    try std.testing.expectEqual(hyb.Hint4PromptPath.coop_s2, try hyb.selectHint4PromptPath(.stage2, 512));
-    try std.testing.expectEqual(hyb.Hint4PromptPath.coop_s2, try hyb.selectHint4PromptPath(.stage2, 7168));
+    try std.testing.expectEqual(hyb.Hint4PromptPath.coop_s2_bm32, try hyb.selectHint4PromptPath(.stage2, 512));
+    try std.testing.expectEqual(hyb.Hint4PromptPath.coop_s2_bm32, try hyb.selectHint4PromptPath(.stage2, 1004));
+    try std.testing.expectEqual(hyb.Hint4PromptPath.coop_s2_bm64, try hyb.selectHint4PromptPath(.stage2, 1005));
+    try std.testing.expectEqual(hyb.Hint4PromptPath.coop_s2_bm64, try hyb.selectHint4PromptPath(.stage2, 7168));
     try std.testing.expectEqual(hyb.Hint4PromptPath.unpack_direct, try hyb.selectHint4PromptPath(.stage2, 7169));
 
     // 1. Border 511 / 512: Hybrid Cold/Hot S1 & S2 accept 511 and fail-closed on 512.
@@ -2842,6 +2885,46 @@ test "hint4v2 prompt parity: regime borders 511/512, 2048/2049, 5120/5121, 7168/
                 .ovf_cnt = fakeContractFacts(&.{1}, .uint32, 12),
             });
             _ = try oc.validate(&coop.COOP_STAGE2_DET5_CONTRACT, .metal, &s2_dir_f, .bm64);
+        }
+    }
+
+    // 4. Direct B256 tile-cap top border (63488 accepted, 63489 refused via b256MaxTiles > 8192).
+    for ([_]struct { m: usize, ok: bool }{
+        .{ .m = 63488, .ok = true },
+        .{ .m = 63489, .ok = false },
+    }) |tc| {
+        const tp: usize = tc.m * TOPK;
+        const mt: usize = nax_int8.prefill_route_sort.b256MaxTiles(@intCast(tp));
+        const s1_dir_f = oc.Facts(coop.CoopStage1Arg).init(.{
+            .xq = fakeContractFacts(&.{ tc.m, K_DIM }, .int8, 1),
+            .w_gu = fakeContractFacts(&.{ E_FULL, S1_N, K_DIM }, .int8, 2),
+            .xs = fakeContractFacts(&.{ S1_NB, tc.m }, .float32, 3),
+            .ws_gu = fakeContractFacts(&.{ E_FULL, S1_N, S1_NB }, .float32, 4),
+            .tiles = fakeContractFacts(&.{ mt, 4 }, .uint32, 5),
+            .tcount = fakeContractFacts(&.{1}, .uint32, 6),
+            .rmap = fakeContractFacts(&.{tp}, .uint32, 7),
+            .act_sw = fakeContractFacts(&.{ tp, INTER }, .bfloat16, 8),
+        });
+        const s2_dir_f = oc.Facts(coop.CoopStage2Det5Arg).init(.{
+            .act_q = fakeContractFacts(&.{ tp, INTER }, .int8, 1),
+            .w_dn = fakeContractFacts(&.{ E_FULL, S2_N, INTER }, .int8, 2),
+            .act_s = fakeContractFacts(&.{ S2_NB, tp }, .float32, 3),
+            .ws_dn = fakeContractFacts(&.{ E_FULL, S2_N, S2_NB }, .float32, 4),
+            .tiles = fakeContractFacts(&.{ mt, 4 }, .uint32, 5),
+            .tcount = fakeContractFacts(&.{1}, .uint32, 6),
+            .order = fakeContractFacts(&.{tp}, .uint32, 7),
+            .scores = fakeContractFacts(&.{tp}, .bfloat16, 8),
+            .y = fakeContractFacts(&.{ tc.m, S2_N }, .int32, 9),
+            .ovf_idx = fakeContractFacts(&.{S2_MAX_OVF}, .uint32, 10),
+            .ovf_val = fakeContractFacts(&.{S2_MAX_OVF}, .int32, 11),
+            .ovf_cnt = fakeContractFacts(&.{1}, .uint32, 12),
+        });
+        if (tc.ok) {
+            _ = try oc.validate(&coop.COOP_STAGE1_CONTRACT, .metal, &s1_dir_f, {});
+            _ = try oc.validate(&coop.COOP_STAGE2_DET5_CONTRACT, .metal, &s2_dir_f, .bm64);
+        } else {
+            try std.testing.expectError(error.InvalidShape, oc.validate(&coop.COOP_STAGE1_CONTRACT, .metal, &s1_dir_f, {}));
+            try std.testing.expectError(error.InvalidShape, oc.validate(&coop.COOP_STAGE2_DET5_CONTRACT, .metal, &s2_dir_f, .bm64));
         }
     }
 }

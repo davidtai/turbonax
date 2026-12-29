@@ -852,7 +852,7 @@ fn makeMidFwht256Graph(comptime id: []const u8) tree.Graph {
     };
 }
 
-// ── Instantiated 10 Unified MoE Graphs (7 base + 3 fused-router S1) ──────────
+// ── Instantiated 13 Unified MoE Graphs (9 base + 4 fused-router S1) ──────────
 
 pub const graph_decode_s1_hint8 = makeUnifiedS1Graph(
     "nax_int8_moe_unified_decode_s1_hint8_bf16",

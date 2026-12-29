@@ -96,7 +96,7 @@ pub const STAGE1_DOMAIN: CoopStage1Domain = .{
     .min_total_pairs = 1,
     .max_total_pairs = 65536 * TOPK,
     .min_max_tiles = 1,
-    .max_max_tiles = 8192,
+    .max_max_tiles = graphs.COOP_B256_MAX_TILES,
 };
 
 pub const STAGE1_SPLITW_DOMAIN: CoopStage1Domain = .{
@@ -108,7 +108,7 @@ pub const STAGE1_SPLITW_DOMAIN: CoopStage1Domain = .{
     .min_total_pairs = 1,
     .max_total_pairs = 65536 * TOPK,
     .min_max_tiles = 1,
-    .max_max_tiles = 8192,
+    .max_max_tiles = graphs.COOP_B256_MAX_TILES,
 };
 
 /// Single-owner allowed domain for Inline 4-bit HINT4L-G16 Coop Stage-1 (`f1` dual-`wb`):
@@ -121,7 +121,7 @@ pub const STAGE1_HINT4L_DOMAIN: CoopStage1Domain = .{
     .min_total_pairs = graphs.STAGE1_HINT4L_MIN_M * TOPK,
     .max_total_pairs = graphs.STAGE1_HINT4L_MAX_M * TOPK,
     .min_max_tiles = 1,
-    .max_max_tiles = 8192,
+    .max_max_tiles = graphs.COOP_B256_MAX_TILES,
 };
 
 /// Single-owner allowed-domain struct for Coop Stage-2 DET5 (`L187` BM=32 & `L213` BM=64).
@@ -152,7 +152,7 @@ pub const STAGE2_BM32_DOMAIN: CoopStage2Domain = .{
     .min_e = 1,
     .max_e = graphs.SUPPORTED_EXPERTS,
     .min_max_tiles = 1,
-    .max_max_tiles = 8192,
+    .max_max_tiles = graphs.COOP_B256_MAX_TILES,
 };
 
 pub const STAGE2_BM64_DOMAIN: CoopStage2Domain = .{
@@ -163,7 +163,7 @@ pub const STAGE2_BM64_DOMAIN: CoopStage2Domain = .{
     .min_e = 1,
     .max_e = graphs.SUPPORTED_EXPERTS,
     .min_max_tiles = 1,
-    .max_max_tiles = 8192,
+    .max_max_tiles = graphs.COOP_B256_MAX_TILES,
 };
 
 /// Single-owner allowed domains for Inline 4-bit HINT4L-G16 Coop Stage-2 DET5
@@ -176,7 +176,7 @@ pub const STAGE2_HINT4L_BM32_DOMAIN: CoopStage2Domain = .{
     .min_e = 1,
     .max_e = graphs.SUPPORTED_EXPERTS,
     .min_max_tiles = 1,
-    .max_max_tiles = 8192,
+    .max_max_tiles = graphs.COOP_B256_MAX_TILES,
 };
 
 pub const STAGE2_HINT4L_BM64_DOMAIN: CoopStage2Domain = .{
@@ -187,10 +187,19 @@ pub const STAGE2_HINT4L_BM64_DOMAIN: CoopStage2Domain = .{
     .min_e = 1,
     .max_e = graphs.SUPPORTED_EXPERTS,
     .min_max_tiles = 1,
-    .max_max_tiles = 8192,
+    .max_max_tiles = graphs.COOP_B256_MAX_TILES,
 };
 
 pub const Stage2BmVariant = enum(u8) { bm32, bm64 };
+
+pub const STAGE2_HINT4L_BM32_MAX_M: u32 = graphs.STAGE2_HINT4L_BM32_MAX_M;
+
+/// Single-owner inline Stage-2 DET5 BM variant selector:
+///   - `m_rows <= STAGE2_HINT4L_BM32_MAX_M` (1004) -> `.bm32`
+///   - `m_rows >  STAGE2_HINT4L_BM32_MAX_M` (1005+) -> `.bm64`
+pub fn selectStage2Hint4lVariant(m_rows: u32) Stage2BmVariant {
+    return if (m_rows <= STAGE2_HINT4L_BM32_MAX_M) .bm32 else .bm64;
+}
 
 fn bufSlot(comptime root: anytype, comptime name: []const u8) u32 {
     const abi = comptime blk: {
@@ -1773,6 +1782,25 @@ test "host: Coop Stage-1 HINT4L inline contract accepts min/max bounds and refus
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE1_HINT4L_CONTRACT, .metal, &bad_al, .hint4l));
     }
 
+    // Refuse 8-byte misaligned `ms_gu` under `.hint4v2_s16d16` (16B vector load) while 0-aligned passes.
+    {
+        const ok_s16_al = op_contract.Facts(CoopStage1Hint4lArg).init(.{
+            .xq = makeFacts(&.{ dom.min_m, K_DIM }, .int8, 1, 0),
+            .w_gu_pack = makeFacts(&.{ 2, 2 * INTER_DIM, K_DIM / 2 }, .uint8, 2, 0),
+            .ms_gu = makeFacts(&.{ 2, 2 * INTER_DIM, K_DIM / 16 }, .uint8, 3, 0),
+            .xs = makeFacts(&.{ S1_KG, dom.min_m }, .float32, 4, 0),
+            .ws_gu = makeFacts(&.{ 2, 2 * INTER_DIM, S1_KG }, .float32, 5, 0),
+            .tiles = makeFacts(&.{ 64, 4 }, .uint32, 6, 0),
+            .tcount = makeFacts(&.{1}, .uint32, 7, 0),
+            .rmap = makeFacts(&.{dom.min_m * TOPK}, .uint32, 8, 0),
+            .act_sw = makeFacts(&.{ dom.min_m * TOPK, INTER_DIM }, .bfloat16, 9, 0),
+        });
+        _ = try op_contract.validate(&COOP_STAGE1_HINT4L_CONTRACT, .metal, &ok_s16_al, .hint4v2_s16d16);
+        var bad_s16_ms = ok_s16_al;
+        bad_s16_ms.set(.ms_gu, makeFacts(&.{ 2, 2 * INTER_DIM, K_DIM / 16 }, .uint8, 3, 8));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE1_HINT4L_CONTRACT, .metal, &bad_s16_ms, .hint4v2_s16d16));
+    }
+
     // Refuse wrong dtype (int8 instead of uint8 for w_gu_pack) and output aliasing.
     const bad_dt = op_contract.Facts(CoopStage1Hint4lArg).init(.{
         .xq = makeFacts(&.{ dom.min_m, K_DIM }, .int8, 1, 0),
@@ -1901,6 +1929,29 @@ test "host: Coop Stage-2 DET5 HINT4L inline contract accepts min/max bounds for 
                 .ovf_cnt = makeFacts(&.{1}, .uint32, 13, 0),
             });
             try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE2_DET5_HINT4L_CONTRACT, .metal, &bad_al, m_h4l));
+        }
+
+        // Refuse 8-byte misaligned `ms_dn` under `.hint4v2_s16d16` (16B vector load) while 0-aligned passes.
+        {
+            const ok_s16_al = op_contract.Facts(CoopStage2Det5Hint4lArg).init(.{
+                .act_q = makeFacts(&.{ tp, INTER_DIM }, .int8, 1, 0),
+                .w_dn_pack = makeFacts(&.{ 2, K_DIM, INTER_DIM / 2 }, .uint8, 2, 0),
+                .ms_dn = makeFacts(&.{ 2, K_DIM, INTER_DIM / 16 }, .uint8, 3, 0),
+                .act_s = makeFacts(&.{ S2_KG, tp }, .float32, 4, 0),
+                .ws_dn = makeFacts(&.{ 2, K_DIM, S2_KG }, .float32, 5, 0),
+                .tiles = makeFacts(&.{ 64, 4 }, .uint32, 6, 0),
+                .tcount = makeFacts(&.{1}, .uint32, 7, 0),
+                .order = makeFacts(&.{tp}, .uint32, 8, 0),
+                .scores = makeFacts(&.{tp}, .bfloat16, 9, 0),
+                .y = makeFacts(&.{ dom.min_m, K_DIM }, .int32, 10, 0),
+                .ovf_idx = makeFacts(&.{S2_MAX_OVF}, .uint32, 11, 0),
+                .ovf_val = makeFacts(&.{S2_MAX_OVF}, .int32, 12, 0),
+                .ovf_cnt = makeFacts(&.{1}, .uint32, 13, 0),
+            });
+            _ = try op_contract.validate(&COOP_STAGE2_DET5_HINT4L_CONTRACT, .metal, &ok_s16_al, m_s16);
+            var bad_s16_ms = ok_s16_al;
+            bad_s16_ms.set(.ms_dn, makeFacts(&.{ 2, K_DIM, INTER_DIM / 16 }, .uint8, 3, 8));
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE2_DET5_HINT4L_CONTRACT, .metal, &bad_s16_ms, m_s16));
         }
 
         // Refuse wrong dtype (`int8` instead of `uint8` for `w_dn_pack`) and rw/ro aliasing (`y` == `act_q`).

@@ -210,7 +210,7 @@ struct Stage1Hint4v2S16D16KOuterWeightHook {
         const size_t half_base = size_t(b_i * 16 + hk * 8);
         const size_t chunk_off = half_base + size_t(c_in_row);
         const device uint2* w_pack2 = reinterpret_cast<const device uint2*>(b.qs__op_w_gu_pack);
-        const device uint2* ms_u2 = reinterpret_cast<const device uint2*>(b.qs__op_ms_gu);
+        const device uchar* ms_u8 = reinterpret_cast<const device uchar*>(b.qs__op_ms_gu);
 
         const size_t idx_g0 = gate_row0 * k_chunks16 + chunk_off;
         const size_t idx_u0 = up_row0 * k_chunks16 + chunk_off;
@@ -222,22 +222,12 @@ struct Stage1Hint4v2S16D16KOuterWeightHook {
         const uint2 pw_g1 = w_pack2[idx_g1];
         const uint2 pw_u1 = w_pack2[idx_u1];
 
-        // 8 consecutive lanes (`c_in_row = 0..7`) share each row: load 1 x uint2 (8 bytes) on lane 0
-        // of each 8-lane group and shuffle across the group (8x fewer m_scales device loads).
-        const ushort grp_lane0 = ushort((r_w & 3u) << 3u);
-        const bool is_grp0 = (c_in_row == 0u);
-        const size_t k_u2 = k_chunks16 >> 3;
-        const size_t half_u2 = half_base >> 3;
-        const uint2 mg0 = metal::simd_shuffle(is_grp0 ? ms_u2[gate_row0 * k_u2 + half_u2] : uint2(0u), grp_lane0);
-        const uint2 mu0 = metal::simd_shuffle(is_grp0 ? ms_u2[up_row0 * k_u2 + half_u2] : uint2(0u), grp_lane0);
-        const uint2 mg1 = metal::simd_shuffle(is_grp0 ? ms_u2[gate_row1 * k_u2 + half_u2] : uint2(0u), grp_lane0);
-        const uint2 mu1 = metal::simd_shuffle(is_grp0 ? ms_u2[up_row1 * k_u2 + half_u2] : uint2(0u), grp_lane0);
-        const bool hi_u = (c_in_row & 4u) != 0u;
-        const uint b_sh = (c_in_row & 3u) << 3u;
-        const uint sel_g0 = ((hi_u ? mg0.y : mg0.x) >> b_sh) & 0xFFu;
-        const uint sel_u0 = ((hi_u ? mu0.y : mu0.x) >> b_sh) & 0xFFu;
-        const uint sel_g1 = ((hi_u ? mg1.y : mg1.x) >> b_sh) & 0xFFu;
-        const uint sel_u1 = ((hi_u ? mu1.y : mu1.x) >> b_sh) & 0xFFu;
+        // 8 consecutive lanes (`c_in_row = 0..7`) issue one coalesced 8-byte load per row with
+        // full MLP=4 (no branch or simd_shuffle serialization).
+        const uint sel_g0 = uint(ms_u8[idx_g0]);
+        const uint sel_u0 = uint(ms_u8[idx_u0]);
+        const uint sel_g1 = uint(ms_u8[idx_g1]);
+        const uint sel_u1 = uint(ms_u8[idx_u1]);
 
         *reinterpret_cast<threadgroup uint4*>(wb_g + size_t(r_w) * size_t(bk) + size_t(c_in_row) * 16u) =
             unpack_chunk16(pw_g0, sel_g0);

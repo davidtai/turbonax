@@ -55,6 +55,7 @@ pub const STAGE1_HINT4L_MIN_M: u32 = 512;
 pub const STAGE1_HINT4L_KO32_MAX_M: u32 = 2048;
 pub const STAGE1_HINT4L_MAX_M: u32 = 5120;
 pub const STAGE2_HINT4L_MIN_M: u32 = 512;
+pub const STAGE2_HINT4L_BM32_MAX_M: u32 = 1004;
 pub const STAGE2_HINT4L_MAX_M: u32 = 7168;
 /// Single-owner served hot-expert threshold for `MoeGroupSmallMHybridCore` (`L164`, `T_HOT = 4`).
 pub const ROUTE_HYBRID_T_HOT: u32 = 4;
@@ -91,6 +92,13 @@ pub const DET5_HASH_MUL: u32 = 2654435761;
 pub const DET5_K_OUT: u32 = 2048;
 pub const DET5_VEC_W: u32 = 8;
 pub const DET5_MAX_M: u32 = 65536;
+/// Single-owner max-tiles cap shared by all Coop/Direct B256 contracts (`moe_coop_b256.zig`)
+/// and the prompt regime picker (`selectHint4PromptPath`).
+pub const COOP_B256_MAX_TILES: u32 = 8192;
+/// Exact maximum `M` for `E = SUPPORTED_EXPERTS`, `TOPK = PREFILL_ROUTER_TOPK` whose worst-case
+/// `b256MaxTiles(M * TOPK) = ceil(M * TOPK / ROUTE_B256_BM) + SUPPORTED_EXPERTS` fits in
+/// `COOP_B256_MAX_TILES` (`((8192 - 256) * 64) / 8 = 63488`).
+pub const COOP_B256_MAX_M: u32 = ((COOP_B256_MAX_TILES - SUPPORTED_EXPERTS) * ROUTE_B256_BM) / PREFILL_ROUTER_TOPK;
 /// Single-owner Prefill Coop B256 Stage-1 parameters (`L157` single-W, `L315` split-W).
 pub const COOP_S1_BM: u32 = 64;
 pub const COOP_S1_BN: u32 = 64;
@@ -155,8 +163,12 @@ comptime {
         @compileError("ROUTE_HYBRID_MAX_PAIRS must be in 1..8192");
     if (STAGE1_HINT4L_MIN_M == 0 or STAGE1_HINT4L_MIN_M > STAGE1_HINT4L_KO32_MAX_M or STAGE1_HINT4L_KO32_MAX_M > STAGE1_HINT4L_MAX_M or STAGE1_HINT4L_MAX_M > 5120)
         @compileError("STAGE1_HINT4L_MIN_M..STAGE1_HINT4L_KO32_MAX_M..STAGE1_HINT4L_MAX_M must be a valid subrange of 1..5120");
-    if (STAGE2_HINT4L_MIN_M == 0 or STAGE2_HINT4L_MIN_M > STAGE2_HINT4L_MAX_M or STAGE2_HINT4L_MAX_M > 7168)
-        @compileError("STAGE2_HINT4L_MIN_M..STAGE2_HINT4L_MAX_M must be a valid subrange of 1..7168");
+    if (STAGE2_HINT4L_MIN_M == 0 or STAGE2_HINT4L_MIN_M > STAGE2_HINT4L_BM32_MAX_M or STAGE2_HINT4L_BM32_MAX_M > STAGE2_HINT4L_MAX_M or STAGE2_HINT4L_MAX_M > 7168)
+        @compileError("STAGE2_HINT4L_MIN_M..STAGE2_HINT4L_BM32_MAX_M..STAGE2_HINT4L_MAX_M must be a valid subrange of 1..7168");
+    const max_m_tiles = (COOP_B256_MAX_M * PREFILL_ROUTER_TOPK + ROUTE_B256_BM - 1) / ROUTE_B256_BM + SUPPORTED_EXPERTS;
+    const over_m_tiles = ((COOP_B256_MAX_M + 1) * PREFILL_ROUTER_TOPK + ROUTE_B256_BM - 1) / ROUTE_B256_BM + SUPPORTED_EXPERTS;
+    if (max_m_tiles != COOP_B256_MAX_TILES or over_m_tiles <= COOP_B256_MAX_TILES or COOP_B256_MAX_M > DET5_MAX_M)
+        @compileError("COOP_B256_MAX_M must be the exact highest M fitting COOP_B256_MAX_TILES within DET5_MAX_M");
     if (ROUTE_HYBRID_T_HOT == 0 or ROUTE_HYBRID_T_HOT > 64)
         @compileError("ROUTE_HYBRID_T_HOT must be in 1..64");
     if (ROUTE_HYBRID_SMEM_BYTES != 16384)

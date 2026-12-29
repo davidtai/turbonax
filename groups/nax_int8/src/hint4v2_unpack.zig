@@ -273,6 +273,14 @@ test "hint4v2_unpack: s16d16 contract accepts valid shapes and refuses mismatche
     bad_al.set(.m_scales, fakeFacts(&.{ 256, 1024, k / 16 }, .uint8, 2, 8));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &bad_al, .{ .format = .hint4v2_s16d16, .total_rows = rows, .k_dim = k }));
 
+    var bad_w_al = f_s16;
+    bad_w_al.set(.w_pack, fakeFacts(&.{ 256, 1024, k / 2 }, .uint8, 1, 8));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &bad_w_al, .{ .format = .hint4v2_s16d16, .total_rows = rows, .k_dim = k }));
+
+    var bad_q_al = f_s16;
+    bad_q_al.set(.q_out, fakeFacts(&.{ 256, 1024, k }, .int8, 3, 8));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &bad_q_al, .{ .format = .hint4v2_s16d16, .total_rows = rows, .k_dim = k }));
+
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f_s16, .{ .format = .hint4v2_s16d16, .total_rows = rows, .k_dim = 128 }));
 
     var bad_alias = f_s16;

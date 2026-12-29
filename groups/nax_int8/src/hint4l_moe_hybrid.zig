@@ -76,21 +76,22 @@ pub const Hint4PromptStage = enum(u8) {
 };
 
 /// Single-owner HINT4 prompt expert execution path across Hybrid (`17..511`),
-/// Inline Coop B256 (`S1: 512..5120`, `S2: 512..7168`), and Large-Prefill Unpack+Direct
-/// (`S1: 5121..65536`, `S2: 7169..65536`).
+/// Inline Coop B256 (`S1: 512..5120`, `S2: 512..1004 bm32 / 1005..7168 bm64`), and
+/// Large-Prefill Unpack+Direct (`S1: 5121..63488`, `S2: 7169..63488`, capped by `graphs.COOP_B256_MAX_TILES`).
 pub const Hint4PromptPath = enum(u8) {
     hybrid,
     coop_s1_ko32_f2,
     coop_s1_ko64_f1,
-    coop_s2,
+    coop_s2_bm32,
+    coop_s2_bm64,
     unpack_direct,
 };
 
 /// Single-owner prompt regime picker across Hybrid, Inline Coop B256, and Unpack+Direct.
 /// Returns `error.InvalidShape` for `m_rows < 17` (`1..16` belongs to `moe_unified`)
-/// or `m_rows > graphs.DET5_MAX_M` (`65536`).
+/// or `m_rows > graphs.COOP_B256_MAX_M` (`63488`, the exact Direct B256 tile cap).
 pub fn selectHint4PromptPath(stage: Hint4PromptStage, m_rows: u32) op_contract.Error!Hint4PromptPath {
-    if (m_rows < HYBRID_MIN_M or m_rows > graphs.DET5_MAX_M) return error.InvalidShape;
+    if (m_rows < HYBRID_MIN_M or m_rows > graphs.COOP_B256_MAX_M) return error.InvalidShape;
     if (m_rows <= HYBRID_MAX_M) return .hybrid;
     return switch (stage) {
         .stage1 => if (m_rows <= graphs.STAGE1_HINT4L_KO32_MAX_M)
@@ -99,8 +100,10 @@ pub fn selectHint4PromptPath(stage: Hint4PromptStage, m_rows: u32) op_contract.E
             .coop_s1_ko64_f1
         else
             .unpack_direct,
-        .stage2 => if (m_rows <= graphs.STAGE2_HINT4L_MAX_M)
-            .coop_s2
+        .stage2 => if (m_rows <= graphs.STAGE2_HINT4L_BM32_MAX_M)
+            .coop_s2_bm32
+        else if (m_rows <= graphs.STAGE2_HINT4L_MAX_M)
+            .coop_s2_bm64
         else
             .unpack_direct,
     };
@@ -1162,6 +1165,34 @@ test "nax_int8/hint4l_moe_hybrid: Cold/Hot S1 & S2 contracts, boundaries, alignm
         });
         _ = try op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &f_s16_hs2, .hint4v2_s16d16);
         try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &f_s16_hs2, .hint4l));
+
+        // Negative: 8-byte misaligned `ms` rejected under `.hint4v2_s16d16` (16B vector loads) across all 4 Hybrid contracts
+        // (Hot S1 already tested above via `f_s16_misalign`).
+        var bad_ms_cs1 = f_s16_cs1;
+        bad_ms_cs1.set(.ms, fakeFacts(&.{ 256, S1_N, S1_K / 16 }, .uint8, 3, 8));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_COLD_S1_CONTRACT, .metal, &bad_ms_cs1, .hint4v2_s16d16));
+
+        const f_s16_cs2: op_contract.Facts(Hint4lColdS2Arg) = .init(.{
+            .x_rot = fakeFacts(&.{ tp, S2_K }, .bfloat16, 1, 0),
+            .w = fakeFacts(&.{ 256, S2_N, S2_K / 2 }, .uint8, 2, 0),
+            .ms = fakeFacts(&.{ 256, S2_N, S2_K / 16 }, .uint8, 3, 0),
+            .ws = fakeFacts(&.{ 256, S2_N, S2_NB }, .float32, 4, 0),
+            .active_exp = fakeFacts(&.{mu}, .uint32, 5, 0),
+            .exp_off = fakeFacts(&.{mu + 1}, .uint32, 6, 0),
+            .num_active = fakeFacts(&.{1}, .uint32, 7, 0),
+            .sorted_pair = fakeFacts(&.{tp}, .uint32, 8, 0),
+            .scores = fakeFacts(&.{ m, 8 }, .bfloat16, 9, 0),
+            .hot_meta = fakeFacts(&.{2}, .uint32, 10, 0),
+            .y = fakeFacts(&.{ tp, S2_N }, .bfloat16, 11, 0),
+        });
+        _ = try op_contract.validate(&HINT4L_COLD_S2_CONTRACT, .metal, &f_s16_cs2, .hint4v2_s16d16);
+        var bad_ms_cs2 = f_s16_cs2;
+        bad_ms_cs2.set(.ms, fakeFacts(&.{ 256, S2_N, S2_K / 16 }, .uint8, 3, 8));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_COLD_S2_CONTRACT, .metal, &bad_ms_cs2, .hint4v2_s16d16));
+
+        var bad_ms_hs2 = f_s16_hs2;
+        bad_ms_hs2.set(.ms, fakeFacts(&.{ 256, S2_N, S2_K / 16 }, .uint8, 3, 8));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &bad_ms_hs2, .hint4v2_s16d16));
     }
 
     // Negative: M=16 below min_m=17 rejected on all 4 contracts
@@ -1321,12 +1352,13 @@ test "nax_int8/hint4l_moe_hybrid: Cold/Hot S1 & S2 contracts, boundaries, alignm
 }
 
 test "nax_int8/hint4l_moe_hybrid: selectHint4PromptPath covers every border fail-closed" {
-    // Out-of-domain borders fail closed.
+    // Out-of-domain borders fail closed (below 17 or above Direct B256 tile cap 63488).
     for ([_]Hint4PromptStage{ .stage1, .stage2 }) |st| {
         try std.testing.expectError(error.InvalidShape, selectHint4PromptPath(st, 0));
         try std.testing.expectError(error.InvalidShape, selectHint4PromptPath(st, 1));
         try std.testing.expectError(error.InvalidShape, selectHint4PromptPath(st, 16));
-        try std.testing.expectError(error.InvalidShape, selectHint4PromptPath(st, graphs.DET5_MAX_M + 1));
+        try std.testing.expectError(error.InvalidShape, selectHint4PromptPath(st, graphs.COOP_B256_MAX_M + 1));
+        try std.testing.expectError(error.InvalidShape, selectHint4PromptPath(st, graphs.DET5_MAX_M));
     }
 
     // Hybrid borders: 17..511 -> .hybrid for both stages.
@@ -1335,19 +1367,21 @@ test "nax_int8/hint4l_moe_hybrid: selectHint4PromptPath covers every border fail
         try std.testing.expectEqual(Hint4PromptPath.hybrid, try selectHint4PromptPath(st, 511));
     }
 
-    // Stage 1 borders: 512/2048 -> ko32_f2, 2049/5120 -> ko64_f1, 5121/18432/65536 -> unpack_direct.
+    // Stage 1 borders: 512/2048 -> ko32_f2, 2049/5120 -> ko64_f1, 5121/18432/63488 -> unpack_direct.
     try std.testing.expectEqual(Hint4PromptPath.coop_s1_ko32_f2, try selectHint4PromptPath(.stage1, 512));
     try std.testing.expectEqual(Hint4PromptPath.coop_s1_ko32_f2, try selectHint4PromptPath(.stage1, 2048));
     try std.testing.expectEqual(Hint4PromptPath.coop_s1_ko64_f1, try selectHint4PromptPath(.stage1, 2049));
     try std.testing.expectEqual(Hint4PromptPath.coop_s1_ko64_f1, try selectHint4PromptPath(.stage1, 5120));
     try std.testing.expectEqual(Hint4PromptPath.unpack_direct, try selectHint4PromptPath(.stage1, 5121));
     try std.testing.expectEqual(Hint4PromptPath.unpack_direct, try selectHint4PromptPath(.stage1, 18432));
-    try std.testing.expectEqual(Hint4PromptPath.unpack_direct, try selectHint4PromptPath(.stage1, graphs.DET5_MAX_M));
+    try std.testing.expectEqual(Hint4PromptPath.unpack_direct, try selectHint4PromptPath(.stage1, graphs.COOP_B256_MAX_M));
 
-    // Stage 2 borders: 512/7168 -> coop_s2, 7169/18432/65536 -> unpack_direct.
-    try std.testing.expectEqual(Hint4PromptPath.coop_s2, try selectHint4PromptPath(.stage2, 512));
-    try std.testing.expectEqual(Hint4PromptPath.coop_s2, try selectHint4PromptPath(.stage2, 7168));
+    // Stage 2 borders: 512/1004 -> bm32, 1005/7168 -> bm64, 7169/18432/63488 -> unpack_direct.
+    try std.testing.expectEqual(Hint4PromptPath.coop_s2_bm32, try selectHint4PromptPath(.stage2, 512));
+    try std.testing.expectEqual(Hint4PromptPath.coop_s2_bm32, try selectHint4PromptPath(.stage2, 1004));
+    try std.testing.expectEqual(Hint4PromptPath.coop_s2_bm64, try selectHint4PromptPath(.stage2, 1005));
+    try std.testing.expectEqual(Hint4PromptPath.coop_s2_bm64, try selectHint4PromptPath(.stage2, 7168));
     try std.testing.expectEqual(Hint4PromptPath.unpack_direct, try selectHint4PromptPath(.stage2, 7169));
     try std.testing.expectEqual(Hint4PromptPath.unpack_direct, try selectHint4PromptPath(.stage2, 18432));
-    try std.testing.expectEqual(Hint4PromptPath.unpack_direct, try selectHint4PromptPath(.stage2, graphs.DET5_MAX_M));
+    try std.testing.expectEqual(Hint4PromptPath.unpack_direct, try selectHint4PromptPath(.stage2, graphs.COOP_B256_MAX_M));
 }
