@@ -222,6 +222,10 @@ struct NaxBf16MoePrefillRouteScanTilesCore {
         typedef typename Binding::in_t::Impl Loader;
         typedef typename qs_nax_bf16_route_unwrap_store<typename Binding::store_t>::type::Impl Store;
 
+        constexpr uint32_t kCompactBm = 128u;
+        constexpr uint32_t kCompactBmShift = 7u;
+        static_assert((1u << kCompactBmShift) == kCompactBm, "kCompactBm must equal 1 << kCompactBmShift");
+
         const uint lane = QS_THREAD_IDX_FLAT();
         const uint nb = params.qs__op_num_blocks;
         const uint E = params.qs__op_num_experts;
@@ -232,7 +236,7 @@ struct NaxBf16MoePrefillRouteScanTilesCore {
                 my_total += Loader::loadCount(b, blk * E + lane);
             }
             totals[lane] = my_total;
-            ntiles[lane] = (my_total + 127u) >> 7u;
+            ntiles[lane] = (my_total + (kCompactBm - 1u)) >> kCompactBmShift;
         }
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
@@ -251,9 +255,9 @@ struct NaxBf16MoePrefillRouteScanTilesCore {
             }
             const uint32_t nt = ntiles[lane];
             for (uint32_t t = 0u; t < nt; ++t) {
-                const uint32_t off = t * 128u;
+                const uint32_t off = t * kCompactBm;
                 const uint32_t rem = my_total - off;
-                const uint32_t tr = rem < 128u ? rem : 128u;
+                const uint32_t tr = rem < kCompactBm ? rem : kCompactBm;
                 Store::storeTile(b, tile_base + t, row_base + off, lane, tr);
             }
         }

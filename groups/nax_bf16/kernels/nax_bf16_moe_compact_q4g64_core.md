@@ -20,7 +20,7 @@ flowchart LR
 
 `nax_bf16_moe_compact_q4_g64_down` (`BM=128`) and `nax_bf16_moe_compact_q4_g64_down_bm64` (`BM=64`) use `NaxBf16MoeCompactQ4DownLoader` / `NaxBf16MoeCompactQ4DownBm64Loader` (operands `x`, `w_q`, `w_s`, `w_b`, `tiles`, `tile_count`) and `NaxBf16MoeCompactQ4DownStore`, and write `y` (`down_out [TA, H]`).
 
-The loader structs hold a member alias `Impl`: `NaxBf16MoeCompactQ4Loader<Mapped, PairSwiglu, Bm>` for loaders and `NaxBf16MoeCompactQ4Store<PairSwiglu>` for stores. The loader supplies `kBm`, `fragCoord`, `loadTileCount`, `loadTileDesc`, `computeRowOffsets`, `fetchWeightQ4G64` / `storeWeightQ4G64` (`BM=128`) or `loadWeightTileQ4G64Bm64` (`BM=64`), `loadAFragPairPtr`, `loadBFrag`, `mma16x32x16` and `lookupSigmoid`. The store supplies `storeVec4`. The per-element `apply` and `store(float, ctx)` members are not called by the core.
+The loader structs hold a member alias `Impl`: `NaxBf16MoeCompactQ4Loader<Mapped, PairSwiglu, Bm>` for loaders and `NaxBf16MoeCompactQ4Store<PairSwiglu>` for stores. The loader supplies `kBm`, `fragCoord`, `loadTileCount`, `loadTileDesc`, `computeRowOffsets`, `fetchWeightQ4G64` / `storeWeightQ4G64` / `loadAFragPairPtr` (`BM=128`) or verbatim `loadWeightTileQ4G64` / `loadAFragPair` (`BM=64`), `loadBFrag`, `mma16x32x16` and `lookupSigmoid`. The store supplies `storeVec4`. The per-element `apply` and `store(float, ctx)` members are not called by the core.
 
 ## Inputs and outputs
 

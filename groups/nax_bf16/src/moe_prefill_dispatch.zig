@@ -181,6 +181,13 @@ pub fn allServedBundles() []const qs.KernelBundle {
     return &SERVED_BUNDLES;
 }
 
+/// Fail-closed guard ensuring caller-supplied `bundle` (e.g. shader mutants in tests) matches
+/// the kernel selected by `selectCompactTilePolicy` for `plan.num_tokens`, preventing TG-size,
+/// SMEM, or `grid_y` mismatches between `BM=128` and `BM=64`.
+pub fn validateBundleMatchesPolicy(bundle: qs.KernelBundle, policy: CompactTilePolicy) DispatchError!void {
+    if (!std.mem.eql(u8, bundle.fn_name_z, policy.bundle.fn_name_z)) return error.UnsupportedComposition;
+}
+
 pub const DispatchError = disp.DispatchError;
 
 /// Tight worst-case upper bound on `BM=128` active tiles for `ta` assignments across `num_experts`
@@ -811,6 +818,7 @@ pub fn encodeMoeCompactQ4G64GateUpSwigluBundle(
         .pair_swiglu = true,
     });
     const policy = selectCompactTilePolicy(true, spec.plan.num_tokens);
+    try validateBundleMatchesPolicy(bundle, policy);
     const pso = try compileAndCheckPso(dev, cache, bundle, policy.tg_threads, policy.smem_bytes, mg.COMPACT_MAX_STATIC_TG_SRAM_BYTES);
 
     const root = mg.graph_nax_bf16_moe_compact_q4_g64_gateup_swiglu.single;
@@ -863,6 +871,7 @@ pub fn encodeMoeCompactQ4G64DownBundle(
         .pair_swiglu = false,
     });
     const policy = selectCompactTilePolicy(false, spec.plan.num_tokens);
+    try validateBundleMatchesPolicy(bundle, policy);
     const pso = try compileAndCheckPso(dev, cache, bundle, policy.tg_threads, policy.smem_bytes, mg.COMPACT_MAX_STATIC_TG_SRAM_BYTES);
 
     const root = mg.graph_nax_bf16_moe_compact_q4_g64_down.single;
@@ -1266,6 +1275,15 @@ test "moe_prefill_dispatch: single-owner tile policy and prewarm bundle complete
     });
     const v_hi = try op_contract.validate(&COMPACT_DOWN_CONTRACT, .metal, &dn_hi, .{ .plan = plan_hi, .pair_swiglu = false });
     try std.testing.expectEqual(plan_hi.max_active_tiles * 2, v_hi.dims.grid_y);
+
+    // B1 fail-closed bundle/policy mismatch guard on both sides of DOWN_BM128_MAX_TOKENS:
+    // DOWN_BM64_BUNDLE at M=1024 and DOWN_BUNDLE at M=1025 must both fail closed.
+    try validateBundleMatchesPolicy(GATEUP_SWIGLU_BUNDLE, selectCompactTilePolicy(true, DOWN_BM128_MAX_TOKENS));
+    try validateBundleMatchesPolicy(DOWN_BUNDLE, selectCompactTilePolicy(false, DOWN_BM128_MAX_TOKENS));
+    try validateBundleMatchesPolicy(DOWN_BM64_BUNDLE, selectCompactTilePolicy(false, DOWN_BM128_MAX_TOKENS + 1));
+    try std.testing.expectError(error.UnsupportedComposition, validateBundleMatchesPolicy(DOWN_BM64_BUNDLE, selectCompactTilePolicy(false, DOWN_BM128_MAX_TOKENS)));
+    try std.testing.expectError(error.UnsupportedComposition, validateBundleMatchesPolicy(DOWN_BUNDLE, selectCompactTilePolicy(false, DOWN_BM128_MAX_TOKENS + 1)));
+    try std.testing.expectError(error.UnsupportedComposition, validateBundleMatchesPolicy(DOWN_BUNDLE, selectCompactTilePolicy(true, 64)));
 }
 
 test "moe_prefill_dispatch: negative contract tests fail closed" {
@@ -1293,7 +1311,7 @@ test "moe_prefill_dispatch: negative contract tests fail closed" {
         .topk = 8,
         .total_assignments = 128,
         .num_experts = 4,
-        .max_active_tiles = maxActiveTilesBound(128, 4), // 5
+        .max_active_tiles = maxActiveTilesBound(128, 4), // 4
     };
     const good_gu: op_contract.Facts(CompactArg) = .init(.{
         .x = try fakeFacts(.bfloat16, &.{ 16, 128 }, 10),

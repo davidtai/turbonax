@@ -2754,7 +2754,7 @@ fn analyzeCoopTensorsInEntry(
                 const tgt = trimmed[start..end];
                 for (bb_labels[0..bb_count], 0..) |bl, bi| {
                     if (bi <= cur_bb and std.mem.eql(u8, bl, tgt)) {
-                        for (bi..cur_bb + 1) |k| bb_in_loop[k] = true;
+                        for (bi .. cur_bb + 1) |k| bb_in_loop[k] = true;
                         break;
                     }
                 }

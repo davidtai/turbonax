@@ -19,9 +19,10 @@
 //!        - `y_out` matches CPU exact BF16 gather-reduce **0-ULP bit-for-bit**,
 //!        - 0-ULP determinism across 3 repeated runs,
 //!        - sentinel-guarded output tails untouched.
-//!   4. 5/5 GPU mutant kills: 3 input perturbations (`gu_s`, `dn_s`, `gate_logit`) PLUS 2 live
-//!      truncating-BF16-store shader mutants (`compact_q4_g64_gateup_swiglu` and `compact_q4_g64_down`)
-//!      that drift by at most 1 ULP (`max_ulp == 1`, passing `<= 1 ULP`) and are caught by 0-ULP `expectEqualSlices`.
+//!   4. 6/6 GPU mutant kills: 3 input perturbations (`gu_s`, `dn_s`, `gate_logit`) PLUS 3 live
+//!      truncating-BF16-store shader mutants (`compact_q4_g64_gateup_swiglu`, `compact_q4_g64_down`
+//!      at `M=65`, and `compact_q4_g64_down_bm64` at `M=1025`) that drift by at most 1 ULP
+//!      (`max_ulp == 1`, passing `<= 1 ULP`) and are caught by 0-ULP `expectEqualSlices`.
 //!   5. Standard per-row speed gate on Qwen4-35B-A3B-oQ4e dimensions
 //!      (`E=256, K=2048, I=512, H=2048, TOPK=8`, `M in {64, 256, 512, 1024, 2048, 4096}`)
 //!      via `harness.SpeedGate` (`microbench_core`; requires `-Dmicrobench=<dir>`), comparing the
@@ -385,7 +386,9 @@ fn stockPerExpertRef(
         if (cnt == 0) continue;
         const padded_m = @max(@as(usize, 65), cnt);
 
-        var ref_arena = try ctx.createArena(16 * 1024 * 1024);
+        const ex_need: usize = (padded_m * (k + 2 * inter + inter + h) * 2) +
+            (gu_wq_stride + dn_wq_stride) * 4 + (gu_ws_stride + dn_ws_stride) * 4 + 4 * 1024 * 1024;
+        var ref_arena = try ctx.createArena(@max(@as(usize, 16 * 1024 * 1024), ex_need));
         defer ref_arena.deinit();
         const ex_x = try ref_arena.allocTensor(&.{ @intCast(padded_m), @intCast(k) }, .bfloat16);
         const ex_gu_w = try ref_arena.allocTensor(&.{ @intCast(2 * inter), @intCast(k / 8) }, .uint32);
@@ -782,7 +785,7 @@ fn runMoePrefillGate(comptime run_timing: bool) !void {
             try std.testing.expectEqualSlices(u16, cpu_y_plain, g_y_plain.backing.hostSlice(u16).?[0 .. m * H2]);
             try std.testing.expectEqualSlices(u16, cpu_y_shared, g_y_shared.backing.hostSlice(u16).?[0 .. m * H2]);
 
-            // Determinism + 5/5 Mutant kills (3 input flips + 2 live truncating-store shader mutants) on M = 65
+            // Determinism + 6/6 Mutant kills (3 input flips + 2 BM=128 live store mutants here, plus BM=64 mutant at M=1025)
             if (m == 65) {
                 const snap_act = try allocator.dupe(u16, got_act);
                 defer allocator.free(snap_act);
@@ -986,7 +989,92 @@ fn runMoePrefillGate(comptime run_timing: bool) !void {
                 try std.testing.expect(diffs > 0 and max_u == 1);
             }
         }
-        std.debug.print("  PASS: {d}/{d} multi-expert shapes 0-ULP exact vs Stock qmm_t_nax (0/{d} act bits, 0/{d} down bits, 0-ULP gather-reduce), 3x determinism, 6/6 mutants killed.\n", .{ ms2.len, ms2.len, total_act_checked, total_dn_checked });
+
+        // S3: Canceling-sums 0-ULP check on BOTH BM=128 (M=65) and BM=64 (M=1025) so any wrong K-order shows.
+        for ([_]usize{ 65, mpf.DOWN_BM128_MAX_TOKENS + 1 }) |m_can| {
+            const ta = m_can * TOPK;
+            const nb = (ta + 255) / 256;
+            const max_tiles = mpf.maxActiveTilesBound(@intCast(ta), E2);
+
+            var arena = try ctx.createArena(64 * 1024 * 1024);
+            defer arena.deinit();
+            const x = try arena.allocTensor(&.{ @intCast(m_can), K2 }, .bfloat16);
+            const r_inds = try arena.allocTensor(&.{@intCast(ta)}, .uint32);
+            const counts = try arena.allocTensor(&.{@intCast(nb * E2)}, .uint32);
+            const offsets = try arena.allocTensor(&.{@intCast(nb * E2)}, .uint32);
+            const tiles = try arena.allocTensor(&.{ @intCast(max_tiles), 4 }, .uint32);
+            const tc = try arena.allocTensor(&.{1}, .uint32);
+            const inv = try arena.allocTensor(&.{@intCast(ta)}, .uint32);
+            const rmap = try arena.allocTensor(&.{@intCast(ta)}, .uint32);
+            const g_act = try allocGuardedBf16(&arena, &.{ @intCast(ta), I2 });
+            const g_dn = try allocGuardedBf16(&arena, &.{ @intCast(ta), H2 });
+
+            // Large opposing halves (+64 on k < K2/2, -64 on k >= K2/2) plus small residual so K-order matters.
+            const x_sl = x.hostSlice(u16).?;
+            for (0..m_can) |row| {
+                for (0..K2) |col| {
+                    const big: f32 = if (col < K2 / 2) 64.0 else -64.0;
+                    const r = splitmix64Next(0xCA0CE1 +% m_can, @as(u64, @intCast(row * K2 + col)) + 1);
+                    const eps: f32 = (@as(f32, @floatFromInt(r & 0xFF)) / 255.0 - 0.5) * 0.25;
+                    x_sl[row * K2 + col] = f32ToBf16Bits(big + eps);
+                }
+            }
+            fillRoutes(r_inds.hostSlice(u32).?, m_can, TOPK, E2, true, 0xCA0CE2 +% m_can);
+
+            var ref = try buildCpuRouteRef(allocator, r_inds.hostSlice(u32).?, null, E2, TOPK);
+            defer ref.deinit(allocator);
+
+            var cb_c = try ctx.beginCommandBuffer(true);
+            var enc_c = try cb_c.beginCompute();
+            const plan_c = try mpf.encodeMoePrefillRoutePack(ctx.dev, &ctx.pipelines, &enc_c, .{
+                .r_inds = r_inds,
+                .counts = counts,
+                .offsets = offsets,
+                .tiles = tiles,
+                .tile_count = tc,
+                .inv_order = inv,
+                .row_map = rmap,
+                .num_experts = E2,
+                .topk = TOPK,
+            });
+            enc_c.memoryBarrierBuffers();
+            try mpf.encodeMoeCompactQ4G64GateUpSwiglu(ctx.dev, &ctx.pipelines, &enc_c, .{
+                .x = x,
+                .w_q = gu_w,
+                .w_s = gu_s,
+                .w_b = gu_b,
+                .tiles = tiles,
+                .tile_count = tc,
+                .row_map = rmap,
+                .sigtab = sigtab,
+                .act_out = g_act.view,
+                .plan = plan_c,
+            });
+            enc_c.memoryBarrierBuffers();
+            try mpf.encodeMoeCompactQ4G64Down(ctx.dev, &ctx.pipelines, &enc_c, .{
+                .act = g_act.view,
+                .w_q = dn_w,
+                .w_s = dn_s,
+                .w_b = dn_b,
+                .tiles = tiles,
+                .tile_count = tc,
+                .down_out = g_dn.view,
+                .plan = plan_c,
+            });
+            enc_c.end();
+            _ = try cb_c.commitAndWait();
+
+            const gpu_ref_act = try allocator.alloc(u16, ta * I2);
+            defer allocator.free(gpu_ref_act);
+            const gpu_ref_dn = try allocator.alloc(u16, ta * H2);
+            defer allocator.free(gpu_ref_dn);
+            try stockPerExpertRef(&ctx, sigtab, &ref, x_sl, .{ .w = gu_w, .s = gu_s, .b = gu_b }, .{ .w = dn_w, .s = dn_s, .b = dn_b }, K2, I2, H2, gpu_ref_act, gpu_ref_dn);
+            try std.testing.expectEqualSlices(u16, gpu_ref_act, g_act.backing.hostSlice(u16).?[0 .. ta * I2]);
+            try std.testing.expectEqualSlices(u16, gpu_ref_dn, g_dn.backing.hostSlice(u16).?[0 .. ta * H2]);
+            try checkGuardBf16(g_act.backing, g_act.elems);
+            try checkGuardBf16(g_dn.backing, g_dn.elems);
+        }
+        std.debug.print("  PASS: {d}/{d} multi-expert shapes + canceling sums (M=65, 1025) 0-ULP exact vs Stock qmm_t_nax (0/{d} act bits, 0/{d} down bits, 0-ULP gather-reduce), 3x determinism, 6/6 mutants killed.\n", .{ ms2.len, ms2.len, total_act_checked, total_dn_checked });
     }
 
     // ── 4. Paired A/B/B/A Hardware GPU Sweep on Qwen4-35B-A3B-oQ4e Geometry ──
@@ -1353,6 +1441,134 @@ fn runMoePrefillGate(comptime run_timing: bool) !void {
             try speed_gate.finish(sweep_ms.len, "MOE-COMPACT-Q4G64-PREFILL");
             try harness.doneSpeedGate();
             speed_done = true;
+        }
+    }
+
+    // ── 5. S2 & S3: Served Geometry (E=256, K=2048, I=512, H=2048) 0-ULP Stock Parity above Border ──
+    if (!run_timing) {
+        std.debug.print("[gpu-nax-bf16-moe-prefill] 5. Served geometry 0-ULP Stock parity above border (M=1025, 2048, 16384) + half-tile coverage...\n", .{});
+        const E_Q: usize = 256;
+        const K_Q: usize = 2048;
+        const I_Q: usize = 512;
+        const H_Q: usize = 2048;
+        const TOPK_Q: usize = 8;
+
+        var w_arena = try ctx.createArena(512 * 1024 * 1024);
+        defer w_arena.deinit();
+        const gu_w = try w_arena.allocTensor(&.{ E_Q, 2 * I_Q, K_Q / 8 }, .uint32);
+        const gu_s = try w_arena.allocTensor(&.{ E_Q, 2 * I_Q, K_Q / 64 }, .bfloat16);
+        const gu_b = try w_arena.allocTensor(&.{ E_Q, 2 * I_Q, K_Q / 64 }, .bfloat16);
+        const dn_w = try w_arena.allocTensor(&.{ E_Q, H_Q, I_Q / 8 }, .uint32);
+        const dn_s = try w_arena.allocTensor(&.{ E_Q, H_Q, I_Q / 64 }, .bfloat16);
+        const dn_b = try w_arena.allocTensor(&.{ E_Q, H_Q, I_Q / 64 }, .bfloat16);
+
+        fillU32(gu_w.hostSlice(u32).?, 0xB501);
+        fillBf16(gu_s.hostSlice(u16).?, 0xB502, 0.015);
+        fillBf16BiasCenteredQ4(gu_b.hostSlice(u16).?, gu_s.hostSlice(u16).?, 0xB503, 0.03);
+        fillU32(dn_w.hostSlice(u32).?, 0xB504);
+        fillBf16(dn_s.hostSlice(u16).?, 0xB505, 0.015);
+        fillBf16BiasCenteredQ4(dn_b.hostSlice(u16).?, dn_s.hostSlice(u16).?, 0xB506, 0.03);
+
+        for ([_]usize{ mpf.DOWN_BM128_MAX_TOKENS + 1, 2048, 16384 }) |m| {
+            const ta = m * TOPK_Q;
+            const nb = (ta + 255) / 256;
+            const max_tiles = mpf.maxActiveTilesBound(@intCast(ta), E_Q);
+            const case_arena_bytes: usize = if (m >= 16384) 896 * 1024 * 1024 else 256 * 1024 * 1024;
+            var ca = try ctx.createArena(case_arena_bytes);
+            defer ca.deinit();
+
+            const x = try ca.allocTensor(&.{ @intCast(m), K_Q }, .bfloat16);
+            const r_inds = try ca.allocTensor(&.{@intCast(ta)}, .uint32);
+            const counts = try ca.allocTensor(&.{@intCast(nb * E_Q)}, .uint32);
+            const offsets = try ca.allocTensor(&.{@intCast(nb * E_Q)}, .uint32);
+            const tiles = try ca.allocTensor(&.{ @intCast(max_tiles), 4 }, .uint32);
+            const tc = try ca.allocTensor(&.{1}, .uint32);
+            const inv = try ca.allocTensor(&.{@intCast(ta)}, .uint32);
+            const rmap = try ca.allocTensor(&.{@intCast(ta)}, .uint32);
+            const act = try ca.allocTensor(&.{ @intCast(ta), I_Q }, .bfloat16);
+            const dn_out = try ca.allocTensor(&.{ @intCast(ta), H_Q }, .bfloat16);
+
+            fillBf16(x.hostSlice(u16).?, 0xB600 +% m, 0.6);
+            // Skewed routing: ~39% into 16 hot experts (~200 rows each at M=1025 -> full 128 + partial upper 65..127),
+            // ~61% across all 256 experts (~19 rows each -> <= 64 empty upper half).
+            const ri_sl = r_inds.hostSlice(u32).?;
+            for (0..ta) |idx| {
+                const r = splitmix64Next(0xB700 +% m, @as(u64, @intCast(idx)) + 1);
+                ri_sl[idx] = if ((r & 0xFF) < 100) @intCast((r >> 8) % 16) else @intCast((r >> 8) % E_Q);
+            }
+
+            var ref = try buildCpuRouteRef(allocator, ri_sl, null, E_Q, TOPK_Q);
+            defer ref.deinit(allocator);
+
+            var cb_s = try ctx.beginCommandBuffer(true);
+            var enc_s = try cb_s.beginCompute();
+            const plan_s = try mpf.encodeMoePrefillRoutePack(ctx.dev, &ctx.pipelines, &enc_s, .{
+                .r_inds = r_inds,
+                .counts = counts,
+                .offsets = offsets,
+                .tiles = tiles,
+                .tile_count = tc,
+                .inv_order = inv,
+                .row_map = rmap,
+                .num_experts = E_Q,
+                .topk = TOPK_Q,
+            });
+            enc_s.memoryBarrierBuffers();
+            try mpf.encodeMoeCompactQ4G64GateUpSwiglu(ctx.dev, &ctx.pipelines, &enc_s, .{
+                .x = x,
+                .w_q = gu_w,
+                .w_s = gu_s,
+                .w_b = gu_b,
+                .tiles = tiles,
+                .tile_count = tc,
+                .row_map = rmap,
+                .sigtab = sigtab,
+                .act_out = act,
+                .plan = plan_s,
+            });
+            enc_s.memoryBarrierBuffers();
+            try mpf.encodeMoeCompactQ4G64Down(ctx.dev, &ctx.pipelines, &enc_s, .{
+                .act = act,
+                .w_q = dn_w,
+                .w_s = dn_s,
+                .w_b = dn_b,
+                .tiles = tiles,
+                .tile_count = tc,
+                .down_out = dn_out,
+                .plan = plan_s,
+            });
+            enc_s.end();
+            _ = try cb_s.commitAndWait();
+
+            // S3: Assert all three BM=64 half-tile regimes actually execute at M=1025.
+            if (m == mpf.DOWN_BM128_MAX_TOKENS + 1) {
+                const n_tiles: usize = tc.hostSlice(u32).?[0];
+                const t_sl = tiles.hostSlice(u32).?;
+                var n_le64: usize = 0;
+                var n_partial_hi: usize = 0;
+                var n_full128: usize = 0;
+                for (0..n_tiles) |ti| {
+                    const tr = t_sl[ti * 4 + 2];
+                    if (tr <= 64) {
+                        n_le64 += 1;
+                    } else if (tr < 128) {
+                        n_partial_hi += 1;
+                    } else {
+                        n_full128 += 1;
+                    }
+                }
+                std.debug.print("  M={d} half-tile regimes: le64={d} partial_hi(65..127)={d} full128={d}\n", .{ m, n_le64, n_partial_hi, n_full128 });
+                try std.testing.expect(n_le64 > 0 and n_partial_hi > 0 and n_full128 > 0);
+            }
+
+            const ref_act = try allocator.alloc(u16, ta * I_Q);
+            defer allocator.free(ref_act);
+            const ref_dn = try allocator.alloc(u16, ta * H_Q);
+            defer allocator.free(ref_dn);
+            try stockPerExpertRef(&ctx, sigtab, &ref, x.hostSlice(u16).?, .{ .w = gu_w, .s = gu_s, .b = gu_b }, .{ .w = dn_w, .s = dn_s, .b = dn_b }, K_Q, I_Q, H_Q, ref_act, ref_dn);
+            try std.testing.expectEqualSlices(u16, ref_act, act.hostSlice(u16).?[0 .. ta * I_Q]);
+            try std.testing.expectEqualSlices(u16, ref_dn, dn_out.hostSlice(u16).?[0 .. ta * H_Q]);
+            std.debug.print("  PASS: E=256 M={d} served geometry 0-ULP exact vs Stock qmm_t_nax (0/{d} act bits, 0/{d} down bits)\n", .{ m, ta * I_Q, ta * H_Q });
         }
     }
 }

@@ -105,7 +105,6 @@ struct NaxBf16MoeCompactQ4Loader {
         }
     }
 
-    template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void fetchWeightQ4G64(
         const device uint32_t* wsrc_base,
         const device bfloat* ws_base,
@@ -147,18 +146,27 @@ struct NaxBf16MoeCompactQ4Loader {
         }
     }
 
-    static QS_DEVICE QS_FORCEINLINE void loadWeightTileQ4G64Bm64(
-        const device uint32_t* wsrc_base,
-        const device bfloat* ws_base,
-        const device bfloat* wb_base,
-        int kb,
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void loadWeightTileQ4G64(
+        QS_CONST_REF(Bindings) b,
+        uint64_t wrow,
+        int K,
+        int k,
+        int bj,
         threadgroup qs_native_bf16* wdst
     ) {
-        // BM=64 (`TG=128`): each thread loads one uint4 (32 nibbles) in ONE G64 group.
-        const uint4 wv = *reinterpret_cast<const device uint4*>(wsrc_base + (uint64_t(kb) << 3));
-        const float sc = float(ws_base[kb]);
-        const float bi = float(wb_base[kb]);
+        // Verbatim main BM=64 (`TG=128`) Q4-G64 loader: 4 uint32 words (32 nibbles) per thread.
+        const uint64_t kw_u32 = uint64_t(K >> 3);
+        const uint64_t kg = uint64_t(K >> 6);
+        const device uint32_t* wsrc = reinterpret_cast<const device uint32_t*>(b.qs__op_w_q)
+            + wrow * kw_u32 + uint64_t(k >> 3) + uint64_t(bj >> 3);
+        const uint64_t gi = wrow * kg + uint64_t(k >> 6);
+        const float sc = float(reinterpret_cast<const device bfloat*>(b.qs__op_w_s)[gi]);
+        const float bi = float(reinterpret_cast<const device bfloat*>(b.qs__op_w_b)[gi]);
+
+        const uint4 wv = *reinterpret_cast<const device uint4*>(wsrc);
         threadgroup metal::vec<bfloat, 4>* dst4 = reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(wdst);
+
         #pragma clang loop unroll(full)
         for (int i = 0; i < 4; ++i) {
             const uint32_t w = wv[i];
@@ -175,6 +183,22 @@ struct NaxBf16MoeCompactQ4Loader {
                 bfloat(sc * float((w >> 28) & 0xfu) + bi)
             );
         }
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE metal::vec<bfloat, 8> loadAFragPair(
+        QS_CONST_REF(Bindings) b,
+        uint64_t off_lo,
+        uint64_t off_hi,
+        int k_col
+    ) {
+        const device bfloat* x = reinterpret_cast<const device bfloat*>(b.qs__op_x);
+        const metal::vec<bfloat, 4> q0 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x + off_lo + uint64_t(k_col));
+        const metal::vec<bfloat, 4> q1 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x + off_hi + uint64_t(k_col));
+        metal::vec<bfloat, 8> out;
+        out[0] = q0[0]; out[1] = q0[1]; out[2] = q0[2]; out[3] = q0[3];
+        out[4] = q1[0]; out[5] = q1[1]; out[6] = q1[2]; out[7] = q1[3];
+        return out;
     }
 
     static QS_DEVICE QS_FORCEINLINE metal::vec<bfloat, 8> loadAFragPairPtr(
@@ -437,29 +461,17 @@ struct NaxBf16MoeCompactQ4G64Core {
             ldy = N;
         }
 
-        const uint64_t kw_u32 = uint64_t(K >> 3);
-        const uint64_t kg = uint64_t(K >> 6);
-        const device uint32_t* wsrc_base = reinterpret_cast<const device uint32_t*>(b.qs__op_w_q)
-            + wrow * kw_u32 + uint64_t(bj >> 3);
-        const device bfloat* ws_base = reinterpret_cast<const device bfloat*>(b.qs__op_w_s) + wrow * kg;
-        const device bfloat* wb_base = reinterpret_cast<const device bfloat*>(b.qs__op_w_b) + wrow * kg;
-
-        const int tm = 32 * int(sg >> 1);    // 0, 32, 64, or 96
+        const int tm = 32 * int(sg >> 1);    // BM=128: 0,32,64,96; BM=64: 0,32
         const int tn = 32 * int(sg & 1u);    // 0 or 32
         const short2 fc = Loader::fragCoord(lane);
         const int rows_left = tile_rows - tm;
         const bool sg_active = rows_left > 0;
         const bool has_hi_m = rows_left > 16;
 
-        const device bfloat* x_base = reinterpret_cast<const device bfloat*>(b.qs__op_x);
         uint64_t off00 = 0u, off01 = 0u, off10 = 0u, off11 = 0u;
         if (sg_active) {
             Loader::computeRowOffsets(b, row_start, tile_rows, tm, K, fc, off00, off01, off10, off11);
         }
-        const device bfloat* x00 = x_base + off00;
-        const device bfloat* x01 = x_base + off01;
-        const device bfloat* x10 = x_base + off10;
-        const device bfloat* x11 = x_base + off11;
 
         metal::vec<float, 8> c00 = metal::vec<float, 8>(0.0f);
         metal::vec<float, 8> c01 = metal::vec<float, 8>(0.0f);
@@ -467,23 +479,35 @@ struct NaxBf16MoeCompactQ4G64Core {
         metal::vec<float, 8> c11 = metal::vec<float, 8>(0.0f);
 
         const threadgroup qs_native_bf16* wt0 = ws + tn * BKP;
-        const int K_it = K >> 6;
 
         if constexpr (kDoubleBuf) {
+            const uint64_t kw_u32 = uint64_t(K >> 3);
+            const uint64_t kg = uint64_t(K >> 6);
+            const device uint32_t* wsrc_base = reinterpret_cast<const device uint32_t*>(b.qs__op_w_q)
+                + wrow * kw_u32 + uint64_t(bj >> 3);
+            const device bfloat* ws_base = reinterpret_cast<const device bfloat*>(b.qs__op_w_s) + wrow * kg;
+            const device bfloat* wb_base = reinterpret_cast<const device bfloat*>(b.qs__op_w_b) + wrow * kg;
+            const device bfloat* x_base = reinterpret_cast<const device bfloat*>(b.qs__op_x);
+            const device bfloat* x00 = x_base + off00;
+            const device bfloat* x01 = x_base + off01;
+            const device bfloat* x10 = x_base + off10;
+            const device bfloat* x11 = x_base + off11;
+
             threadgroup qs_native_bf16* wdst1 = wdst0 + kTile;
             const threadgroup qs_native_bf16* wt1 = wt0 + kTile;
+            const int K_it = K >> 6;
 
             uint2 wv = uint2(0u);
             float sc = 0.0f;
             float bi_v = 0.0f;
-            Loader::template fetchWeightQ4G64<Bindings>(wsrc_base, ws_base, wb_base, 0, wv, sc, bi_v);
+            Loader::fetchWeightQ4G64(wsrc_base, ws_base, wb_base, 0, wv, sc, bi_v);
             Loader::storeWeightQ4G64(wv, sc, bi_v, wdst0);
             metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
             for (int kb = 0; kb < K_it; ++kb) {
                 const bool more = (kb + 1) < K_it;
                 if (more) {
-                    Loader::template fetchWeightQ4G64<Bindings>(wsrc_base, ws_base, wb_base, kb + 1, wv, sc, bi_v);
+                    Loader::fetchWeightQ4G64(wsrc_base, ws_base, wb_base, kb + 1, wv, sc, bi_v);
                 }
 
                 if (sg_active) {
@@ -516,17 +540,20 @@ struct NaxBf16MoeCompactQ4G64Core {
                 }
             }
         } else {
-            for (int kb = 0; kb < K_it; ++kb) {
+            // Verbatim main BM=64 2-barrier K-loop and load order (a00..a11 -> b00..b11 -> 4 MMAs).
+            for (int k = 0; k < K; k += 64) {
                 metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-                Loader::loadWeightTileQ4G64Bm64(wsrc_base, ws_base, wb_base, kb, wdst0);
+                Loader::loadWeightTileQ4G64(b, wrow, K, k, bj, wdst0);
                 metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
                 if (sg_active) {
-                    const int k = kb << 6;
                     #pragma clang loop unroll(disable)
                     for (short kk1 = 0; kk1 < 64; kk1 += 32) {
-                        const metal::vec<bfloat, 8> a00 = Loader::loadAFragPairPtr(x00, x01, k + int(kk1) + 0);
-                        const metal::vec<bfloat, 8> a01 = Loader::loadAFragPairPtr(x00, x01, k + int(kk1) + 16);
+                        const metal::vec<bfloat, 8> a00 = Loader::loadAFragPair(b, off00, off01, k + int(kk1) + 0);
+                        const metal::vec<bfloat, 8> a01 = Loader::loadAFragPair(b, off00, off01, k + int(kk1) + 16);
+                        const metal::vec<bfloat, 8> a10 = Loader::loadAFragPair(b, off10, off11, k + int(kk1) + 0);
+                        const metal::vec<bfloat, 8> a11 = Loader::loadAFragPair(b, off10, off11, k + int(kk1) + 16);
+
                         const metal::vec<bfloat, 8> b00 = Loader::loadBFrag(wt0 + 0  * BKP + int(kk1) + 0,  fc);
                         const metal::vec<bfloat, 8> b01 = Loader::loadBFrag(wt0 + 0  * BKP + int(kk1) + 16, fc);
                         const metal::vec<bfloat, 8> b10 = Loader::loadBFrag(wt0 + 16 * BKP + int(kk1) + 0,  fc);
@@ -534,13 +561,8 @@ struct NaxBf16MoeCompactQ4G64Core {
 
                         Loader::mma16x32x16(c00, c01, a00, b00, b10);
                         Loader::mma16x32x16(c00, c01, a01, b01, b11);
-
-                        if (has_hi_m) {
-                            const metal::vec<bfloat, 8> a10 = Loader::loadAFragPairPtr(x10, x11, k + int(kk1) + 0);
-                            const metal::vec<bfloat, 8> a11 = Loader::loadAFragPairPtr(x10, x11, k + int(kk1) + 16);
-                            Loader::mma16x32x16(c10, c11, a10, b00, b10);
-                            Loader::mma16x32x16(c10, c11, a11, b01, b11);
-                        }
+                        Loader::mma16x32x16(c10, c11, a10, b00, b10);
+                        Loader::mma16x32x16(c10, c11, a11, b01, b11);
                     }
                 }
             }
@@ -573,7 +595,7 @@ struct NaxBf16MoeCompactQ4G64Core {
         } else {
             storeDownRow<Store>(b, row_start, tm, lr00, rows_left, ldy, out_col, c00_lo, c01_lo);
             storeDownRow<Store>(b, row_start, tm, lr01, rows_left, ldy, out_col, c00_hi, c01_hi);
-            if (has_hi_m) {
+            if (!kDoubleBuf || has_hi_m) {
                 const metal::vec<float, 4> c10_lo(c10[0], c10[1], c10[2], c10[3]);
                 const metal::vec<float, 4> c10_hi(c10[4], c10[5], c10[6], c10[7]);
                 const metal::vec<float, 4> c11_lo(c11[0], c11[1], c11[2], c11[3]);
