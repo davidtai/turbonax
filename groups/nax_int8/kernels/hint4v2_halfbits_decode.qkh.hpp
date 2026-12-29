@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: Apache-2.0
+// Single-owner HINT4v2 half-bits 4-bit weight decoders and scale/shift parameter formulas.
+//
+// Shared across:
+//   - Unified MoE decode/verify (`moe_unified_decode_core.qkh.hpp`, M = 1..16)
+//   - Hybrid W4A16 BF16 prompt Cold/Hot S1 & S2 (`hint4l_moe_{grouped,hot}_s{1,2}_*.qkh.hpp`, M = 17..511)
+//   - Inline 4-bit Coop B256 NAX INT8 prompt S1 & S2 (`moe_coop_stage{1,2}_*.qkh.hpp`, M = 512..7168)
+//
+// All helpers live as `static QS_DEVICE QS_FORCEINLINE` methods inside zero-size tag structs
+// in `namespace qs_hooks` so untouched sibling graphs emit zero `-Wunneeded-internal-declaration`
+// warnings and preserve byte-identical LLVM AIR.
+
+#ifndef TNX_HINT4V2_HALFBITS_DECODE_QKH_HPP
+#define TNX_HINT4V2_HALFBITS_DECODE_QKH_HPP
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+#include <metal_stdlib>
+#endif
+
+namespace qs_hooks {
+
+/// Shared half-bits 4-bit code unpackers (2 codes per 32-bit integer op).
+/// A 4-bit code has sign in bit 3 and 3-bit magnitude `t` in bits `0..2`; `t * 384 + 192`
+/// forms the bits of an IEEE half whose exponent spaces the 8 magnitudes non-uniformly.
+/// Every rounded level lies in `[-127, +127]`, which is exact in `int8_t`, `bfloat`, and `float`.
+struct HalfBitsDecode {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    /// Direct f32 decode (zero int4 round-trip) for M=1..16 unified f32 dot products
+    /// and direct `char4` INT8 unpack.
+    static QS_DEVICE QS_FORCEINLINE void decode8_scale_shift_raw(
+        uint w, float s, float d, thread metal::float4& wa, thread metal::float4& wb
+    ) {
+        const uint4 t = uint4(w) >> uint4(0u, 4u, 8u, 12u);
+        const uint4 h = ((t & 0x00070007u) * 384u + 0x00C000C0u) | ((t & 0x00080008u) << 12u);
+        wa = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h))), s, d));
+        wb = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h >> 16u))), s, d));
+    }
+
+    /// Strict `+0.0`-canonical 8-weight f32 decode for strict-IEEE (`-fno-fast-math`) BF16 prompt kernels
+    /// (IEEE-754 `(-0.0f) + (+0.0f) == +0.0f`: 1 fadd vs `fptosi+sitofp`).
+    static QS_DEVICE QS_FORCEINLINE void decode8_scale_shift(
+        uint w, float s, float d, thread metal::float4& wa, thread metal::float4& wb
+    ) {
+        decode8_scale_shift_raw(w, s, d, wa, wb);
+        wa += 0.0f;
+        wb += 0.0f;
+    }
+
+    /// Strict `+0.0`-canonical 16-weight decode for Cold S1/S2 prompt kernels.
+    static QS_DEVICE QS_FORCEINLINE void decode16_scale_shift(
+        uint2 pw, float s, float d,
+        thread metal::float4& w0, thread metal::float4& w1,
+        thread metal::float4& w2, thread metal::float4& w3
+    ) {
+        decode8_scale_shift(pw.x, s, d, w0, w1);
+        decode8_scale_shift(pw.y, s, d, w2, w3);
+    }
+
+    /// Decodes 8 packed 4-bit weights (`w`) to 8 `bfloat` values packed in `uint4`
+    /// for BF16 NAX threadgroup staging (exact since `[-127, +127]` integers are exact in BF16,
+    /// and `+ 0.0f` under `-fno-fast-math` guarantees `+0.0` sign matching INT8 unpack/quantizer tables).
+    static QS_DEVICE QS_FORCEINLINE uint4 decode8_scale_shift_bf16_u4(uint w, float s, float d) {
+        metal::float4 wa, wb;
+        decode8_scale_shift(w, s, d, wa, wb);
+        const metal::vec<bfloat, 4> ba = metal::vec<bfloat, 4>(wa);
+        const metal::vec<bfloat, 4> bb = metal::vec<bfloat, 4>(wb);
+        return uint4(as_type<uint2>(ba), as_type<uint2>(bb));
+    }
+
+    /// Decodes 16 packed 4-bit weights (`pw`) to 16 signed `int8_t` bytes packed in `uint4`
+    /// for NAX INT8 threadgroup staging (exact since `[-127, +127]` integers fit in `int8_t`
+    /// directly via single-step `char4(rint(...))` without an intermediate `int4` or `+0.0f`).
+    static QS_DEVICE QS_FORCEINLINE uint4 unpack_chunk16_scale_shift_i8(uint2 pw, float s, float d) {
+        metal::float4 w0, w1, w2, w3;
+        decode8_scale_shift_raw(pw.x, s, d, w0, w1);
+        decode8_scale_shift_raw(pw.y, s, d, w2, w3);
+        return uint4(
+            as_type<uint>(metal::char4(w0)),
+            as_type<uint>(metal::char4(w1)),
+            as_type<uint>(metal::char4(w2)),
+            as_type<uint>(metal::char4(w3))
+        );
+    }
+#endif
+};
+
+/// HINT4v2 (16s x 16d, 4.625 bpw, `halfbits-s384-o192-ns16-nd16-b13-d18-abs`):
+/// 8-bit `u8` selector (`[E, N, K/16]`): low 4 bits = scale `m` in `0..15`, high 4 bits = shift `k` in `0..15`.
+/// Exact FMA order verified against all 4096 `(sel, code)` f64 levels (0 mismatches, min tie margin 2.59e-4).
+struct Hint4v2S16D16Params {
+    QS_STATIC_CONSTEXPR bool kMs8Bit = true;
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    static QS_DEVICE QS_FORCEINLINE void decode_sd(uint sel, thread float& s, thread float& d) {
+        constexpr float kScale = 0x1.0f06b0p+14f;
+        constexpr float kShift = 0x1.4a1c1ep+0f;
+        s = float((sel & 0xFu) + 13u) * kScale;
+        d = metal::fma(float(sel >> 4u), 2.0f * kShift, -15.0f * kShift);
+    }
+#endif
+};
+
+} // namespace qs_hooks
+
+#endif // TNX_HINT4V2_HALFBITS_DECODE_QKH_HPP
