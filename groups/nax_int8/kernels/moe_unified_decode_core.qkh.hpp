@@ -641,11 +641,11 @@ struct MoeHint4G16Decoder {
         const uint sub0 = chunk32 << 1u;
         const uint sub1 = sub0 + 1u;
 
-        float acc_g = 0.0f;
-        float acc_u = 0.0f;
         if (LevelsT::kMs8Bit && no_prefetch) {
             // Non-prefetch `g0 += 4` loop for `s16d16` verify (`M = 2..16`, `c4` TG=(32,4,1)):
             // frees software-prefetch registers across K=2048 while preserving exact 0-ULP order.
+            float acc_g = 0.0f;
+            float acc_u = 0.0f;
             for (uint g0 = 0u; g0 < nb; g0 += 4u) {
                 const uint g = g0 + blk4;
                 const uint w_off = (g0 << 7u) + w_lane_off;
@@ -670,6 +670,8 @@ struct MoeHint4G16Decoder {
                 acc_g = metal::fma(dg0 + dg1, wsg_cur, acc_g);
                 acc_u = metal::fma(du0 + du1, wsu_cur, acc_u);
             }
+            out_g = metal::simd_sum(acc_g);
+            out_u = metal::simd_sum(acc_u);
         } else {
             // Exact software double-buffered prefetch matching `Hint4lMoeDecodeS1SharedFastCore`.
             uint4 pwg_cur = *reinterpret_cast<const device uint4*>(wg_row + w_lane_off);
@@ -680,6 +682,8 @@ struct MoeHint4G16Decoder {
             float wsg_cur = wsg[blk4];
             float wsu_cur = wsu[blk4];
 
+            float acc_g = 0.0f;
+            float acc_u = 0.0f;
             for (uint g0 = 0u; g0 < nb; g0 += 4u) {
                 uint4 pwg_nxt = uint4(0u);
                 uint4 pwu_nxt = uint4(0u);
@@ -732,9 +736,9 @@ struct MoeHint4G16Decoder {
                 wsg_cur = wsg_nxt;
                 wsu_cur = wsu_nxt;
             }
+            out_g = metal::simd_sum(acc_g);
+            out_u = metal::simd_sum(acc_u);
         }
-        out_g = metal::simd_sum(acc_g);
-        out_u = metal::simd_sum(acc_u);
     }
 
     template <typename Bindings>

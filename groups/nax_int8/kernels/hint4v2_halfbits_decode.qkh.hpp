@@ -113,8 +113,9 @@ struct Hint4v2S16D16Params {
     QS_STATIC_CONSTEXPR bool kMs8Bit = true;
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     static QS_DEVICE QS_FORCEINLINE void decode_sd(uint sel, thread float& s, thread float& d) {
-        constexpr float kScale = 0x1.0f06b0p+14f;
-        constexpr float kShift = 0x1.4a1c1ep+0f;
+        constexpr float kA = 126.8f / 1.18f;
+        constexpr float kScale = kA / 28.0f / (3712.0f / 16777216.0f);  // half(7 * 384 + 192) = 3712 / 2^24
+        constexpr float kShift = kA * (0.18f / 15.0f);
         s = float((sel & 0xFu) + 13u) * kScale;
         d = metal::fma(float(sel >> 4u), 2.0f * kShift, -15.0f * kShift);
     }
