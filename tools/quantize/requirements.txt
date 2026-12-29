@@ -1,0 +1,14 @@
+# TurboNAX quantizer dependencies (Python >= 3.10; tested on Python 3.12)
+#
+# CPU-only usage (verification, pack expansion, donor/layer splicing,
+# H1 comparison, dry-run inspection, synthetic H256 SQNR shootout, CPU tests):
+numpy>=1.26
+
+# Apple Silicon GPU quantization (quantize_hint4l.py, hint_v2.py build/probe,
+# splice_trunk.py build, quantize_ple_ngram.py convert/proxy/expand/selftest,
+# collect_h1.py). Tested with MLX 0.33 on macOS Apple Silicon.
+mlx>=0.30; sys_platform == "darwin" and platform_machine == "arm64"
+
+# Optional (separate environment): Qwen4-35B-A3B Hessian collection via
+# `collect_h1.py collect --forward omlx` requires oMLX (>= 0.8.5) and mlx-vlm.
+# See tools/quantize/README.md for setup instructions.

@@ -22,8 +22,8 @@ This tool sums x^T x per input:
   - trunk inputs, the full K x K: the attention input (q, k, v, the QSA indexer's index_qk_proj; GDN in_proj_qkv and
     in_proj_z), o_proj's and out_proj's inputs, the shared expert's two inputs, each hyper-connection's down and up
     inputs (the layers' and the final mixer's), the PLE key/value input, and lm_head's input;
-  - each routed expert's inputs (gate_up and down), as the 256 x 256 diagonal blocks per expert (yaqa_sketch.py's
-    "blocks256" form, the form the GPTQ-RP pack was rounded with), with each expert's routed-token count.
+  - each routed expert's inputs (gate_up and down), as the 256 x 256 diagonal blocks per expert ("blocks256" form,
+    the form the standard GPTQ recipe rounds with), with each expert's routed-token count.
 
 The sums are f32. A sum whose input is exactly bf16 runs on the matrix units with f32 accumulation (exact products;
 formats/mlx_f32.py check_split_matmul measures it first); any other input runs as plain f32 matmul (check_f32_matmul).
@@ -59,7 +59,13 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import numpy as np
+try:
+    import numpy as np
+except ModuleNotFoundError as exc:
+    raise SystemExit(
+        f"Missing required dependency ({exc}). Install requirements first:\n"
+        f"  pip install -r {Path(__file__).resolve().parent / 'requirements.txt'}"
+    ) from None
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -279,10 +285,16 @@ def load_omlx(model_dir: Path):
     managers, then materialize_lazy_state. The processor is not loaded (it needs the checkpoint's remote code).
     Returns (model, record)."""
     import importlib.metadata as im
-    from omlx.engine import vlm as ovlm
-    from omlx.model_settings import ModelSettings
-    from omlx.utils.model_loading import materialize_lazy_state, maybe_apply_pre_load_patches
-    from mlx_vlm.utils import get_model_path, load_model
+    try:
+        from omlx.engine import vlm as ovlm
+        from omlx.model_settings import ModelSettings
+        from omlx.utils.model_loading import materialize_lazy_state, maybe_apply_pre_load_patches
+        from mlx_vlm.utils import get_model_path, load_model
+    except ModuleNotFoundError as exc:
+        raise SystemExit(
+            f"collect --forward omlx requires oMLX (>= 0.8.5) and mlx-vlm ({exc}). "
+            "Run this step inside an oMLX Python environment; see tools/quantize/README.md."
+        ) from None
 
     settings = ModelSettings()
     name = str(model_dir)
@@ -490,7 +502,7 @@ def forward_batch_omlx(model, taps: OmlxTaps, toks: np.ndarray, sums: Sums, want
 
 
 def mem_guard(limit_gib: Optional[float], cache_gib: Optional[float]) -> None:
-    """MLX's cache and memory limits and a 1 s thread that ends the process past limit_gib (yaqa_sketch.py's guard)."""
+    """MLX's cache and memory limits plus a 1 s watchdog thread that exits the process past limit_gib."""
     if cache_gib is not None:
         mx.set_cache_limit(int(cache_gib * 2 ** 30))
     if limit_gib is None:
@@ -524,8 +536,13 @@ def collect(args: argparse.Namespace) -> int:
     out = args.out
     part = out.with_name(out.name + ".partial")
     if out.exists() or part.exists():
-        raise SystemExit(f"{out} or {part} exists: never overwritten (move leftovers to ~/hold/)")
-    cfg = json.loads((args.model / "config.json").read_text())
+        raise SystemExit(f"{out} or {part} exists: never overwritten (remove or rename the existing directory first)")
+    cfg_path = args.model / "config.json"
+    if not cfg_path.is_file():
+        raise SystemExit(f"{args.model}: missing config.json")
+    if not Path(args.tokens).is_file():
+        raise SystemExit(f"{args.tokens}: calibration tokens .npy file not found")
+    cfg = json.loads(cfg_path.read_text())
     tc = cfg.get("text_config", cfg)
     tok_all = np.load(args.tokens, mmap_mode="r")
     if tok_all.ndim != 2:
@@ -676,8 +693,7 @@ def collect(args: argparse.Namespace) -> int:
 
 def write_counts(args, sums: Sums, part: Path, out: Path, fwd_rec: dict, calib_meta: dict, tok_sha: str, n_seq: int,
                  ctx: int, B: int, nll0: Optional[float], t_start: float) -> int:
-    """--counts-only's output: <out>/h1/<bank>.tokens.npy (each routed expert's routed-token count, the file
-    splice_trunk.py mixfq --tokens and alloc_sens.py read) and meta.json; no H1."""
+    """--counts-only's output: <out>/h1/<bank>.tokens.npy (each routed expert's routed-token count) and meta.json; no H1."""
     (part / "h1").mkdir(parents=True)
     bank_rec: Dict[str, dict] = {}
     for bank in sorted(sums.experts):
@@ -759,6 +775,9 @@ def _rel_fro(a: np.ndarray, b: np.ndarray, axes=None) -> np.ndarray:
 def compare(args: argparse.Namespace) -> int:
     """Two H1 dirs: the same sites and banks (else exit 1), and each one's relative Frobenius difference (new vs ref)."""
     new, ref = args.new, args.ref
+    for d in (new, ref):
+        if not (d / "meta.json").is_file():
+            raise SystemExit(f"{d}: missing meta.json (expected a collect_h1.py output directory)")
     mn, mr = (json.loads((d / "meta.json").read_text()) for d in (new, ref))
     print(f"compare: new {new} ({mn.get('forward', 'e2e')}, {mn['sequences']} x {mn['ctx']}) "
           f"vs ref {ref} ({mr.get('forward', 'e2e')}, {mr['sequences']} x {mr['ctx']})")
@@ -932,31 +951,42 @@ def selftest(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     """The command line: the one owner of collect's defaults (tests/standard_recipe_test.py parses through it). The
     defaults are the standard recipe's: --forward omlx, --batch 1."""
-    ap = argparse.ArgumentParser(description="GPTQ H1 for every quantized linear of Qwen4-35B-A3B (MLX, a box)")
+    ap = argparse.ArgumentParser(
+        description=(
+            "Collect H256-rotated GPTQ Hessians (H1 = mean x^T x) for Qwen4-35B-A3B in MLX.\n\n"
+            "Examples:\n"
+            "  # Collect Hessians inside an oMLX environment (Apple Silicon)\n"
+            "  python3 tools/quantize/collect_h1.py collect --model ./Qwen4-35B-A3B \\\n"
+            "      --tokens ./calib.npy --out ./h1-out --cache-limit-gib 16 --mem-limit-gib 240\n\n"
+            "  # Compare two Hessian directories on CPU (no MLX required)\n"
+            "  python3 tools/quantize/collect_h1.py compare ./h1-new ./h1-ref"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("selftest")
-    c = sub.add_parser("collect")
-    c.add_argument("--model", type=Path, required=True, help="the BF16 source checkpoint")
-    c.add_argument("--tokens", type=Path, required=True, help="int [sequences, ctx] .npy (yaqa_calib*.py)")
-    c.add_argument("--out", type=Path, required=True, help="written as <out>.partial, renamed at the end")
-    c.add_argument("--max-seqs", type=int, default=None)
-    c.add_argument("--batch", type=int, default=1, help="sequences a forward (default 1, the standard recipe)")
-    c.add_argument("--split-layers", type=str, default="", help="these layers' inputs also keep fit / held-out sums")
-    c.add_argument("--split-at", type=int, default=1536, help="the first held-out sequence")
-    c.add_argument("--max-nll", type=float, default=6.0)
-    c.add_argument("--no-nax", action="store_true", help="every sum as plain f32 matmul (slower)")
-    c.add_argument("--full-k-layers", default="", help="sum only these layers' routed experts, each expert's whole K x K")
-    c.add_argument("--seq-start", type=int, default=0, help="the first calibration sequence read (with --max-seqs: a range)")
+    sub.add_parser("selftest", help="Verify Gram rotation and MLX f32/matrix-unit accumulation on synthetic data (GPU/MLX)")
+    c = sub.add_parser("collect", help="Run calibration forward pass and write H256-rotated H1 Hessians (GPU/MLX + oMLX)")
+    c.add_argument("--model", type=Path, required=True, help="16-bit BF16 Qwen4 source checkpoint directory")
+    c.add_argument("--tokens", type=Path, required=True, help="2D int32/int64 .npy token-ID array of shape [sequences, ctx]")
+    c.add_argument("--out", type=Path, required=True, help="Output directory (written as <out>.partial, renamed on completion)")
+    c.add_argument("--max-seqs", type=int, default=None, help="Maximum calibration sequences to process (default: all)")
+    c.add_argument("--batch", type=int, default=1, help="Sequences per forward pass (default: 1)")
+    c.add_argument("--split-layers", type=str, default="", help="Layer indices/ranges whose inputs also save fit/held-out splits")
+    c.add_argument("--split-at", type=int, default=1536, help="First held-out sequence index when --split-layers is set (default: 1536)")
+    c.add_argument("--max-nll", type=float, default=6.0, help="Sanity ceiling for sequence-0 next-token NLL in nats (default: 6.0)")
+    c.add_argument("--no-nax", action="store_true", help="Accumulate all sums as plain f32 matmul (slower)")
+    c.add_argument("--full-k-layers", default="", help="Sum only these layers' routed experts as full K x K per expert")
+    c.add_argument("--seq-start", type=int, default=0, help="First calibration sequence index to read (default: 0)")
     c.add_argument("--counts-only", action="store_true",
-                   help="write only each routed expert's routed-token counts (h1/<bank>.tokens.npy) and meta.json, no H1")
-    c.add_argument("--mem-limit-gib", type=float, default=None)
-    c.add_argument("--cache-limit-gib", type=float, default=None)
+                   help="Write only per-expert routed-token counts (h1/<bank>.tokens.npy) and meta.json, no H1 matrices")
+    c.add_argument("--mem-limit-gib", type=float, default=None, help="Hard process memory ceiling in GiB (watchdog guard)")
+    c.add_argument("--cache-limit-gib", type=float, default=None, help="MLX buffer cache limit in GiB")
     c.add_argument("--forward", choices=("omlx",), default="omlx",
-                   help="omlx (the standard recipe) = oMLX's own model (run in oMLX's Python)")
-    p = sub.add_parser("compare")
-    p.add_argument("new", type=Path)
-    p.add_argument("ref", type=Path)
-    p.add_argument("--json", type=Path, default=None)
+                   help="Forward pass implementation: omlx (oMLX's Qwen4 model; run inside oMLX's Python)")
+    p = sub.add_parser("compare", help="Compare two collected H1 directories by relative Frobenius distance (CPU)")
+    p.add_argument("new", type=Path, help="Candidate H1 output directory")
+    p.add_argument("ref", type=Path, help="Reference H1 output directory")
+    p.add_argument("--json", type=Path, default=None, help="Optional path to save detailed comparison report as JSON")
     return ap
 
 

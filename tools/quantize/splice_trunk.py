@@ -27,7 +27,7 @@ plugin picks each layer's expert decoder from its tensors' dtypes. config.json n
 `hint4l_quant.mixed_layers` (format_records.py). donor-check re-reads the new pack against both.
 
 layers (per-layer allocation): every trunk layer's routed expert banks (gate_up and down together) in the format a plan
-names (alloc_sens.py layers: {"layers": {"<layer>": "M" | "L" | "XL" | "H8"}}), byte for byte from that format's pack
+JSON names ({"layers": {"<layer>": "M" | "L" | "XL" | "H8"}}), byte for byte from that format's pack
 (HINT4M, HINT4L, HINT4XL, HINT8, all GPTQ from the same Hessians); a layer in the base's own format keeps the base's
 bytes. The donor splice's shard writer and check, with one donor per bank. config.json names the layers in another
 format than `expert_format` in `hint4l_quant.mixed_layers`, and the plan in hint_layer_splice. layers-check re-reads the
@@ -48,7 +48,13 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import numpy as np
+try:
+    import numpy as np
+except ModuleNotFoundError as exc:
+    raise SystemExit(
+        f"Missing required dependency ({exc}). Install requirements first:\n"
+        f"  pip install -r {Path(__file__).resolve().parent / 'requirements.txt'}"
+    ) from None
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -60,6 +66,7 @@ from formats.gpu_lut import RoundForm, round_tensor  # noqa: E402
 from formats.job_memory import admit, read_range, tensor_bill  # noqa: E402
 from formats.job_memory import sha256_file as sha256_nocache  # noqa: E402
 
+_DEFAULT_ROUND_TENSOR = round_tensor
 PACK_FILES = ("config.json", "model.safetensors.index.json", "hint4l_report.json")
 
 
@@ -77,7 +84,12 @@ def hint8_linears(hdr: Dict[str, Any]) -> List[str]:
 class Source:
     def __init__(self, root: Path):
         self.root = root
-        self.wm = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
+        idx_path = root / "model.safetensors.index.json"
+        if not idx_path.is_file():
+            raise SystemExit(
+                f"{root}: missing model.safetensors.index.json (expected a sharded safetensors checkpoint/pack directory)"
+            )
+        self.wm = json.loads(idx_path.read_text())["weight_map"]
         self.hdrs: Dict[str, Tuple[Dict[str, Any], int]] = {}
 
     def read(self, name: str) -> Tuple[str, List[int], bytes]:
@@ -173,10 +185,16 @@ def build(a: argparse.Namespace) -> int:
         hdr_s, _ = qh.read_safetensors_header(a.base / sname)
         for b in hint8_linears(hdr_s):
             peak = max(peak, tensor_bill(hdr_s[f"{b}.weight"]["shape"], hdr_s[f"{b}.weight"]["shape"][-1]))
+    if round_tensor is _DEFAULT_ROUND_TENSOR and not qh.is_gpu_available():
+        raise SystemExit(
+            "splice_trunk.py build requires an Apple Silicon Metal GPU with MLX installed "
+            "(pip install -r tools/quantize/requirements.txt). "
+            "Subcommands `check`, `donor`, `donor-check`, `layers`, and `layers-check` run on CPU."
+        )
     admit(peak + max(os.path.getsize(a.base / sname) for sname in shards), f"splice_trunk build {a.dst}")
     part = a.dst.with_name(a.dst.name + ".partial")
     if part.exists():
-        raise SystemExit(f"{part} exists (move it to ~/hold/)")
+        raise SystemExit(f"{part} exists: remove or rename the leftover .partial directory first")
     part.mkdir(parents=True)
     rep: List[Dict[str, Any]] = []
     for s in shards:
@@ -373,7 +391,7 @@ def donor(a: argparse.Namespace) -> int:
         raise SystemExit(f"{a.dst} exists: never overwritten")
     part = a.dst.with_name(a.dst.name + ".partial")
     if part.exists():
-        raise SystemExit(f"{part} exists (move it to ~/hold/)")
+        raise SystemExit(f"{part} exists: remove or rename the leftover .partial directory first")
     layers = qh._parse_layer_set(a.layers)
     if not layers:
         raise SystemExit("--layers names no layer")
@@ -523,7 +541,7 @@ def layers_splice(a: argparse.Namespace) -> int:
         raise SystemExit(f"{a.dst} exists: never overwritten")
     part = a.dst.with_name(a.dst.name + ".partial")
     if part.exists():
-        raise SystemExit(f"{part} exists (move it to ~/hold/)")
+        raise SystemExit(f"{part} exists: remove or rename the leftover .partial directory first")
     plan = json.loads(a.plan.read_text())["layers"]
     packs = {k: Path(v) for k, v in (x.split("=", 1) for x in a.pack)}
     if not getattr(a, "pack_name", None):
@@ -624,37 +642,52 @@ def decode_bank(src: "Source", b: str, m8_lut: Optional[np.ndarray]) -> Tuple[np
 def build_parser() -> argparse.ArgumentParser:
     """The command line (tests/round_tensor_test.py parses through it). build has no --workers and no device switch:
     it rounds on the GPU, the shards in turn."""
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap = argparse.ArgumentParser(
+        description=(
+            "Splice GPTQ-rounded HINT8 trunks or donor/per-layer routed expert banks into existing packs.\n\n"
+            "Examples:\n"
+            "  # Re-round an RTN HINT8 trunk with GPTQ (GPU/MLX)\n"
+            "  python3 tools/quantize/splice_trunk.py build --base ./base --src ./bf16 --hessians ./h1 --dst ./pack-gptq-trunk\n\n"
+            "  # Splice selected layers' routed experts from a donor pack (CPU)\n"
+            "  python3 tools/quantize/splice_trunk.py donor --base ./base --donor ./hint8-pack --dst ./mixed --layers 0-3,38-39"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     sub = ap.add_subparsers(dest="cmd", required=True)
-    b = sub.add_parser("build")
-    b.add_argument("--base", type=Path, required=True)
-    b.add_argument("--src", type=Path, required=True)
-    b.add_argument("--hessians", type=Path, required=True)
-    b.add_argument("--dst", type=Path, required=True)
-    b.add_argument("--gptq-damp", type=float, default=0.01)
-    c = sub.add_parser("check")
-    c.add_argument("--base", type=Path, required=True)
-    c.add_argument("--dst", type=Path, required=True)
-    dn = sub.add_parser("donor")
-    dn.add_argument("--base", type=Path, required=True)
-    dn.add_argument("--donor", type=Path, required=True)
-    dn.add_argument("--dst", type=Path, required=True)
-    dn.add_argument("--layers", required=True, help="trunk layers whose routed expert banks come from --donor, e.g. 0-9,20")
-    dn.add_argument("--workers", type=int, default=4)
-    dk = sub.add_parser("donor-check")
-    dk.add_argument("--base", type=Path, required=True)
-    dk.add_argument("--donor", type=Path, required=True)
-    dk.add_argument("--dst", type=Path, required=True)
-    ls_ = sub.add_parser("layers")
-    ls_.add_argument("--base", type=Path, required=True)
-    ls_.add_argument("--plan", type=Path, required=True, help="alloc_sens.py layers' plan: {\"layers\": {\"<layer>\": M|L|XL|H8}}")
-    ls_.add_argument("--pack", action="append", default=[], help="NAME=DIR for M, XL, H8 (and L if the base is not HINT4L)")
-    ls_.add_argument("--dst", type=Path, required=True)
-    ls_.add_argument("--pack-name", required=True, help="the spliced pack's name, written to the marker (hint4l_quant.pack_name)")
-    ls_.add_argument("--workers", type=int, default=4)
-    lk = sub.add_parser("layers-check")
-    lk.add_argument("--base", type=Path, required=True)
-    lk.add_argument("--dst", type=Path, required=True)
+    b = sub.add_parser("build", help="Re-round a base pack's RTN HINT8 trunk linears with GPTQ (GPU/MLX)")
+    b.add_argument("--base", type=Path, required=True, help="Base pack directory with an RTN HINT8 trunk")
+    b.add_argument("--src", type=Path, required=True, help="16-bit source safetensors checkpoint directory")
+    b.add_argument("--hessians", type=Path, required=True, help="Collected H1 Hessian directory (e.g. <h1-out>/h1)")
+    b.add_argument("--dst", type=Path, required=True, help="Destination pack directory (must not exist)")
+    b.add_argument("--gptq-damp", type=float, default=0.01, help="Diagonal damping fraction for GPTQ (default: 0.01)")
+
+    c = sub.add_parser("check", help="Verify a `splice_trunk.py build` pack against its base (CPU)")
+    c.add_argument("--base", type=Path, required=True, help="Base pack directory")
+    c.add_argument("--dst", type=Path, required=True, help="Spliced pack directory to verify")
+
+    dn = sub.add_parser("donor", help="Replace selected layers' routed expert banks byte-for-byte from a donor pack (CPU)")
+    dn.add_argument("--base", type=Path, required=True, help="Base pack directory")
+    dn.add_argument("--donor", type=Path, required=True, help="Donor pack (or 16-bit source) supplying replacement expert banks")
+    dn.add_argument("--dst", type=Path, required=True, help="Destination pack directory (must not exist)")
+    dn.add_argument("--layers", required=True, help="Trunk layer indices/ranges whose routed expert banks come from --donor, e.g. 0-9,20")
+    dn.add_argument("--workers", type=int, default=4, help="Parallel shard worker processes (default: 4)")
+
+    dk = sub.add_parser("donor-check", help="Verify a `donor` splice against its base and donor packs (CPU)")
+    dk.add_argument("--base", type=Path, required=True, help="Base pack directory")
+    dk.add_argument("--donor", type=Path, required=True, help="Donor pack directory")
+    dk.add_argument("--dst", type=Path, required=True, help="Spliced pack directory to verify")
+
+    ls_ = sub.add_parser("layers", help="Assemble a mixed per-layer expert pack from a JSON layer allocation plan (CPU)")
+    ls_.add_argument("--base", type=Path, required=True, help="Base pack directory")
+    ls_.add_argument("--plan", type=Path, required=True, help="JSON plan mapping layers to formats: {\"layers\": {\"<layer>\": \"M\"|\"L\"|\"XL\"|\"H8\"}}")
+    ls_.add_argument("--pack", action="append", default=[], help="Donor pack mapping NAME=DIR for M, XL, H8 (and L if base is not HINT4L)")
+    ls_.add_argument("--dst", type=Path, required=True, help="Destination pack directory (must not exist)")
+    ls_.add_argument("--pack-name", required=True, help="Pack name recorded in config.json (hint4l_quant.pack_name)")
+    ls_.add_argument("--workers", type=int, default=4, help="Parallel shard worker processes (default: 4)")
+
+    lk = sub.add_parser("layers-check", help="Verify a `layers` splice against its base and recorded donor packs (CPU)")
+    lk.add_argument("--base", type=Path, required=True, help="Base pack directory")
+    lk.add_argument("--dst", type=Path, required=True, help="Spliced pack directory to verify")
     return ap
 
 

@@ -105,7 +105,10 @@ def is_gpu_available() -> bool:
 
 def _require_gpu():
     if not is_gpu_available():
-        raise RuntimeError("MLX Metal GPU is not available (run under a Python with MLX on Apple silicon)")
+        raise RuntimeError(
+            "MLX Metal GPU is not available. GPU quantization requires macOS on Apple Silicon "
+            "with MLX installed (pip install -r tools/quantize/requirements.txt)."
+        )
     check_f32_matmul()
 
 

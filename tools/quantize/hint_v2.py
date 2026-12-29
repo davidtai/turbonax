@@ -1,32 +1,44 @@
 #!/usr/bin/env python3
-"""Width-parameterized HINT3–HINT6 v2 quantizer (turbonax #268, #292): 16s x 16d half-bits formula, zero LUT.
+"""Width-parameterized HINT2–HINT6 v2 quantizer (table-free half-bits formula, zero LUT).
 
     hint_v2.py probe  --src <16-bit source> --hessians <dir> --out <probe.json>
-                      [--bits 3|4|5|6] [--scope experts|trunk|all] [--layers 5,20,35] [--experts 32] [--tables ...]
+                      [--bits 2|3|4|5|6] [--scope experts|trunk|all] [--layers 5,20,35] [--experts 32] [--tables ...]
     hint_v2.py build  --src <16-bit source> --hessians <dir> --base <pack> --dst <pack>
-                      [--bits 3|4|5|6] [--trunk-bits 3|4|5|6] [--down-bits 3|4|5|6]
+                      [--bits 2|3|4|5|6] [--trunk-bits 2|3|4|5|6] [--down-bits 2|3|4|5|6]
                       [--scope experts|trunk|all] [--emit-as-hint8]
     hint_v2.py expand --pack <v2 or HINT4L pack> --dst <int8 pack>
-                      [--bits 3|4|5|6] [--trunk-bits 3|4|5|6] [--down-bits 3|4|5|6]
+                      [--bits 2|3|4|5|6] [--trunk-bits 2|3|4|5|6] [--down-bits 2|3|4|5|6]
                       [--scope experts|trunk|all]
     hint_v2.py check  --base <base pack> --pack <v2 pack> [--expanded <int8 pack>]
-                      [--bits 3|4|5|6] [--trunk-bits 3|4|5|6] [--down-bits 3|4|5|6]
+                      [--bits 2|3|4|5|6] [--trunk-bits 2|3|4|5|6] [--down-bits 2|3|4|5|6]
                       [--scope experts|trunk|all]
     hint_v2.py restate --pack <pack> [--check] [--table <n-gram table folder>] [--mixed-layers hint8=0-3,7 ...]
 
 probe:  rounds routed expert banks and/or dense trunk linears with GPTQ on the collected Hessians for the selected
-        width table (or explicit --tables) against HINT4L and writes relative Hessian-weighted errors.
+        width table (or explicit --tables) against HINT4L and writes relative Hessian-weighted errors (requires MLX).
 build:  rounds the targeted scope (experts, trunk, or all) with the standard recipe's settings using the canonical
-        HINT{3,4,5,6} v2 table (16s x 16d, 8-bit U8 selectors, b256-plane single-tensor packing); every other tensor
-        keeps the base pack's bytes (untouched shards are hard links). Mirrors `hint4_v2` on 4-bit expert packs.
+        HINT2–HINT6 v2 tables (HINT2: G8 4s x 8d 5-bit split-plane selectors; HINT3–HINT6: G16 16s x 16d 8-bit U8
+        selectors; b256-plane single-tensor packing). Untouched shards are hard links to --base (requires MLX).
+        Mirrors `hint4_v2` on uniform 4-bit expert packs.
 expand: decodes packed 3D routed experts ([E, N, K]) and/or 2D dense trunk/shared-expert linears ([N, K], row-major
         mscales [N, (K/256)*M_B] and reshaping scales to 1-D [N] when K == 256) losslessly to HINT8 (I8-H256-B256F)
-        for offline parity/KLD checks against the reference HINT8 path.
+        for offline parity/KLD checks against the reference HINT8 path (CPU-only, numpy).
 check:  verifies a v2 pack against its base (only targeted scope tensors differ; untouched tensors are byte-identical),
-        and an expanded pack against its packed source. A record in config.json that is not true is a failure.
+        and an expanded pack against its packed source (CPU-only, numpy). A record in config.json that is not true is a failure.
 restate: writes config.json again with true format records (format_records.py) and leaves the weights alone; with
-       --check it only says what it would change (exit 1 if anything). --mixed-layers names expert layers in another
-       format than the rest, for a pack from before `mixed_layers`.
+        --check it only says what it would change (exit 1 if anything). --mixed-layers names expert layers in another
+        format than the rest, for a pack from before `mixed_layers`.
+
+Examples:
+    # Uniform HINT4 v2 routed experts (4.625 bpw)
+    python3 tools/quantize/hint_v2.py build --src ./bf16 --hessians ./h1 --base ./base --dst ./pack-h4v2 --bits 4 --scope experts
+
+    # One-pass HINT4/2 (HINT4 trunk + canonical HINT2 G8 4s x 8d experts)
+    python3 tools/quantize/hint_v2.py build --src ./bf16 --hessians ./h1 --base ./base --dst ./pack-h4-h2 --bits 2 --trunk-bits 4 --scope all
+
+    # Expand and verify on CPU (no MLX required)
+    python3 tools/quantize/hint_v2.py expand --pack ./pack-h4-h2 --dst ./pack-h4-h2-i8
+    python3 tools/quantize/hint_v2.py check --base ./base --pack ./pack-h4-h2 --expanded ./pack-h4-h2-i8 --bits 2 --trunk-bits 4 --scope all
 """
 
 from __future__ import annotations
@@ -42,7 +54,13 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-import numpy as np
+try:
+    import numpy as np
+except ModuleNotFoundError as exc:
+    raise SystemExit(
+        f"Missing required dependency ({exc}). Install requirements first:\n"
+        f"  pip install -r {Path(__file__).resolve().parent / 'requirements.txt'}"
+    ) from None
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -83,6 +101,9 @@ from formats.formula_lut import (  # noqa: E402
 from formats.gpu_lut import RoundForm, round_tensor  # noqa: E402
 from formats.job_memory import after_tensor, read_range  # noqa: E402
 from formats.staging import begin_pack_dir, commit_pack_dir  # noqa: E402
+from formats.mlx_f32 import mx as _mx  # noqa: E402
+
+_DEFAULT_ROUND_TENSOR = round_tensor
 
 VALID_SCOPES = ("experts", "trunk", "all")
 _LEVELS_TO_BITS = {4: 2, 8: 3, 16: 4, 32: 5, 64: 6}
@@ -165,8 +186,16 @@ def pack_scope_targets(
     by `src`).
     """
     _ = src
-    wm = json.loads((pack_dir / "model.safetensors.index.json").read_text())["weight_map"]
-    cfg = json.loads((pack_dir / "config.json").read_text())
+    idx_path = pack_dir / "model.safetensors.index.json"
+    cfg_path = pack_dir / "config.json"
+    if not idx_path.is_file():
+        raise SystemExit(
+            f"{pack_dir}: missing model.safetensors.index.json (hint_v2 expects a sharded safetensors pack directory)"
+        )
+    if not cfg_path.is_file():
+        raise SystemExit(f"{pack_dir}: missing config.json")
+    wm = json.loads(idx_path.read_text())["weight_map"]
+    cfg = json.loads(cfg_path.read_text())
     shards = sorted(set(wm.values()))
     by_shard: Dict[str, List[Tuple[str, str]]] = {s: [] for s in shards}
 
@@ -352,7 +381,12 @@ def trunk_input(src: st.Source, hess: Path, b: str):
 
 def _h_error_2d(rot2d: np.ndarray, q2d: np.ndarray, sc_row: np.ndarray, h: Optional[np.ndarray]) -> Tuple[float, float]:
     """Return `(sum d^T H d, sum w^T H w)` for a 2D slice `[N, K]` with row-major scales `[N, K//256]`."""
-    import mlx.core as mx
+    mx = _mx
+    if mx is None:
+        raise RuntimeError(
+            "MLX is not installed or unavailable. `hint_v2.py probe`/`build` require Apple Silicon macOS with MLX "
+            "(pip install -r tools/quantize/requirements.txt)."
+        )
 
     N, K = rot2d.shape
     n_blk = K // 256
@@ -602,6 +636,11 @@ def finish(base: Path, part: Path, dst: Path, built: Dict[str, Any], wm: Dict[st
 
 
 def probe(a: argparse.Namespace) -> int:
+    if round_tensor is _DEFAULT_ROUND_TENSOR and not qh.is_gpu_available():
+        raise SystemExit(
+            "probe requires an Apple Silicon Metal GPU with MLX installed "
+            "(pip install -r tools/quantize/requirements.txt)."
+        )
     src = st.Source(a.src)
     scopes = scope_parts(a.scope)
     tables: Dict[str, Tuple[int, np.ndarray]] = {"hint4l": (4, HINT4_LUT_G16)}
@@ -707,6 +746,12 @@ def build(a: argparse.Namespace) -> int:
         if not (has_down and has_other):
             raise SystemExit("build: --down-bits requires both *.down_proj and non-down_proj routed expert banks")
     hess_src = qh.hessian_source(a.hessians)
+    if round_tensor is _DEFAULT_ROUND_TENSOR and not qh.is_gpu_available():
+        raise SystemExit(
+            "build requires an Apple Silicon Metal GPU with MLX installed "
+            "(pip install -r tools/quantize/requirements.txt). "
+            "Use `expand` or `check` on CPU-only machines."
+        )
     _validate_build_targets(a.base, base_cfg, by_shard, src)
 
     emit_i8 = bool(getattr(a, "emit_as_hint8", False))
@@ -790,6 +835,10 @@ def expand(a: argparse.Namespace) -> int:
         raise SystemExit("expand: --trunk-bits requires --scope trunk or --scope all")
     if down_bits_arg is not None and "experts" not in req_scopes:
         raise SystemExit("expand: --down-bits requires --scope experts or --scope all")
+    if not (a.pack / "model.safetensors.index.json").is_file():
+        raise SystemExit(f"{a.pack}: missing model.safetensors.index.json")
+    if not (a.pack / "config.json").is_file():
+        raise SystemExit(f"{a.pack}: missing config.json")
     cfg, _, _ = read_records(a.pack)  # checks every quantized tensor against the records, before anything is written
     for sc in req_scopes:
         if sc in (cfg.get("decoded_from") or {}):
@@ -882,6 +931,11 @@ def check(a: argparse.Namespace) -> int:
         raise SystemExit("check: --trunk-bits requires --scope trunk or --scope all")
     if down_bits_arg is not None and "experts" not in req_scopes:
         raise SystemExit("check: --down-bits requires --scope experts or --scope all")
+    for label, d in (("--base", a.base), ("--pack", a.pack)):
+        if not (d / "model.safetensors.index.json").is_file():
+            raise SystemExit(f"{label} {d}: missing model.safetensors.index.json")
+    if not (a.pack / "config.json").is_file():
+        raise SystemExit(f"--pack {a.pack}: missing config.json")
     wb = json.loads((a.base / "model.safetensors.index.json").read_text())["weight_map"]
     wp = json.loads((a.pack / "model.safetensors.index.json").read_text())["weight_map"]
 
@@ -1065,55 +1119,58 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p = sub.add_parser("probe")
+    p = sub.add_parser("probe", help="Measure relative Hessian-weighted error on sample layers/experts (GPU/MLX)")
     p.set_defaults(fn=probe)
-    p.add_argument("--src", type=Path, required=True)
-    p.add_argument("--hessians", type=Path, required=True)
-    p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--bits", type=int, choices=VALID_BITS, default=4)
-    p.add_argument("--scope", choices=VALID_SCOPES, default="experts")
-    p.add_argument("--layers", default="5,20,35")
-    p.add_argument("--experts", type=int, default=32)
-    p.add_argument("--tables", default=None, help="comma-separated table names to probe (plus hint4l baseline)")
+    p.add_argument("--src", type=Path, required=True, help="16-bit source safetensors checkpoint directory")
+    p.add_argument("--hessians", type=Path, required=True, help="Collected H1 Hessian directory (e.g. <h1-out>/h1)")
+    p.add_argument("--out", type=Path, required=True, help="Output JSON path for probe error ratios")
+    p.add_argument("--bits", type=int, choices=VALID_BITS, default=4, help="HINT v2 bit-width (default: 4)")
+    p.add_argument("--scope", choices=VALID_SCOPES, default="experts", help="Tensor scope to probe (default: experts)")
+    p.add_argument("--layers", default="5,20,35", help="Comma-separated layer indices to probe (default: 5,20,35)")
+    p.add_argument("--experts", type=int, default=32, help="Number of routed experts per layer to sample (default: 32)")
+    p.add_argument("--tables", default=None, help="Comma-separated table names to probe (plus hint4l baseline)")
 
-    p = sub.add_parser("build")
+    p = sub.add_parser("build", help="Quantize experts, trunk, or both into a HINT2–HINT6 v2 pack (GPU/MLX)")
     p.set_defaults(fn=build)
-    for x in ("src", "hessians", "base", "dst"):
-        p.add_argument(f"--{x}", type=Path, required=True)
-    p.add_argument("--bits", type=int, choices=VALID_BITS, default=4)
+    p.add_argument("--src", type=Path, required=True, help="16-bit source safetensors checkpoint directory")
+    p.add_argument("--hessians", type=Path, required=True, help="Collected H1 Hessian directory (e.g. <h1-out>/h1)")
+    p.add_argument("--base", type=Path, required=True, help="Base HINT8/HINT4L/v2 pack directory (untouched shards are hard-linked)")
+    p.add_argument("--dst", type=Path, required=True, help="Destination directory for the new pack (must not exist)")
+    p.add_argument("--bits", type=int, choices=VALID_BITS, default=4, help="Default HINT v2 bit-width (default: 4)")
     p.add_argument("--trunk-bits", type=int, choices=VALID_BITS, default=None,
-                   help="Override width for 2D trunk linears when --scope is trunk or all (e.g. --bits 3 --trunk-bits 5)")
+                   help="Override width for 2D trunk linears when --scope is trunk or all (e.g. --bits 2 --trunk-bits 4)")
     p.add_argument("--down-bits", type=int, choices=VALID_BITS, default=None,
                    help="Override width for routed expert *.down_proj banks when --scope includes experts (e.g. --bits 3 --down-bits 5)")
-    p.add_argument("--scope", choices=VALID_SCOPES, default="experts")
+    p.add_argument("--scope", choices=VALID_SCOPES, default="experts", help="Tensor scope to quantize (default: experts)")
     p.add_argument("--emit-as-hint8", action="store_true",
                    help="Verify b256-plane pack/unpack round-trip in RAM and write decoded HINT8 I8+F32 directly")
 
-    p = sub.add_parser("expand")
+    p = sub.add_parser("expand", help="Losslessly decode a packed HINT v2 / HINT4L pack to HINT8 I8+F32 (CPU)")
     p.set_defaults(fn=expand)
-    p.add_argument("--pack", type=Path, required=True)
-    p.add_argument("--dst", type=Path, required=True)
-    p.add_argument("--bits", type=int, choices=VALID_BITS, default=None)
-    p.add_argument("--trunk-bits", type=int, choices=VALID_BITS, default=None)
-    p.add_argument("--down-bits", type=int, choices=VALID_BITS, default=None)
-    p.add_argument("--scope", choices=VALID_SCOPES, default="all")
+    p.add_argument("--pack", type=Path, required=True, help="Packed HINT v2 or HINT4L pack directory")
+    p.add_argument("--dst", type=Path, required=True, help="Destination directory for the expanded HINT8 pack (must not exist)")
+    p.add_argument("--bits", type=int, choices=VALID_BITS, default=None, help="Assert recorded pack width matches --bits")
+    p.add_argument("--trunk-bits", type=int, choices=VALID_BITS, default=None, help="Assert recorded trunk width matches --trunk-bits")
+    p.add_argument("--down-bits", type=int, choices=VALID_BITS, default=None, help="Assert recorded down_proj width matches --down-bits")
+    p.add_argument("--scope", choices=VALID_SCOPES, default="all", help="Tensor scope to expand (default: all)")
 
-    p = sub.add_parser("check")
+    p = sub.add_parser("check", help="Verify pack integrity, untouched tensors, metadata, and optional expansion (CPU)")
     p.set_defaults(fn=check)
-    p.add_argument("--base", type=Path, required=True)
-    p.add_argument("--pack", type=Path, required=True)
-    p.add_argument("--expanded", type=Path)
-    p.add_argument("--bits", type=int, choices=VALID_BITS, default=None)
-    p.add_argument("--trunk-bits", type=int, choices=VALID_BITS, default=None)
-    p.add_argument("--down-bits", type=int, choices=VALID_BITS, default=None)
-    p.add_argument("--scope", choices=VALID_SCOPES, default="all")
+    p.add_argument("--base", type=Path, required=True, help="Base pack directory used to build --pack")
+    p.add_argument("--pack", type=Path, required=True, help="HINT v2 pack directory to verify")
+    p.add_argument("--expanded", type=Path, help="Optional expanded HINT8 pack directory to verify byte-for-byte")
+    p.add_argument("--bits", type=int, choices=VALID_BITS, default=None, help="Assert recorded pack width matches --bits")
+    p.add_argument("--trunk-bits", type=int, choices=VALID_BITS, default=None, help="Assert recorded trunk width matches --trunk-bits")
+    p.add_argument("--down-bits", type=int, choices=VALID_BITS, default=None, help="Assert recorded down_proj width matches --down-bits")
+    p.add_argument("--scope", choices=VALID_SCOPES, default="all", help="Tensor scope to verify (default: all)")
 
-    p = sub.add_parser("restate")
+    p = sub.add_parser("restate", help="Rewrite config.json format records from tensor headers without touching weights (CPU)")
     p.set_defaults(fn=restate)
-    p.add_argument("--pack", type=Path, required=True)
-    p.add_argument("--check", action="store_true", help="only say what is not true (exit 1), write nothing")
-    p.add_argument("--table", type=Path, help="the n-gram table folder, if it is not next to the pack")
-    p.add_argument("--mixed-layers", action="append", default=[], metavar="FORMAT=LAYERS")
+    p.add_argument("--pack", type=Path, required=True, help="Pack directory whose config.json to check or restate")
+    p.add_argument("--check", action="store_true", help="Only report mismatched records (exit 1), write nothing")
+    p.add_argument("--table", type=Path, help="Standalone PLE n-gram table directory if not beside --pack")
+    p.add_argument("--mixed-layers", action="append", default=[], metavar="FORMAT=LAYERS",
+                   help="Repeatable expert layer override (e.g. hint8=0-3,7) for pre-mixed_layers packs")
     return ap
 
 

@@ -15,7 +15,7 @@ Defaults (the standard HINT4L recipe, README.md "Standard recipe"; convert_setti
     hint4l_report.json); a shared bank H is refused unless --shared-bank-hessian (warned, recorded in the report);
     shrinkage toward the bank H is off unless --expert-h-shrink. README.md, "GPTQ Hessians for expert banks".
   - Rounding: --rounding gptq (default: GPTQ/LDLQ with --hessians, RTN with --no-hessians) or --rounding yaqa --sketch <dir>
-    (YAQA, formats/yaqa.py: two-sided LDLQ on a Kronecker-factored Hessian sketched by yaqa_sketch.py).
+    (YAQA, formats/yaqa.py: two-sided LDLQ on a Kronecker-factored Hessian from an external sketch store).
     --rounding gptq --sketch <dir> is GPTQ with the sketch's own H1 (sum x^T x on the same tokens, per expert).
     A sketch rounds the expert tensors only (formats/yaqa_gpu.py, 256-block or full input factors); the HINT8 trunk is
     the F quantizer (docs/formats/hint8.md), its scale a / 127 correctly rounded.
@@ -36,7 +36,13 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import numpy as np
+try:
+    import numpy as np
+except ModuleNotFoundError as exc:
+    raise SystemExit(
+        f"Missing required dependency ({exc}). Install requirements first:\n"
+        f"  pip install -r {Path(__file__).resolve().parent / 'requirements.txt'}"
+    ) from None
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -910,7 +916,7 @@ def _tool_commit() -> str:
                                capture_output=True, text=True, check=True).stdout.strip()
         return sha + ("-dirty" if dirty else "")
     except Exception:
-        # an installed copy without .git (a box folder rsynced from a commit) carries the commit in TOOL_COMMIT
+        # an installed copy without .git (a source export) carries the commit in TOOL_COMMIT
         p = Path(here) / "TOOL_COMMIT"
         return p.read_text().strip() if p.exists() else "unknown"
 
@@ -1314,6 +1320,11 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
     if dst is None:
         raise ValueError("--dst is required unless --dry-run or --oracle is set")
     check_pack_dir(dst, src=src)
+    if (trunk_format != "raw" or expert_format != "raw") and not is_gpu_available():
+        raise RuntimeError(
+            "MLX Metal GPU is not available. GPU quantization requires macOS on Apple Silicon with MLX installed "
+            "(pip install -r tools/quantize/requirements.txt). Use --dry-run on CPU-only machines to inspect the plan."
+        )
     admit(convert_peak_bytes(src_root, shards, by_file, st), f"convert {src}")
     part = begin_pack_dir(dst, src=src)
 
@@ -1818,7 +1829,7 @@ def run_oracle() -> int:
         err_g8 = float(np.sum((y_ref8 - Xc_rot @ dequantize_hint8(q_c8, s_c8).T) ** 2))
         assert err_g8 < 0.9 * err_rtn8, f"HINT8 GPTQ output error {err_g8:.4e} not below RTN {err_rtn8:.4e}"
         # The record names source tensors; both pack checks must read an expert bank left at RTN (no H; its source name
-        # has no ".weight", its stored key has) as RTN, through hint_spec.stored_weight_key (ticket 861's C1 stop).
+        # has no ".weight", its stored key has) as RTN, through hint_spec.stored_weight_key.
         import splice_trunk as splice_mod
         sys.path.insert(0, str(Path(__file__).resolve().parent / "tests"))
         import v1_check as v1_mod
@@ -1848,7 +1859,7 @@ def run_oracle() -> int:
             _read_tensor(dst_rtn8e / shard2, "model.layers.0.mlp.experts.gate_up_proj.weight"), "donor: not the HINT8 pack's bank"
         assert _read_tensor(dst_dnbf / shard2, "model.layers.0.mlp.experts.gate_up_proj.weight")[2] == \
             _read_tensor(src_dir / shard2, "model.layers.0.mlp.experts.gate_up_proj")[2], "donor: not the BF16 release's bank"
-        # A bank decoded from a pack (splice_trunk.decode_bank, for alloc_sens.py score): a HINT4L bank is case 1's
+        # A bank decoded from a pack (splice_trunk.decode_bank): a HINT4L bank is case 1's
         # decode, a HINT8 bank its dequantized codes.
         dec4, f4 = splice_mod.decode_bank(splice_mod.Source(dst1), "model.layers.0.mlp.experts.gate_up_proj", None)
         assert f4 == "hint4l-g16" and np.array_equal(dec4, deq_e3d), "decode_bank: HINT4L"
@@ -1953,7 +1964,19 @@ def run_oracle() -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Quantize safetensors weights to hybrid HINT8 trunk + HINT4 experts.")
+    ap = argparse.ArgumentParser(
+        description="Quantize 16-bit safetensors checkpoints to hybrid HINT8 trunk + HINT4 experts (GPU/MLX).",
+        epilog=(
+            "Examples:\n"
+            "  # Inspect the conversion plan on CPU (no GPU or Hessians required)\n"
+            "  python3 tools/quantize/quantize_hint4l.py --src ./model-bf16 --dry-run\n\n"
+            "  # Calibration-free RTN build (HINT8 trunk + HINT4L experts)\n"
+            "  python3 tools/quantize/quantize_hint4l.py --src ./model-bf16 --dst ./pack-rtn --no-hessians\n\n"
+            "  # Standard GPTQ recipe using collected Hessians\n"
+            "  python3 tools/quantize/quantize_hint4l.py --src ./model-bf16 --dst ./pack-gptq --hessians ./h1-out/h1"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     ap.add_argument("--src", type=Path, help="Source HF safetensors directory or .safetensors file")
     ap.add_argument("--dst", type=Path, help="Destination output directory")
     ap.add_argument(
@@ -2017,16 +2040,16 @@ def build_parser() -> argparse.ArgumentParser:
                          "yaqa: two-sided LDLQ from --sketch "
                          "(opt-in research option: it lost to GPTQ on the held-out Fisher gate, see README)")
     ap.add_argument("--sketch", type=Path, default=None,
-                    help="sketch directory (yaqa_sketch.py collect's --out): with --rounding yaqa its H_I and H_O, "
-                         "with --rounding gptq its H1 (GPTQ on the sketch's own tokens)")
+                    help="external YAQA sketch directory (see formats/yaqa.py): with --rounding yaqa uses H_I and H_O, "
+                         "with --rounding gptq uses the sketch's H1")
     ap.add_argument("--yaqa-row-block", type=int, default=64,
                     help="YAQA output-side block: rows swept together, no feedback inside a block (default 64; 1 is the "
                          "paper's g_x = 1, exact Kronecker LDLQ, an option until measured)")
     ap.add_argument("--yaqa-damp-out", type=float, default=None,
                     help="YAQA H_O damping fraction (default: --gptq-damp)")
     ap.add_argument("--sketch-truncated-ok", action="store_true",
-                    help="accept a TRUNCATED sketch store (yaqa_sketch.py run's crash fallback: down H_O at rank 256): "
-                         "only to restart a quantize; the pack's marker records it")
+                    help="accept a TRUNCATED sketch store (down H_O at rank 256) when restarting a YAQA quantization; "
+                         "recorded in the pack marker")
     ap.add_argument("--oracle", action="store_true", help="Run self-contained end-to-end safetensors + GPTQ oracle")
     return ap
 

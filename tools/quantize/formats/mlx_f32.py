@@ -43,7 +43,10 @@ def check_f32_matmul(force: bool = False) -> None:
     if _CHECKED and not force:
         return
     if mx is None:
-        raise RuntimeError("no MLX here")
+        raise RuntimeError(
+            "MLX is not installed or unavailable. GPU quantization and Hessian collection require "
+            "Apple Silicon macOS with MLX installed (pip install -r tools/quantize/requirements.txt)."
+        )
     n = 128
     want = n * (1.0 + 2.0**-12)
     a = mx.full((n, n), 1.0 + 2.0**-12, dtype=mx.float32)
@@ -83,8 +86,13 @@ def check_f32_matmul(force: bool = False) -> None:
 def nax_f32_scope():
     """Float32 matmuls evaluated in this block, on this thread, run on the matrix units (NAX, reduced-precision
     operands, f32 accumulation). Evaluate only split-aware work inside (formats/yaqa_gram.py)."""
-    if mx is None or not hasattr(mx, "config"):
-        raise RuntimeError("this MLX has no mx.config.scoped_update (the split path needs it)")
+    if mx is None:
+        raise RuntimeError(
+            "MLX is not installed or unavailable. Install Apple Silicon MLX "
+            "(pip install -r tools/quantize/requirements.txt)."
+        )
+    if not hasattr(mx, "config"):
+        raise RuntimeError("this MLX version lacks mx.config.scoped_update (upgrade MLX, e.g. mlx>=0.30)")
     with mx.config.scoped_update(MLX_ENABLE_TF32=1):
         yield
 
@@ -104,7 +112,10 @@ def check_split_matmul() -> dict:
     import numpy as np
 
     if mx is None:
-        raise RuntimeError("no MLX here")
+        raise RuntimeError(
+            "MLX is not installed or unavailable. GPU quantization and Hessian collection require "
+            "Apple Silicon macOS with MLX installed (pip install -r tools/quantize/requirements.txt)."
+        )
     out = {}
     n, kb = 128, 2048
     seg = mx.array([[0, n // 2], [n // 2, n]], dtype=mx.int32)
