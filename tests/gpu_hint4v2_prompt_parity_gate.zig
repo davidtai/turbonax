@@ -281,7 +281,9 @@ fn fillBf16(dst: []u16, seed: u64, mag: f32) void {
     }
 }
 
-fn fillHybridInds(inds: []u32, mode: enum { all_cold, all_hot, zipf, exact_64, multi_tile_tail }, e_cnt: u32, seed: u64) void {
+const HybridDist = enum { all_cold, all_hot, zipf, exact_64, multi_tile_tail };
+
+fn fillHybridInds(inds: []u32, mode: HybridDist, e_cnt: u32, seed: u64) void {
     var s = seed;
     switch (mode) {
         .all_cold => {
@@ -769,7 +771,7 @@ const REF_HOT_S2_I8_SRC =
 ;
 
 const RefKernel = struct {
-    gen: qmlx.custom_kernel.GeneratedSource,
+    gen: qmlx.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
 
     fn deinit(self: *RefKernel, alloc: std.mem.Allocator) void {
@@ -1380,7 +1382,7 @@ test "hint4v2 prompt parity: GPU exact level pin (256 s4d4 + 4096 s16d16) + one-
             try harness.verifyAllOutputsExact(&.{.{ .name = "coop_s1_level_pin", .v1 = out_ref.gt, .v2 = out_v2.gt }}, "coop_s1_pin");
 
             // Red-first one-level mutant on Coop S1 (`ko32_f2`): MUST fail!
-            const mut_pso = try compileOneLevelMutant(alloc, &ctx, coop.stage1Hint4Bundle(.ko32_f2, fmt), fmt);
+            const mut_pso = try compileOneLevelMutant(alloc, &ctx, coop.stage1Hint4Bundle(fmt, .ko32_f2), fmt);
             try out_v2.gt.resetSentinel();
             {
                 var cb = try ctx.beginCommandBuffer(false);
@@ -1507,7 +1509,7 @@ test "hint4v2 prompt parity: GPU exact level pin (256 s4d4 + 4096 s16d16) + one-
             }
 
             // Red-first one-level mutant on Coop S2 (`bm32`): MUST fail with exact 1 mismatch!
-            const mut_pso = try compileOneLevelMutant(alloc, &ctx, coop.stage2Hint4Bundle(.bm32, fmt), fmt);
+            const mut_pso = try compileOneLevelMutant(alloc, &ctx, coop.stage2Hint4Bundle(fmt, .bm32), fmt);
             @memset(y_s2.slice(i32), 0);
             ovf_cnt.slice(u32)[0] = 0;
             {
@@ -1708,10 +1710,10 @@ fn runHybridFormatParity(alloc: std.mem.Allocator, fmt: hyb.Hint4PromptFormat) !
         var w1_ref = try allocGuarded(&ctx, &.{ E_FULL, S1_N, K_DIM }, .int8, false);
         defer w1_ref.deinit();
 
-        fillU8(w1.slice(u8), 0x4101 ^ @backingInt(fmt));
-        fillU64(ms1_u64.slice(u64), 0x4102 ^ @backingInt(fmt));
-        fillU8(ms1_u8.slice(u8), 0x4103 ^ @backingInt(fmt));
-        fillF32(ws1.slice(f32), 0x4104 ^ @backingInt(fmt), 0.008);
+        fillU8(w1.slice(u8), 0x4101 ^ @as(u64, @backingInt(fmt)));
+        fillU64(ms1_u64.slice(u64), 0x4102 ^ @as(u64, @backingInt(fmt)));
+        fillU8(ms1_u8.slice(u8), 0x4103 ^ @as(u64, @backingInt(fmt)));
+        fillF32(ws1.slice(f32), 0x4104 ^ @as(u64, @backingInt(fmt)), 0.008);
         decodePackedWeightsToI8(
             fmt,
             w1.slice(u8),
@@ -1723,7 +1725,7 @@ fn runHybridFormatParity(alloc: std.mem.Allocator, fmt: hyb.Hint4PromptFormat) !
         );
         const ms1_t = if (fmt.isMs8Bit()) ms1_u8.t else ms1_u64.t;
 
-        const Cases = [_]struct { m: u32, mode: enum { all_cold, all_hot, zipf, exact_64, multi_tile_tail }, oracle: bool }{
+        const Cases = [_]struct { m: u32, mode: HybridDist, oracle: bool }{
             .{ .m = 17, .mode = .all_cold, .oracle = true },
             .{ .m = 17, .mode = .all_hot, .oracle = true },
             .{ .m = 32, .mode = .zipf, .oracle = true },
@@ -1733,8 +1735,8 @@ fn runHybridFormatParity(alloc: std.mem.Allocator, fmt: hyb.Hint4PromptFormat) !
         };
 
         for (Cases) |c| {
-            const tp: u32 = c.m * TOPK;
-            const max_u: u32 = @min(tp, E_FULL);
+            const tp: u32 = c.m * @as(u32, TOPK);
+            const max_u: u32 = @min(tp, @as(u32, E_FULL));
             const max_ht: u32 = route.hybridMaxHotTiles(tp);
 
             var x1 = try allocGuarded(&ctx, &.{ @intCast(c.m), K_DIM }, .bfloat16, false);
@@ -1882,10 +1884,10 @@ fn runHybridFormatParity(alloc: std.mem.Allocator, fmt: hyb.Hint4PromptFormat) !
         var w2_ref = try allocGuarded(&ctx, &.{ E_FULL, S2_N, INTER }, .int8, false);
         defer w2_ref.deinit();
 
-        fillU8(w2.slice(u8), 0x4201 ^ @backingInt(fmt));
-        fillU64(ms2_u64.slice(u64), 0x4202 ^ @backingInt(fmt));
-        fillU8(ms2_u8.slice(u8), 0x4203 ^ @backingInt(fmt));
-        fillF32(ws2.slice(f32), 0x4204 ^ @backingInt(fmt), 0.008);
+        fillU8(w2.slice(u8), 0x4201 ^ @as(u64, @backingInt(fmt)));
+        fillU64(ms2_u64.slice(u64), 0x4202 ^ @as(u64, @backingInt(fmt)));
+        fillU8(ms2_u8.slice(u8), 0x4203 ^ @as(u64, @backingInt(fmt)));
+        fillF32(ws2.slice(f32), 0x4204 ^ @as(u64, @backingInt(fmt)), 0.008);
         decodePackedWeightsToI8(
             fmt,
             w2.slice(u8),
@@ -1897,7 +1899,7 @@ fn runHybridFormatParity(alloc: std.mem.Allocator, fmt: hyb.Hint4PromptFormat) !
         );
         const ms2_t = if (fmt.isMs8Bit()) ms2_u8.t else ms2_u64.t;
 
-        const Cases = [_]struct { m: u32, mode: enum { all_cold, all_hot, zipf, exact_64, multi_tile_tail }, oracle: bool }{
+        const Cases = [_]struct { m: u32, mode: HybridDist, oracle: bool }{
             .{ .m = 17, .mode = .all_cold, .oracle = true },
             .{ .m = 17, .mode = .all_hot, .oracle = true },
             .{ .m = 32, .mode = .zipf, .oracle = true },
@@ -1907,8 +1909,8 @@ fn runHybridFormatParity(alloc: std.mem.Allocator, fmt: hyb.Hint4PromptFormat) !
         };
 
         for (Cases) |c| {
-            const tp: u32 = c.m * TOPK;
-            const max_u: u32 = @min(tp, E_FULL);
+            const tp: u32 = c.m * @as(u32, TOPK);
+            const max_u: u32 = @min(tp, @as(u32, E_FULL));
             const max_ht: u32 = route.hybridMaxHotTiles(tp);
 
             var act = try allocGuarded(&ctx, &.{ @intCast(tp), INTER }, .bfloat16, false);
@@ -2078,10 +2080,10 @@ fn runCoopFormatParity(alloc: std.mem.Allocator, fmt: hyb.Hint4PromptFormat) !vo
         var w_gu_ref = try allocGuarded(&ctx, &.{ E_FULL, S1_N, K_DIM }, .int8, false);
         defer w_gu_ref.deinit();
 
-        fillU8(w_gu_p.slice(u8), 0x7101 ^ @backingInt(fmt));
-        fillU64(ms_gu64.slice(u64), 0x7102 ^ @backingInt(fmt));
-        fillU8(ms_gu8.slice(u8), 0x7103 ^ @backingInt(fmt));
-        fillF32(ws_gu.slice(f32), 0x7104 ^ @backingInt(fmt), 0.008);
+        fillU8(w_gu_p.slice(u8), 0x7101 ^ @as(u64, @backingInt(fmt)));
+        fillU64(ms_gu64.slice(u64), 0x7102 ^ @as(u64, @backingInt(fmt)));
+        fillU8(ms_gu8.slice(u8), 0x7103 ^ @as(u64, @backingInt(fmt)));
+        fillF32(ws_gu.slice(f32), 0x7104 ^ @as(u64, @backingInt(fmt)), 0.008);
         decodePackedWeightsToI8(
             fmt,
             w_gu_p.slice(u8),
@@ -2188,10 +2190,10 @@ fn runCoopFormatParity(alloc: std.mem.Allocator, fmt: hyb.Hint4PromptFormat) !vo
         var w_dn_ref = try allocGuarded(&ctx, &.{ E_FULL, S2_N, INTER }, .int8, false);
         defer w_dn_ref.deinit();
 
-        fillU8(w_dn_p.slice(u8), 0x7201 ^ @backingInt(fmt));
-        fillU64(ms_dn64.slice(u64), 0x7202 ^ @backingInt(fmt));
-        fillU8(ms_dn8.slice(u8), 0x7203 ^ @backingInt(fmt));
-        fillF32(ws_dn.slice(f32), 0x7204 ^ @backingInt(fmt), 0.008);
+        fillU8(w_dn_p.slice(u8), 0x7201 ^ @as(u64, @backingInt(fmt)));
+        fillU64(ms_dn64.slice(u64), 0x7202 ^ @as(u64, @backingInt(fmt)));
+        fillU8(ms_dn8.slice(u8), 0x7203 ^ @as(u64, @backingInt(fmt)));
+        fillF32(ws_dn.slice(f32), 0x7204 ^ @as(u64, @backingInt(fmt)), 0.008);
         decodePackedWeightsToI8(
             fmt,
             w_dn_p.slice(u8),
