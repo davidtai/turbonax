@@ -5,9 +5,8 @@
 // `GdnNormGateRotCore`, `GdnNormGateQuantCore`, `GdnNormGateQuantGenericCore`) via
 // `Binding::store_t`:
 //   1. `GdnOutBf16Store` (oQ4e BF16 output):
-//      - Exact 0-ULP vs `GdnBf16NormGateCore` / Stock MLX 0.33.0 `rms_norm(y, norm_w) * sigmoid(z)`
-//        across all 65,536 BF16 bit patterns (including NaN -> `0x7FC0`, `|z| > 90` saturation,
-//        GPU DAZ/FTZ on `0xC2AF..0xC2B1` -> `0.0`).
+//      - Rounds as stock's `Qwen4ExpRMSNormGated`: `bf16(rms_norm(y, norm_w) * sigmoid(f32(z)))`
+//        (`common/stock_rounding.qkh.hpp`), like the decode step (`GdnOq4eDecodeStepCore`).
 //      - Supports strided `z_buf` (`z_off`, `z_stride`, e.g. `z_off=8192, z_stride=12288` on joined
 //        `gdn_qkvz`), eliminating 30x `stridedSliceCopyBf16` + 30 barriers/chunk on oQ4e prefill!
 //      - Grid: `(ceilDiv(hv, 4), m_rows, 1)`, TG: `(32, 4, 1)` (4 heads/TG, 128 threads).
@@ -29,6 +28,7 @@
 #ifndef QS_GDN_NORM_GATE_UNIFIED_CORE_QKH_HPP
 #define QS_GDN_NORM_GATE_UNIFIED_CORE_QKH_HPP
 
+#include "common/stock_rounding.qkh.hpp"
 #include "quant/quant_decoder_hooks.qkh.hpp"
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
@@ -332,25 +332,11 @@ struct GdnNormGateUnifiedCore {
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-    // Exact Stock MLX 0.33.0 `Sigmoid<bfloat>` under `.mlx_safe` (0-ULP across all 65,536 BF16 bits).
-    static QS_DEVICE QS_FORCEINLINE bfloat sigmoid_bf16_exact(bfloat z_bf) {
-        const ushort bits = as_type<ushort>(z_bf);
-        const ushort abs_bits = bits & 0x7FFFu;
-        const bool is_nan = abs_bits > 0x7F80u;
-        const float g = float(z_bf);
-        const float ax = float(as_type<bfloat>(abs_bits));
-        const bfloat ex = bfloat(metal::precise::exp(ax));
-        const bfloat den = bfloat(1.0f + float(ex));
-        const bfloat sy = bfloat(metal::fast::divide(1.0f, float(den)));
-        const bfloat res = (g < 0.0f) ? sy : bfloat(1.0f - float(sy));
-        return is_nan ? as_type<bfloat>(ushort(0x7FC0u)) : res;
-    }
-
+    // Stock's `Qwen4ExpRMSNormGated`: the norm in BF16 steps, then the F32 sigmoid, rounded once.
     static QS_DEVICE QS_FORCEINLINE bfloat norm_gate_bf16(float yv, float inv_rms, bfloat nw_bf, bfloat zv_bf) {
         const bfloat y_scaled_bf = bfloat(yv * inv_rms);
         const bfloat y_norm_bf = bfloat(float(nw_bf) * float(y_scaled_bf));
-        const bfloat sig_bf = sigmoid_bf16_exact(zv_bf);
-        return bfloat(float(y_norm_bf) * float(sig_bf));
+        return bfloat(float(y_norm_bf) * ::qs_hooks::QsStockRounding::sigmoid_f32(float(zv_bf)));
     }
 
     // Verbatim `GdnNormGateRotCore` / `GdnNormGateQuantCore` per-head RMSNorm(128) * norm_w *

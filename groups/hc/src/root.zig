@@ -14,6 +14,7 @@ pub const ple_ext_graphs = @import("ple_ext_graphs.zig");
 pub const unified_graphs = @import("unified_graphs.zig");
 pub const hc_unified = @import("hc_unified.zig");
 pub const ple_conv = @import("ple_conv.zig");
+pub const ple_stock = @import("ple_stock.zig");
 pub const hc_mix = @import("hc_mix.zig");
 pub const legacy_hc = @import("legacy_hc.zig");
 
@@ -48,6 +49,8 @@ pub const PleDilatedConvOutOnlySpec = ple_ext.PleDilatedConvOutOnlySpec;
 pub const encodePleCommitBatch = ple_ext.encodePleCommitBatch;
 pub const encodePleCommitBatchWithPso = ple_ext.encodePleCommitBatchWithPso;
 pub const PleCommitBatchSpec = ple_ext.PleCommitBatchSpec;
+pub const encodePleGateNormStock = ple_stock.encodePleGateNormStock;
+pub const PleGateNormStockSpec = ple_stock.PleGateNormStockSpec;
 pub const encodePleConv = ple_conv.encodePleConv;
 pub const PleConvSpec = ple_conv.PleConvSpec;
 pub const encodeHcMix = hc_mix.encodeHcMix;
@@ -89,6 +92,7 @@ test {
     _ = unified_graphs;
     _ = hc_unified;
     _ = ple_conv;
+    _ = ple_stock;
     _ = hc_mix;
     _ = legacy_hc;
 }

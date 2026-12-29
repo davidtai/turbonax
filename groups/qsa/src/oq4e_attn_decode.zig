@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Fail-closed OpContract dispatcher for oQ4e full-attention decode Q/K prep (`groups/qsa`):
+//! Fail-closed OpContract dispatcher for oQ4e full-attention Q/K prep (`groups/qsa`), any row count:
 //!   - `encodeOq4ePrepQk` (Q/K F32-scale RMSNorm + MRoPE + KV append + BF16 gate sigmoid)
 
 const std = @import("std");
@@ -88,7 +88,6 @@ fn validatePrep(facts: *const op_contract.Facts(PrepArg), pos: PrepPositions) op
     const gf = facts.get(.gate_sig) orelse return error.InvalidShape;
 
     const rows = try op_contract.checkedPosDimU32(qf.shape[0]);
-    if (rows > 16) return error.InvalidShape;
     if (qf.shape[1] != HQ * 2 * HEAD_DIM) return error.InvalidShape;
     if (kf.shape[0] != rows or kf.shape[1] != KH * HEAD_DIM) return error.InvalidShape;
     if (vf.shape[0] != rows or vf.shape[1] != KH * HEAD_DIM) return error.InvalidShape;

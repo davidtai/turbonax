@@ -37,7 +37,7 @@ All buffers are row-contiguous with an exact extent.
 | Buffer | Type | Shape | Notes |
 |---|---|---|---|
 | `h_in` | BF16 | `[M, 8192]`, `[1, M, 8192]`, `[M, 4, 2048]` or `[1, M, 4, 2048]` | Residual streams. |
-| `norm_w` | BF16 | `[8192]` or `[4, 2048]` | Per-stream RMSNorm weight, already carrying the `+1`. |
+| `norm_w` | BF16 | `[8192]` or `[4, 2048]` | Per-stream RMSNorm weight: as stored (`norm_add` 1) or `1 + w` (`norm_add` 0). |
 | `inject_w` | U32 | `[4, 2048]` | Optional. Affine 8-bit inject weights, 4 values per word. |
 | `inject_s`, `inject_b` | BF16 | `[4, 128]` | Optional. Scale and bias per group of 64. |
 | `sigtab` | BF16 | `[65536]` | Optional. Sigmoid table indexed by the BF16 bit pattern. |
@@ -47,8 +47,8 @@ All buffers are row-contiguous with an exact extent.
 | `h_next` | BF16 | same forms as `h_in` | Output, required if and only if `prev_out` is set. |
 | `inj` | BF16 | same forms as `prev_inj` | Output, required if and only if `inject_w` is set. `2 * sigmoid(raw)`. |
 
-Params: `HcAffineQ8G64PrefillNormParams { eps }` (`groups/hc/src/graphs.zig`). The spec default for `eps` is
-`SUPPORTED_EPS_BITS` (`1e-6f`).
+Params: `HcAffineQ8G64PrefillNormParams { eps, norm_add }` (`groups/hc/src/graphs.zig`). The spec default for `eps`
+is `SUPPORTED_EPS_BITS` (`1e-6f`). `norm_add` has no default; only 0 and 1 are accepted.
 
 ## Parts that can be swapped
 
@@ -96,11 +96,13 @@ There is no production caller in turbonax.
   `tools/turbonax_fusion_gen.zig` uses its default.
 - Deferred write: `bf16(h_in + bf16(prev_out * prev_inj))`, rounded per element.
 - RMSNorm: each thread sums the squares of its 4 values in F32. `simd_sum` reduces each simdgroup, then simdgroup 0
-  reduces the 16 partials. `inv = precise::rsqrt(ss / 2048 + eps)`. `xn = bf16(bf16(x * inv) * norm_w)`.
+  reduces the 16 partials. `inv = precise::rsqrt(ss / 2048 + eps)`. `xn = bf16(x * inv * (norm_add + norm_w))`,
+  one rounding, from `groups/common/kernels/stock_rounding.qkh.hpp`.
 - Inject: each weight dequantizes as `bf16(scale * q + bias)` and is multiplied by the BF16 `xn` value into an F32 sum
   per inject row. The sums reduce by `simd_sum` and then across the 16 simdgroups. The result is rounded to BF16, looked
   up in `sigtab`, and multiplied by `bfloat(2.0f)`.
-- The GPU gate checks `xn` and `h_next` 0-ULP against an unfused GPU reference: `elemwiseBroadcast(.mul)`, `elemwiseBf16(.add)`, `rmsNorm(.mlx)`, then `elemwiseBroadcast(.mul)`. It checks `inj`
+- The GPU gate checks `xn` and `h_next` 0-ULP against an unfused GPU reference: `elemwiseBroadcast(.mul)`,
+  `elemwiseBf16(.add)`, then `rmsNorm(.mlx)` with the weight of each stream. It checks `inj`
   with `verifyInjExactMidpoint` against an FP64 CPU sum. The test rounds the sum twice, FP64 to F32 to BF16, to get the
   `sigtab` index (`tests/gpu_hc_affine_prefill_gate.zig:239`). It then compares the output bits with `2 * sigtab[index]`,
   or with the value of a neighbouring index when the sum lies within the stated F32 reduction error bound of the

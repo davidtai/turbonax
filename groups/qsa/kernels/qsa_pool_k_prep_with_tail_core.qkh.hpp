@@ -22,6 +22,8 @@
 #ifndef QS_QSA_POOL_K_PREP_WITH_TAIL_CORE_QKH_HPP
 #define QS_QSA_POOL_K_PREP_WITH_TAIL_CORE_QKH_HPP
 
+#include "common/stock_rounding.qkh.hpp"
+
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 #include <metal_stdlib>
 #endif
@@ -195,10 +197,11 @@ struct QsaPoolKPrepWithTailCore {
             const float inv_rms = metal::rsqrt(ss / 128.0f + eps);
 
             const device bfloat* norm_w = reinterpret_cast<const device bfloat*>(b.qs__op_norm_w);
-            v0 = float(bfloat((v0 * inv_rms) * float(norm_w[lane + 0u])));
-            v1 = float(bfloat((v1 * inv_rms) * float(norm_w[lane + 32u])));
-            v2 = float(bfloat((v2 * inv_rms) * float(norm_w[lane + 64u])));
-            v3 = float(bfloat((v3 * inv_rms) * float(norm_w[lane + 96u])));
+            const float norm_add = p.qs__op_norm_add;
+            v0 = float(::qs_hooks::QsStockRounding::norm(v0, inv_rms, norm_w[lane + 0u], norm_add));
+            v1 = float(::qs_hooks::QsStockRounding::norm(v1, inv_rms, norm_w[lane + 32u], norm_add));
+            v2 = float(::qs_hooks::QsStockRounding::norm(v2, inv_rms, norm_w[lane + 64u], norm_add));
+            v3 = float(::qs_hooks::QsStockRounding::norm(v3, inv_rms, norm_w[lane + 96u], norm_add));
 
             // 3. NeoX RoPE (`pos = pos_base + (nb_cached + b_idx) * ratio`, `rope_dims in {0, 64, 128}`).
             const float log2_base = as_type<float>(p.qs__op_log2_base_bits);

@@ -93,6 +93,19 @@ pub fn buildSigtabHostBf16(out: *[SIGTAB_LEN]u16) void {
     }
 }
 
+/// `bf16(1 / (1 + exp(-x)))` in F32 with one rounding: the sigmoid in the fused hyper-connection kernels of Qwen4's
+/// stock model (oMLX `qwen4_exp/hc_fused.py`). `bf16SigmoidBits` is MLX's own op, with a rounding after each step.
+pub fn bf16SigmoidOnceBits(bits: u16) u16 {
+    return bf16FromF32Rne(1.0 / (1.0 + @exp(-f32FromBf16(bits))));
+}
+
+/// Builds the 65,536-entry table of `bf16SigmoidOnceBits`.
+pub fn buildSigtabOnceHostBf16(out: *[SIGTAB_LEN]u16) void {
+    for (0..SIGTAB_LEN) |raw| {
+        out[raw] = bf16SigmoidOnceBits(@intCast(raw));
+    }
+}
+
 /// Builds the single-owner 65,536-entry MLX `Sigmoid<half>` lookup table.
 pub fn buildSigtabHostF16(out: *[SIGTAB_LEN]u16) void {
     for (0..SIGTAB_LEN) |raw| {
@@ -478,6 +491,10 @@ test "sigtab host builder exhaustive 65,536-pattern MLX Sigmoid<bfloat> & Sigmoi
 
     // Exhaustive 65,536-pattern verification against exact step-by-step MLX Sigmoid<bfloat>,
     // AND red-first proof that naive FP32 `bf16(1 / (1 + exp(-x)))` differs on 1,089 non-NaN patterns!
+    const once = try std.testing.allocator.create([SIGTAB_LEN]u16);
+    defer std.testing.allocator.destroy(once);
+    buildSigtabOnceHostBf16(once);
+    try std.testing.expectEqual(@as(u16, 0x3F01), once[0x3C01]);
     var f32_diff_count: usize = 0;
     for (0..SIGTAB_LEN) |raw| {
         const bits: u16 = @intCast(raw);
@@ -490,8 +507,7 @@ test "sigtab host builder exhaustive 65,536-pattern MLX Sigmoid<bfloat> & Sigmoi
         };
         try std.testing.expectEqual(expected, tab[raw]);
         if (!std.math.isNan(x)) {
-            const naive_f32 = bf16FromF32Rne(1.0 / (1.0 + @exp(-x)));
-            if (naive_f32 != tab[raw]) f32_diff_count += 1;
+            if (once[raw] != tab[raw]) f32_diff_count += 1;
         }
     }
     try std.testing.expectEqual(@as(usize, 1089), f32_diff_count);

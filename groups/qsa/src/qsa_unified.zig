@@ -1571,6 +1571,8 @@ pub const PoolKPrepWithTailSpec = struct {
     k_raw: Tensor,
     /// `[128]` bf16 indexer K RMSNorm weight.
     norm_w: Tensor,
+    /// The norm scale is `norm_add + norm_w` in F32 (see `PrepIdxQSpec.norm_add`).
+    norm_add: f32 = 0.0,
     /// Persistent pooled keys `[pool_cap, 128]` bf16 (`pool_cap >= nb_cached + n_blocks`).
     k_pool: Tensor,
     t_len: u32,
@@ -1593,6 +1595,7 @@ pub const PoolKPrepWithTailMeta = struct {
     pos_base: u32,
     eps: f32,
     rope_theta: f32,
+    norm_add: f32 = 0.0,
 };
 pub const PoolKPrepWithTailDims = struct {
     t_len: u32,
@@ -1611,6 +1614,7 @@ fn validatePoolKPrepWithTailDims(
     facts: *const op_contract.Facts(PoolKPrepWithTailArg),
     meta: PoolKPrepWithTailMeta,
 ) op_contract.Error!op_contract.Need(PoolKPrepWithTailArg, PoolKPrepWithTailDims) {
+    if (!prep.normAddOk(meta.norm_add)) return error.InvalidShape;
     if (meta.ratio == 0 or meta.ratio > 64) return error.InvalidShape;
     if (meta.t_len >= meta.ratio) return error.InvalidShape;
     if (meta.k_commit == 0) return error.InvalidShape;
@@ -1725,6 +1729,7 @@ pub fn encodePoolKPrepWithTailWithPso(
         .pos_base = spec.pos_base,
         .eps = spec.eps,
         .rope_theta = spec.rope_theta,
+        .norm_add = spec.norm_add,
     });
     const d = v.dims;
     const expected_fc = try makePoolKPrepFnConstants(d.ratio, d.rope_dims);
@@ -1739,6 +1744,7 @@ pub fn encodePoolKPrepWithTailWithPso(
         .pos_base = d.pos_base,
         .eps_bits = d.eps_bits,
         .log2_base_bits = d.log2_base_bits,
+        .norm_add = spec.norm_add,
     };
     const gx: u32 = if (d.n_blocks == 0) 1 else d.n_blocks;
     const grid = [3]u32{ gx, 1, 1 };
@@ -1785,6 +1791,8 @@ pub const PoolKPrepWithTailDynSpec = struct {
     k_raw: Tensor,
     /// `[128]` bf16 indexer K RMSNorm weight.
     norm_w: Tensor,
+    /// The norm scale is `norm_add + norm_w` in F32 (see `PrepIdxQSpec.norm_add`).
+    norm_add: f32 = 0.0,
     /// `[>= 1]` i32 device buffer holding `k_commit` (`<= 0` performs zero writes).
     n_path: Tensor,
     /// Persistent pooled keys `[pool_cap, 128]` bf16.
@@ -1811,6 +1819,7 @@ pub const PoolKPrepWithTailDynMeta = struct {
     pos_base: u32,
     eps: f32,
     rope_theta: f32,
+    norm_add: f32 = 0.0,
 };
 pub const PoolKPrepWithTailDynDims = struct {
     t_len: u32,
@@ -1829,6 +1838,7 @@ fn validatePoolKPrepWithTailDynDims(
     facts: *const op_contract.Facts(PoolKPrepWithTailDynArg),
     meta: PoolKPrepWithTailDynMeta,
 ) op_contract.Error!op_contract.Need(PoolKPrepWithTailDynArg, PoolKPrepWithTailDynDims) {
+    if (!prep.normAddOk(meta.norm_add)) return error.InvalidShape;
     if (meta.ratio == 0 or meta.ratio > 64) return error.InvalidShape;
     if (meta.t_len >= meta.ratio) return error.InvalidShape;
     if (meta.active_len == 0 or meta.pool_cap == 0) return error.InvalidShape;
@@ -1940,6 +1950,7 @@ pub fn encodePoolKPrepWithTailDynWithPso(
         .pos_base = spec.pos_base,
         .eps = spec.eps,
         .rope_theta = spec.rope_theta,
+        .norm_add = spec.norm_add,
     });
     const d = v.dims;
     const expected_fc = try makePoolKPrepFnConstants(d.ratio, d.rope_dims);
@@ -1953,6 +1964,7 @@ pub fn encodePoolKPrepWithTailDynWithPso(
         .pos_base = d.pos_base,
         .eps_bits = d.eps_bits,
         .log2_base_bits = d.log2_base_bits,
+        .norm_add = spec.norm_add,
     };
     const gx: u32 = if (d.max_blocks == 0) 1 else d.max_blocks;
     const grid = [3]u32{ gx, 1, 1 };

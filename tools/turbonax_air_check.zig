@@ -630,7 +630,8 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\        qs__params.qs__op_offset,
         \\        is_function_constant_defined(qs__fc__qsa_prep_idx_q_bf16__qk_s1) ? qs__fc__qsa_prep_idx_q_bf16__qk_s1 : qs__params.qs__op_qk_s1,
         \\        is_function_constant_defined(qs__fc__qsa_prep_idx_q_bf16__qk_s2) ? qs__fc__qsa_prep_idx_q_bf16__qk_s2 : qs__params.qs__op_qk_s2,
-        \\        is_function_constant_defined(qs__fc__qsa_prep_idx_q_bf16__pos_s0) ? qs__fc__qsa_prep_idx_q_bf16__pos_s0 : qs__params.qs__op_pos_s0
+        \\        is_function_constant_defined(qs__fc__qsa_prep_idx_q_bf16__pos_s0) ? qs__fc__qsa_prep_idx_q_bf16__pos_s0 : qs__params.qs__op_pos_s0,
+        \\        qs__params.qs__op_norm_add
         \\    };
         \\    ::qs_cores::QsaPrepIdxQCore::template run<QsDirectQsaPrepIdxQBinding>(qs__b, qs__p_eff QS_METAL_MIN_PASS_ATTRS);
         \\}
@@ -1892,6 +1893,43 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_gen = "air_hc_affine_q8g64_pf_norm_gen.metal",
         .file_dir = "air_hc_affine_q8g64_pf_norm_dir.metal",
         .file_mut = "air_hc_affine_q8g64_pf_norm_mut.metal",
+    },
+    // PLE gate and norms with stock's rounding (`PleGateNormStockCore`).
+    .{
+        .name = "ple_gate_norm_stock_split_bf16",
+        .filename = "ple_gate_norm_stock_split_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__ple_gate_norm_stock_split_bf16(",
+        .gen_fn = "qs_fus__ple_gate_norm_stock_split_bf16",
+        .dir_fn = "qs_direct__ple_gate_norm_stock_split_bf16",
+        .direct_tail =
+        \\struct QsDirectPleGateNormStockBinding {
+        \\    typedef ::qs_hooks::PleGateNormStockSplitLoader in_t;
+        \\    typedef ::qs_hooks::PleGateNormStockStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__ple_gate_norm_stock_split_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_key, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_value, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_stream_in, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_norm_key, 3),
+        \\    QS_BUF_IN(qs_bf16, qs__op_norm_query, 4),
+        \\    QS_BUF_IN(qs_bf16, qs__op_norm_conv, 5),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_gv, 6),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_gvn, 7),
+        \\    QS_PARAM(::qs_gen__ple_gate_norm_stock_split_bf16__metal::Params, qs__params, 8)
+        \\    QS_METAL_MIN_TIDX_ATTRS
+        \\) {
+        \\    ::qs_gen__ple_gate_norm_stock_split_bf16__metal::Bindings qs__b = { qs__op_key, qs__op_value, qs__op_stream_in, qs__op_norm_key, qs__op_norm_query, qs__op_norm_conv, qs__op_gv, qs__op_gvn };
+        \\    QS_SHARED(float, qs__tg_red, 34u) __attribute__((aligned(16)));
+        \\    QS_SHARED(qs_native_bf16, qs__tg_dots, 18u) __attribute__((aligned(16)));
+        \\    ::qs_cores::PleGateNormStockCore::template run<QsDirectPleGateNormStockBinding>(qs__b, qs__params, qs__tg_red, qs__tg_dots QS_METAL_MIN_TIDX_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "if (lane == 0u) red_dot[NSG] = gate(total);",
+        .mut_replacement = "if (lane == 0u) red_dot[NSG] = gate(total) + bfloat(1.0f);",
+        .file_gen = "air_ple_gate_norm_stock_gen.metal",
+        .file_dir = "air_ple_gate_norm_stock_dir.metal",
+        .file_mut = "air_ple_gate_norm_stock_mut.metal",
     },
     // Proof 41: HC Affine Q8-G64 Prefill Up+Mix NAX (`HcAffineQ8G64PrefillUpMixCore`).
     .{
