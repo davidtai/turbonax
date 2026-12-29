@@ -3733,7 +3733,7 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/dense_int8/kernels/dense_int8_hooks.qkh.hpp", .max_calls = 10, .reason = "existing integer min/max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/dense_int8/kernels/dense_int8_narrow_core.qkh.hpp", .max_calls = 1, .reason = "existing integer min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/dense_int8/kernels/dense_int8_rf_core.qkh.hpp", .max_calls = 1, .reason = "integer-only int rf_imin over metal::min (no float overloads); emits @air.min.s.i32 instead of @llvm.smin.i32" },
-    .{ .rel_path = "groups/dflash2/kernels/dflash2_attn_core.qkh.hpp", .max_calls = 5, .reason = "Family 4 fixed (QsSplitAttnRule): 1 int min + 4 softmax max; NaN/Inf reaches row_sum and canonical_ml writes (-Inf, qNaN)" },
+    .{ .rel_path = "groups/dflash2/kernels/dflash2_attn_core.qkh.hpp", .max_calls = 5, .reason = "Family 4 fixed: 1 int min + 4 softmax max guarded by per-row poison" },
     .{ .rel_path = "groups/dflash2/kernels/dflash2_selector_core.qkh.hpp", .max_calls = 15, .reason = "existing selector isfinite/max/min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/gdn/kernels/gdn_wy_prep_v6_core.qkh.hpp", .max_calls = 7, .reason = "existing integer min/clamp; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/gemm_gather/kernels/decoded_gather_core.qkh.hpp", .max_calls = 10, .reason = "8 integer min + 2 mlx_safe v1-exact SwiGLU clip min/clamp; migrate per kernel-nonfinite" },

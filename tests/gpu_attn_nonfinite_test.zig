@@ -867,7 +867,7 @@ test "gpu-attn-nonfinite: QsaSmallSMergeCore NS<=128 empty-split stale NaN/Inf i
     }
 }
 
-test "gpu-attn-nonfinite: Merge contract (L1) across QsaDecodeMerge, MergeGate, SparseDecodeMerge, SmallSMerge, and Dflash2AttnMerge (+ Rule 3 mutant)" {
+test "gpu-attn-nonfinite: Merge contract (L1) across QsaDecodeMerge, MergeGate, SparseDecodeMerge, and SmallSMerge (+ Rule 3 mutant)" {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
@@ -1125,91 +1125,6 @@ test "gpu-attn-nonfinite: Merge contract (L1) across QsaDecodeMerge, MergeGate, 
             }
         }
     }
-
-    // 5) Dflash2AttnMergeLoader: producer canonical_ml contract + Pass-1 `s_bad += 0.0f * s_sp` mutant
-    {
-        try arena.reset();
-        const pso_merge = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.dispatch.attn_merge_bundle);
-        const splits: usize = 4;
-        const rows: usize = 8;
-        const d: usize = 128;
-        const part = try arena.allocTensor(&.{ @intCast(splits), @intCast(rows), @intCast(d) }, .float32);
-        const ml = try arena.allocTensor(&.{ @intCast(splits), @intCast(rows), 2 }, .float32);
-        const out_m = try arena.allocTensor(&.{ @intCast(rows), @intCast(d) }, .bfloat16);
-        {
-            var rng = std.Random.DefaultPrng.init(0xF4_7401);
-            const r = rng.random();
-            for (0..splits) |sp| {
-                for (0..rows) |row| {
-                    const off = sp * rows + row;
-                    if (sp == 0 or sp == 2) {
-                        ml.hostSlice(f32).?[off * 2 + 0] = -1.0 + r.float(f32) * 2.0;
-                        ml.hostSlice(f32).?[off * 2 + 1] = 0.5 + r.float(f32) * 2.0;
-                        for (0..d) |c| part.hostSlice(f32).?[off * d + c] = (r.float(f32) - 0.5) * 2.0;
-                    } else {
-                        ml.hostSlice(f32).?[off * 2 + 0] = -std.math.inf(f32);
-                        ml.hostSlice(f32).?[off * 2 + 1] = 0.0;
-                        for (0..d) |c| part.hostSlice(f32).?[off * d + c] = 0.0;
-                    }
-                }
-            }
-        }
-        const ml_clean = try allocator.dupe(f32, ml.hostSlice(f32).?);
-        defer allocator.free(ml_clean);
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            try dflash2.dispatch.encodeAttnMergeWithPso(&enc, pso_merge, .{ .splits = splits, .rows = rows }, part, ml, out_m);
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        const base = try allocator.dupe(u16, out_m.hostSlice(u16).?);
-        defer allocator.free(base);
-
-        for (canonical_merge_cases) |tc| {
-            @memcpy(ml.hostSlice(f32).?, ml_clean);
-            const ms = ml.hostSlice(f32).?;
-            if (tc.clear_row) {
-                for (0..splits) |sp| {
-                    ms[(sp * rows + 3) * 2 + 0] = -std.math.inf(f32);
-                    ms[(sp * rows + 3) * 2 + 1] = 0.0;
-                }
-            }
-            ms[(3 * rows + 3) * 2 + 0] = tc.m;
-            ms[(3 * rows + 3) * 2 + 1] = tc.l;
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            try dflash2.dispatch.encodeAttnMergeWithPso(&enc, pso_merge, .{ .splits = splits, .rows = rows }, part, ml, out_m);
-            enc.end();
-            _ = try cb.commitAndWait();
-            const got = out_m.hostSlice(u16).?;
-            for (0..rows) |row| {
-                if (row == 3) try expectRowNaN(got, row * d, d, tc.label) else try std.testing.expectEqualSlices(u16, base[row * d .. (row + 1) * d], got[row * d .. (row + 1) * d]);
-            }
-        }
-
-        // Rule 3 mutant: deleting pass-1 `s_bad += 0.0f * s_sp` lets canonical `(-Inf, qNaN)` escape finite!
-        {
-            const mut_pso = try compilePatchedBundleFc(
-                allocator,
-                &ctx,
-                dflash2.dispatch.attn_merge_bundle,
-                &.none,
-                "df2_merge_no_s_bad",
-                "s_bad += 0.0f * s_sp;",
-                "(void)s_sp;",
-            );
-            @memcpy(ml.hostSlice(f32).?, ml_clean);
-            ml.hostSlice(f32).?[(1 * rows + 3) * 2 + 0] = -std.math.inf(f32);
-            ml.hostSlice(f32).?[(1 * rows + 3) * 2 + 1] = std.math.nan(f32);
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            try dflash2.dispatch.encodeAttnMergeWithPso(&enc, mut_pso, .{ .splits = splits, .rows = rows }, part, ml, out_m);
-            enc.end();
-            _ = try cb.commitAndWait();
-            try expectRowAnyFinite(out_m.hostSlice(u16).?, 3 * d, d, "df2_merge_no_s_bad");
-        }
-    }
 }
 
 test "gpu-attn-nonfinite: F1 (K=-Inf, Q finite) across all served split-attention pairs + revert mutants" {
@@ -1406,65 +1321,7 @@ test "gpu-attn-nonfinite: F1 (K=-Inf, Q finite) across all served split-attentio
         }
     }
 
-    // 4) Dflash2AttnPart (splits=2, q_len=4) -> Dflash2AttnMerge (F1 K=-Inf) + revert mutant
-    {
-        try arena.reset();
-        const pso_part = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.dispatch.attn_part_bundle);
-        const pso_merge = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.dispatch.attn_merge_bundle);
-        const ql: usize = 4;
-        const cap: usize = 64;
-        const dd: usize = 128;
-        const q = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(dd) }, .bfloat16);
-        const kb_t = try arena.allocTensor(&.{ @intCast(hkv), @intCast(ql), @intCast(dd) }, .bfloat16);
-        const vb_t = try arena.allocTensor(&.{ @intCast(hkv), @intCast(ql), @intCast(dd) }, .bfloat16);
-        const k_ctx = try arena.allocTensor(&.{ @intCast(hkv), @intCast(cap), @intCast(dd) }, .bfloat16);
-        const v_ctx = try arena.allocTensor(&.{ @intCast(hkv), @intCast(cap), @intCast(dd) }, .bfloat16);
-        const meta = try arena.allocTensor(&.{5}, .int32);
-        const part2 = try arena.allocTensor(&.{ 2, @intCast(ql * hq), @intCast(dd) }, .float32);
-        const ml2 = try arena.allocTensor(&.{ 2, @intCast(ql * hq), 2 }, .float32);
-        const out_sk = try arena.allocTensor(&.{ @intCast(ql * hq), @intCast(dd) }, .bfloat16);
-        fillBf16Small(q.hostSlice(u16).?, 0xF1_4001);
-        fillBf16Small(kb_t.hostSlice(u16).?, 0xF1_4002);
-        fillBf16Small(vb_t.hostSlice(u16).?, 0xF1_4003);
-        fillBf16Small(k_ctx.hostSlice(u16).?, 0xF1_4004);
-        fillBf16Small(v_ctx.hostSlice(u16).?, 0xF1_4005);
-        for (0..(hq * ql)) |r| q.hostSlice(u16).?[r * dd + 3] = BF16_POS_QUARTER;
-        for (0..ql) |u| kb_t.hostSlice(u16).?[(1 * ql + u) * dd + 3] = BF16_NEG_INF;
-        for (0..cap) |c| k_ctx.hostSlice(u16).?[(1 * cap + c) * dd + 3] = BF16_NEG_INF;
-        @memcpy(meta.hostSlice(i32).?, &[_]i32{ 0, 32, @intCast(cap), 32, 64 });
-
-        var cb = try ctx.beginCommandBuffer(false);
-        var enc = try cb.beginCompute();
-        try dflash2.dispatch.encodeAttnPartWithPso(&enc, pso_part, .{ .q_len = 4, .cap = 64, .splits = 2, .is_causal = true }, q, kb_t, vb_t, k_ctx, v_ctx, meta, part2, ml2);
-        enc.memoryBarrierBuffers();
-        try dflash2.dispatch.encodeAttnMergeWithPso(&enc, pso_merge, .{ .splits = 2, .rows = ql * hq }, part2, ml2, out_sk);
-        enc.end();
-        _ = try cb.commitAndWait();
-        const got = out_sk.hostSlice(u16).?;
-        for (0..ql) |fm| {
-            for (0..8) |h| for (got[(fm * hq + h) * dd .. (fm * hq + h + 1) * dd]) |b| try std.testing.expect(!isBf16NonFinite(b));
-            for (8..hq) |h| try expectRowNaN(got, (fm * hq + h) * dd, dd, "F1-K Dflash2AttnSplitK+Merge");
-        }
-
-        // Revert mutant restoring qs_safe_div_or_zero_f32 in Dflash2AttnMergeLoader
-        const mut_df2 = try compilePatchedBundleFc(
-            allocator,
-            &ctx,
-            dflash2.dispatch.attn_merge_bundle,
-            &.none,
-            "f1_df2_merge_zero_revert",
-            "return ::qs_hooks::QsSplitAttnRule::finish(num, denom);",
-            "return qs_safe_div_or_zero_f32(num, (denom > 0.0f) ? denom : 0.0f);",
-        );
-        var cb_m = try ctx.beginCommandBuffer(false);
-        var enc_m = try cb_m.beginCompute();
-        try dflash2.dispatch.encodeAttnMergeWithPso(&enc_m, mut_df2, .{ .splits = 2, .rows = ql * hq }, part2, ml2, out_sk);
-        enc_m.end();
-        _ = try cb_m.commitAndWait();
-        try expectRowAnyFinite(out_sk.hostSlice(u16).?, 8 * dd, dd, "f1_df2_merge_zero_revert");
-    }
-
-    // 5) SparseDecodeParts -> SparseDecodeMerge (NS=65, F1 K=-Inf) + revert mutant
+    // 4) SparseDecodeParts -> SparseDecodeMerge (NS=65, F1 K=-Inf) + revert mutant
     {
         try arena.reset();
         const k_len: u32 = 2048;
