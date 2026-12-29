@@ -30,6 +30,7 @@ import numpy as np
 from .block_lut import default_lut_for_group
 from .gpu_lut import (
     _desc_order,
+    _lut_bits,
     _pack_outputs_on_gpu,
     _require_gpu,
     _take_cols,
@@ -262,13 +263,15 @@ def pack_lut_moe_yaqa_gpu(
         return _take_rows(a, inv).reshape(E * N, -1)
 
     sc_a, idx_a, m_a, q_a = gather(0), gather(1), gather(2), gather(3)
+    bits = _lut_bits(lut_i8)
+    packed_k = (K * bits) // 8
     c, mm, s, qq = _pack_outputs_on_gpu(idx_a, m_a, q_a, sc_a, E * N, K, group_size, 256, False,
-                                         n_lut=lut_i8.shape[0])
+                                         n_lut=lut_i8.shape[0], bits=bits)
     n_ms = mm.shape[0]
     mx.clear_cache()
     tick("pack (GPU)")
     return (
-        np.ascontiguousarray(c.reshape(E, N, K // 2)),
+        np.ascontiguousarray(c.reshape(E, N, packed_k)),
         np.ascontiguousarray(mm.T.reshape(E, N, n_ms)),
         np.ascontiguousarray(s.T.reshape(E, N, nb), dtype=np.float32),
         np.ascontiguousarray(qq.reshape(E, N, K)),
