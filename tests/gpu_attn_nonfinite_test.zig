@@ -1126,7 +1126,7 @@ test "gpu-attn-nonfinite: Merge contract (L1) across QsaDecodeMerge, MergeGate, 
         }
     }
 
-    // 5) Dflash2AttnMergeLoader: L1 contract + Pass-1 bitwise `ml_bad` mutant
+    // 5) Dflash2AttnMergeLoader: producer canonical_ml contract + Pass-1 `s_bad += 0.0f * s_sp` mutant
     {
         try arena.reset();
         const pso_merge = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.dispatch.attn_merge_bundle);
@@ -1166,7 +1166,7 @@ test "gpu-attn-nonfinite: Merge contract (L1) across QsaDecodeMerge, MergeGate, 
         const base = try allocator.dupe(u16, out_m.hostSlice(u16).?);
         defer allocator.free(base);
 
-        for (l1_cases) |tc| {
+        for (canonical_merge_cases) |tc| {
             @memcpy(ml.hostSlice(f32).?, ml_clean);
             const ms = ml.hostSlice(f32).?;
             if (tc.clear_row) {
@@ -1188,25 +1188,26 @@ test "gpu-attn-nonfinite: Merge contract (L1) across QsaDecodeMerge, MergeGate, 
             }
         }
 
-        // Rule 3 mutant: deleting pass-1 `ml_bad` lets `l = NaN` escape finite (proves pass-1 check is live!).
+        // Rule 3 mutant: deleting pass-1 `s_bad += 0.0f * s_sp` lets canonical `(-Inf, qNaN)` escape finite!
         {
             const mut_pso = try compilePatchedBundleFc(
                 allocator,
                 &ctx,
                 dflash2.dispatch.attn_merge_bundle,
                 &.none,
-                "df2_merge_no_ml_bad",
-                "bad |= ::qs_hooks::QsSplitAttnRule::ml_bad(m_sp, s_sp);",
-                "(void)m_sp; (void)s_sp;",
+                "df2_merge_no_s_bad",
+                "s_bad += 0.0f * s_sp;",
+                "(void)s_sp;",
             );
             @memcpy(ml.hostSlice(f32).?, ml_clean);
+            ml.hostSlice(f32).?[(1 * rows + 3) * 2 + 0] = -std.math.inf(f32);
             ml.hostSlice(f32).?[(1 * rows + 3) * 2 + 1] = std.math.nan(f32);
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
             try dflash2.dispatch.encodeAttnMergeWithPso(&enc, mut_pso, .{ .splits = splits, .rows = rows }, part, ml, out_m);
             enc.end();
             _ = try cb.commitAndWait();
-            try expectRowAnyFinite(out_m.hostSlice(u16).?, 3 * d, d, "df2_merge_no_ml_bad");
+            try expectRowAnyFinite(out_m.hostSlice(u16).?, 3 * d, d, "df2_merge_no_s_bad");
         }
     }
 }
@@ -2403,7 +2404,7 @@ test "gpu-attn-nonfinite: F4 MergeGate NS=65 underflowed tail w==0 with pacc=+In
         qsa.qsa_unified.MERGE_GATE_BUNDLES[0],
         &fc_mg,
         "f4_merge_gate_tail_w_revert",
-        "a0 = (zsum[1] == 0.0f) ? a0 : with_tail;",
+        "a0 = (tail_w < 0.0f) ? a0 : with_tail;",
         "a0 = (tail_w == 0.0f) ? a0 : with_tail;",
     );
     var cb_m = try ctx.beginCommandBuffer(false);

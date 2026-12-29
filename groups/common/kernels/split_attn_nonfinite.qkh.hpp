@@ -9,15 +9,16 @@
 //        - Poisoned / invalid split (non-finite `m` or `l`, `l < 0`, or active non-finite `m`):
 //          `(-INFINITY, qNaN)`.
 //   2. Merge validation & denominator (`ml_bad`, `ml_ok`, `merge_denom`):
-//        - Producer-backed QSA decode merges (`QsaDecodeMergeCore`, `QsaDecodeMergeGateCore`,
+//        - Producer-backed merges (`QsaDecodeMergeCore`, `QsaDecodeMergeGateCore`,
 //          `SparseDecodeMergeCore`) accumulate `Z += w * l` unconditionally over all splits so
 //          producer-marked `(-INFINITY, qNaN)` propagates naturally via `0 * qNaN = NaN` with
-//          zero per-split checks in the `sg == 0` barrier path; `merge_denom(z, true)` turns
-//          non-finite `z` into `qNaN`.
-//        - Direct-merge validated paths (`Dflash2AttnMergeLoader`, `QsaSmallSMergeCore`,
-//          `AttnLaneMergeBf16Core`) additionally check `ml_bad(m, l)` / `ml_ok(m, l)` using
-//          bitwise IEEE-754 ops (zero selects, safe under safe and fast math modes) to catch
-//          non-canonical `(l == 0, m == NaN)`, `(l > 0, m non-finite)`, and `l < 0` or non-finite.
+//          zero per-split checks in the `sg == 0` barrier path; `Dflash2AttnMergeLoader`
+//          propagates non-finite `s_sp` via `s_bad += 0.0f * s_sp` in pass 1 while skipping
+//          `m_sp` loads on empty splits; `merge_denom(z, true)` turns non-finite `z` into `qNaN`.
+//        - Direct-merge unserved paths (`QsaSmallSMergeCore`, `AttnLaneMergeBf16Core`)
+//          additionally check `ml_ok(m, l)` using bitwise IEEE-754 ops (zero selects, safe
+//          under safe and fast math modes) to catch non-canonical `(l == 0, m == NaN)`,
+//          `(l > 0, m non-finite)`, and `l < 0` or non-finite.
 //   3. Merge finish (`finish`, `finish_rcp`):
 //        - `finish(num, denom)` returns `num / denom` with NO zero test: when all visible scores
 //          were `-Inf` (or all splits empty), `Z == 0` and `num == 0` give `0 / 0 = NaN` (F1).

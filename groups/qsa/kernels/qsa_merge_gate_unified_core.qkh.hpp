@@ -330,7 +330,10 @@ struct QsaDecodeMergeGateCore {
             const float w3 = (l3 > 0.0f) ? metal::exp2(m3 - M) : 0.0f;
             if (j0 < ns) wts[j0] = w0;
             if (j1 < ns) wts[j1] = w1;
-            if (j2 < ns) wts[j2] = w2;
+            // Encode an empty `NS=65` tail (`l2 == 0.0f`) as `-1.0f` in `wts[64u]` so the tail
+            // guard after the 64-iter loop tests the already-loaded `tail_w` register (`tail_w < 0.0f`)
+            // with zero extra SMEM store/load (closes F4 while keeping NS=64 bits).
+            if (j2 < ns) wts[j2] = (ns == 65u && l2 == 0.0f) ? -1.0f : w2;
             if (j3 < ns) wts[j3] = w3;
 
             float Z = 0.0f;
@@ -339,12 +342,7 @@ struct QsaDecodeMergeGateCore {
             Z += w2 * l2;
             Z += w3 * l3;
             Z = metal::simd_sum(Z);
-            if (lane == 0u) {
-                zsum[0] = ::qs_hooks::QsSplitAttnRule::merge_denom(Z, true);
-                // `lane == 0u` holds `j2 == 64u`: save `l64` in existing 528 B SMEM padding so the
-                // `NS=65` tail skip tests `l == 0` instead of `w == 0` (closes F4 while keeping NS=64 bits).
-                zsum[1] = l2;
-            }
+            if (lane == 0u) zsum[0] = ::qs_hooks::QsSplitAttnRule::merge_denom(Z, true);
         }
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
@@ -369,10 +367,10 @@ struct QsaDecodeMergeGateCore {
                 else a3 = metal::fma(w, pv, a3);
             }
             if (ns == 65u) {
-                // A row without a tail (`l64 == 0.0f`) keeps the exact bits of 64 parts;
-                // an active tail whose weight underflowed to 0 (`l64 != 0.0f`) still multiplies `pacc[64]` (F4).
+                // A row without a tail (`l64 == 0.0f`, encoded as `wts[64] == -1.0f`) keeps exact
+                // 64-part bits; an active tail whose weight underflowed to `0.0f` still multiplies `pacc[64]` (F4).
                 const float with_tail = metal::fma(tail_w, tail_v, a0);
-                a0 = (zsum[1] == 0.0f) ? a0 : with_tail;
+                a0 = (tail_w < 0.0f) ? a0 : with_tail;
             }
             j = ns;
         }

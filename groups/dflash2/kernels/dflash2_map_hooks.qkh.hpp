@@ -120,14 +120,17 @@ struct Dflash2AttnMergeLoader {
         const qs_u32 rows = ctx.qs__op_rows;
 
         float gmax = -INFINITY;
-        bool bad = false;
+        float s_bad = 0.0f;
         for (qs_u32 sp = 0u; sp < splits; ++sp) {
             const qs_u64 ml_idx = ((qs_u64)sp * (qs_u64)rows + (qs_u64)row) * 2ull;
-            const float m_sp = ctx.qs__op_ml[ml_idx];
             const float s_sp = ctx.qs__op_ml[ml_idx + 1ull];
-            bad |= ::qs_hooks::QsSplitAttnRule::ml_bad(m_sp, s_sp);
-            if (s_sp > 0.0f && m_sp > gmax) {
-                gmax = m_sp;
+            // Producer `Dflash2AttnPartCore` stores through `canonical_ml` (`(-Inf, qNaN)` on bad splits),
+            // so `0 * s_sp` propagates non-finite `s_sp` into `s_bad` without per-split bitwise checks
+            // while skipping `m_sp` loads on empty splits.
+            s_bad += 0.0f * s_sp;
+            if (s_sp > 0.0f) {
+                const float m_sp = ctx.qs__op_ml[ml_idx];
+                if (m_sp > gmax) gmax = m_sp;
             }
         }
         float num = 0.0f;
@@ -145,7 +148,7 @@ struct Dflash2AttnMergeLoader {
                 den += s_sp * w;
             }
         }
-        const float denom = ::qs_hooks::QsSplitAttnRule::merge_denom(den, !bad);
+        const float denom = ::qs_hooks::QsSplitAttnRule::merge_denom(den + s_bad, true);
         return ::qs_hooks::QsSplitAttnRule::finish(num, denom);
     }
 };
