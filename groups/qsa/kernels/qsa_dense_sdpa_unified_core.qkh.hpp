@@ -484,6 +484,18 @@ struct AttnDenseSdpaUnifiedChainsCore {
             }
         }
 
+        const bool any_visible = (first < n_vis) || ((kHasSepCand || kHasTreeMask) && cand_vis);
+        sum0 = ::qs_hooks::QsSplitAttnRule::poison_zero_sum_simd(
+            sum0, any_visible, [&]() __attribute__((always_inline)) {
+                return ::qs_hooks::QsSplitAttnRule::q_nonfinite_f32x8(q0.lo, q0.hi);
+            });
+        if constexpr (kHpt == 2) {
+            sum1 = ::qs_hooks::QsSplitAttnRule::poison_zero_sum_simd(
+                sum1, any_visible, [&]() __attribute__((always_inline)) {
+                    return ::qs_hooks::QsSplitAttnRule::q_nonfinite_f32x8(q1.lo, q1.hi);
+                });
+        }
+
         device float* maxs = reinterpret_cast<device float*>(b.qs__op_maxs);
         device float* sums = reinterpret_cast<device float*>(b.qs__op_sums);
         if constexpr (kPlan == 1) {

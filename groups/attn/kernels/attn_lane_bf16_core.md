@@ -4,7 +4,7 @@ Composable Apple Metal 4.0 NAX BF16 split-KV row-exact lane attention cores (`D 
 
 1. `AttnLanePartialBf16Core`: walks committed whole 64-key tiles `[0, PT)` across 512-key chunks (`0 B` SMEM, `QS_METAL_MIN_U16_ATTRS`).
 2. `AttnLaneTailBf16Core`: walks remaining committed keys and chain/tree speculative path rows from `PT` using `AttnTreePathResolverHook` (`18,432 B` SMEM, hoisted register `qT` and `S` with zero mixed device/threadgroup `matmul2d` operands).
-3. `AttnLaneMergeBf16Core`: merges finished prefix chunks then tail chunks in chunk order (`0 B` SMEM, exact `o[i] / l`).
+3. `AttnLaneMergeBf16Core`: merges finished prefix chunks then tail chunks in chunk order (`0 B` SMEM, finalized via `QsSplitAttnRule::finish`: `o[i] / l` on finite active rows, `0` when all chunks are empty, `NaN` when poisoned).
 
 ## Graph
 
@@ -45,4 +45,4 @@ flowchart LR
 - Partial: grid `(hkv, ca, ceilDiv(sga, sg))`, TG `(sg * 32, 1, 1)`.
 - Tail: grid `(hkv, ncb, w)`, TG `(128, 1, 1)` (`TSG = 4`).
 - Merge: grid `(hkv, w * gqa, 1)`, TG `(32, 1, 1)`.
-- Math mode: `.mlx_safe`. 0-ULP bit-identical to v1 `msv_lane_attn_{partial,tail,merge}` on both chains and verify trees; zero stack allocas.
+- Math mode: `.mlx_safe`. 0-ULP bit-identical to v1 `msv_lane_attn_{partial,tail,merge}` on finite active rows (both chains and verify trees); non-finite and all-empty heads follow `QsSplitAttnRule` (`0` when all chunks are empty vs v1's `0/0 = NaN`, `NaN` when any visible split is poisoned or has a non-finite query); zero stack allocas.

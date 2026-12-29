@@ -294,6 +294,7 @@ struct QsaTreeDecodePartsCore {
         float l_acc = 0.0f;
         float4 acc_lo = float4(0.0f);
         float4 acc_hi = float4(0.0f);
+        bool any_vis_lane = false;
 
         if (j_lo < j_hi) {
             const long q_base = (long)head * (long)p.qs__op_q_s1 + (long)s * (long)p.qs__op_q_s2;
@@ -402,6 +403,7 @@ struct QsaTreeDecodePartsCore {
                 }
                 const float total = ::qs_qsa_decode_detail::reduce8(part_lo, part_hi, lane);
                 const bool lane_valid = (sm.tok_ok_tg[lane >> 2] != 0u) && (jb + int(lane >> 2) < j_hi);
+                any_vis_lane |= lane_valid;
                 const float y = lane_valid ? total : -INFINITY;
                 float bm = metal::max(y, metal::simd_shuffle_xor(y, ushort(4)));
                 bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(8)));
@@ -424,25 +426,22 @@ struct QsaTreeDecodePartsCore {
                     acc_hi = metal::fma(float4(pi), vf.hi, acc_hi);
                 }
             }
-            if (l_acc == 0.0f) {
-                const bool q_nf =
-                    qs_is_nonfinite_f32(qf.lo.x) | qs_is_nonfinite_f32(qf.lo.y) |
-                    qs_is_nonfinite_f32(qf.lo.z) | qs_is_nonfinite_f32(qf.lo.w) |
-                    qs_is_nonfinite_f32(qf.hi.x) | qs_is_nonfinite_f32(qf.hi.y) |
-                    qs_is_nonfinite_f32(qf.hi.z) | qs_is_nonfinite_f32(qf.hi.w);
-                if (metal::simd_any(q_nf)) {
-                    m_acc = qs_qnan_f32();
-                    l_acc = qs_qnan_f32();
-                }
-            }
+            const bool any_visible = metal::simd_any(any_vis_lane);
+            const ::qs_hooks::QsSplitAttnRule::MlPair ml =
+                ::qs_hooks::QsSplitAttnRule::canonical_ml_simd(
+                    ::qs_hooks::QsSplitAttnRule::reduced_ml(m_acc, l_acc),
+                    any_visible,
+                    [&]() __attribute__((always_inline)) {
+                        return ::qs_hooks::QsSplitAttnRule::q_nonfinite_f32x8(qf.lo, qf.hi);
+                    });
+            m_acc = ml.m;
+            l_acc = ml.l;
         }
 
         const long pidx = ((long)head * (long)qL + (long)s) * (long)NS + (long)split;
         StoreT::store_pacc8(b, pidx, lane, acc_lo, acc_hi);
         if (lane == 0u) {
-            const ::qs_hooks::QsSplitAttnRule::MlPair ml =
-                ::qs_hooks::QsSplitAttnRule::canonical_ml(m_acc, l_acc);
-            StoreT::store_pml(b, pidx, ml.m, ml.l);
+            StoreT::store_pml(b, pidx, m_acc, l_acc);
         }
 #else
         (void)b;

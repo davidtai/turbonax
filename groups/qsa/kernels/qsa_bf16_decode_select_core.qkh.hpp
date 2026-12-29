@@ -235,8 +235,7 @@ struct SparseDecodePartsStore {
         long row_out,
         ushort lane,
         const thread float (&acc)[8],
-        float m_acc,
-        float l_acc
+        ::qs_hooks::QsSplitAttnRule::MlPair ml
     ) {
         device float* pacc = reinterpret_cast<device float*>(b.qs__op_pacc);
         device float* pml = reinterpret_cast<device float*>(b.qs__op_pml);
@@ -244,8 +243,6 @@ struct SparseDecodePartsStore {
         *reinterpret_cast<device float4*>(pa) = float4(acc[0], acc[1], acc[2], acc[3]);
         *reinterpret_cast<device float4*>(pa + 4) = float4(acc[4], acc[5], acc[6], acc[7]);
         if (lane == 0u) {
-            const ::qs_hooks::QsSplitAttnRule::MlPair ml =
-                ::qs_hooks::QsSplitAttnRule::canonical_ml(m_acc, l_acc);
             pml[row_out * 2l] = ml.m;
             pml[row_out * 2l + 1l] = ml.l;
         }
@@ -786,6 +783,7 @@ struct SparseDecodePartsCore {
         float acc[8];
 #pragma clang loop unroll(full)
         for (int d = 0; d < 8; ++d) acc[d] = 0.0f;
+        bool any_vis_lane = false;
 
         if (j_lo < j_hi) {
             int bp[CH];
@@ -842,6 +840,7 @@ struct SparseDecodePartsCore {
                 }
                 const float total = ::qs_qsa_served_detail::reduce8(part, lane);
                 const bool lane_valid = tok_ok[lane >> 2] && (jb + int(lane >> 2) < j_hi);
+                any_vis_lane |= lane_valid;
                 const float y = lane_valid ? total : -INFINITY;
                 float bm = metal::max(y, simd_shuffle_xor(y, 4));
                 bm = metal::max(bm, simd_shuffle_xor(bm, 8));
@@ -865,19 +864,18 @@ struct SparseDecodePartsCore {
                     for (int d = 0; d < 8; ++d) acc[d] = metal::fma(pi, vf[d], acc[d]);
                 }
             }
-            if (l_acc == 0.0f) {
-                bool q_nf = false;
-#pragma clang loop unroll(full)
-                for (int d = 0; d < 8; ++d) q_nf |= qs_is_nonfinite_f32(qf[d]);
-                if (metal::simd_any(q_nf)) {
-                    m_acc = qs_qnan_f32();
-                    l_acc = qs_qnan_f32();
-                }
-            }
         }
 
+        const bool any_visible = metal::simd_any(any_vis_lane);
+        const ::qs_hooks::QsSplitAttnRule::MlPair ml =
+            ::qs_hooks::QsSplitAttnRule::canonical_ml_simd(
+                ::qs_hooks::QsSplitAttnRule::reduced_ml(m_acc, l_acc),
+                any_visible,
+                [&]() __attribute__((always_inline)) {
+                    return ::qs_hooks::QsSplitAttnRule::q_nonfinite_arr8(qf);
+                });
         const long row_out = long(head) * long(NS) + long(split);
-        Store::store_partial(b, row_out, lane, acc, m_acc, l_acc);
+        Store::store_partial(b, row_out, lane, acc, ml);
 #else
         (void)b;
         (void)p;

@@ -1789,7 +1789,7 @@ test "gpu-attn-nonfinite: F1 (K=-Inf & Q=-Inf), K=NaN, and Q*K=+Inf on AttnDense
             .scratch = .{ .maxs = maxs, .sums = sums, .p1_outs = p1_outs, .p2_partials = p2_partials },
         };
 
-        // Sub-case A (all-scores -Inf via Q=-Inf): matches v1 0.0 (sum_exp == 0)!
+        // Sub-case A (all-scores -Inf via Q=-Inf): QsSplitAttnRule::poison_zero_sum_simd -> NaN!
         {
             const q_idx: usize = (1 * rows + 2) * d + 3;
             const saved = q.hostSlice(u16).?[q_idx];
@@ -1801,7 +1801,7 @@ test "gpu-attn-nonfinite: F1 (K=-Inf & Q=-Inf), K=NaN, and Q*K=+Inf on AttnDense
             _ = try cb.commitAndWait();
             q.hostSlice(u16).?[q_idx] = saved;
             const got = out.hostSlice(u16).?;
-            try expectRowZero(got, (2 * hq + 1) * d, d, tc.label);
+            try expectRowNaN(got, (2 * hq + 1) * d, d, tc.label);
             for (got[(2 * hq + 0) * d .. (2 * hq + 1) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
         }
 
@@ -2868,5 +2868,648 @@ test "gpu-attn-nonfinite: AttnDenseNaxCore (2-pass) K=NaN -> NaN and K=-Inf (sum
         const got = out.hostSlice(u16).?;
         for (0..2) |hh| for (got[hh * ql * dv .. (hh + 1) * ql * dv]) |b| try std.testing.expect(!isBf16NonFinite(b));
         for (2..4) |hh| for (0..ql) |rr| try expectRowNaN(got, (hh * ql + rr) * dv, dv, "K=NaN AttnDenseNax 2-pass -> NaN");
+    }
+}
+
+test "gpu-attn-nonfinite: All 9 split/dense producers obey QsSplitAttnRule (+Inf/-Inf/NaN Q, M=1,2,4,8, tree mask, all-masked split, partly-empty, all-empty)" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+    var arena = try ctx.createArena(128 * 1024 * 1024);
+    defer arena.deinit();
+
+    const hq: usize = 16;
+    const hkv: usize = 2;
+    const d: usize = 256;
+    const pso_sm_merge = try ctx.pipelines.getOrCompileBundle(ctx.dev, qsa.verify_tree_sdpa.SMALL_S_MERGE_BUNDLE);
+    const q_bad_vals = [_]u16{ BF16_POS_INF, BF16_NEG_INF, BF16_QNAN };
+
+    // 1) QsaDecodePartsCore: M=1 (encodeDecodeParts), M=2,4,8 (encodeDecodePartsBatched), M=4 tree (encodeDecodePartsTree)
+    {
+        // 1a) M=1: partly empty (16 keys vs NS=65), all-masked split (blocks=-1 -> pml=(-Inf,0) matching v1), and all-empty head (blocks=INT_MAX -> 0)
+        try arena.reset();
+        const k_len: u32 = 16;
+        const kb: u32 = 4;
+        const plan = try qsa.decode.QsaDecodeSplitPlan.init(k_len, kb, 4);
+        const q = try arena.allocTensor(&.{ 1, @intCast(hq), 1, @intCast(d) }, .bfloat16);
+        const k = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(k_len), @intCast(d) }, .bfloat16);
+        const v = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(k_len), @intCast(d) }, .bfloat16);
+        const blocks = try arena.allocTensor(&.{ 1, 1, @intCast(kb) }, .int32);
+        const pacc = try arena.allocTensor(&.{ @intCast(hq), @intCast(plan.n_splits), @intCast(d) }, .float32);
+        const pml = try arena.allocTensor(&.{ @intCast(hq), @intCast(plan.n_splits), 2 }, .float32);
+        const out = try arena.allocTensor(&.{ 1, @intCast(hq), 1, @intCast(d) }, .bfloat16);
+        fillBf16Small(q.hostSlice(u16).?, 0xA9_1001);
+        fillBf16Small(k.hostSlice(u16).?, 0xA9_1002);
+        fillBf16Small(v.hostSlice(u16).?, 0xA9_1003);
+        for (0..(hkv * k_len)) |r| k.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
+        for (0..3) |qi| q.hostSlice(u16).?[(qi + 1) * d + 3] = q_bad_vals[qi];
+
+        // Partly empty: 16 visible keys in split 0, splits 1..64 empty
+        for (0..kb) |bi| blocks.hostSlice(i32).?[bi] = @intCast(bi);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.decode.encodeDecodeParts(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .blocks = blocks, .pacc = pacc, .pml = pml, .plan = plan, .scale = 1.0 / 16.0 });
+            enc.memoryBarrierBuffers();
+            _ = try qsa.decode.encodeDecodeMerge(ctx.dev, &ctx.pipelines, &enc, .{ .pacc = pacc, .pml = pml, .out = out, .plan = plan });
+            enc.end();
+            _ = try cb.commitAndWait();
+            const got = out.hostSlice(u16).?;
+            for (got[0..d]) |b| try std.testing.expect(!isBf16NonFinite(b));
+            for (1..4) |h| try expectRowNaN(got, h * d, d, "P1 QsaDecodeParts M=1 +Inf/-Inf/NaN Q");
+            // Empty split 1 stays canonical (-Inf, 0.0) even on poisoned heads
+            const ps = pml.hostSlice(f32).?;
+            for (1..4) |h| {
+                const idx = (h * plan.n_splits + 1) * 2;
+                try std.testing.expectEqual(-std.math.inf(f32), ps[idx]);
+                try std.testing.expectEqual(@as(f32, 0.0), ps[idx + 1]);
+            }
+        }
+
+        // All-masked split (j_lo < j_hi with every block=-1 out-of-range) + poisoned Q -> (-Inf, 0.0) matching v1 & 0.0 out
+        @memset(blocks.hostSlice(i32).?, -1);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.decode.encodeDecodeParts(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .blocks = blocks, .pacc = pacc, .pml = pml, .plan = plan, .scale = 1.0 / 16.0 });
+            enc.memoryBarrierBuffers();
+            _ = try qsa.decode.encodeDecodeMerge(ctx.dev, &ctx.pipelines, &enc, .{ .pacc = pacc, .pml = pml, .out = out, .plan = plan });
+            enc.end();
+            _ = try cb.commitAndWait();
+            const ps = pml.hostSlice(f32).?;
+            for (0..4) |h| {
+                const idx = (h * plan.n_splits + 0) * 2;
+                try std.testing.expectEqual(-std.math.inf(f32), ps[idx]);
+                try std.testing.expectEqual(@as(f32, 0.0), ps[idx + 1]);
+                try expectRowZero(out.hostSlice(u16).?, h * d, d, "P1 QsaDecodeParts M=1 all-masked split -> 0");
+            }
+        }
+
+        // All-empty head (blocks=INT_MAX -> L=0) -> 0.0
+        @memset(blocks.hostSlice(i32).?, std.math.maxInt(i32));
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.decode.encodeDecodeParts(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .blocks = blocks, .pacc = pacc, .pml = pml, .plan = plan, .scale = 1.0 / 16.0 });
+            enc.memoryBarrierBuffers();
+            _ = try qsa.decode.encodeDecodeMerge(ctx.dev, &ctx.pipelines, &enc, .{ .pacc = pacc, .pml = pml, .out = out, .plan = plan });
+            enc.end();
+            _ = try cb.commitAndWait();
+            for (0..4) |h| try expectRowZero(out.hostSlice(u16).?, h * d, d, "P1 QsaDecodeParts M=1 all-empty -> 0");
+        }
+
+        // 1b) M=2,4,8 batched (encodeDecodePartsBatched + encodeDecodeMergeGate)
+        for ([_]u32{ 2, 4, 8 }) |m_rows| {
+            try arena.reset();
+            const kv_cap: u32 = 32;
+            const plan_b = try qsa.decode.QsaDecodeBatchedSplitPlan.init(kv_cap - m_rows, m_rows, 8, 4);
+            const qb = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(m_rows), @intCast(d) }, .bfloat16);
+            const kb_t = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(kv_cap), @intCast(d) }, .bfloat16);
+            const vb_t = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(kv_cap), @intCast(d) }, .bfloat16);
+            const blb = try arena.allocTensor(&.{ 1, @intCast(m_rows), 8 }, .int32);
+            const pacc_b = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(hq), @intCast(plan_b.n_splits), @intCast(d) }, .float32);
+            const pml_b = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(hq), @intCast(plan_b.n_splits), 2 }, .float32);
+            const gate_b = try arena.allocTensor(&.{ @intCast(m_rows), 4096 }, .bfloat16);
+            const out_b = try arena.allocTensor(&.{ @intCast(m_rows), 4096 }, .bfloat16);
+            fillBf16Small(qb.hostSlice(u16).?, 0xA9_1100 + m_rows);
+            fillBf16Small(kb_t.hostSlice(u16).?, 0xA9_1200 + m_rows);
+            fillBf16Small(vb_t.hostSlice(u16).?, 0xA9_1300 + m_rows);
+            @memset(gate_b.hostSlice(u16).?, BF16_POS_ONE);
+            for (0..(hkv * kv_cap)) |r| kb_t.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
+            for (0..m_rows) |r| {
+                for (0..3) |qi| qb.hostSlice(u16).?[((qi + 1) * m_rows + r) * d + 3] = q_bad_vals[qi];
+                for (0..8) |bi| blb.hostSlice(i32).?[r * 8 + bi] = if (bi < 4) @intCast(bi) else std.math.maxInt(i32);
+            }
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.decode.encodeDecodePartsBatched(ctx.dev, &ctx.pipelines, &enc, .{ .q = qb, .k = kb_t, .v = vb_t, .blocks = blb, .pacc = pacc_b, .pml = pml_b, .plan = plan_b, .scale = 1.0 / 16.0 });
+            enc.memoryBarrierBuffers();
+            _ = try qsa.qsa_unified.encodeDecodeMergeGate(ctx.dev, &ctx.pipelines, &enc, .{ .pacc = pacc_b, .pml = pml_b, .gate_in = gate_b, .out = out_b, .epilogue = .bf16, .gate_mode = .pre_sigmoid_bf16 });
+            enc.end();
+            _ = try cb.commitAndWait();
+            const got = out_b.hostSlice(u16).?;
+            for (0..m_rows) |r| {
+                for (got[(r * hq + 0) * d .. (r * hq + 1) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
+                for (1..4) |h| try expectRowNaN(got, (r * hq + h) * d, d, "P1 QsaDecodePartsBatched +Inf/-Inf/NaN Q");
+            }
+        }
+
+        // 1c) M=4 tree mask (encodeDecodePartsTree): row 0 all-masked (ancb[0]=0, blocks=-1) -> 0, rows 1..3 active -> NaN
+        {
+            try arena.reset();
+            const m_rows: u32 = 4;
+            const p0: u32 = 16;
+            const kb_t_n: u32 = 4;
+            const plan_t = try qsa.decode.QsaDecodeTreeSplitPlan.init(p0, m_rows, m_rows, 4, true, kb_t_n, 4);
+            const qt = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(m_rows), @intCast(d) }, .bfloat16);
+            const kt = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(p0), @intCast(d) }, .bfloat16);
+            const vt = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(p0), @intCast(d) }, .bfloat16);
+            const nkt = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(m_rows), @intCast(d) }, .bfloat16);
+            const nvt = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(m_rows), @intCast(d) }, .bfloat16);
+            const blt = try arena.allocTensor(&.{ 1, @intCast(m_rows), @intCast(kb_t_n) }, .int32);
+            const ancb = try arena.allocTensor(&.{@intCast(m_rows)}, .uint32);
+            const pacc_t = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(hq), @intCast(plan_t.n_splits), @intCast(d) }, .float32);
+            const pml_t = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(hq), @intCast(plan_t.n_splits), 2 }, .float32);
+            const gate_t = try arena.allocTensor(&.{ @intCast(m_rows), 4096 }, .bfloat16);
+            const out_t = try arena.allocTensor(&.{ @intCast(m_rows), 4096 }, .bfloat16);
+            fillBf16Small(qt.hostSlice(u16).?, 0xA9_1401);
+            fillBf16Small(kt.hostSlice(u16).?, 0xA9_1402);
+            fillBf16Small(vt.hostSlice(u16).?, 0xA9_1403);
+            fillBf16Small(nkt.hostSlice(u16).?, 0xA9_1404);
+            fillBf16Small(nvt.hostSlice(u16).?, 0xA9_1405);
+            @memset(gate_t.hostSlice(u16).?, BF16_POS_ONE);
+            for (0..(hkv * p0)) |r| kt.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
+            for (0..(hkv * m_rows)) |r| nkt.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
+            for (0..m_rows) |r| {
+                for (0..3) |qi| qt.hostSlice(u16).?[((qi + 1) * m_rows + r) * d + 3] = q_bad_vals[qi];
+                for (0..kb_t_n) |bi| blt.hostSlice(i32).?[r * kb_t_n + bi] = if (r == 0) -1 else @intCast(bi);
+            }
+            @memcpy(ancb.hostSlice(u32).?, &[_]u32{ 0, 0b0011, 0b0101, 0b1101 });
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.decode.encodeDecodePartsTree(ctx.dev, &ctx.pipelines, &enc, .{ .q = qt, .k = kt, .v = vt, .nk = nkt, .nv = nvt, .blocks = blt, .ancb = ancb, .pacc = pacc_t, .pml = pml_t, .plan = plan_t, .scale = 1.0 / 16.0 });
+            enc.memoryBarrierBuffers();
+            _ = try qsa.qsa_unified.encodeDecodeMergeGate(ctx.dev, &ctx.pipelines, &enc, .{ .pacc = pacc_t, .pml = pml_t, .gate_in = gate_t, .out = out_t, .epilogue = .bf16, .gate_mode = .pre_sigmoid_bf16 });
+            enc.end();
+            _ = try cb.commitAndWait();
+            const got = out_t.hostSlice(u16).?;
+            for (0..4) |h| try expectRowZero(got, (0 * hq + h) * d, d, "P1 QsaDecodePartsTree row0 all-masked -> 0");
+            for (1..m_rows) |r| {
+                for (got[(r * hq + 0) * d .. (r * hq + 1) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
+                for (1..4) |h| try expectRowNaN(got, (r * hq + h) * d, d, "P1 QsaDecodePartsTree active +Inf/-Inf/NaN Q");
+            }
+        }
+    }
+
+    // 2) SparseDecodePartsCore (encodeQsaGatherDecodePartial + encodeQsaGatherDecodeMerge)
+    {
+        try arena.reset();
+        const k_len: u32 = 16;
+        const kb: u32 = 4;
+        const ns: u32 = 65;
+        const q = try arena.allocTensor(&.{ 1, @intCast(hq), 1, @intCast(d) }, .bfloat16);
+        const k = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(k_len), @intCast(d) }, .bfloat16);
+        const v = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(k_len), @intCast(d) }, .bfloat16);
+        const blocks = try arena.allocTensor(&.{ 1, @intCast(kb) }, .int32);
+        const pacc = try arena.allocTensor(&.{ @intCast(hq), @intCast(ns), @intCast(d) }, .float32);
+        const pml = try arena.allocTensor(&.{ @intCast(hq), @intCast(ns), 2 }, .float32);
+        const out = try arena.allocTensor(&.{ 1, @intCast(hq), 1, @intCast(d) }, .bfloat16);
+        fillBf16Small(q.hostSlice(u16).?, 0xA9_2001);
+        fillBf16Small(k.hostSlice(u16).?, 0xA9_2002);
+        fillBf16Small(v.hostSlice(u16).?, 0xA9_2003);
+        for (0..(hkv * k_len)) |r| k.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
+        for (0..3) |qi| q.hostSlice(u16).?[(qi + 1) * d + 3] = q_bad_vals[qi];
+
+        for (0..kb) |bi| blocks.hostSlice(i32).?[bi] = @intCast(bi);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.bf16.encodeQsaGatherDecodePartial(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .blocks = blocks, .pacc = pacc, .pml = pml }, .{ .ratio = 4, .k_len = k_len, .n_splits = ns, .scale = 1.0 / 16.0 });
+            enc.memoryBarrierBuffers();
+            _ = try qsa.bf16.encodeQsaGatherDecodeMerge(ctx.dev, &ctx.pipelines, &enc, .{ .pacc = pacc, .pml = pml, .out = out });
+            enc.end();
+            _ = try cb.commitAndWait();
+            for (out.hostSlice(u16).?[0..d]) |b| try std.testing.expect(!isBf16NonFinite(b));
+            for (1..4) |h| try expectRowNaN(out.hostSlice(u16).?, h * d, d, "P2 SparseDecodeParts +Inf/-Inf/NaN Q");
+        }
+        // All-masked split (blocks=-1) & all-empty (blocks=INT_MAX) -> (-Inf, 0.0) & 0.0
+        for ([_]i32{ -1, std.math.maxInt(i32) }) |fill_blk| {
+            @memset(blocks.hostSlice(i32).?, fill_blk);
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.bf16.encodeQsaGatherDecodePartial(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .blocks = blocks, .pacc = pacc, .pml = pml }, .{ .ratio = 4, .k_len = k_len, .n_splits = ns, .scale = 1.0 / 16.0 });
+            enc.memoryBarrierBuffers();
+            _ = try qsa.bf16.encodeQsaGatherDecodeMerge(ctx.dev, &ctx.pipelines, &enc, .{ .pacc = pacc, .pml = pml, .out = out });
+            enc.end();
+            _ = try cb.commitAndWait();
+            for (0..4) |h| try expectRowZero(out.hostSlice(u16).?, h * d, d, "P2 SparseDecodeParts all-masked/empty -> 0");
+        }
+    }
+
+    // 3) QsaTreeDecodePartsCore (encodeTreeDecodeParts + SMALL_S_MERGE, M=4 tree mode)
+    {
+        try arena.reset();
+        const ql: u32 = 4;
+        const p0: u32 = 16;
+        const kb: u32 = 4;
+        const ns: u32 = 65;
+        const q = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
+        const hk = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(p0), @intCast(d) }, .bfloat16);
+        const hv = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(p0), @intCast(d) }, .bfloat16);
+        const nk = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(ql), @intCast(d) }, .bfloat16);
+        const nv = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(ql), @intCast(d) }, .bfloat16);
+        const blocks = try arena.allocTensor(&.{ 1, @intCast(ql), @intCast(kb) }, .int32);
+        const anc = try arena.allocTensor(&.{@intCast(ql)}, .uint32);
+        const pacc = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), @intCast(d) }, .float32);
+        const pml = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), 2 }, .float32);
+        const out = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
+        fillBf16Small(q.hostSlice(u16).?, 0xA9_3001);
+        fillBf16Small(hk.hostSlice(u16).?, 0xA9_3002);
+        fillBf16Small(hv.hostSlice(u16).?, 0xA9_3003);
+        fillBf16Small(nk.hostSlice(u16).?, 0xA9_3004);
+        fillBf16Small(nv.hostSlice(u16).?, 0xA9_3005);
+        for (0..(hkv * p0)) |r| hk.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
+        for (0..(hkv * ql)) |r| nk.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
+        for (0..ql) |s| {
+            for (0..3) |qi| q.hostSlice(u16).?[((qi + 1) * ql + s) * d + 3] = q_bad_vals[qi];
+            for (0..kb) |bi| blocks.hostSlice(i32).?[s * kb + bi] = if (s == 0) -1 else @intCast(bi);
+        }
+        @memcpy(anc.hostSlice(u32).?, &[_]u32{ 0, 0b0011, 0b0101, 0b1101 });
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try qsa.legacy_qsa.encodeTreeDecodeParts(ctx.dev, &ctx.pipelines, &enc, .{
+            .q = q,
+            .hk = hk,
+            .hv = hv,
+            .nk = nk,
+            .nv = nv,
+            .blocks = blocks,
+            .anc_mask = anc,
+            .pacc = pacc,
+            .pml = pml,
+            .p0 = p0,
+            .ratio = 4,
+            .scale = 1.0 / 16.0,
+            .nb_blk_limit = 4,
+            .ns = ns,
+            .ch = 32,
+            .tree_mode = true,
+        });
+        enc.memoryBarrierBuffers();
+        _ = try qsa.verify_tree_sdpa.encodeSmallSMergeWithPso(&enc, pso_sm_merge, .{ .pacc = pacc, .pml = pml, .out = out });
+        enc.end();
+        _ = try cb.commitAndWait();
+        const got = out.hostSlice(u16).?;
+        for (0..4) |h| try expectRowZero(got, (h * ql + 0) * d, d, "P3 QsaTreeDecodeParts s=0 all-masked -> 0");
+        for (1..ql) |s| {
+            for (got[(0 * ql + s) * d .. (0 * ql + s + 1) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
+            for (1..4) |h| try expectRowNaN(got, (h * ql + s) * d, d, "P3 QsaTreeDecodeParts active +Inf/-Inf/NaN Q");
+        }
+    }
+
+    // 4) QsaTreeDecSoloMultiqCore (M=2,4,8 tree mode: s=0 all-masked -> 0, s>=1 active -> NaN)
+    {
+        const ts = qsa.verify_tree_sdpa;
+        for ([_]u32{ 2, 4, 8 }) |ql| {
+            try arena.reset();
+            const p0: u32 = 16;
+            const kb: u32 = 4;
+            const ns = try ts.planTreeDecSoloSplits(p0, ql, ql, kb, 4, 0);
+            const pso_solo = try ctx.pipelines.getOrCompileBundle(ctx.dev, try ts.treeSoloBundleForQLen(ql));
+            const q = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
+            const hk = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(p0), @intCast(d) }, .bfloat16);
+            const hv = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(p0), @intCast(d) }, .bfloat16);
+            const nk = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(ql), @intCast(d) }, .bfloat16);
+            const nv = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(ql), @intCast(d) }, .bfloat16);
+            const blk = try arena.allocTensor(&.{ 1, @intCast(ql), @intCast(kb) }, .int32);
+            const anc = try arena.allocTensor(&.{@intCast(ql)}, .uint32);
+            const pacc = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), @intCast(d) }, .float32);
+            const pml = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), 2 }, .float32);
+            const out = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
+            fillBf16Small(q.hostSlice(u16).?, 0xA9_4000 + ql);
+            fillBf16Small(hk.hostSlice(u16).?, 0xA9_4100 + ql);
+            fillBf16Small(hv.hostSlice(u16).?, 0xA9_4200 + ql);
+            fillBf16Small(nk.hostSlice(u16).?, 0xA9_4300 + ql);
+            fillBf16Small(nv.hostSlice(u16).?, 0xA9_4400 + ql);
+            for (0..(hkv * p0)) |r| hk.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
+            for (0..(hkv * ql)) |r| nk.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
+            for (0..ql) |w| {
+                for (0..3) |qi| q.hostSlice(u16).?[((qi + 1) * ql + w) * d + 3] = q_bad_vals[qi];
+                for (0..kb) |bi| blk.hostSlice(i32).?[w * kb + bi] = if (w == 0) std.math.maxInt(i32) else @intCast(bi);
+                anc.hostSlice(u32).?[w] = if (w == 0) 0 else ((@as(u32, 1) << @intCast(w + 1)) - 1);
+            }
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try ts.encodeTreeDecSoloMultiqWithPso(&enc, pso_solo, .{
+                .qb = q,
+                .nkb = nk,
+                .nvb = nv,
+                .blkb = blk,
+                .ancb = anc,
+                .hk0 = hk,
+                .hv0 = hv,
+                .pacc = pacc,
+                .pml = pml,
+                .ratio = 4,
+                .scale = 1.0 / 16.0,
+                .m_chunk = ql,
+                .q_len = ql,
+                .p0 = p0,
+                .nk_len = ql,
+                .tree_mode = true,
+                .kb = kb,
+            });
+            enc.memoryBarrierBuffers();
+            _ = try ts.encodeSmallSMergeWithPso(&enc, pso_sm_merge, .{ .pacc = pacc, .pml = pml, .out = out });
+            enc.end();
+            _ = try cb.commitAndWait();
+            const got = out.hostSlice(u16).?;
+            for (0..4) |h| try expectRowZero(got, (h * ql + 0) * d, d, "P4 QsaTreeDecSoloMultiq w=0 all-masked -> 0");
+            for (1..ql) |w| {
+                for (got[(0 * ql + w) * d .. (0 * ql + w + 1) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
+                for (1..4) |h| try expectRowNaN(got, (h * ql + w) * d, d, "P4 QsaTreeDecSoloMultiq active +Inf/-Inf/NaN Q");
+            }
+        }
+    }
+
+    // 5) QsaSmallSPartsCore (encodeSmallSParts + SMALL_S_MERGE, M=4)
+    {
+        try arena.reset();
+        const ql: u32 = 4;
+        const k_len: u32 = 16;
+        const kb: u32 = 4;
+        const ns: u32 = 16;
+        const q = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
+        const k = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(k_len), @intCast(d) }, .bfloat16);
+        const v = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(k_len), @intCast(d) }, .bfloat16);
+        const blocks = try arena.allocTensor(&.{ 1, @intCast(ql), @intCast(kb) }, .int32);
+        const pacc = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), @intCast(d) }, .float32);
+        const pml = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), 2 }, .float32);
+        const out = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
+        fillBf16Small(q.hostSlice(u16).?, 0xA9_5001);
+        fillBf16Small(k.hostSlice(u16).?, 0xA9_5002);
+        fillBf16Small(v.hostSlice(u16).?, 0xA9_5003);
+        for (0..(hkv * k_len)) |r| k.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
+        for (0..ql) |s| {
+            for (0..3) |qi| q.hostSlice(u16).?[((qi + 1) * ql + s) * d + 3] = q_bad_vals[qi];
+            for (0..kb) |bi| blocks.hostSlice(i32).?[s * kb + bi] = if (s == 0) -1 else @intCast(bi);
+        }
+        // offset=11 -> s=0 has tok_end=12 (ntail=0, blocks=-1 all masked -> 0.0); s=1..3 active -> NaN
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try qsa.legacy_qsa.encodeSmallSParts(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .blocks = blocks, .pacc = pacc, .pml = pml, .offset = 11, .ratio = 4, .scale = 1.0 / 16.0 });
+        enc.memoryBarrierBuffers();
+        _ = try qsa.verify_tree_sdpa.encodeSmallSMergeWithPso(&enc, pso_sm_merge, .{ .pacc = pacc, .pml = pml, .out = out });
+        enc.end();
+        _ = try cb.commitAndWait();
+        const got = out.hostSlice(u16).?;
+        for (0..4) |h| try expectRowZero(got, (h * ql + 0) * d, d, "P5 QsaSmallSParts s=0 all-masked -> 0");
+        for (1..ql) |s| {
+            for (got[(0 * ql + s) * d .. (0 * ql + s + 1) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
+            for (1..4) |h| try expectRowNaN(got, (h * ql + s) * d, d, "P5 QsaSmallSParts active +Inf/-Inf/NaN Q");
+        }
+    }
+
+    // 6 & 7) AttnLanePartialBf16Core + AttnLaneTailBf16Core + AttnLaneMergeBf16Core (W=1,2,4,8; tail-only & partial+tail)
+    for ([_]u32{ 16, 1040 }) |total_keys| {
+        for ([_]u32{ 1, 2, 4, 8 }) |w| {
+            try arena.reset();
+            const plan = try attn.lane_attn.LanePlan.init(hq, hkv, w, total_keys, w - 1);
+            const q = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(w), @intCast(d) }, .bfloat16);
+            const k = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(total_keys), @intCast(d) }, .bfloat16);
+            const v = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(total_keys), @intCast(d) }, .bfloat16);
+            const paths = try arena.allocTensor(&.{ @intCast(w), @intCast(plan.maxd) }, .int32);
+            const depths = try arena.allocTensor(&.{@intCast(w)}, .int32);
+            const pa_rows: usize = @as(usize, hkv) * @as(usize, @max(plan.ca, 1)) * @as(usize, plan.rp);
+            const pb_rows: usize = @as(usize, hkv) * @as(usize, plan.ncb) * @as(usize, w) * 16;
+            const poa = try arena.allocTensor(&.{@intCast(pa_rows * d)}, .float32);
+            const pma = try arena.allocTensor(&.{@intCast(pa_rows)}, .float32);
+            const pla = try arena.allocTensor(&.{@intCast(pa_rows)}, .float32);
+            const pob = try arena.allocTensor(&.{@intCast(pb_rows * d)}, .float32);
+            const pmb = try arena.allocTensor(&.{@intCast(pb_rows)}, .float32);
+            const plb = try arena.allocTensor(&.{@intCast(pb_rows)}, .float32);
+            const out = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(w), @intCast(d) }, .bfloat16);
+            fillBf16Small(q.hostSlice(u16).?, 0xA9_6000 + total_keys + w);
+            fillBf16Small(k.hostSlice(u16).?, 0xA9_6100 + total_keys + w);
+            fillBf16Small(v.hostSlice(u16).?, 0xA9_6200 + total_keys + w);
+            for (0..(hkv * total_keys)) |r| k.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
+            for (0..w) |r| {
+                for (0..3) |qi| q.hostSlice(u16).?[((qi + 1) * w + r) * d + 3] = q_bad_vals[qi];
+                depths.hostSlice(i32).?[r] = @intCast(r);
+                for (0..plan.maxd) |dd| paths.hostSlice(i32).?[r * plan.maxd + dd] = if (dd <= r) @intCast(dd) else -1;
+            }
+            const k_sh: i64 = @intCast(@as(usize, total_keys) * d);
+            const k_ss: i64 = @intCast(d);
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            if (plan.ca > 0) {
+                _ = try attn.lane_attn.encodeLanePartial(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .po = poa, .pm = pma, .pl = pla }, .{ .plan = plan, .scale = 1.0 / 16.0, .k_sh = k_sh, .k_ss = k_ss, .v_sh = k_sh, .v_ss = k_ss });
+                enc.memoryBarrierBuffers();
+            }
+            _ = try attn.lane_attn.encodeLaneTail(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .paths = paths, .depths = depths, .poa = poa, .pma = pma, .pla = pla, .po = pob, .pm = pmb, .pl = plb }, .{ .plan = plan, .scale = 1.0 / 16.0, .k_sh = k_sh, .k_ss = k_ss, .v_sh = k_sh, .v_ss = k_ss });
+            enc.memoryBarrierBuffers();
+            _ = try attn.lane_attn.encodeLaneMerge(ctx.dev, &ctx.pipelines, &enc, .{ .poa = poa, .pma = pma, .pla = pla, .pob = pob, .pmb = pmb, .plb = plb, .out = out }, plan);
+            enc.end();
+            _ = try cb.commitAndWait();
+            const got = out.hostSlice(u16).?;
+            for (0..w) |r| {
+                for (got[(0 * w + r) * d .. (0 * w + r + 1) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
+                for (1..4) |h| try expectRowNaN(got, (h * w + r) * d, d, "P6/7 AttnLanePartial/Tail +Inf/-Inf/NaN Q");
+            }
+            // Unused padded rows r in [gqa..16) in tail scratch stay (-Inf, 0.0)
+            const pmb_s = pmb.hostSlice(f32).?;
+            const plb_s = plb.hostSlice(f32).?;
+            for (8..16) |rr| {
+                try std.testing.expectEqual(-std.math.inf(f32), pmb_s[rr]);
+                try std.testing.expectEqual(@as(f32, 0.0), plb_s[rr]);
+            }
+        }
+    }
+
+    // 8) AttnDenseSdpaUnifiedChainsCore (M=1,2,4,8: partly-empty chains, tree-masked all-empty row -> 0, active +Inf/-Inf/NaN Q -> NaN)
+    for ([_]u32{ 1, 2, 4, 8 }) |rows| {
+        try arena.reset();
+        const n_keys: u32 = 8; // partly empty (< 32 chains)
+        const q = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(rows), @intCast(d) }, .bfloat16);
+        const k = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(n_keys), @intCast(d) }, .bfloat16);
+        const v = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(n_keys), @intCast(d) }, .bfloat16);
+        const gate_in = try arena.allocTensor(&.{ @intCast(rows), 4096 }, .bfloat16);
+        const out = try arena.allocTensor(&.{ @intCast(rows), 4096 }, .bfloat16);
+        const maxs = try arena.allocTensor(&.{@intCast(rows * hq * 32)}, .float32);
+        const sums = try arena.allocTensor(&.{@intCast(rows * hq * 32)}, .float32);
+        const p1_outs = try arena.allocTensor(&.{@intCast(rows * hq * 32 * d)}, .float32);
+        fillBf16Small(q.hostSlice(u16).?, 0xA9_8000 + rows);
+        fillBf16Small(k.hostSlice(u16).?, 0xA9_8100 + rows);
+        fillBf16Small(v.hostSlice(u16).?, 0xA9_8200 + rows);
+        @memset(gate_in.hostSlice(u16).?, BF16_POS_ONE);
+        for (0..(hkv * n_keys)) |r| k.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
+        for (0..rows) |r| for (0..3) |qi| {
+            q.hostSlice(u16).?[((qi + 1) * rows + r) * d + 3] = q_bad_vals[qi];
+        };
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try qsa.qsa_unified.encodeDenseSdpaUnified(ctx.dev, &ctx.pipelines, &enc, .{
+            .queries = q,
+            .kv_k_cache = k,
+            .kv_v_cache = v,
+            .gate_in = gate_in,
+            .out = out,
+            .n_keys = n_keys,
+            .kv_pos = n_keys - rows,
+            .scale = 1.0 / 16.0,
+            .epilogue = .bf16,
+            .gate_mode = .pre_sigmoid_bf16,
+            .scratch = .{ .maxs = maxs, .sums = sums, .p1_outs = p1_outs },
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+        const got = out.hostSlice(u16).?;
+        for (0..rows) |r| {
+            for (got[(r * hq + 0) * d .. (r * hq + 1) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
+            for (1..4) |h| try expectRowNaN(got, (r * hq + h) * d, d, "P8 AttnDenseSdpaUnified +Inf/-Inf/NaN Q");
+        }
+    }
+    // Tree-masked partly-empty chains (kv_pos=0, popcount(tm[r]) in {1,2,2,3} < 32 chains):
+    // active chains poison Q=+Inf/-Inf/NaN -> NaN out, while empty chains stay exact sum=0.0f.
+    {
+        try arena.reset();
+        const rows: u32 = 4;
+        const q = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(rows), @intCast(d) }, .bfloat16);
+        const k = try arena.allocTensor(&.{ 1, @intCast(hkv), 4, @intCast(d) }, .bfloat16);
+        const v = try arena.allocTensor(&.{ 1, @intCast(hkv), 4, @intCast(d) }, .bfloat16);
+        const kc = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(rows), @intCast(d) }, .bfloat16);
+        const vc = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(rows), @intCast(d) }, .bfloat16);
+        const tm = try arena.allocTensor(&.{@intCast(rows)}, .uint32);
+        const gate_in = try arena.allocTensor(&.{ @intCast(rows), 4096 }, .bfloat16);
+        const out = try arena.allocTensor(&.{ @intCast(rows), 4096 }, .bfloat16);
+        const maxs = try arena.allocTensor(&.{@intCast(rows * hq * 32)}, .float32);
+        const sums = try arena.allocTensor(&.{@intCast(rows * hq * 32)}, .float32);
+        const p1_outs = try arena.allocTensor(&.{@intCast(rows * hq * 32 * d)}, .float32);
+        fillBf16Small(q.hostSlice(u16).?, 0xA9_8301);
+        fillBf16Small(k.hostSlice(u16).?, 0xA9_8302);
+        fillBf16Small(v.hostSlice(u16).?, 0xA9_8303);
+        fillBf16Small(kc.hostSlice(u16).?, 0xA9_8304);
+        fillBf16Small(vc.hostSlice(u16).?, 0xA9_8305);
+        @memset(gate_in.hostSlice(u16).?, BF16_POS_ONE);
+        for (0..(hkv * rows)) |r| kc.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
+        for (0..rows) |r| for (0..3) |qi| {
+            q.hostSlice(u16).?[((qi + 1) * rows + r) * d + 3] = q_bad_vals[qi];
+        };
+        const masks = [_]u32{ 0b0001, 0b0011, 0b0101, 0b1101 };
+        @memcpy(tm.hostSlice(u32).?, &masks);
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try qsa.qsa_unified.encodeDenseSdpaUnified(ctx.dev, &ctx.pipelines, &enc, .{
+            .queries = q,
+            .kv_k_cache = k,
+            .kv_v_cache = v,
+            .k_cand = kc,
+            .v_cand = vc,
+            .tree_mask = tm,
+            .gate_in = gate_in,
+            .out = out,
+            .n_keys = rows,
+            .kv_pos = 0,
+            .scale = 1.0 / 16.0,
+            .epilogue = .bf16,
+            .gate_mode = .pre_sigmoid_bf16,
+            .scratch = .{ .maxs = maxs, .sums = sums, .p1_outs = p1_outs },
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+        const got = out.hostSlice(u16).?;
+        const sums_s = sums.hostSlice(f32).?;
+        for (0..rows) |r| {
+            for (got[(r * hq + 0) * d .. (r * hq + 1) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
+            for (1..4) |h| {
+                try expectRowNaN(got, (r * hq + h) * d, d, "P8 AttnDenseSdpaUnified tree active +Inf/-Inf/NaN Q");
+                // Chains >= popcount(masks[r]) saw 0 keys and must remain exact 0.0f (not poisoned)
+                const n_act: usize = @popCount(masks[r]);
+                for (n_act..32) |ch| {
+                    try std.testing.expectEqual(@as(f32, 0.0), sums_s[(r * hq + h) * 32 + ch]);
+                }
+            }
+        }
+    }
+
+    // 9) AttnDenseNaxCore: single-pass + two-pass (+Inf/-Inf/NaN Q -> NaN; causal-masked pass -> (-Inf, 0) & 0.0)
+    {
+        try arena.reset();
+        const h_nax: u32 = 4;
+        const hkv_nax: u32 = 2;
+        const ql_nax: u32 = 64;
+        const kl_nax: u32 = 64;
+        const dk_nax: u32 = 128;
+        const q = try arena.allocTensor(&.{ 1, @intCast(h_nax), @intCast(ql_nax), @intCast(dk_nax) }, .bfloat16);
+        const k = try arena.allocTensor(&.{ 1, @intCast(hkv_nax), @intCast(kl_nax), @intCast(dk_nax) }, .bfloat16);
+        const v = try arena.allocTensor(&.{ 1, @intCast(hkv_nax), @intCast(kl_nax), @intCast(dk_nax) }, .bfloat16);
+        const sinks = try arena.allocTensor(&.{@intCast(h_nax)}, .bfloat16);
+        const state_a = try arena.allocTensor(&.{@intCast(h_nax * ql_nax * (dk_nax + 2))}, .float32);
+        const state_b = try arena.allocTensor(&.{@intCast(h_nax * ql_nax * (dk_nax + 2))}, .float32);
+        const out = try arena.allocTensor(&.{ 1, @intCast(h_nax), @intCast(ql_nax), @intCast(dk_nax) }, .bfloat16);
+        fillBf16Small(q.hostSlice(u16).?, 0xA9_9001);
+        fillBf16Small(k.hostSlice(u16).?, 0xA9_9002);
+        fillBf16Small(v.hostSlice(u16).?, 0xA9_9003);
+        @memset(sinks.hostSlice(u16).?, 0);
+        @memset(state_a.hostSlice(f32).?, 0.0);
+        @memset(state_b.hostSlice(f32).?, 0.0);
+        for (0..(hkv_nax * kl_nax)) |r| k.hostSlice(u16).?[r * dk_nax + 3] = BF16_POS_QUARTER;
+        for (0..ql_nax) |rr| for (0..3) |qi| {
+            q.hostSlice(u16).?[((qi + 1) * ql_nax + rr) * dk_nax + 3] = q_bad_vals[qi];
+        };
+
+        const base_meta: attn.nax_attention.DenseNaxMeta = .{
+            .B = 1,
+            .H = h_nax,
+            .HKV = hkv_nax,
+            .DK = dk_nax,
+            .qL = ql_nax,
+            .kL = kl_nax,
+            .wn = 1,
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(dk_nax))),
+            .window = 0,
+            .do_causal = true,
+            .has_sinks = false,
+            .first_pass = true,
+            .last_pass = true,
+            .kb_begin = 0,
+            .kb_end = 2,
+            .q_strides = .{ @intCast(h_nax * ql_nax * dk_nax), @intCast(ql_nax * dk_nax), @intCast(dk_nax) },
+            .k_strides = .{ @intCast(hkv_nax * kl_nax * dk_nax), @intCast(kl_nax * dk_nax), @intCast(dk_nax) },
+            .v_strides = .{ @intCast(hkv_nax * kl_nax * dk_nax), @intCast(kl_nax * dk_nax), @intCast(dk_nax) },
+            .o_strides = .{ @intCast(h_nax * ql_nax * dk_nax), @intCast(ql_nax * dk_nax), @intCast(dk_nax) },
+        };
+
+        // 9a) Single-pass: h=0 finite, h=1..3 (+Inf/-Inf/NaN Q) -> NaN
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try attn.nax_attention.encodeDenseNax(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .sinks = sinks, .state_in = state_a, .out = out, .state_out = state_b }, base_meta);
+            enc.end();
+            _ = try cb.commitAndWait();
+            const got = out.hostSlice(u16).?;
+            for (got[0 .. ql_nax * dk_nax]) |b| try std.testing.expect(!isBf16NonFinite(b));
+            for (1..4) |hh| for (0..ql_nax) |rr| try expectRowNaN(got, (hh * ql_nax + rr) * dk_nax, dk_nax, "P9 AttnDenseNax 1-pass +Inf/-Inf/NaN Q");
+        }
+
+        // 9b) Causal-masked pass (kb_begin=1, kb_end=2, keys [32..64)): rows 0..31 have 0 visible keys -> 0.0 even with +Inf/-Inf/NaN Q; rows 32..63 active -> NaN
+        {
+            var masked_meta = base_meta;
+            masked_meta.kb_begin = 1;
+            masked_meta.kb_end = 2;
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try attn.nax_attention.encodeDenseNax(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .sinks = sinks, .state_in = state_a, .out = out, .state_out = state_b }, masked_meta);
+            enc.end();
+            _ = try cb.commitAndWait();
+            const got = out.hostSlice(u16).?;
+            for (0..4) |hh| for (0..32) |rr| try expectRowZero(got, (hh * ql_nax + rr) * dk_nax, dk_nax, "P9 AttnDenseNax causal-masked rows -> 0");
+            for (1..4) |hh| for (32..ql_nax) |rr| try expectRowNaN(got, (hh * ql_nax + rr) * dk_nax, dk_nax, "P9 AttnDenseNax visible rows +Inf/-Inf/NaN Q");
+        }
+
+        // 9c) Two-pass (kb=0..1 -> state_b -> kb=1..2 -> out): h=0 finite, h=1..3 NaN across all 64 rows
+        {
+            var m1 = base_meta;
+            m1.first_pass = true;
+            m1.last_pass = false;
+            m1.kb_begin = 0;
+            m1.kb_end = 1;
+            var m2 = base_meta;
+            m2.first_pass = false;
+            m2.last_pass = true;
+            m2.kb_begin = 1;
+            m2.kb_end = 2;
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try attn.nax_attention.encodeDenseNax(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .sinks = sinks, .state_in = state_a, .out = out, .state_out = state_b }, m1);
+            enc.memoryBarrierBuffers();
+            _ = try attn.nax_attention.encodeDenseNax(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .sinks = sinks, .state_in = state_b, .out = out, .state_out = state_a }, m2);
+            enc.end();
+            _ = try cb.commitAndWait();
+            const got = out.hostSlice(u16).?;
+            for (got[0 .. ql_nax * dk_nax]) |b| try std.testing.expect(!isBf16NonFinite(b));
+            for (1..4) |hh| for (0..ql_nax) |rr| try expectRowNaN(got, (hh * ql_nax + rr) * dk_nax, dk_nax, "P9 AttnDenseNax 2-pass +Inf/-Inf/NaN Q");
+        }
     }
 }

@@ -449,8 +449,7 @@ struct QsaDecodePartialStore {
         ushort lane,
         float4 acc_lo,
         float4 acc_hi,
-        float m_acc,
-        float l_acc
+        ::qs_hooks::QsSplitAttnRule::MlPair ml
     ) {
         device float* pacc = reinterpret_cast<device float*>(b.qs__op_pacc);
         device float* pml = reinterpret_cast<device float*>(b.qs__op_pml);
@@ -458,8 +457,6 @@ struct QsaDecodePartialStore {
         *reinterpret_cast<device float4*>(pa) = acc_lo;
         *reinterpret_cast<device float4*>(pa + 4) = acc_hi;
         if (lane == 0u) {
-            const ::qs_hooks::QsSplitAttnRule::MlPair ml =
-                ::qs_hooks::QsSplitAttnRule::canonical_ml(m_acc, l_acc);
             pml[row_out * 2l] = ml.m;
             pml[row_out * 2l + 1l] = ml.l;
         }
@@ -599,7 +596,7 @@ struct QsaDecodePartsCore {
         float l_acc = 0.0f;
         float4 acc_lo = float4(0.0f);
         float4 acc_hi = float4(0.0f);
-        bool split_nonempty = false;
+        uint vis_mask_acc = 0u;
 
         if constexpr (!Loader::kHasTree) {
         const int kL = Loader::resolve_k_len(p, row);
@@ -608,9 +605,8 @@ struct QsaDecodePartsCore {
         const int L = sel_len + (kL - tail_start);
         const int j_lo = split * CH;
         const int j_hi = metal::min(j_lo + CH, L);
-        split_nonempty = (j_lo < j_hi);
 
-        if (split_nonempty) {
+        if (j_lo < j_hi) {
             // Fast path for served `RATIO == 4` and 16B-aligned contiguous KV (`k_vec && v_vec`):
             // eliminates 128 dead strided scalar loads and 64 runtime integer divisions per split
             // while keeping 0-ULP bit-exact arithmetic with verbatim v1.
@@ -661,6 +657,7 @@ struct QsaDecodePartsCore {
                     const float4 part_lo = float4(dot_k(kr0), dot_k(kr1), dot_k(kr2), dot_k(kr3));
                     const float4 part_hi = float4(dot_k(kr4), dot_k(kr5), dot_k(kr6), dot_k(kr7));
                     const float total = ::qs_qsa_decode_detail::reduce8(part_lo, part_hi, lane);
+                    vis_mask_acc |= tok_mask;
                     const uint slot_idx = (uint)(lane >> 2u);
                     const bool lane_valid = (((tok_mask >> slot_idx) & 1u) != 0u) && (jb + (int)slot_idx < j_hi);
                     const float y = lane_valid ? total : -INFINITY;
@@ -727,6 +724,7 @@ struct QsaDecodePartsCore {
                         if (i < 4) part_lo[i] = d_val; else part_hi[i - 4] = d_val;
                     }
                     const float total = ::qs_qsa_decode_detail::reduce8(part_lo, part_hi, lane);
+                    vis_mask_acc |= tok_mask;
                     const uint slot_idx = (uint)(lane >> 2u);
                     const bool lane_valid = (((tok_mask >> slot_idx) & 1u) != 0u) && (jb + (int)slot_idx < j_hi);
                     const float y = lane_valid ? total : -INFINITY;
@@ -782,7 +780,6 @@ struct QsaDecodePartsCore {
                 : ((tok_end_lin > 0) ? (sel_len + ntail_lin) : 0);
             const int j_lo = split * CH;
             const int j_hi = metal::min(j_lo + CH, L);
-            split_nonempty = (j_lo < j_hi);
 
             const long nk_s1 = (long)p.qs__op_nk_s1;
             const long nk_s2 = (long)p.qs__op_nk_s2;
@@ -938,6 +935,7 @@ struct QsaDecodePartsCore {
                         const float4 part_lo = float4(dot_k(kr0), dot_k(kr1), dot_k(kr2), dot_k(kr3));
                         const float4 part_hi = float4(dot_k(kr4), dot_k(kr5), dot_k(kr6), dot_k(kr7));
                         const float total = ::qs_qsa_decode_detail::reduce8(part_lo, part_hi, lane);
+                        vis_mask_acc |= tok_mask;
                         const uint slot_idx = (uint)(lane >> 2u);
                         const bool lane_valid = (((tok_mask >> slot_idx) & 1u) != 0u) && (jb + (int)slot_idx < j_hi);
                         const float y = lane_valid ? total : -INFINITY;
@@ -990,6 +988,7 @@ struct QsaDecodePartsCore {
                             if (i < 4) part_lo[i] = d_val; else part_hi[i - 4] = d_val;
                         }
                         const float total = ::qs_qsa_decode_detail::reduce8(part_lo, part_hi, lane);
+                        vis_mask_acc |= tok_mask;
                         const uint slot_idx = (uint)(lane >> 2u);
                         const bool lane_valid = (((tok_mask >> slot_idx) & 1u) != 0u) && (jb + (int)slot_idx < j_hi);
                         const float y = lane_valid ? total : -INFINITY;
@@ -1026,19 +1025,15 @@ struct QsaDecodePartsCore {
             }
         }
 
-        if (split_nonempty && l_acc == 0.0f) {
-            const bool q_nf =
-                qs_is_nonfinite_f32(qf_lo.x) | qs_is_nonfinite_f32(qf_lo.y) |
-                qs_is_nonfinite_f32(qf_lo.z) | qs_is_nonfinite_f32(qf_lo.w) |
-                qs_is_nonfinite_f32(qf_hi.x) | qs_is_nonfinite_f32(qf_hi.y) |
-                qs_is_nonfinite_f32(qf_hi.z) | qs_is_nonfinite_f32(qf_hi.w);
-            if (metal::simd_any(q_nf)) {
-                m_acc = qs_qnan_f32();
-                l_acc = qs_qnan_f32();
-            }
-        }
+        const ::qs_hooks::QsSplitAttnRule::MlPair ml =
+            ::qs_hooks::QsSplitAttnRule::canonical_ml_simd(
+                ::qs_hooks::QsSplitAttnRule::reduced_ml(m_acc, l_acc),
+                vis_mask_acc != 0u,
+                [&]() __attribute__((always_inline)) {
+                    return ::qs_hooks::QsSplitAttnRule::q_nonfinite_f32x8(qf_lo, qf_hi);
+                });
         const long row_out = Loader::out_row_idx(p, row, head, NS, split);
-        Store::store_partial(b, row_out, lane, acc_lo, acc_hi, m_acc, l_acc);
+        Store::store_partial(b, row_out, lane, acc_lo, acc_hi, ml);
 #else
         (void)b;
         (void)p;

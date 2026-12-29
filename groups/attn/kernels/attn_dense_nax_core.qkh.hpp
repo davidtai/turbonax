@@ -563,14 +563,33 @@ struct AttnDenseNaxCore {
 
         threadgroup_barrier(mem_flags::mem_none);
 
+        const device ElemT* Q_full_row0 = Q - d_part * (DK / WN);
+        const int k_pass_start = kb_lo * BK;
+        const int k_pass_end = (kb_hi > p.qs__op_NK_aligned && !align_K)
+            ? (p.qs__op_NK_aligned * BK + p.qs__op_kL_rem)
+            : (kb_hi * BK);
+        auto row_any_visible = [&](short r_local) __attribute__((always_inline)) -> bool {
+            const bool q_ok = align_Q || !is_last_q || (r_local < lim_rows_q);
+            if (!q_ok) return false;
+            const int q_pos = int(tid.x) * BQ + tm + int(r_local) + p.qs__op_qL_off;
+            const int vis_hi = (do_causal && q_pos + 1 < k_pass_end) ? (q_pos + 1) : k_pass_end;
+            const int vis_lo = (has_window && q_pos - eff_window + 1 > k_pass_start) ? (q_pos - eff_window + 1) : k_pass_start;
+            return vis_lo < vis_hi;
+        };
+
         if (!last_pass) {
             Otile.store(state_out + srow0 * kSW + d_part * (DV / WN), kSW);
             if (sn == 0 && d_part == 0) {
                 _Pragma("clang loop unroll(full)")
                 for (short i = 0; i < kRowsPT; ++i) {
-                    const int64_t r = srow0 + sm + i * otile_t::kFragRowsJump;
+                    const short r_local = sm + i * otile_t::kFragRowsJump;
+                    const int64_t r = srow0 + r_local;
+                    const bool vis = row_any_visible(r_local);
+                    const device ElemT* q_row_ptr = vis ? (Q_full_row0 + int64_t(r_local) * q_ld) : Q_full_row0;
                     const ::qs_hooks::QsSplitAttnRule::MlPair ml =
-                        ::qs_hooks::QsSplitAttnRule::canonical_ml(max_score[i], sum_score[i]);
+                        ::qs_hooks::QsSplitAttnRule::canonical_ml_qrow(
+                            ::qs_hooks::QsSplitAttnRule::reduced_ml(max_score[i], sum_score[i]),
+                            vis, q_row_ptr, DK);
                     state_out[r * kSW + DV] = ml.m;
                     state_out[r * kSW + DV + 1] = ml.l;
                 }
@@ -581,9 +600,12 @@ struct AttnDenseNaxCore {
         metal::vec<float, kRowsPT> rcp;
         _Pragma("clang loop unroll(full)")
         for (short i = 0; i < kRowsPT; ++i) {
-            const float denom = ::qs_hooks::QsSplitAttnRule::merge_denom(
-                sum_score[i], ::qs_hooks::QsSplitAttnRule::ml_ok(max_score[i], sum_score[i]));
-            rcp[i] = ::qs_hooks::QsSplitAttnRule::finish_rcp(denom);
+            const short r_local = sm + i * otile_t::kFragRowsJump;
+            const bool vis = row_any_visible(r_local);
+            const device ElemT* q_row_ptr = vis ? (Q_full_row0 + int64_t(r_local) * q_ld) : Q_full_row0;
+            rcp[i] = ::qs_hooks::QsSplitAttnRule::finish_rcp_qrow(
+                ::qs_hooks::QsSplitAttnRule::reduced_ml(max_score[i], sum_score[i]),
+                vis, q_row_ptr, DK);
         }
         Otile.template row_bin_op<MulOpT>(rcp);
 

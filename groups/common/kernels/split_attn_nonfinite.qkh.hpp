@@ -3,11 +3,15 @@
 //
 // Shared across `groups/qsa` and `groups/attn` so every split-KV attention producer and
 // merge enforces one canonical state encoding and one finish rule:
-//   1. Producer store (`canonical_ml`):
-//        - Normal active split (finite `l > 0`, finite `m`): `(m, l)`.
-//        - Empty split (finite `l == 0`, `m` finite sentinel or `-INFINITY`): `(-INFINITY, 0.0f)`.
-//        - Poisoned / invalid split (non-finite `m` or `l`, `l < 0`, or active non-finite `m`):
-//          `(-INFINITY, qNaN)`.
+//   1. Producer store (`canonical_ml_simd`, `canonical_ml_sg4`, `canonical_ml_qrow`,
+//      `poison_zero_sum_simd`, `finish_rcp_qrow`):
+//        - Normal active split (finite `l > 0`, finite `m`): `(m, l)` with zero query-scan cost.
+//        - Empty split (`!any_visible` after masking, or finite `l == 0` with finite query):
+//          `(-INFINITY, 0.0f)`.
+//        - Poisoned / invalid split (non-finite `m` or `l`, `l < 0`, active non-finite `m`, or
+//          `any_visible && l == 0.0f` with a non-finite query element): `(-INFINITY, qNaN)`.
+//        - The raw 2-arg `canonical_ml_checked(m, l)` is `private:` so no producer can omit
+//          post-mask visibility and lazy query-non-finite poisoning.
 //   2. Merge validation & denominator (`ml_bad`, `ml_ok`, `merge_denom`):
 //        - Producer-backed merges (`QsaDecodeMergeCore`, `QsaDecodeMergeGateCore`,
 //          `SparseDecodeMergeCore`) accumulate `Z += w * l` unconditionally over all splits so
@@ -41,8 +45,18 @@ struct QsSplitAttnRule {
         float l;
     };
 
-    /// Rule 1: Canonical producer `(m, l)` state before storing to `pml`/`ml`/`maxs+sums`.
-    static QS_DEVICE QS_FORCEINLINE MlPair canonical_ml(float m, float l) {
+    /// Tag for post-reduction uniform `(m, l)` passed to producer canonicalization entry points.
+    struct ReducedMl {
+        float m;
+        float l;
+    };
+
+    static QS_DEVICE QS_FORCEINLINE ReducedMl reduced_ml(float m, float l) {
+        return { m, l };
+    }
+
+private:
+    static QS_DEVICE QS_FORCEINLINE MlPair canonical_ml_checked(float m, float l) {
         const bool l_fin = !qs_is_nonfinite_f32(l);
         const bool m_fin = !qs_is_nonfinite_f32(m);
         if (l_fin && l > 0.0f && m_fin) {
@@ -55,6 +69,102 @@ struct QsSplitAttnRule {
         }
         return { -INFINITY, qs_qnan_f32() };
     }
+
+public:
+#if defined(__METAL_VERSION__)
+    /// Query non-finite helpers owned exclusively by `QsSplitAttnRule`.
+    static QS_DEVICE QS_FORCEINLINE bool q_nonfinite_f32x2(float2 v) {
+        return qs_is_nonfinite_f32(v.x) | qs_is_nonfinite_f32(v.y);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE bool q_nonfinite_f32x8(float4 lo, float4 hi) {
+        return qs_is_nonfinite_f32(lo.x) | qs_is_nonfinite_f32(lo.y) |
+               qs_is_nonfinite_f32(lo.z) | qs_is_nonfinite_f32(lo.w) |
+               qs_is_nonfinite_f32(hi.x) | qs_is_nonfinite_f32(hi.y) |
+               qs_is_nonfinite_f32(hi.z) | qs_is_nonfinite_f32(hi.w);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE bool q_nonfinite_arr8(const thread float (&q)[8]) {
+        bool nf = false;
+#pragma clang loop unroll(full)
+        for (int d = 0; d < 8; ++d) nf |= qs_is_nonfinite_f32(q[d]);
+        return nf;
+    }
+
+    template <typename T>
+    static QS_DEVICE QS_FORCEINLINE bool q_nonfinite_row(const device T* q_row, int len) {
+        bool nf = false;
+        for (int d = 0; d < len; ++d) {
+            nf |= qs_is_nonfinite_f32(float(q_row[d]));
+        }
+        return nf;
+    }
+
+    /// Rule 1 (32-lane SIMDgroup producer): `r` and `any_visible` MUST be post-reduction
+    /// SIMDgroup-uniform. Evaluates `lane_q_nf_fn()` and `simd_any` only on `any_visible && l == 0`.
+    template <typename LaneQNonFiniteFn>
+    static QS_DEVICE QS_FORCEINLINE MlPair canonical_ml_simd(
+        ReducedMl r, bool any_visible, LaneQNonFiniteFn lane_q_nf_fn
+    ) {
+        float l_eff = r.l;
+        if (any_visible && r.l == 0.0f) {
+            if (metal::simd_any(lane_q_nf_fn())) l_eff = qs_qnan_f32();
+        }
+        return canonical_ml_checked(r.m, l_eff);
+    }
+
+    /// Rule 1 (4-lane/row, 8-row SIMDgroup producer): `any_visible` MUST be SIMDgroup-uniform
+    /// and `r` post-`sg_row_max`/`sg_row_sum` reduced; call before `if (row_ok)` so all 32 lanes
+    /// converge across `simd_any` and `simd_shuffle_xor(1, 8)`.
+    template <typename LaneQNonFiniteFn>
+    static QS_DEVICE QS_FORCEINLINE MlPair canonical_ml_sg4(
+        ReducedMl r, bool any_visible, bool row_ok, LaneQNonFiniteFn lane_q_nf_fn
+    ) {
+        float l_eff = r.l;
+        if (any_visible && metal::simd_any(row_ok && r.l == 0.0f)) {
+            uint q_nf = lane_q_nf_fn() ? 1u : 0u;
+            q_nf |= metal::simd_shuffle_xor(q_nf, ushort(1));
+            q_nf |= metal::simd_shuffle_xor(q_nf, ushort(8));
+            if (row_ok && r.l == 0.0f && q_nf != 0u) l_eff = qs_qnan_f32();
+        }
+        return canonical_ml_checked(r.m, l_eff);
+    }
+
+    /// Rule 1 (single-lane / device-Q producer): scans `q_row[0..len)` only when
+    /// `any_visible && r.l == 0.0f`.
+    template <typename T>
+    static QS_DEVICE QS_FORCEINLINE MlPair canonical_ml_qrow(
+        ReducedMl r, bool any_visible, const device T* q_row, int len
+    ) {
+        float l_eff = r.l;
+        if (any_visible && r.l == 0.0f && q_nonfinite_row(q_row, len)) {
+            l_eff = qs_qnan_f32();
+        }
+        return canonical_ml_checked(r.m, l_eff);
+    }
+
+    /// Rule 1 (private `-FLT_MAX`-sentinel chain scratch in `AttnDenseSdpaUnifiedChainsCore`):
+    /// `sum` and `any_visible` MUST be post-reduction SIMDgroup-uniform.
+    template <typename LaneQNonFiniteFn>
+    static QS_DEVICE QS_FORCEINLINE float poison_zero_sum_simd(
+        float sum, bool any_visible, LaneQNonFiniteFn lane_q_nf_fn
+    ) {
+        if (any_visible && sum == 0.0f) {
+            if (metal::simd_any(lane_q_nf_fn())) return qs_qnan_f32();
+        }
+        return sum;
+    }
+
+    /// Rule 1 + Rule 3c (single-pass / final-pass tiled NAX producer): composes
+    /// `canonical_ml_qrow` -> `merge_denom` -> `finish_rcp`.
+    template <typename T>
+    static QS_DEVICE QS_FORCEINLINE float finish_rcp_qrow(
+        ReducedMl r, bool any_visible, const device T* q_row, int len
+    ) {
+        const MlPair ml = canonical_ml_qrow(r, any_visible, q_row, len);
+        return finish_rcp(merge_denom(ml.l, ml_ok(ml.m, ml.l)));
+    }
+#endif
 
     /// Rule 3a: True iff a split `(m, l)` violates the split-attention producer contract:
     /// `l` non-finite or `< 0` (allows `+/-0.0f`), `m` NaN, or `l > 0` with non-finite `m`.

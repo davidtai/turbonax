@@ -547,6 +547,7 @@ struct QsaTreeDecSoloMultiqCore {
             float l;
             float4 a0;
             float4 a1;
+            bool has_vis;
         };
 
         const int n_tok1 = n_u * RATIO;
@@ -566,11 +567,11 @@ struct QsaTreeDecSoloMultiqCore {
         static_assert(K37_PASS_W <= 5, "K37_PASS_W must stay <= 5 to keep 0 B stack");
 
         auto run_kv_pass = [&](int w_base) __attribute__((always_inline)) {
-            WAcc s0 = { -INFINITY, 0.0f, float4(0.0f), float4(0.0f) };
-            WAcc s1 = { -INFINITY, 0.0f, float4(0.0f), float4(0.0f) };
-            WAcc s2 = { -INFINITY, 0.0f, float4(0.0f), float4(0.0f) };
-            WAcc s3 = { -INFINITY, 0.0f, float4(0.0f), float4(0.0f) };
-            WAcc s4 = { -INFINITY, 0.0f, float4(0.0f), float4(0.0f) };
+            WAcc s0 = { -INFINITY, 0.0f, float4(0.0f), float4(0.0f), false };
+            WAcc s1 = { -INFINITY, 0.0f, float4(0.0f), float4(0.0f), false };
+            WAcc s2 = { -INFINITY, 0.0f, float4(0.0f), float4(0.0f), false };
+            WAcc s3 = { -INFINITY, 0.0f, float4(0.0f), float4(0.0f), false };
+            WAcc s4 = { -INFINITY, 0.0f, float4(0.0f), float4(0.0f), false };
 
             bool ran_tile = false;
             for (int ti = 0; ti < n_tiles_tot; ++ti) {
@@ -641,6 +642,7 @@ struct QsaTreeDecSoloMultiqCore {
                 auto accum_w = [&](int w, thread WAcc& st) __attribute__((always_inline)) {
                     if (w >= qL) return;
                     if (((tile_any_w >> w) & 1u) == 0u) return;
+                    st.has_vis = true;
 
                     const long q_base_w = q_base0 + (long)w * q_st2;
                     float qf0, qf1, qf2, qf3, qf4, qf5, qf6, qf7;
@@ -717,17 +719,16 @@ struct QsaTreeDecSoloMultiqCore {
                 device float* pa = pacc + pidx * 256 + (long)lane * 8;
                 *reinterpret_cast<device float4*>(pa) = st.a0;
                 *reinterpret_cast<device float4*>(pa + 4) = st.a1;
-                if (st.l == 0.0f && n_tiles_tot > 0) {
-                    const long q_base_w = q_base0 + (long)w * q_st2;
-                    const device bfloat* qp = qb + q_base_w + long(lane * 8u);
-                    bool q_nf = false;
-#pragma clang loop unroll(full)
-                    for (int qi = 0; qi < 8; ++qi) q_nf |= qs_is_nonfinite_f32(float(qp[qi]));
-                    if (simd_any(q_nf)) st.l = qs_qnan_f32();
-                }
+                const ::qs_hooks::QsSplitAttnRule::MlPair ml =
+                    ::qs_hooks::QsSplitAttnRule::canonical_ml_simd(
+                        ::qs_hooks::QsSplitAttnRule::reduced_ml(st.m, st.l),
+                        st.has_vis,
+                        [&]() __attribute__((always_inline)) {
+                            const long q_base_w = q_base0 + (long)w * q_st2;
+                            return ::qs_hooks::QsSplitAttnRule::q_nonfinite_row(
+                                qb + q_base_w + long(lane * 8u), 8);
+                        });
                 if (lane == 0u) {
-                    const ::qs_hooks::QsSplitAttnRule::MlPair ml =
-                        ::qs_hooks::QsSplitAttnRule::canonical_ml(st.m, st.l);
                     pml[pidx * 2] = ml.m;
                     pml[pidx * 2 + 1] = ml.l;
                 }

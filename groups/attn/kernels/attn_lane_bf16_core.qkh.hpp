@@ -349,8 +349,13 @@ struct AttnLanePartialBf16Core {
             *(device float4*)(dst + 128) = float4(Ohi[4 * q], Ohi[4 * q + 1], Ohi[4 * q + 2], Ohi[4 * q + 3]);
         }
         if ((lane & 9) == 0) {
-            const ::qs_hooks::QsSplitAttnRule::MlPair ml0 = ::qs_hooks::QsSplitAttnRule::canonical_ml(m0, l0);
-            const ::qs_hooks::QsSplitAttnRule::MlPair ml1 = ::qs_hooks::QsSplitAttnRule::canonical_ml(m1, l1);
+            const device bfloat* q_hk = Loader::q_ptr(b) + int64_t(hk) * p.qs__op_gqa * p.qs__op_nq * D;
+            const bool vis0 = (kbeg < kend) && (kbeg < n0);
+            const bool vis1 = (kbeg < kend) && (kbeg < n1);
+            const ::qs_hooks::QsSplitAttnRule::MlPair ml0 = ::qs_hooks::QsSplitAttnRule::canonical_ml_qrow(
+                ::qs_hooks::QsSplitAttnRule::reduced_ml(m0, l0), vis0, vis0 ? (q_hk + int64_t(r0) * D) : q_hk, D);
+            const ::qs_hooks::QsSplitAttnRule::MlPair ml1 = ::qs_hooks::QsSplitAttnRule::canonical_ml_qrow(
+                ::qs_hooks::QsSplitAttnRule::reduced_ml(m1, l1), vis1, vis1 ? (q_hk + int64_t(r1) * D) : q_hk, D);
             PM[base + r0] = ml0.m;
             PL[base + r0] = ml0.l;
             PM[base + r1] = ml1.m;
@@ -605,8 +610,14 @@ struct AttnLaneTailBf16Core {
             *(device float4*)(dst + 128) = float4(Ohi[4 * q], Ohi[4 * q + 1], Ohi[4 * q + 2], Ohi[4 * q + 3]);
         }
         if ((lane & 9) == 0) {
-            const ::qs_hooks::QsSplitAttnRule::MlPair ml0 = ::qs_hooks::QsSplitAttnRule::canonical_ml(m0, l0);
-            const ::qs_hooks::QsSplitAttnRule::MlPair ml1 = ::qs_hooks::QsSplitAttnRule::canonical_ml(m1, l1);
+            const device bfloat* q_node = Loader::q_ptr(b) + (int64_t(hk) * gqa_val * p.qs__op_W + int64_t(node)) * D;
+            const int64_t q_row_stride = int64_t(p.qs__op_W) * D;
+            const bool vis0 = (kbeg < kend) && (kbeg < n0);
+            const bool vis1 = (kbeg < kend) && (kbeg < n1);
+            const ::qs_hooks::QsSplitAttnRule::MlPair ml0 = ::qs_hooks::QsSplitAttnRule::canonical_ml_qrow(
+                ::qs_hooks::QsSplitAttnRule::reduced_ml(m0, l0), vis0, vis0 ? (q_node + int64_t(r0) * q_row_stride) : q_node, D);
+            const ::qs_hooks::QsSplitAttnRule::MlPair ml1 = ::qs_hooks::QsSplitAttnRule::canonical_ml_qrow(
+                ::qs_hooks::QsSplitAttnRule::reduced_ml(m1, l1), vis1, vis1 ? (q_node + int64_t(r1) * q_row_stride) : q_node, D);
             PM[base + r0] = ml0.m;
             PL[base + r0] = ml0.l;
             PM[base + r1] = ml1.m;
@@ -621,7 +632,8 @@ struct AttnLaneTailBf16Core {
 };
 
 /// Two-tier online-softmax merge for `AttnLanePartial` + `AttnLaneTail` (`0 B` SMEM).
-/// Uses exact `o[i] / l` matching `src/attention/lane_attn_merge.metal` bit-for-bit.
+/// Matches `src/attention/lane_attn_merge.metal` bit-for-bit on finite active rows; finalizes via
+/// `QsSplitAttnRule::finish` (`0.0f` when all chunks are empty vs v1's `0/0 = NaN`, `NaN` when poisoned).
 /// Grid: `(hkv, gqa * w, 1)`, TG: `(32, 1, 1)`.
 struct AttnLaneMergeBf16Core {
     template <typename Binding, typename Bindings, typename Params>

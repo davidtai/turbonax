@@ -324,6 +324,7 @@ struct QsaSmallSPartsCore {
         #undef QSA_S9_DECL_O
         float max_score = -INFINITY;
         float sum_score = 0.0f;
+        uint vis_any = 0u;
 
         for (int t0 = t_lo; t0 < t_hi; t0 += BK) {
             const int rows_k = metal::min(BK, t_hi - t0);
@@ -380,6 +381,10 @@ struct QsaSmallSPartsCore {
             if (sn + 1 >= rows_k || tok_valid[sn + 1] == 0u) sf0.y = -INFINITY;
             if (8 + sn >= rows_k || tok_valid[8 + sn] == 0u) sf1.x = -INFINITY;
             if (8 + sn + 1 >= rows_k || tok_valid[8 + sn + 1] == 0u) sf1.y = -INFINITY;
+            vis_any |= uint(sn < rows_k && tok_valid[sn] != 0u) |
+                       uint(sn + 1 < rows_k && tok_valid[sn + 1] != 0u) |
+                       uint(8 + sn < rows_k && tok_valid[8 + sn] != 0u) |
+                       uint(8 + sn + 1 < rows_k && tok_valid[8 + sn + 1] != 0u);
 
             metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
             for (int i = tix; i < BK * (BD / 8); i += NT) {
@@ -427,26 +432,27 @@ struct QsaSmallSPartsCore {
             #undef QSA_S9_PV
         }
 
-        if (t_lo < t_hi && metal::simd_any(row_ok && sum_score == 0.0f)) {
-            uint q_nf = 0u;
-            #define QSA_S9_Q_NF(id) q_nf |= uint(qs_is_nonfinite_f32(qf_##id.x)) | uint(qs_is_nonfinite_f32(qf_##id.y));
-            QSA_S9_FOR32(QSA_S9_Q_NF)
-            #undef QSA_S9_Q_NF
-            q_nf |= metal::simd_shuffle_xor(q_nf, ushort(1));
-            q_nf |= metal::simd_shuffle_xor(q_nf, ushort(8));
-            if (row_ok && q_nf != 0u) sum_score = qs_qnan_f32();
-        }
+        const bool any_visible = metal::simd_any(vis_any != 0u);
+        const ::qs_hooks::QsSplitAttnRule::MlPair ml =
+            ::qs_hooks::QsSplitAttnRule::canonical_ml_sg4(
+                ::qs_hooks::QsSplitAttnRule::reduced_ml(max_score, sum_score),
+                any_visible,
+                row_ok,
+                [&]() __attribute__((always_inline)) {
+                    bool q_nf = false;
+                    #define QSA_S9_Q_NF(id) q_nf |= ::qs_hooks::QsSplitAttnRule::q_nonfinite_f32x2(qf_##id);
+                    QSA_S9_FOR32(QSA_S9_Q_NF)
+                    #undef QSA_S9_Q_NF
+                    return q_nf;
+                });
 
         if (row_ok) {
-
             const int hq = hk * gqa + row;
             const long pidx = ((long)hq * (long)qL + (long)s) * (long)NSPLIT + (long)jsp;
             #define QSA_S9_STORE_O(id) StoreT::store_pacc2(b, pidx, int(sn), (id), of_##id);
             QSA_S9_FOR32(QSA_S9_STORE_O)
             #undef QSA_S9_STORE_O
             if (sn == 0) {
-                const ::qs_hooks::QsSplitAttnRule::MlPair ml =
-                    ::qs_hooks::QsSplitAttnRule::canonical_ml(max_score, sum_score);
                 StoreT::store_pml(b, pidx, ml.m, ml.l);
             }
         }
