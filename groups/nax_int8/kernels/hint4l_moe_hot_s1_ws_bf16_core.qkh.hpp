@@ -65,17 +65,6 @@ struct Hint4lHotS1Bf16Loader {
     }
 };
 
-struct Hint4v2S4D4HotS1Bf16Loader {
-    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
-    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
-    QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 1u;
-
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
-        return ctx.qs__op_x_rot[(size_t)ctx.row_idx * (size_t)TNX_H4_DECODE_S1_K + (size_t)ctx.col_idx];
-    }
-};
-
 struct Hint4v2S16D16HotS1Bf16Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
@@ -246,15 +235,6 @@ struct Hint4lMoeHotS1WsBf16Core {
                 wdst[1] = decode8_bf16_u4(r0, pw.y);
                 wdst[2] = decode8_bf16_u4(r1, pw.z);
                 wdst[3] = decode8_bf16_u4(r1, pw.w);
-            } else if constexpr (Loader::kHint4Format == 1u) {
-                const uint m_byte = uint((m64_reg >> (chunk32 * 8u)) & 0xFFul);
-                float s0, d0, s1, d1;
-                ::qs_hooks::Hint4v2S4D4Params::decode_sd(m_byte & 0xFu, s0, d0);
-                ::qs_hooks::Hint4v2S4D4Params::decode_sd(m_byte >> 4u, s1, d1);
-                wdst[0] = ::qs_hooks::HalfBitsDecode::decode8_scale_shift_bf16_u4(pw.x, s0, d0);
-                wdst[1] = ::qs_hooks::HalfBitsDecode::decode8_scale_shift_bf16_u4(pw.y, s0, d0);
-                wdst[2] = ::qs_hooks::HalfBitsDecode::decode8_scale_shift_bf16_u4(pw.z, s1, d1);
-                wdst[3] = ::qs_hooks::HalfBitsDecode::decode8_scale_shift_bf16_u4(pw.w, s1, d1);
             } else {
                 const ushort ms16 = reinterpret_cast<const device ushort*>(b.qs__op_ms)[(ms_row_base + size_t(g)) * 8u + size_t(chunk32)];
                 float s0, d0, s1, d1;

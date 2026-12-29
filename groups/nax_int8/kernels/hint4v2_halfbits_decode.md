@@ -13,5 +13,4 @@ It is a shared helper header, not a core or graph node, so it has no slot. Kerne
   - `decode8_scale_shift_bf16_u4(w, s, d)` — decodes 8 packed codes to 8 `bfloat` values packed in `uint4` for BF16 NAX threadgroup tiles.
   - `unpack_chunk16_scale_shift_i8(pw, s, d)` — decodes 16 packed codes to 16 `int8_t` bytes packed in `uint4` for NAX INT8 threadgroup tiles.
 - `Hint4v2S16D1Params` (`kMs8Bit = false`): `halfbits-s384-o192-b11` (16 scales x 1 shift, 4.375 bpw).
-- `Hint4v2S4D4Params` (`kMs8Bit = false`): `halfbits-s384-o192-ns4-nd4-b3-d08-rel` (4 scales x 4 shifts, 4.375 bpw, `u64` `[E, N, K/256]`).
 - `Hint4v2S16D16Params` (`kMs8Bit = true`): `halfbits-s384-o192-ns16-nd16-b13-d18-abs` (16 scales x 16 shifts, 4.625 bpw, `u8` `[E, N, K/16]`).

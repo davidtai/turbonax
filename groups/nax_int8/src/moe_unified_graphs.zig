@@ -32,8 +32,6 @@ pub const Pack = enum(u8) {
     oq4e,
     /// HINT4v2 (16s x 1d, 4.375 bpw): HINT4L's pack layout, levels from the bits of a half instead of a table.
     hint4v2,
-    /// HINT4v2 (4s x 4d, 4.375 bpw): HINT4L's pack layout with 2-bit scale + 2-bit shift selector.
-    hint4v2_s4d4,
     /// HINT4v2 (16s x 16d, 4.625 bpw): 8-bit scale + shift selector (`w_ms` u8 `[E, N, K/16]`).
     hint4v2_s16d16,
 };
@@ -45,9 +43,11 @@ pub const VERIFY_DISPATCH_MAX_M: u32 = 16;
 pub const MAX_EXPERTS: u32 = 256;
 
 pub const S1_HINT4L_N_TILE: u32 = 2;
+pub const S1_HINT4V2_S16D16_VERIFY_N_TILE: u32 = 4;
 pub const S1_HINT8_N_TILE: u32 = 8;
 pub const S1_OQ4E_N_TILE: u32 = 4;
 pub const S1_HINT4L_TG: u32 = 64;
+pub const S1_HINT4V2_S16D16_VERIFY_TG: u32 = 128;
 pub const S1_HINT8_TG: u32 = 64;
 pub const S1_OQ4E_TG: u32 = 64;
 
@@ -882,15 +882,6 @@ pub const graph_decode_s1_hint4v2 = makeUnifiedS1Graph(
     .fwht256_rot_bf16,
     SMEM_DECODE_S1_HINT4V2,
 );
-pub const graph_decode_s1_hint4v2_s4d4 = makeUnifiedS1Graph(
-    "nax_int8_moe_unified_decode_s1_hint4v2_s4d4_bf16",
-    "MoeHint4v2S4D4Decoder",
-    &OPS_ROUTED_HINT4L,
-    "MoeHint4lSharedI8Decoder",
-    &OPS_SHARED_S1_I8,
-    .fwht256_rot_bf16,
-    SMEM_DECODE_S1_HINT4V2,
-);
 pub const graph_decode_s1_hint4v2_s16d16 = makeUnifiedS1Graph(
     "nax_int8_moe_unified_decode_s1_hint4v2_s16d16_bf16",
     "MoeHint4v2S16D16Decoder",
@@ -933,16 +924,6 @@ pub const graph_decode_s1_router_hint4l = makeUnifiedS1FusedRouterGraph(
 pub const graph_decode_s1_router_hint4v2 = makeUnifiedS1FusedRouterGraph(
     "nax_int8_moe_unified_decode_s1_router_hint4v2_bf16",
     "MoeHint4v2Decoder",
-    &OPS_ROUTED_HINT4L,
-    "MoeHint4lSharedI8Decoder",
-    &OPS_SHARED_S1_I8,
-    "MoeS1RouterHintPrologue",
-    .fwht256_rot_bf16,
-    SMEM_DECODE_S1_HINT4V2,
-);
-pub const graph_decode_s1_router_hint4v2_s4d4 = makeUnifiedS1FusedRouterGraph(
-    "nax_int8_moe_unified_decode_s1_router_hint4v2_s4d4_bf16",
-    "MoeHint4v2S4D4Decoder",
     &OPS_ROUTED_HINT4L,
     "MoeHint4lSharedI8Decoder",
     &OPS_SHARED_S1_I8,
@@ -997,14 +978,6 @@ pub const graph_decode_s2_hint4v2 = makeUnifiedS2Graph(
     &OPS_SHARED_S2_I8,
     SMEM_DECODE_S2_HINT4V2,
 );
-pub const graph_decode_s2_hint4v2_s4d4 = makeUnifiedS2Graph(
-    "nax_int8_moe_unified_decode_s2_hint4v2_s4d4_bf16",
-    "MoeHint4v2S4D4Decoder",
-    &OPS_ROUTED_HINT4L,
-    "MoeHint4lSharedI8Decoder",
-    &OPS_SHARED_S2_I8,
-    SMEM_DECODE_S2_HINT4V2,
-);
 pub const graph_decode_s2_hint4v2_s16d16 = makeUnifiedS2Graph(
     "nax_int8_moe_unified_decode_s2_hint4v2_s16d16_bf16",
     "MoeHint4v2S16D16Decoder",
@@ -1028,24 +1001,21 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_decode_s1_hint8, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_decode_s1_hint4l, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_decode_s1_hint4v2, .unserved_math_mode = "mlx_safe" },
-    .{ .graph = graph_decode_s1_hint4v2_s4d4, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_decode_s1_hint4v2_s16d16, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_decode_s1_oq4e, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_decode_s1_router_hint8, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_decode_s1_router_hint4l, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_decode_s1_router_hint4v2, .unserved_math_mode = "mlx_safe" },
-    .{ .graph = graph_decode_s1_router_hint4v2_s4d4, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_decode_s1_router_hint4v2_s16d16, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_decode_s1_router_oq4e, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_mid_fwht256, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_decode_s2_hint8, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_decode_s2_hint4l, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_decode_s2_hint4v2, .unserved_math_mode = "mlx_safe" },
-    .{ .graph = graph_decode_s2_hint4v2_s4d4, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_decode_s2_hint4v2_s16d16, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_decode_s2_oq4e, .unserved_math_mode = "mlx_safe" },
 };
 
 comptime {
-    if (GRAPHS.len != 19) @compileError("moe_unified_graphs must register exactly 19 graphs");
+    if (GRAPHS.len != 16) @compileError("moe_unified_graphs must register exactly 16 graphs");
 }

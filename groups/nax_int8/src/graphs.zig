@@ -3141,10 +3141,6 @@ fn makeCoopS1Hint4WeightHook(comptime id: []const u8, comptime sym: []const u8) 
     );
 }
 
-pub const node_coop_s1_hint4v2_s4d4_hook = makeCoopS1Hint4WeightHook(
-    "nax_int8_coop_s1_hint4v2_s4d4_kouter_hook",
-    "Stage1Hint4v2S4D4KOuterWeightHook",
-);
 pub const node_coop_s1_hint4v2_s16d16_hook = makeCoopS1Hint4WeightHook(
     "nax_int8_coop_s1_hint4v2_s16d16_kouter_hook",
     "Stage1Hint4v2S16D16KOuterWeightHook",
@@ -3215,18 +3211,6 @@ pub const node_coop_s1_hint4l_ko64_f1_loader = makeCoopS1Hint4Loader(
     "MoeCoopStage1Hint4lKo64F1Loader",
     &COOP_S1_HINT4L_LOADER_OPERANDS,
     &node_coop_s1_hint4l_hook,
-);
-pub const node_coop_s1_hint4v2_s4d4_ko32_f2_loader = makeCoopS1Hint4Loader(
-    "nax_int8_coop_s1_hint4v2_s4d4_ko32_f2_loader",
-    "MoeCoopStage1Hint4lKo32F2Loader",
-    &COOP_S1_HINT4L_LOADER_OPERANDS,
-    &node_coop_s1_hint4v2_s4d4_hook,
-);
-pub const node_coop_s1_hint4v2_s4d4_ko64_f1_loader = makeCoopS1Hint4Loader(
-    "nax_int8_coop_s1_hint4v2_s4d4_ko64_f1_loader",
-    "MoeCoopStage1Hint4lKo64F1Loader",
-    &COOP_S1_HINT4L_LOADER_OPERANDS,
-    &node_coop_s1_hint4v2_s4d4_hook,
 );
 pub const node_coop_s1_hint4v2_s16d16_ko32_f2_loader = makeCoopS1Hint4Loader(
     "nax_int8_coop_s1_hint4v2_s16d16_ko32_f2_loader",
@@ -3393,10 +3377,6 @@ pub const graph_nax_int8_moe_coop_stage1_hint4l_ko32_f2_b256_bf16 =
     makeCoopS1Hint4Graph("nax_int8_moe_coop_stage1_hint4l_ko32_f2_b256_bf16", &node_coop_s1_hint4l_ko32_f2_loader, COOP_S1_HINT4L_KO32_SMEM_BYTES);
 pub const graph_nax_int8_moe_coop_stage1_hint4l_ko64_f1_b256_bf16 =
     makeCoopS1Hint4Graph("nax_int8_moe_coop_stage1_hint4l_ko64_f1_b256_bf16", &node_coop_s1_hint4l_ko64_f1_loader, COOP_S1_HINT4L_KO64_SMEM_BYTES);
-pub const graph_nax_int8_moe_coop_stage1_hint4v2_s4d4_ko32_f2_b256_bf16 =
-    makeCoopS1Hint4Graph("nax_int8_moe_coop_stage1_hint4v2_s4d4_ko32_f2_b256_bf16", &node_coop_s1_hint4v2_s4d4_ko32_f2_loader, COOP_S1_HINT4L_KO32_SMEM_BYTES);
-pub const graph_nax_int8_moe_coop_stage1_hint4v2_s4d4_ko64_f1_b256_bf16 =
-    makeCoopS1Hint4Graph("nax_int8_moe_coop_stage1_hint4v2_s4d4_ko64_f1_b256_bf16", &node_coop_s1_hint4v2_s4d4_ko64_f1_loader, COOP_S1_HINT4L_KO64_SMEM_BYTES);
 pub const graph_nax_int8_moe_coop_stage1_hint4v2_s16d16_ko32_f2_b256_bf16 =
     makeCoopS1Hint4Graph("nax_int8_moe_coop_stage1_hint4v2_s16d16_ko32_f2_b256_bf16", &node_coop_s1_hint4v2_s16d16_ko32_f2_loader, COOP_S1_HINT4L_KO32_SMEM_BYTES);
 pub const graph_nax_int8_moe_coop_stage1_hint4v2_s16d16_ko64_f1_b256_bf16 =
@@ -3520,8 +3500,6 @@ fn makeCoopS2Hint4PolicyHook(comptime id: []const u8, comptime sym: []const u8, 
 
 pub const node_coop_s2_bm32_hint4l_hook = makeCoopS2Hint4PolicyHook("nax_int8_coop_s2_bm32_hint4l_hook", "Stage2Bm32Hint4lPolicyHook", 32);
 pub const node_coop_s2_bm64_hint4l_hook = makeCoopS2Hint4PolicyHook("nax_int8_coop_s2_bm64_hint4l_hook", "Stage2Bm64Hint4lPolicyHook", 64);
-pub const node_coop_s2_bm32_hint4v2_s4d4_hook = makeCoopS2Hint4PolicyHook("nax_int8_coop_s2_bm32_hint4v2_s4d4_hook", "Stage2Bm32Hint4v2S4D4PolicyHook", 32);
-pub const node_coop_s2_bm64_hint4v2_s4d4_hook = makeCoopS2Hint4PolicyHook("nax_int8_coop_s2_bm64_hint4v2_s4d4_hook", "Stage2Bm64Hint4v2S4D4PolicyHook", 64);
 pub const node_coop_s2_bm32_hint4v2_s16d16_hook = makeCoopS2Hint4PolicyHook("nax_int8_coop_s2_bm32_hint4v2_s16d16_hook", "Stage2Bm32Hint4v2S16D16PolicyHook", 32);
 pub const node_coop_s2_bm64_hint4v2_s16d16_hook = makeCoopS2Hint4PolicyHook("nax_int8_coop_s2_bm64_hint4v2_s16d16_hook", "Stage2Bm64Hint4v2S16D16PolicyHook", 64);
 
@@ -3564,8 +3542,6 @@ fn makeCoopS2Hint4lLoader(comptime id: []const u8, comptime bm_hook: *const tree
 
 pub const node_coop_s2_bm32_hint4l_loader = makeCoopS2Hint4lLoader("nax_int8_coop_s2_bm32_hint4l_loader", &node_coop_s2_bm32_hint4l_hook, 32, VT_U64);
 pub const node_coop_s2_bm64_hint4l_loader = makeCoopS2Hint4lLoader("nax_int8_coop_s2_bm64_hint4l_loader", &node_coop_s2_bm64_hint4l_hook, 64, VT_U64);
-pub const node_coop_s2_bm32_hint4v2_s4d4_loader = makeCoopS2Hint4lLoader("nax_int8_coop_s2_bm32_hint4v2_s4d4_loader", &node_coop_s2_bm32_hint4v2_s4d4_hook, 32, VT_U64);
-pub const node_coop_s2_bm64_hint4v2_s4d4_loader = makeCoopS2Hint4lLoader("nax_int8_coop_s2_bm64_hint4v2_s4d4_loader", &node_coop_s2_bm64_hint4v2_s4d4_hook, 64, VT_U64);
 pub const node_coop_s2_bm32_hint4v2_s16d16_loader = makeCoopS2Hint4lLoader("nax_int8_coop_s2_bm32_hint4v2_s16d16_loader", &node_coop_s2_bm32_hint4v2_s16d16_hook, 32, VT_U8);
 pub const node_coop_s2_bm64_hint4v2_s16d16_loader = makeCoopS2Hint4lLoader("nax_int8_coop_s2_bm64_hint4v2_s16d16_loader", &node_coop_s2_bm64_hint4v2_s16d16_hook, 64, VT_U8);
 
@@ -3663,10 +3639,6 @@ pub const graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32 =
     makeCoopS2Graph("nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32", &node_coop_s2_bm32_hint4l_loader, 32, COOP_S2_HINT4L_BM32_SMEM_BYTES);
 pub const graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64 =
     makeCoopS2Graph("nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64", &node_coop_s2_bm64_hint4l_loader, 64, COOP_S2_HINT4L_BM64_SMEM_BYTES);
-pub const graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s4d4_bm32 =
-    makeCoopS2Graph("nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s4d4_bm32", &node_coop_s2_bm32_hint4v2_s4d4_loader, 32, COOP_S2_HINT4L_BM32_SMEM_BYTES);
-pub const graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s4d4_bm64 =
-    makeCoopS2Graph("nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s4d4_bm64", &node_coop_s2_bm64_hint4v2_s4d4_loader, 64, COOP_S2_HINT4L_BM64_SMEM_BYTES);
 pub const graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm32 =
     makeCoopS2Graph("nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm32", &node_coop_s2_bm32_hint4v2_s16d16_loader, 32, COOP_S2_HINT4L_BM32_SMEM_BYTES);
 pub const graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm64 =
@@ -3852,13 +3824,10 @@ fn makeH4ColdS1Graph(comptime id: []const u8, comptime loader: *const tree.Kerne
     };
 }
 
-pub const node_h4v2_s4d4_cold_s1_loader = makeH4ColdS1Loader("nax_int8_h4v2_s4d4_cold_s1_loader", "Hint4v2S4D4ColdS1Bf16Loader", VT_U64);
 pub const node_h4v2_s16d16_cold_s1_loader = makeH4ColdS1Loader("nax_int8_h4v2_s16d16_cold_s1_loader", "Hint4v2S16D16ColdS1Bf16Loader", VT_U8);
 
 pub const graph_nax_int8_hint4l_moe_s1_sorted_out_cold_bf16 =
     makeH4ColdS1Graph("nax_int8_hint4l_moe_s1_sorted_out_cold_bf16", &node_h4_cold_s1_loader);
-pub const graph_nax_int8_hint4v2_s4d4_moe_s1_sorted_out_cold_bf16 =
-    makeH4ColdS1Graph("nax_int8_hint4v2_s4d4_moe_s1_sorted_out_cold_bf16", &node_h4v2_s4d4_cold_s1_loader);
 pub const graph_nax_int8_hint4v2_s16d16_moe_s1_sorted_out_cold_bf16 =
     makeH4ColdS1Graph("nax_int8_hint4v2_s16d16_moe_s1_sorted_out_cold_bf16", &node_h4v2_s16d16_cold_s1_loader);
 
@@ -4022,13 +3991,10 @@ fn makeH4ColdS2Graph(comptime id: []const u8, comptime loader: *const tree.Kerne
     };
 }
 
-pub const node_h4v2_s4d4_cold_s2_loader = makeH4ColdS2Loader("nax_int8_h4v2_s4d4_cold_s2_loader", "Hint4v2S4D4ColdS2Bf16Loader", VT_U64);
 pub const node_h4v2_s16d16_cold_s2_loader = makeH4ColdS2Loader("nax_int8_h4v2_s16d16_cold_s2_loader", "Hint4v2S16D16ColdS2Bf16Loader", VT_U8);
 
 pub const graph_nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16 =
     makeH4ColdS2Graph("nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16", &node_h4_cold_s2_loader);
-pub const graph_nax_int8_hint4v2_s4d4_moe_s2_reuse2_sorted_io_cold_bf16 =
-    makeH4ColdS2Graph("nax_int8_hint4v2_s4d4_moe_s2_reuse2_sorted_io_cold_bf16", &node_h4v2_s4d4_cold_s2_loader);
 pub const graph_nax_int8_hint4v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16 =
     makeH4ColdS2Graph("nax_int8_hint4v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16", &node_h4v2_s16d16_cold_s2_loader);
 
@@ -4164,13 +4130,10 @@ fn makeH4HotS1Graph(comptime id: []const u8, comptime loader: *const tree.Kernel
     };
 }
 
-pub const node_h4v2_s4d4_hot_s1_loader = makeH4HotS1Loader("nax_int8_h4v2_s4d4_hot_s1_loader", "Hint4v2S4D4HotS1Bf16Loader", VT_U64);
 pub const node_h4v2_s16d16_hot_s1_loader = makeH4HotS1Loader("nax_int8_h4v2_s16d16_hot_s1_loader", "Hint4v2S16D16HotS1Bf16Loader", VT_U8);
 
 pub const graph_nax_int8_hint4l_moe_hot_s1_ws_bf16 =
     makeH4HotS1Graph("nax_int8_hint4l_moe_hot_s1_ws_bf16", &node_h4_hot_s1_loader);
-pub const graph_nax_int8_hint4v2_s4d4_moe_hot_s1_ws_bf16 =
-    makeH4HotS1Graph("nax_int8_hint4v2_s4d4_moe_hot_s1_ws_bf16", &node_h4v2_s4d4_hot_s1_loader);
 pub const graph_nax_int8_hint4v2_s16d16_moe_hot_s1_ws_bf16 =
     makeH4HotS1Graph("nax_int8_hint4v2_s16d16_moe_hot_s1_ws_bf16", &node_h4v2_s16d16_hot_s1_loader);
 
@@ -4304,13 +4267,10 @@ fn makeH4HotS2Graph(comptime id: []const u8, comptime loader: *const tree.Kernel
     };
 }
 
-pub const node_h4v2_s4d4_hot_s2_loader = makeH4HotS2Loader("nax_int8_h4v2_s4d4_hot_s2_loader", "Hint4v2S4D4HotS2Bf16Loader", VT_U64);
 pub const node_h4v2_s16d16_hot_s2_loader = makeH4HotS2Loader("nax_int8_h4v2_s16d16_hot_s2_loader", "Hint4v2S16D16HotS2Bf16Loader", VT_U8);
 
 pub const graph_nax_int8_hint4l_moe_hot_s2_ws_bf16 =
     makeH4HotS2Graph("nax_int8_hint4l_moe_hot_s2_ws_bf16", &node_h4_hot_s2_loader);
-pub const graph_nax_int8_hint4v2_s4d4_moe_hot_s2_ws_bf16 =
-    makeH4HotS2Graph("nax_int8_hint4v2_s4d4_moe_hot_s2_ws_bf16", &node_h4v2_s4d4_hot_s2_loader);
 pub const graph_nax_int8_hint4v2_s16d16_moe_hot_s2_ws_bf16 =
     makeH4HotS2Graph("nax_int8_hint4v2_s16d16_moe_hot_s2_ws_bf16", &node_h4v2_s16d16_hot_s2_loader);
 
@@ -4834,19 +4794,13 @@ fn makeHint4v2UnpackGraph(
     };
 }
 
-pub const graph_nax_int8_hint4v2_s4d4_unpack_g16_i8 = makeHint4v2UnpackGraph(
-    "nax_int8_hint4v2_s4d4_unpack_g16_i8",
-    "Hint4v2S4D4UnpackLoader",
-    VT_U64,
-);
-
 pub const graph_nax_int8_hint4v2_s16d16_unpack_g16_i8 = makeHint4v2UnpackGraph(
     "nax_int8_hint4v2_s16d16_unpack_g16_i8",
     "Hint4v2S16D16UnpackLoader",
     VT_U8,
 );
 
-pub const Hint4v2UnpackParams = params.HostParamsType(graph_nax_int8_hint4v2_s4d4_unpack_g16_i8.single);
+pub const Hint4v2UnpackParams = params.HostParamsType(graph_nax_int8_hint4v2_s16d16_unpack_g16_i8.single);
 
 const NSG4_F32_COUNT: u32 = MAX_COMPILED_F32_BM - FAST1_MAX_BM; // BM=7..8 -> 2
 const FAST1_BF16_COUNT: u32 = FAST1_BF16_BMS.len; // BM in {1, 4, 5, 6} served in BF16 at N=248320 (`RPT=2, BN=16`)
@@ -4883,31 +4837,22 @@ const EXTRA_GRAPHS = [_]ExtraGraphSpec{
     .{ .graph = graph_nax_int8_moe_coop_stage1_direct_b256_splitw_bf16 },
     .{ .graph = graph_nax_int8_moe_coop_stage1_hint4l_ko32_f2_b256_bf16 },
     .{ .graph = graph_nax_int8_moe_coop_stage1_hint4l_ko64_f1_b256_bf16 },
-    .{ .graph = graph_nax_int8_moe_coop_stage1_hint4v2_s4d4_ko32_f2_b256_bf16 },
-    .{ .graph = graph_nax_int8_moe_coop_stage1_hint4v2_s4d4_ko64_f1_b256_bf16 },
     .{ .graph = graph_nax_int8_moe_coop_stage1_hint4v2_s16d16_ko32_f2_b256_bf16 },
     .{ .graph = graph_nax_int8_moe_coop_stage1_hint4v2_s16d16_ko64_f1_b256_bf16 },
     .{ .graph = graph_nax_int8_moe_coop_stage2_det5_rc_b256_bm32 },
     .{ .graph = graph_nax_int8_moe_coop_stage2_det5_rc_b256_bm64 },
     .{ .graph = graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32 },
     .{ .graph = graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64 },
-    .{ .graph = graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s4d4_bm32 },
-    .{ .graph = graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s4d4_bm64 },
     .{ .graph = graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm32 },
     .{ .graph = graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm64 },
     .{ .graph = graph_nax_int8_hint4l_moe_s1_sorted_out_cold_bf16, .served_base_name = "hint4l_moe_s1_sorted_out_cold" },
-    .{ .graph = graph_nax_int8_hint4v2_s4d4_moe_s1_sorted_out_cold_bf16 },
     .{ .graph = graph_nax_int8_hint4v2_s16d16_moe_s1_sorted_out_cold_bf16 },
     .{ .graph = graph_nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16, .served_base_name = "hint4l_moe_s2_reuse2_sorted_io_cold" },
-    .{ .graph = graph_nax_int8_hint4v2_s4d4_moe_s2_reuse2_sorted_io_cold_bf16 },
     .{ .graph = graph_nax_int8_hint4v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16 },
     .{ .graph = graph_nax_int8_hint4l_moe_hot_s1_ws_bf16, .served_base_name = "hint4l_moe_hot_s1_ws_bf16" },
-    .{ .graph = graph_nax_int8_hint4v2_s4d4_moe_hot_s1_ws_bf16 },
     .{ .graph = graph_nax_int8_hint4v2_s16d16_moe_hot_s1_ws_bf16 },
     .{ .graph = graph_nax_int8_hint4l_moe_hot_s2_ws_bf16, .served_base_name = "hint4l_moe_hot_s2_ws_bf16" },
-    .{ .graph = graph_nax_int8_hint4v2_s4d4_moe_hot_s2_ws_bf16 },
     .{ .graph = graph_nax_int8_hint4v2_s16d16_moe_hot_s2_ws_bf16 },
-    .{ .graph = graph_nax_int8_hint4v2_s4d4_unpack_g16_i8 },
     .{ .graph = graph_nax_int8_hint4v2_s16d16_unpack_g16_i8 },
     .{ .graph = graph_nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512, .served_base_name = "hint8_moe_dense_stage1_swiglu_quant_b256" },
     .{ .graph = graph_nax_int8_hint8_to_q2_g64, .served_base_name = "tnx_hint8_to_q2_g64" },
@@ -5057,16 +5002,12 @@ comptime {
         const rid = root.id();
         if (std.mem.startsWith(u8, rid, "nax_int8_moe_router_softmax") or
             std.mem.eql(u8, rid, "nax_int8_hint4l_moe_s1_sorted_out_cold_bf16") or
-            std.mem.eql(u8, rid, "nax_int8_hint4v2_s4d4_moe_s1_sorted_out_cold_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint4v2_s16d16_moe_s1_sorted_out_cold_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16") or
-            std.mem.eql(u8, rid, "nax_int8_hint4v2_s4d4_moe_s2_reuse2_sorted_io_cold_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint4v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint4l_moe_hot_s1_ws_bf16") or
-            std.mem.eql(u8, rid, "nax_int8_hint4v2_s4d4_moe_hot_s1_ws_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint4v2_s16d16_moe_hot_s1_ws_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint4l_moe_hot_s2_ws_bf16") or
-            std.mem.eql(u8, rid, "nax_int8_hint4v2_s4d4_moe_hot_s2_ws_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint4v2_s16d16_moe_hot_s2_ws_bf16") or
             std.mem.eql(u8, rid, "nax_int8_moe_det5_build_table") or
             std.mem.eql(u8, rid, "nax_int8_moe_route_scan_b256_e256_bm64_ntg16") or
@@ -5086,8 +5027,7 @@ comptime {
             @sizeOf(f5b_graphs.F5bMRowsSoftcapParams)
         else if (std.mem.startsWith(u8, rid, "nax_int8_f5b_"))
             @sizeOf(f5b_graphs.F5bSoftcapParams)
-        else if (std.mem.eql(u8, rid, "nax_int8_hint4v2_s4d4_unpack_g16_i8") or
-            std.mem.eql(u8, rid, "nax_int8_hint4v2_s16d16_unpack_g16_i8"))
+        else if (std.mem.eql(u8, rid, "nax_int8_hint4v2_s16d16_unpack_g16_i8"))
             @sizeOf(Hint4v2UnpackParams)
         else if (std.mem.eql(u8, rid, "nax_int8_moe_coop_stage1_direct_b256_splitw_bf16"))
             @sizeOf(MoeCoopStage1SplitWParams)

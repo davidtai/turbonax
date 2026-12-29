@@ -2225,7 +2225,7 @@ pub fn build(b: *std.Build) void {
     run_moe_unified_parity.has_side_effects = true;
     gpu_moe_unified_parity_step.dependOn(&run_moe_unified_parity.step);
 
-    // HINT4v2 Scale+Shift Prompt Expert Kernels (M=17..4096, s4d4 + s16d16) 0-ULP Parity, Exact Level Pin & Mutant Gate
+    // HINT4v2 (16s x 16d) Prompt Expert Kernels (M=17..18432) 0-ULP Parity, Exact Level Pin & Mutant Gate
     const hint4v2_prompt_parity_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_hint4v2_prompt_parity_gate.zig"),
         .target = target,

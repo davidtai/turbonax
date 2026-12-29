@@ -697,7 +697,6 @@ pub const COOP_STAGE1_HINT4L_KO32_CONTRACT: op_contract.OpContract(CoopStage1Hin
     }),
     .kernels = .init(.{ .metal = &.{
         fusion_gen.nax_int8_moe_coop_stage1_hint4l_ko32_f2_b256_bf16_metal_fn,
-        fusion_gen.nax_int8_moe_coop_stage1_hint4v2_s4d4_ko32_f2_b256_bf16_metal_fn,
         fusion_gen.nax_int8_moe_coop_stage1_hint4v2_s16d16_ko32_f2_b256_bf16_metal_fn,
     } }),
     .dims = validateCoopStage1Hint4lDims,
@@ -707,7 +706,6 @@ pub const COOP_STAGE1_HINT4L_KO64_CONTRACT: op_contract.OpContract(CoopStage1Hin
     .args = COOP_STAGE1_HINT4L_KO32_CONTRACT.args,
     .kernels = .init(.{ .metal = &.{
         fusion_gen.nax_int8_moe_coop_stage1_hint4l_ko64_f1_b256_bf16_metal_fn,
-        fusion_gen.nax_int8_moe_coop_stage1_hint4v2_s4d4_ko64_f1_b256_bf16_metal_fn,
         fusion_gen.nax_int8_moe_coop_stage1_hint4v2_s16d16_ko64_f1_b256_bf16_metal_fn,
     } }),
     .dims = validateCoopStage1Hint4lDims,
@@ -727,18 +725,6 @@ pub const COOP_STAGE1_HINT4L_KO64_BUNDLE: qs.KernelBundle = .{
     .math_mode = fusion_gen.nax_int8_moe_coop_stage1_hint4l_ko64_f1_b256_bf16_metal_math_mode,
 };
 
-pub const COOP_STAGE1_HINT4V2_S4D4_KO32_BUNDLE: qs.KernelBundle = .{
-    .fn_name_z = fusion_gen.nax_int8_moe_coop_stage1_hint4v2_s4d4_ko32_f2_b256_bf16_metal_fn,
-    .msl_source = fusion_gen.nax_int8_moe_coop_stage1_hint4v2_s4d4_ko32_f2_b256_bf16_metal_msl,
-    .math_mode = fusion_gen.nax_int8_moe_coop_stage1_hint4v2_s4d4_ko32_f2_b256_bf16_metal_math_mode,
-};
-
-pub const COOP_STAGE1_HINT4V2_S4D4_KO64_BUNDLE: qs.KernelBundle = .{
-    .fn_name_z = fusion_gen.nax_int8_moe_coop_stage1_hint4v2_s4d4_ko64_f1_b256_bf16_metal_fn,
-    .msl_source = fusion_gen.nax_int8_moe_coop_stage1_hint4v2_s4d4_ko64_f1_b256_bf16_metal_msl,
-    .math_mode = fusion_gen.nax_int8_moe_coop_stage1_hint4v2_s4d4_ko64_f1_b256_bf16_metal_math_mode,
-};
-
 pub const COOP_STAGE1_HINT4V2_S16D16_KO32_BUNDLE: qs.KernelBundle = .{
     .fn_name_z = fusion_gen.nax_int8_moe_coop_stage1_hint4v2_s16d16_ko32_f2_b256_bf16_metal_fn,
     .msl_source = fusion_gen.nax_int8_moe_coop_stage1_hint4v2_s16d16_ko32_f2_b256_bf16_metal_msl,
@@ -756,10 +742,6 @@ pub fn stage1Hint4Bundle(fmt: Hint4PromptFormat, variant: Stage1Hint4lVariant) q
         .hint4l => switch (variant) {
             .ko32_f2 => COOP_STAGE1_HINT4L_KO32_BUNDLE,
             .ko64_f1 => COOP_STAGE1_HINT4L_KO64_BUNDLE,
-        },
-        .hint4v2_s4d4 => switch (variant) {
-            .ko32_f2 => COOP_STAGE1_HINT4V2_S4D4_KO32_BUNDLE,
-            .ko64_f1 => COOP_STAGE1_HINT4V2_S4D4_KO64_BUNDLE,
         },
         .hint4v2_s16d16 => switch (variant) {
             .ko32_f2 => COOP_STAGE1_HINT4V2_S16D16_KO32_BUNDLE,
@@ -812,8 +794,6 @@ pub fn encodeMoeCoopStage1Hint4lB256VariantWithPso(
     comptime {
         const roots = [_]fusion.tree.Root{
             graphs.graph_nax_int8_moe_coop_stage1_hint4l_ko64_f1_b256_bf16.single,
-            graphs.graph_nax_int8_moe_coop_stage1_hint4v2_s4d4_ko32_f2_b256_bf16.single,
-            graphs.graph_nax_int8_moe_coop_stage1_hint4v2_s4d4_ko64_f1_b256_bf16.single,
             graphs.graph_nax_int8_moe_coop_stage1_hint4v2_s16d16_ko32_f2_b256_bf16.single,
             graphs.graph_nax_int8_moe_coop_stage1_hint4v2_s16d16_ko64_f1_b256_bf16.single,
         };
@@ -1301,8 +1281,6 @@ pub const COOP_STAGE2_DET5_HINT4L_CONTRACT: op_contract.OpContract(CoopStage2Det
     .kernels = .init(.{ .metal = &.{
         fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32_metal_fn,
         fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64_metal_fn,
-        fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s4d4_bm32_metal_fn,
-        fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s4d4_bm64_metal_fn,
         fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm32_metal_fn,
         fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm64_metal_fn,
     } }),
@@ -1319,18 +1297,6 @@ pub const COOP_STAGE2_HINT4L_BM64_BUNDLE: qs.KernelBundle = .{
     .fn_name_z = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64_metal_fn,
     .msl_source = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64_metal_msl,
     .math_mode = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64_metal_math_mode,
-};
-
-pub const COOP_STAGE2_HINT4V2_S4D4_BM32_BUNDLE: qs.KernelBundle = .{
-    .fn_name_z = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s4d4_bm32_metal_fn,
-    .msl_source = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s4d4_bm32_metal_msl,
-    .math_mode = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s4d4_bm32_metal_math_mode,
-};
-
-pub const COOP_STAGE2_HINT4V2_S4D4_BM64_BUNDLE: qs.KernelBundle = .{
-    .fn_name_z = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s4d4_bm64_metal_fn,
-    .msl_source = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s4d4_bm64_metal_msl,
-    .math_mode = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s4d4_bm64_metal_math_mode,
 };
 
 pub const COOP_STAGE2_HINT4V2_S16D16_BM32_BUNDLE: qs.KernelBundle = .{
@@ -1350,10 +1316,6 @@ pub fn stage2Hint4Bundle(fmt: Hint4PromptFormat, variant: Stage2BmVariant) qs.Ke
         .hint4l => switch (variant) {
             .bm32 => COOP_STAGE2_HINT4L_BM32_BUNDLE,
             .bm64 => COOP_STAGE2_HINT4L_BM64_BUNDLE,
-        },
-        .hint4v2_s4d4 => switch (variant) {
-            .bm32 => COOP_STAGE2_HINT4V2_S4D4_BM32_BUNDLE,
-            .bm64 => COOP_STAGE2_HINT4V2_S4D4_BM64_BUNDLE,
         },
         .hint4v2_s16d16 => switch (variant) {
             .bm32 => COOP_STAGE2_HINT4V2_S16D16_BM32_BUNDLE,
@@ -1412,8 +1374,6 @@ pub fn encodeMoeCoopStage2Det5Hint4lB256WithPso(
     comptime {
         const roots = [_]fusion.tree.Root{
             graphs.graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32.single,
-            graphs.graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s4d4_bm32.single,
-            graphs.graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s4d4_bm64.single,
             graphs.graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm32.single,
             graphs.graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm64.single,
         };
@@ -1713,7 +1673,6 @@ test "host: Coop Stage-1 HINT4L inline contract accepts min/max bounds and refus
         try std.testing.expectEqual(tc.m, v64.dims.m_rows);
         try std.testing.expectEqual(tc.e, v32.dims.e_cnt);
         try std.testing.expectEqual(pairs, v32.dims.total_pairs);
-        _ = try op_contract.validate(&COOP_STAGE1_HINT4L_KO32_CONTRACT, .metal, &f, .hint4v2_s4d4);
         try std.testing.expectError(error.InvalidDType, op_contract.validate(&COOP_STAGE1_HINT4L_KO32_CONTRACT, .metal, &f, .hint4v2_s16d16));
 
         const f_m8 = op_contract.Facts(CoopStage1Hint4lArg).init(.{
@@ -1730,7 +1689,6 @@ test "host: Coop Stage-1 HINT4L inline contract accepts min/max bounds and refus
         _ = try op_contract.validate(&COOP_STAGE1_HINT4L_KO32_CONTRACT, .metal, &f_m8, .hint4v2_s16d16);
         _ = try op_contract.validate(&COOP_STAGE1_HINT4L_KO64_CONTRACT, .metal, &f_m8, .hint4v2_s16d16);
         try std.testing.expectError(error.InvalidDType, op_contract.validate(&COOP_STAGE1_HINT4L_KO32_CONTRACT, .metal, &f_m8, .hint4l));
-        try std.testing.expectError(error.InvalidDType, op_contract.validate(&COOP_STAGE1_HINT4L_KO32_CONTRACT, .metal, &f_m8, .hint4v2_s4d4));
     }
 
     // Refuse 8-byte ms_gu offset for s16d16 (requires 16B alignment).
@@ -1847,7 +1805,6 @@ test "host: Coop Stage-2 DET5 HINT4L inline contract accepts min/max bounds for 
     for ([_]Stage2BmVariant{ .bm32, .bm64 }) |variant| {
         const dom = if (variant == .bm32) STAGE2_HINT4L_BM32_DOMAIN else STAGE2_HINT4L_BM64_DOMAIN;
         const m_h4l: Stage2Hint4Meta = .{ .variant = variant, .format = .hint4l };
-        const m_s4: Stage2Hint4Meta = .{ .variant = variant, .format = .hint4v2_s4d4 };
         const m_s16: Stage2Hint4Meta = .{ .variant = variant, .format = .hint4v2_s16d16 };
         try std.testing.expectEqual(@as(u32, 512), dom.min_m);
         try std.testing.expectEqual(@as(u32, 7168), dom.max_m);
@@ -1877,7 +1834,6 @@ test "host: Coop Stage-2 DET5 HINT4L inline contract accepts min/max bounds for 
             const v = try op_contract.validate(&COOP_STAGE2_DET5_HINT4L_CONTRACT, .metal, &f, m_h4l);
             try std.testing.expectEqual(dom.sub_n, v.dims.sub_n);
             try std.testing.expectEqual(tc.m, v.dims.m_rows);
-            _ = try op_contract.validate(&COOP_STAGE2_DET5_HINT4L_CONTRACT, .metal, &f, m_s4);
             try std.testing.expectError(error.InvalidDType, op_contract.validate(&COOP_STAGE2_DET5_HINT4L_CONTRACT, .metal, &f, m_s16));
 
             const f_m8 = op_contract.Facts(CoopStage2Det5Hint4lArg).init(.{
@@ -1897,7 +1853,6 @@ test "host: Coop Stage-2 DET5 HINT4L inline contract accepts min/max bounds for 
             });
             _ = try op_contract.validate(&COOP_STAGE2_DET5_HINT4L_CONTRACT, .metal, &f_m8, m_s16);
             try std.testing.expectError(error.InvalidDType, op_contract.validate(&COOP_STAGE2_DET5_HINT4L_CONTRACT, .metal, &f_m8, m_h4l));
-            try std.testing.expectError(error.InvalidDType, op_contract.validate(&COOP_STAGE2_DET5_HINT4L_CONTRACT, .metal, &f_m8, m_s4));
         }
 
         // Refuse M < min_m (511) and M > max_m (7169).

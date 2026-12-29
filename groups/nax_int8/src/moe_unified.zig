@@ -184,7 +184,7 @@ fn buildMidFwhtFnConstants(key: MidFwhtFcKey) qs.Error!qs.FnConstants {
 
 /// HINT4L and HINT4v2 variants share one buffer slot layout; `hint4v2_s16d16` uses 8-bit `u8` `w_ms` (`[E, N, K/16]`).
 fn isHint4(pack: Pack) bool {
-    return pack == .hint4l or pack == .hint4v2 or pack == .hint4v2_s4d4 or pack == .hint4v2_s16d16;
+    return pack == .hint4l or pack == .hint4v2 or pack == .hint4v2_s16d16;
 }
 fn isHint4M8(pack: Pack) bool {
     return pack == .hint4v2_s16d16;
@@ -193,13 +193,10 @@ comptime {
     @setEvalBranchQuota(1_500_000);
     for ([_][2]@TypeOf(g.graph_decode_s1_hint4l.single){
         .{ g.graph_decode_s1_hint4l.single, g.graph_decode_s1_hint4v2.single },
-        .{ g.graph_decode_s1_hint4l.single, g.graph_decode_s1_hint4v2_s4d4.single },
         .{ g.graph_decode_s1_hint4l.single, g.graph_decode_s1_hint4v2_s16d16.single },
         .{ g.graph_decode_s1_router_hint4l.single, g.graph_decode_s1_router_hint4v2.single },
-        .{ g.graph_decode_s1_router_hint4l.single, g.graph_decode_s1_router_hint4v2_s4d4.single },
         .{ g.graph_decode_s1_router_hint4l.single, g.graph_decode_s1_router_hint4v2_s16d16.single },
         .{ g.graph_decode_s2_hint4l.single, g.graph_decode_s2_hint4v2.single },
-        .{ g.graph_decode_s2_hint4l.single, g.graph_decode_s2_hint4v2_s4d4.single },
         .{ g.graph_decode_s2_hint4l.single, g.graph_decode_s2_hint4v2_s16d16.single },
     }) |pair| {
         const a = fusion.params.deriveRootAbiLayout(pair[0], .metal).buffers;
@@ -210,29 +207,26 @@ comptime {
     }
 }
 
-const DECODE_S1_BUNDLES = [6]qs.KernelBundle{
+const DECODE_S1_BUNDLES = [5]qs.KernelBundle{
     makeBundle("nax_int8_moe_unified_decode_s1_hint8_bf16"),
     makeBundle("nax_int8_moe_unified_decode_s1_hint4l_bf16"),
     makeBundle("nax_int8_moe_unified_decode_s1_oq4e_bf16"),
     makeBundle("nax_int8_moe_unified_decode_s1_hint4v2_bf16"),
-    makeBundle("nax_int8_moe_unified_decode_s1_hint4v2_s4d4_bf16"),
     makeBundle("nax_int8_moe_unified_decode_s1_hint4v2_s16d16_bf16"),
 };
-const DECODE_S1_ROUTER_BUNDLES = [6]qs.KernelBundle{
+const DECODE_S1_ROUTER_BUNDLES = [5]qs.KernelBundle{
     makeBundle("nax_int8_moe_unified_decode_s1_router_hint8_bf16"),
     makeBundle("nax_int8_moe_unified_decode_s1_router_hint4l_bf16"),
     makeBundle("nax_int8_moe_unified_decode_s1_router_oq4e_bf16"),
     makeBundle("nax_int8_moe_unified_decode_s1_router_hint4v2_bf16"),
-    makeBundle("nax_int8_moe_unified_decode_s1_router_hint4v2_s4d4_bf16"),
     makeBundle("nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_bf16"),
 };
 const MID_FWHT256_BUNDLE = makeBundle("nax_int8_moe_unified_mid_fwht256_bf16");
-const DECODE_S2_BUNDLES = [6]qs.KernelBundle{
+const DECODE_S2_BUNDLES = [5]qs.KernelBundle{
     makeBundle("nax_int8_moe_unified_decode_s2_hint8_bf16"),
     makeBundle("nax_int8_moe_unified_decode_s2_hint4l_bf16"),
     makeBundle("nax_int8_moe_unified_decode_s2_oq4e_bf16"),
     makeBundle("nax_int8_moe_unified_decode_s2_hint4v2_bf16"),
-    makeBundle("nax_int8_moe_unified_decode_s2_hint4v2_s4d4_bf16"),
     makeBundle("nax_int8_moe_unified_decode_s2_hint4v2_s16d16_bf16"),
 };
 
@@ -253,12 +247,9 @@ const ALL_SERVED_BUNDLES = [_]qs.KernelBundle{
     DECODE_S1_BUNDLES[4],
     DECODE_S1_ROUTER_BUNDLES[4],
     DECODE_S2_BUNDLES[4],
-    DECODE_S1_BUNDLES[5],
-    DECODE_S1_ROUTER_BUNDLES[5],
-    DECODE_S2_BUNDLES[5],
 };
 
-/// All 19 unified MoE bundles (6 base S1 + 6 fused-router S1 + 1 MidFwht256 + 6 S2)
+/// All 16 unified MoE bundles (5 base S1 + 5 fused-router S1 + 1 MidFwht256 + 5 S2)
 /// for AOT `.metallib` capture (`rt_jit == 0`).
 pub fn allServedBundles() []const qs.KernelBundle {
     return &ALL_SERVED_BUNDLES;
@@ -323,13 +314,13 @@ pub const MoeUnifiedPrewarmSpec = struct {
 ///   - oQ4e (Form 1): 3 `M = 1` unified (`decode_s1`, `decode_s1_router`, `decode_s2`) + 6 `nax_bf16.moe_decode`
 ///     (`gu_q8g64`, `gu_q8g64_m4`, `gu_bf16`, `gu_bf16_m4`, `dn_fast_rps4`, `dn_gen_rps4`)
 ///     covering ALL `M = 2..16` = 9 total.
-///   Total = 1 + 5 * 48 + 9 = 250 entries.
-pub const MOE_UNIFIED_PREWARM_LIST: [250]MoeUnifiedPrewarmEntry = blk: {
-    var list: [250]MoeUnifiedPrewarmEntry = undefined;
+///   Total = 1 + 4 * 48 + 9 = 202 entries.
+pub const MOE_UNIFIED_PREWARM_LIST: [202]MoeUnifiedPrewarmEntry = blk: {
+    var list: [202]MoeUnifiedPrewarmEntry = undefined;
     var idx: usize = 0;
     list[idx] = .{ .pack = null, .stage = .mid_fwht256, .m_rows = 0 };
     idx += 1;
-    for ([_]Pack{ .hint8, .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 }) |pk| {
+    for ([_]Pack{ .hint8, .hint4l, .hint4v2, .hint4v2_s16d16 }) |pk| {
         var m: u32 = 1;
         while (m <= VERIFY_DISPATCH_MAX_M) : (m += 1) {
             list[idx] = .{ .pack = pk, .stage = .decode_s1, .m_rows = m };
@@ -364,7 +355,7 @@ pub const MOE_UNIFIED_PREWARM_LIST: [250]MoeUnifiedPrewarmEntry = blk: {
     idx += 1;
     list[idx] = .{ .pack = .oq4e, .stage = .oq4e_form1_dn_gen_rps4, .m_rows = 0 };
     idx += 1;
-    if (idx != 250) @compileError("MOE_UNIFIED_PREWARM_LIST size mismatch");
+    if (idx != 202) @compileError("MOE_UNIFIED_PREWARM_LIST size mismatch");
     break :blk list;
 };
 
@@ -604,7 +595,7 @@ fn validateMoeUnifiedS1Dims(
     if (facts.get(.g_w_bf16) != null) return error.InvalidShape;
 
     switch (cfg.pack) {
-        .hint8, .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => {
+        .hint8, .hint4l, .hint4v2, .hint4v2_s16d16 => {
             // FWHT-256 epilogue requires 256-multiple INTER and NS <= 16384 (tnx_sign_mask8_lut bound).
             if ((cfg.inter % 256) != 0 or cfg.inter > 16384) return error.InvalidShape;
             if ((cfg.ns % 256) != 0 or cfg.ns > 16384) return error.InvalidShape;
@@ -684,7 +675,7 @@ fn validateMoeUnifiedS1Dims(
             elems.set(.w_sgu, try op_contract.checkedMulU64(two_ns, cfg.k_dim));
             elems.set(.ws_sgu, try op_contract.checkedMulU64(nb, two_ns));
         },
-        .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => {
+        .hint4l, .hint4v2, .hint4v2_s16d16 => {
             if (wf.dtype != .uint8) return error.InvalidDType;
             if (!op_contract.isByteOffsetAligned(wf, 16)) return error.InvalidShape;
             if (wf.shape[0] != cfg.e_dim or wf.shape[1] != two_inter or wf.shape[2] != cfg.k_dim / 2) return error.InvalidShape;
@@ -780,7 +771,6 @@ const S1_KERNELS = [_][:0]const u8{
     fusion_gen.nax_int8_moe_unified_decode_s1_hint4l_bf16_metal_fn,
     fusion_gen.nax_int8_moe_unified_decode_s1_oq4e_bf16_metal_fn,
     fusion_gen.nax_int8_moe_unified_decode_s1_hint4v2_bf16_metal_fn,
-    fusion_gen.nax_int8_moe_unified_decode_s1_hint4v2_s4d4_bf16_metal_fn,
     fusion_gen.nax_int8_moe_unified_decode_s1_hint4v2_s16d16_bf16_metal_fn,
 };
 
@@ -939,19 +929,21 @@ fn s1Geometry(pack: Pack, dims: MoeUnifiedS1Dims) struct {
 } {
     const max_n = @max(dims.inter, dims.ns);
     const n_tile: u32 = switch (pack) {
-        .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => g.S1_HINT4L_N_TILE,
+        .hint4l, .hint4v2 => g.S1_HINT4L_N_TILE,
+        .hint4v2_s16d16 => if (dims.m_rows >= VERIFY_MIN_M) g.S1_HINT4V2_S16D16_VERIFY_N_TILE else g.S1_HINT4L_N_TILE,
         .hint8 => g.S1_HINT8_N_TILE,
         .oq4e => g.S1_OQ4E_N_TILE,
     };
     const tg_threads: u32 = switch (pack) {
-        .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => g.S1_HINT4L_TG,
+        .hint4l, .hint4v2 => g.S1_HINT4L_TG,
+        .hint4v2_s16d16 => if (dims.m_rows >= VERIFY_MIN_M) g.S1_HINT4V2_S16D16_VERIFY_TG else g.S1_HINT4L_TG,
         .hint8 => g.S1_HINT8_TG,
         .oq4e => g.S1_OQ4E_TG,
     };
     const smem: u32 = switch (pack) {
         .hint8 => g.SMEM_DECODE_S1_HINT8,
         .hint4l => g.SMEM_DECODE_S1_HINT4L,
-        .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => g.SMEM_DECODE_S1_HINT4V2,
+        .hint4v2, .hint4v2_s16d16 => g.SMEM_DECODE_S1_HINT4V2,
         .oq4e => g.SMEM_DECODE_S1_OQ4E,
     };
     if (pack != .oq4e) {
@@ -995,7 +987,7 @@ fn launchS1WithPso(
             try enc.setTensorReadOnly(spec.ws_sgu.?, comptime bufSlot(root, "ws_sgu"));
             try enc.setTensor(spec.sw_scratch_f32.?, comptime bufSlot(root, "sw_out"));
         },
-        .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => {
+        .hint4l, .hint4v2, .hint4v2_s16d16 => {
             const root = g.graph_decode_s1_hint4l.single;
             comptime assertZeroParams(root);
             try enc.setTensorReadOnly(spec.x_in, comptime bufSlot(root, "x_in"));
@@ -1193,7 +1185,7 @@ fn validateMoeUnifiedS1RouterDims(
     if (facts.get(.g_w_bf16) != null) return error.InvalidShape;
 
     switch (cfg.pack) {
-        .hint8, .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => {
+        .hint8, .hint4l, .hint4v2, .hint4v2_s16d16 => {
             if ((cfg.inter % 256) != 0 or cfg.inter > 16384) return error.InvalidShape;
             if ((cfg.ns % 256) != 0 or cfg.ns > 16384) return error.InvalidShape;
             if (isHint4(cfg.pack) and (cfg.k_dim % 1024) != 0) return error.InvalidShape;
@@ -1291,7 +1283,7 @@ fn validateMoeUnifiedS1RouterDims(
             elems.set(.w_sgu, try op_contract.checkedMulU64(two_ns, cfg.k_dim));
             elems.set(.ws_sgu, try op_contract.checkedMulU64(nb, two_ns));
         },
-        .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => {
+        .hint4l, .hint4v2, .hint4v2_s16d16 => {
             if (wf.dtype != .uint8) return error.InvalidDType;
             if (!op_contract.isByteOffsetAligned(wf, 16)) return error.InvalidShape;
             if (wf.shape[0] != cfg.e_dim or wf.shape[1] != two_inter or wf.shape[2] != cfg.k_dim / 2) return error.InvalidShape;
@@ -1385,7 +1377,6 @@ const S1_ROUTER_KERNELS = [_][:0]const u8{
     fusion_gen.nax_int8_moe_unified_decode_s1_router_hint4l_bf16_metal_fn,
     fusion_gen.nax_int8_moe_unified_decode_s1_router_oq4e_bf16_metal_fn,
     fusion_gen.nax_int8_moe_unified_decode_s1_router_hint4v2_bf16_metal_fn,
-    fusion_gen.nax_int8_moe_unified_decode_s1_router_hint4v2_s4d4_bf16_metal_fn,
     fusion_gen.nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_bf16_metal_fn,
 };
 
@@ -1475,7 +1466,7 @@ fn launchS1RouterWithPso(
             try enc.setTensorReadOnly(spec.ws_sgu.?, comptime bufSlot(root, "ws_sgu"));
             try enc.setTensor(spec.sw_scratch_f32.?, comptime bufSlot(root, "sw_out"));
         },
-        .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => {
+        .hint4l, .hint4v2, .hint4v2_s16d16 => {
             const root = g.graph_decode_s1_router_hint4l.single;
             comptime assertZeroParams(root);
             try enc.setTensorReadOnly(spec.x_in, comptime bufSlot(root, "x_in"));
@@ -1681,7 +1672,7 @@ fn validateMoeUnifiedS2Dims(
     if (cfg.mode == .form2_m1_16 and cfg.pack == .oq4e) return error.InvalidShape;
 
     switch (cfg.pack) {
-        .hint8, .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => {
+        .hint8, .hint4l, .hint4v2, .hint4v2_s16d16 => {
             if ((cfg.h_dim % 8) != 0 or (cfg.inter % 256) != 0 or (cfg.ns % 256) != 0) return error.InvalidShape;
         },
         .oq4e => {
@@ -1747,7 +1738,7 @@ fn validateMoeUnifiedS2Dims(
             elems.set(.w_sdn, try op_contract.checkedMulU64(cfg.h_dim, cfg.ns));
             elems.set(.ws_sdn, try op_contract.checkedMulU64(nb_s, cfg.h_dim));
         },
-        .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => {
+        .hint4l, .hint4v2, .hint4v2_s16d16 => {
             if (wf.dtype != .uint8) return error.InvalidDType;
             if (!op_contract.isByteOffsetAligned(wf, 8)) return error.InvalidShape;
             if (wf.shape[0] != cfg.e_dim or wf.shape[1] != cfg.h_dim or wf.shape[2] != cfg.inter / 2) return error.InvalidShape;
@@ -1820,7 +1811,6 @@ const S2_KERNELS = [_][:0]const u8{
     fusion_gen.nax_int8_moe_unified_decode_s2_hint4l_bf16_metal_fn,
     fusion_gen.nax_int8_moe_unified_decode_s2_oq4e_bf16_metal_fn,
     fusion_gen.nax_int8_moe_unified_decode_s2_hint4v2_bf16_metal_fn,
-    fusion_gen.nax_int8_moe_unified_decode_s2_hint4v2_s4d4_bf16_metal_fn,
     fusion_gen.nax_int8_moe_unified_decode_s2_hint4v2_s16d16_bf16_metal_fn,
 };
 
@@ -1878,7 +1868,7 @@ fn s2Geometry(pack: Pack, dims: MoeUnifiedS2Dims) struct {
         const smem: u32 = switch (pack) {
             .hint8 => g.SMEM_DECODE_S2_HINT8,
             .hint4l => g.SMEM_DECODE_S2_HINT4L,
-            .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => g.SMEM_DECODE_S2_HINT4V2,
+            .hint4v2, .hint4v2_s16d16 => g.SMEM_DECODE_S2_HINT4V2,
             .oq4e => unreachable,
         };
         return .{
@@ -1922,7 +1912,7 @@ fn launchS2WithPso(
             try enc.setTensorReadOnly(spec.ws_sdn.?, comptime bufSlot(root, "ws_sdn"));
             try enc.setTensor(spec.out, comptime bufSlot(root, "out"));
         },
-        .hint4l, .hint4v2, .hint4v2_s4d4, .hint4v2_s16d16 => {
+        .hint4l, .hint4v2, .hint4v2_s16d16 => {
             const root = g.graph_decode_s2_hint4l.single;
             comptime assertZeroParams(root);
             try enc.setTensorReadOnly(spec.act_in, comptime bufSlot(root, "act_in"));
@@ -2488,7 +2478,7 @@ test "nax_int8/moe_unified: comptime ABI slots across all 10 unified graphs and 
         assertZeroParams(g.graph_decode_s2_hint4l.single);
         assertZeroParams(g.graph_decode_s2_oq4e.single);
         if (@sizeOf(g.MoeUnifiedMidFwhtParams) != 4) @compileError("MoeUnifiedMidFwhtParams must be 4 bytes");
-        if (g.GRAPHS.len != 19) @compileError("moe_unified_graphs must expose exactly 19 graphs");
+        if (g.GRAPHS.len != 16) @compileError("moe_unified_graphs must expose exactly 16 graphs");
     }
     try std.testing.expectEqual(@as(usize, g.GRAPHS.len), allServedBundles().len);
     try std.testing.expectEqual(@as(u32, 0), comptime bufSlot(g.graph_mid_fwht256.single, "sw_in"));
@@ -2508,11 +2498,11 @@ test "nax_int8/moe_unified: comptime ABI slots across all 10 unified graphs and 
     }
 }
 
-test "nax_int8/moe_unified: prewarm list completeness (250 entries) and scratch sizing" {
-    // 1 mid_fwht256 + 5 * 48 (Form 2 HINT8/HINT4L/HINT4v2/s4d4/s16d16 M=1..16 x {s1, s1_router, s2}) + 9 (Form 1 oQ4e) = 250.
-    try std.testing.expectEqual(@as(usize, 250), MOE_UNIFIED_PREWARM_LIST.len);
+test "nax_int8/moe_unified: prewarm list completeness (202 entries) and scratch sizing" {
+    // 1 mid_fwht256 + 4 * 48 (Form 2 HINT8/HINT4L/HINT4v2/s16d16 M=1..16 x {s1, s1_router, s2}) + 9 (Form 1 oQ4e) = 202.
+    try std.testing.expectEqual(@as(usize, 202), MOE_UNIFIED_PREWARM_LIST.len);
     var mid_cnt: usize = 0;
-    var pack_cnt: [6]usize = @splat(0);
+    var pack_cnt: [5]usize = @splat(0);
     for (MOE_UNIFIED_PREWARM_LIST) |e| {
         if (e.pack) |pk| {
             pack_cnt[@backingInt(pk)] += 1;
@@ -2524,7 +2514,6 @@ test "nax_int8/moe_unified: prewarm list completeness (250 entries) and scratch 
     try std.testing.expectEqual(@as(usize, 48), pack_cnt[@backingInt(Pack.hint8)]);
     try std.testing.expectEqual(@as(usize, 48), pack_cnt[@backingInt(Pack.hint4l)]);
     try std.testing.expectEqual(@as(usize, 48), pack_cnt[@backingInt(Pack.hint4v2)]);
-    try std.testing.expectEqual(@as(usize, 48), pack_cnt[@backingInt(Pack.hint4v2_s4d4)]);
     try std.testing.expectEqual(@as(usize, 48), pack_cnt[@backingInt(Pack.hint4v2_s16d16)]);
     try std.testing.expectEqual(@as(usize, 9), pack_cnt[@backingInt(Pack.oq4e)]);
 
@@ -2637,9 +2626,6 @@ test "nax_int8/moe_unified: SMEM < 16 KiB, Form-2 TG geometry (M=1..16), and FC 
     try std.testing.expectEqual(@as(u32, 0), g.graph_decode_s1_hint4v2.single.map.smem_bytes);
     try std.testing.expectEqual(@as(u32, 0), g.graph_decode_s1_router_hint4v2.single.map.smem_bytes);
     try std.testing.expectEqual(@as(u32, 64), g.graph_decode_s2_hint4v2.single.map.smem_bytes);
-    try std.testing.expectEqual(@as(u32, 0), g.graph_decode_s1_hint4v2_s4d4.single.map.smem_bytes);
-    try std.testing.expectEqual(@as(u32, 0), g.graph_decode_s1_router_hint4v2_s4d4.single.map.smem_bytes);
-    try std.testing.expectEqual(@as(u32, 64), g.graph_decode_s2_hint4v2_s4d4.single.map.smem_bytes);
     try std.testing.expectEqual(@as(u32, 0), g.graph_decode_s1_hint4v2_s16d16.single.map.smem_bytes);
     try std.testing.expectEqual(@as(u32, 0), g.graph_decode_s1_router_hint4v2_s16d16.single.map.smem_bytes);
     try std.testing.expectEqual(@as(u32, 64), g.graph_decode_s2_hint4v2_s16d16.single.map.smem_bytes);
@@ -2659,6 +2645,19 @@ test "nax_int8/moe_unified: SMEM < 16 KiB, Form-2 TG geometry (M=1..16), and FC 
         const v2_s2 = s2Geometry(.hint4v2, .{ .pack = .hint4v2, .mode = .form2_m1_16, .m_rows = m, .h_dim = h_dim, .inter = inter, .ns = ns, .e_dim = 256 });
         try std.testing.expectEqual([3]u32{ m, 256, 1 }, v2_s2.grid);
         try std.testing.expectEqual(g.graph_decode_s2_hint4v2.single.map.smem_bytes, v2_s2.smem);
+
+        // HINT4v2 s16d16: c2 (TG=(32,2,1), 256 tiles) at M=1; c4 (TG=(32,4,1), 128 tiles) at M=2..16.
+        const s16_s1 = s1Geometry(.hint4v2_s16d16, .{ .pack = .hint4v2_s16d16, .mode = .form2_m1_16, .m_rows = m, .k_dim = 2048, .inter = inter, .ns = ns, .e_dim = 256 });
+        if (m == 1) {
+            try std.testing.expectEqual([3]u32{ 1, 256, 9 }, s16_s1.grid);
+            try std.testing.expectEqual([3]u32{ 32, 2, 1 }, s16_s1.tg);
+            try std.testing.expectEqual(@as(u32, 64), s16_s1.tg_threads);
+        } else {
+            try std.testing.expectEqual([3]u32{ m, 128, 9 }, s16_s1.grid);
+            try std.testing.expectEqual([3]u32{ 32, 4, 1 }, s16_s1.tg);
+            try std.testing.expectEqual(@as(u32, 128), s16_s1.tg_threads);
+        }
+        try std.testing.expectEqual(@as(u32, 0), s16_s1.smem);
 
         const h8_s1 = s1Geometry(.hint8, .{ .pack = .hint8, .mode = .form2_m1_16, .m_rows = m, .k_dim = 2048, .inter = inter, .ns = ns, .e_dim = 256 });
         try std.testing.expectEqual([3]u32{ m, 64, 9 }, h8_s1.grid);
@@ -3019,10 +3018,10 @@ test "nax_int8/moe_unified: fail-closed Form-2 & decode contracts" {
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&MOE_UNIFIED_S1_ROUTER_CONTRACT, .metal, &f_r_ok, dec_cfg));
     }
 
-    // 6. HINT4v2 shift variants (`hint4v2_s4d4` u64 vs `hint4v2_s16d16` u8 `w_ms`):
+    // 6. HINT4v2 shift variant (`hint4v2_s16d16` u8 `w_ms`):
     //    valid shapes pass, cross-dtype and misaligned/wrong-shape `w_ms` fail closed.
     {
-        const f_s4d4_s1: op_contract.Facts(MoeUnifiedS1Arg) = .init(.{
+        const f_u64_s1: op_contract.Facts(MoeUnifiedS1Arg) = .init(.{
             .x_in = mk(&.{ 4, 2048 }, .bfloat16, 1),
             .inds = mk(&.{32}, .uint32, 2),
             .w_q = mk(&.{ 32, 1024, 1024 }, .uint8, 3),
@@ -3046,16 +3045,8 @@ test "nax_int8/moe_unified: fail-closed Form-2 & decode contracts" {
             .sw_scratch_f32 = mk(&.{ 4 * 9, 512 }, .float32, 8),
             .act_out = mk(&.{ 4 * 9, 512 }, .bfloat16, 9),
         });
-        _ = try op_contract.validate(&MOE_UNIFIED_S1_CONTRACT, .metal, &f_s4d4_s1, .{
-            .pack = .hint4v2_s4d4,
-            .mode = .form2_m1_16,
-            .k_dim = 2048,
-            .inter = 512,
-            .ns = 512,
-            .e_dim = 32,
-        });
         // Passing u64 `w_ms` to `hint4v2_s16d16` fails closed with InvalidDType.
-        try std.testing.expectError(error.InvalidDType, op_contract.validate(&MOE_UNIFIED_S1_CONTRACT, .metal, &f_s4d4_s1, .{
+        try std.testing.expectError(error.InvalidDType, op_contract.validate(&MOE_UNIFIED_S1_CONTRACT, .metal, &f_u64_s1, .{
             .pack = .hint4v2_s16d16,
             .mode = .form2_m1_16,
             .k_dim = 2048,
@@ -3064,7 +3055,7 @@ test "nax_int8/moe_unified: fail-closed Form-2 & decode contracts" {
             .e_dim = 32,
         }));
 
-        var f_s16d16_s1 = f_s4d4_s1;
+        var f_s16d16_s1 = f_u64_s1;
         f_s16d16_s1.set(.w_ms, mk(&.{ 32, 1024, 128 }, .uint8, 4));
         _ = try op_contract.validate(&MOE_UNIFIED_S1_CONTRACT, .metal, &f_s16d16_s1, .{
             .pack = .hint4v2_s16d16,
@@ -3074,15 +3065,7 @@ test "nax_int8/moe_unified: fail-closed Form-2 & decode contracts" {
             .ns = 512,
             .e_dim = 32,
         });
-        // Passing u8 `w_ms` to `hint4v2_s4d4` or `hint4l` fails closed with InvalidDType.
-        try std.testing.expectError(error.InvalidDType, op_contract.validate(&MOE_UNIFIED_S1_CONTRACT, .metal, &f_s16d16_s1, .{
-            .pack = .hint4v2_s4d4,
-            .mode = .form2_m1_16,
-            .k_dim = 2048,
-            .inter = 512,
-            .ns = 512,
-            .e_dim = 32,
-        }));
+        // Passing u8 `w_ms` to `hint4l` fails closed with InvalidDType.
         try std.testing.expectError(error.InvalidDType, op_contract.validate(&MOE_UNIFIED_S1_CONTRACT, .metal, &f_s16d16_s1, .{
             .pack = .hint4l,
             .mode = .form2_m1_16,

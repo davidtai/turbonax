@@ -75,8 +75,6 @@ pub const HINT4L_HYBRID_DOMAIN: Hint4lHybridDomain = .{};
 pub const Hint4PromptFormat = enum(u8) {
     /// HINT4L-G16 (4.375 bpw): 256-entry table, 4-bit packed `u64` selector `[E, N, K/256]`.
     hint4l,
-    /// HINT4v2 4s x 4d (4.375 bpw, `b3-d08-rel`): 4-bit packed `u64` selector `[E, N, K/256]`.
-    hint4v2_s4d4,
     /// HINT4v2 16s x 16d (4.625 bpw, `b13-d18-abs`): 8-bit `u8` selector `[E, N, K/16]`.
     hint4v2_s16d16,
 
@@ -94,7 +92,7 @@ pub const Hint4PromptFormat = enum(u8) {
 };
 
 /// Single-owner validator for `ms` / `ms_gu` / `ms_dn` dtype, shape, and byte alignment
-/// across all HINT4 prompt formats (`hint4l`, `hint4v2_s4d4`, `hint4v2_s16d16`).
+/// across all HINT4 prompt formats (`hint4l`, `hint4v2_s16d16`).
 pub fn validateHint4Ms(
     msf: op_contract.ArgFacts,
     e_cnt: u32,
@@ -119,12 +117,6 @@ pub const COLD_S1_BUNDLE: qs.KernelBundle = .{
     .math_mode = fusion_gen.nax_int8_hint4l_moe_s1_sorted_out_cold_bf16_metal_math_mode,
 };
 
-pub const COLD_S1_S4D4_BUNDLE: qs.KernelBundle = .{
-    .fn_name_z = fusion_gen.nax_int8_hint4v2_s4d4_moe_s1_sorted_out_cold_bf16_metal_fn,
-    .msl_source = fusion_gen.nax_int8_hint4v2_s4d4_moe_s1_sorted_out_cold_bf16_metal_msl,
-    .math_mode = fusion_gen.nax_int8_hint4v2_s4d4_moe_s1_sorted_out_cold_bf16_metal_math_mode,
-};
-
 pub const COLD_S1_S16D16_BUNDLE: qs.KernelBundle = .{
     .fn_name_z = fusion_gen.nax_int8_hint4v2_s16d16_moe_s1_sorted_out_cold_bf16_metal_fn,
     .msl_source = fusion_gen.nax_int8_hint4v2_s16d16_moe_s1_sorted_out_cold_bf16_metal_msl,
@@ -135,12 +127,6 @@ pub const HOT_S1_BUNDLE: qs.KernelBundle = .{
     .fn_name_z = fusion_gen.nax_int8_hint4l_moe_hot_s1_ws_bf16_metal_fn,
     .msl_source = fusion_gen.nax_int8_hint4l_moe_hot_s1_ws_bf16_metal_msl,
     .math_mode = fusion_gen.nax_int8_hint4l_moe_hot_s1_ws_bf16_metal_math_mode,
-};
-
-pub const HOT_S1_S4D4_BUNDLE: qs.KernelBundle = .{
-    .fn_name_z = fusion_gen.nax_int8_hint4v2_s4d4_moe_hot_s1_ws_bf16_metal_fn,
-    .msl_source = fusion_gen.nax_int8_hint4v2_s4d4_moe_hot_s1_ws_bf16_metal_msl,
-    .math_mode = fusion_gen.nax_int8_hint4v2_s4d4_moe_hot_s1_ws_bf16_metal_math_mode,
 };
 
 pub const HOT_S1_S16D16_BUNDLE: qs.KernelBundle = .{
@@ -155,12 +141,6 @@ pub const COLD_S2_BUNDLE: qs.KernelBundle = .{
     .math_mode = fusion_gen.nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16_metal_math_mode,
 };
 
-pub const COLD_S2_S4D4_BUNDLE: qs.KernelBundle = .{
-    .fn_name_z = fusion_gen.nax_int8_hint4v2_s4d4_moe_s2_reuse2_sorted_io_cold_bf16_metal_fn,
-    .msl_source = fusion_gen.nax_int8_hint4v2_s4d4_moe_s2_reuse2_sorted_io_cold_bf16_metal_msl,
-    .math_mode = fusion_gen.nax_int8_hint4v2_s4d4_moe_s2_reuse2_sorted_io_cold_bf16_metal_math_mode,
-};
-
 pub const COLD_S2_S16D16_BUNDLE: qs.KernelBundle = .{
     .fn_name_z = fusion_gen.nax_int8_hint4v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16_metal_fn,
     .msl_source = fusion_gen.nax_int8_hint4v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16_metal_msl,
@@ -173,12 +153,6 @@ pub const HOT_S2_BUNDLE: qs.KernelBundle = .{
     .math_mode = fusion_gen.nax_int8_hint4l_moe_hot_s2_ws_bf16_metal_math_mode,
 };
 
-pub const HOT_S2_S4D4_BUNDLE: qs.KernelBundle = .{
-    .fn_name_z = fusion_gen.nax_int8_hint4v2_s4d4_moe_hot_s2_ws_bf16_metal_fn,
-    .msl_source = fusion_gen.nax_int8_hint4v2_s4d4_moe_hot_s2_ws_bf16_metal_msl,
-    .math_mode = fusion_gen.nax_int8_hint4v2_s4d4_moe_hot_s2_ws_bf16_metal_math_mode,
-};
-
 pub const HOT_S2_S16D16_BUNDLE: qs.KernelBundle = .{
     .fn_name_z = fusion_gen.nax_int8_hint4v2_s16d16_moe_hot_s2_ws_bf16_metal_fn,
     .msl_source = fusion_gen.nax_int8_hint4v2_s16d16_moe_hot_s2_ws_bf16_metal_msl,
@@ -188,7 +162,6 @@ pub const HOT_S2_S16D16_BUNDLE: qs.KernelBundle = .{
 pub fn coldS1Bundle(fmt: Hint4PromptFormat) qs.KernelBundle {
     return switch (fmt) {
         .hint4l => COLD_S1_BUNDLE,
-        .hint4v2_s4d4 => COLD_S1_S4D4_BUNDLE,
         .hint4v2_s16d16 => COLD_S1_S16D16_BUNDLE,
     };
 }
@@ -196,7 +169,6 @@ pub fn coldS1Bundle(fmt: Hint4PromptFormat) qs.KernelBundle {
 pub fn hotS1Bundle(fmt: Hint4PromptFormat) qs.KernelBundle {
     return switch (fmt) {
         .hint4l => HOT_S1_BUNDLE,
-        .hint4v2_s4d4 => HOT_S1_S4D4_BUNDLE,
         .hint4v2_s16d16 => HOT_S1_S16D16_BUNDLE,
     };
 }
@@ -204,7 +176,6 @@ pub fn hotS1Bundle(fmt: Hint4PromptFormat) qs.KernelBundle {
 pub fn coldS2Bundle(fmt: Hint4PromptFormat) qs.KernelBundle {
     return switch (fmt) {
         .hint4l => COLD_S2_BUNDLE,
-        .hint4v2_s4d4 => COLD_S2_S4D4_BUNDLE,
         .hint4v2_s16d16 => COLD_S2_S16D16_BUNDLE,
     };
 }
@@ -212,7 +183,6 @@ pub fn coldS2Bundle(fmt: Hint4PromptFormat) qs.KernelBundle {
 pub fn hotS2Bundle(fmt: Hint4PromptFormat) qs.KernelBundle {
     return switch (fmt) {
         .hint4l => HOT_S2_BUNDLE,
-        .hint4v2_s4d4 => HOT_S2_S4D4_BUNDLE,
         .hint4v2_s16d16 => HOT_S2_S16D16_BUNDLE,
     };
 }
@@ -243,15 +213,12 @@ fn graphNameFromBundle(bundle: qs.KernelBundle) []const u8 {
 fn assertHybridSlotsMatch(
     comptime r0: fusion.tree.Root,
     comptime r1: fusion.tree.Root,
-    comptime r2: fusion.tree.Root,
     comptime names: []const []const u8,
 ) void {
     assertZeroParams(r0);
     assertZeroParams(r1);
-    assertZeroParams(r2);
     inline for (names) |nm| {
-        const s0 = bufSlot(r0, nm);
-        if (bufSlot(r1, nm) != s0 or bufSlot(r2, nm) != s0) {
+        if (bufSlot(r1, nm) != bufSlot(r0, nm)) {
             @compileError("hybrid format buffer slot mismatch: " ++ nm);
         }
     }
@@ -418,7 +385,7 @@ pub const HINT4L_COLD_S1_CONTRACT: op_contract.OpContract(Hint4lColdS1Arg, dispa
         .hot_meta = roArg(op_contract.Rank.exact(1), DT_U32),
         .y = woArg(op_contract.Rank.exact(2), DT_BF16),
     }),
-    .kernels = .init(.{ .metal = &.{ COLD_S1_BUNDLE.fn_name_z, COLD_S1_S4D4_BUNDLE.fn_name_z, COLD_S1_S16D16_BUNDLE.fn_name_z } }),
+    .kernels = .init(.{ .metal = &.{ COLD_S1_BUNDLE.fn_name_z, COLD_S1_S16D16_BUNDLE.fn_name_z } }),
     .dims = validateHint4lColdS1Dims,
 };
 
@@ -448,7 +415,6 @@ pub fn encodeHint4lMoeColdS1WithPso(
     const root = graphs.graph_nax_int8_hint4l_moe_s1_sorted_out_cold_bf16.single;
     comptime assertHybridSlotsMatch(
         root,
-        graphs.graph_nax_int8_hint4v2_s4d4_moe_s1_sorted_out_cold_bf16.single,
         graphs.graph_nax_int8_hint4v2_s16d16_moe_s1_sorted_out_cold_bf16.single,
         &.{ "x_rot", "w", "ms", "ws", "active_exp", "exp_off", "num_active", "sorted_pair", "hot_meta", "y" },
     );
@@ -592,7 +558,7 @@ pub const HINT4L_HOT_S1_CONTRACT: op_contract.OpContract(Hint4lHotS1Arg, dispatc
         .sorted_pair = roArg(op_contract.Rank.exact(1), DT_U32),
         .y = woArg(op_contract.Rank.exact(2), DT_BF16),
     }),
-    .kernels = .init(.{ .metal = &.{ HOT_S1_BUNDLE.fn_name_z, HOT_S1_S4D4_BUNDLE.fn_name_z, HOT_S1_S16D16_BUNDLE.fn_name_z } }),
+    .kernels = .init(.{ .metal = &.{ HOT_S1_BUNDLE.fn_name_z, HOT_S1_S16D16_BUNDLE.fn_name_z } }),
     .dims = validateHint4lHotS1Dims,
 };
 
@@ -620,7 +586,6 @@ pub fn encodeHint4lMoeHotS1WithPso(
     const root = graphs.graph_nax_int8_hint4l_moe_hot_s1_ws_bf16.single;
     comptime assertHybridSlotsMatch(
         root,
-        graphs.graph_nax_int8_hint4v2_s4d4_moe_hot_s1_ws_bf16.single,
         graphs.graph_nax_int8_hint4v2_s16d16_moe_hot_s1_ws_bf16.single,
         &.{ "x_rot", "w", "ms", "ws", "hot_tiles", "hot_meta", "sorted_pair", "y" },
     );
@@ -777,7 +742,7 @@ pub const HINT4L_COLD_S2_CONTRACT: op_contract.OpContract(Hint4lColdS2Arg, dispa
         .hot_meta = roArg(op_contract.Rank.exact(1), DT_U32),
         .y = woArg(op_contract.Rank.exact(2), DT_BF16),
     }),
-    .kernels = .init(.{ .metal = &.{ COLD_S2_BUNDLE.fn_name_z, COLD_S2_S4D4_BUNDLE.fn_name_z, COLD_S2_S16D16_BUNDLE.fn_name_z } }),
+    .kernels = .init(.{ .metal = &.{ COLD_S2_BUNDLE.fn_name_z, COLD_S2_S16D16_BUNDLE.fn_name_z } }),
     .dims = validateHint4lColdS2Dims,
 };
 
@@ -808,7 +773,6 @@ pub fn encodeHint4lMoeColdS2WithPso(
     const root = graphs.graph_nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16.single;
     comptime assertHybridSlotsMatch(
         root,
-        graphs.graph_nax_int8_hint4v2_s4d4_moe_s2_reuse2_sorted_io_cold_bf16.single,
         graphs.graph_nax_int8_hint4v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16.single,
         &.{ "x_rot", "w", "ms", "ws", "active_exp", "exp_off", "num_active", "sorted_pair", "scores", "hot_meta", "y" },
     );
@@ -959,7 +923,7 @@ pub const HINT4L_HOT_S2_CONTRACT: op_contract.OpContract(Hint4lHotS2Arg, dispatc
         .scores = roArg(op_contract.Rank.range(1, 2), DT_BF16),
         .y = woArg(op_contract.Rank.exact(2), DT_BF16),
     }),
-    .kernels = .init(.{ .metal = &.{ HOT_S2_BUNDLE.fn_name_z, HOT_S2_S4D4_BUNDLE.fn_name_z, HOT_S2_S16D16_BUNDLE.fn_name_z } }),
+    .kernels = .init(.{ .metal = &.{ HOT_S2_BUNDLE.fn_name_z, HOT_S2_S16D16_BUNDLE.fn_name_z } }),
     .dims = validateHint4lHotS2Dims,
 };
 
@@ -988,7 +952,6 @@ pub fn encodeHint4lMoeHotS2WithPso(
     const root = graphs.graph_nax_int8_hint4l_moe_hot_s2_ws_bf16.single;
     comptime assertHybridSlotsMatch(
         root,
-        graphs.graph_nax_int8_hint4v2_s4d4_moe_hot_s2_ws_bf16.single,
         graphs.graph_nax_int8_hint4v2_s16d16_moe_hot_s2_ws_bf16.single,
         &.{ "act_rot", "w", "ms", "ws", "hot_tiles", "hot_meta", "sorted_pair", "scores", "y" },
     );
@@ -1100,13 +1063,13 @@ test "nax_int8/hint4l_moe_hybrid: Cold/Hot S1 & S2 contracts, boundaries, alignm
         _ = try op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &f_hs2, .hint4l);
     }
 
-    // Positive & negative format checks for HINT4v2 s4d4 (u64, 8B) and s16d16 (u8, 16B).
+    // Positive & negative format checks for HINT4v2 s16d16 (u8, 16B) vs HINT4L (u64, 8B).
     {
         const m: i32 = 64;
         const tp: i32 = m * 8;
         const mu: i32 = @min(tp, 256);
         const mht: i32 = @intCast(moe_route_gate.hybridMaxHotTiles(@intCast(tp)));
-        const f_s4_cs1: op_contract.Facts(Hint4lColdS1Arg) = .init(.{
+        const f_u64_cs1: op_contract.Facts(Hint4lColdS1Arg) = .init(.{
             .x_rot = fakeFacts(&.{ m, S1_K }, .bfloat16, 1, 0),
             .w = fakeFacts(&.{ 256, S1_N, S1_K / 2 }, .uint8, 2, 0),
             .ms = fakeFacts(&.{ 256, S1_N, S1_NB }, .uint64, 3, 0),
@@ -1118,9 +1081,8 @@ test "nax_int8/hint4l_moe_hybrid: Cold/Hot S1 & S2 contracts, boundaries, alignm
             .hot_meta = fakeFacts(&.{2}, .uint32, 9, 0),
             .y = fakeFacts(&.{ tp, S1_N }, .bfloat16, 10, 0),
         });
-        _ = try op_contract.validate(&HINT4L_COLD_S1_CONTRACT, .metal, &f_s4_cs1, .hint4v2_s4d4);
         // u64 ms refused for s16d16
-        try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT4L_COLD_S1_CONTRACT, .metal, &f_s4_cs1, .hint4v2_s16d16));
+        try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT4L_COLD_S1_CONTRACT, .metal, &f_u64_cs1, .hint4v2_s16d16));
 
         const f_s16_cs1: op_contract.Facts(Hint4lColdS1Arg) = .init(.{
             .x_rot = fakeFacts(&.{ m, S1_K }, .bfloat16, 1, 0),
@@ -1135,9 +1097,8 @@ test "nax_int8/hint4l_moe_hybrid: Cold/Hot S1 & S2 contracts, boundaries, alignm
             .y = fakeFacts(&.{ tp, S1_N }, .bfloat16, 10, 0),
         });
         _ = try op_contract.validate(&HINT4L_COLD_S1_CONTRACT, .metal, &f_s16_cs1, .hint4v2_s16d16);
-        // u8 ms refused for hint4l and s4d4
+        // u8 ms refused for hint4l
         try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT4L_COLD_S1_CONTRACT, .metal, &f_s16_cs1, .hint4l));
-        try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT4L_COLD_S1_CONTRACT, .metal, &f_s16_cs1, .hint4v2_s4d4));
 
         // 8-byte offset refused for s16d16 (requires 16B alignment)
         const f_s16_misalign: op_contract.Facts(Hint4lHotS1Arg) = .init(.{
@@ -1164,7 +1125,7 @@ test "nax_int8/hint4l_moe_hybrid: Cold/Hot S1 & S2 contracts, boundaries, alignm
             .y = fakeFacts(&.{ tp, S2_N }, .bfloat16, 9, 0),
         });
         _ = try op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &f_s16_hs2, .hint4v2_s16d16);
-        try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &f_s16_hs2, .hint4v2_s4d4));
+        try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &f_s16_hs2, .hint4l));
     }
 
     // Negative: M=16 below min_m=17 rejected on all 4 contracts

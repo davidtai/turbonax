@@ -88,23 +88,6 @@ struct Hint4lColdS1Bf16Loader {
     }
 };
 
-struct Hint4v2S4D4ColdS1Bf16Loader {
-    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
-    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
-    QS_STATIC_CONSTEXPR bool is_cold_offset = true;
-    QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 1u;
-
-    template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE qs_u32 expert_u(QS_CONST_REF(Bindings) b, qs_u32 z) {
-        return z + b.qs__op_hot_meta[0];
-    }
-
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
-        return ctx.qs__op_x_rot[(size_t)ctx.row_idx * (size_t)TNX_H4_DECODE_S1_K + (size_t)ctx.col_idx];
-    }
-};
-
 struct Hint4v2S16D16ColdS1Bf16Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
@@ -231,10 +214,6 @@ struct Hint4lMoeGroupedS1Core {
     ) {
         if constexpr (Fmt == 0u) {
             decode16_const_f32(pw, sel, w0, w1, w2, w3);
-        } else if constexpr (Fmt == 1u) {
-            float s, d;
-            ::qs_hooks::Hint4v2S4D4Params::decode_sd(sel, s, d);
-            ::qs_hooks::HalfBitsDecode::decode16_scale_shift(pw, s, d, w0, w1, w2, w3);
         } else {
             float s, d;
             ::qs_hooks::Hint4v2S16D16Params::decode_sd(sel, s, d);

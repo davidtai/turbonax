@@ -118,61 +118,6 @@ struct Stage2Hint4lWeightHook {
 #endif
 };
 
-struct Stage2Hint4v2S4D4WeightHook {
-    QS_STATIC_CONSTEXPR bool uses_tgp_b = true;
-    QS_STATIC_CONSTEXPR int kBK = 128;
-    QS_STATIC_CONSTEXPR bool kMs8Bit = false;
-#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-    static QS_DEVICE QS_FORCEINLINE uint4 unpack_chunk16(uint2 pw, uint sel) {
-        float s, d;
-        Hint4v2S4D4Params::decode_sd(sel, s, d);
-        return HalfBitsDecode::unpack_chunk16_scale_shift_i8(pw, s, d);
-    }
-
-    template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE void unpack_tile(
-        QS_CONST_REF(Bindings) b,
-        threadgroup int8_t* wb,
-        size_t row0,
-        size_t row1,
-        size_t row2,
-        size_t row3,
-        ulong m64_0,
-        ulong m64_1,
-        ulong m64_2,
-        ulong m64_3,
-        uint r_local,
-        uint c_in_row,
-        int g,
-        int hk,
-        int k_in
-    ) {
-        const size_t k_chunks16 = size_t(k_in >> 4);
-        const size_t chunk_off = size_t(g * 16 + hk * 8) + size_t(c_in_row);
-        const uint sh = (uint(hk * 8) + c_in_row) << 2;
-        const device uint2* w_pack2 = reinterpret_cast<const device uint2*>(b.qs__op_w_dn_pack);
-
-        const uint2 pw0 = w_pack2[row0 * k_chunks16 + chunk_off];
-        const uint sel0 = uint((m64_0 >> sh) & 0xFul);
-        const uint2 pw1 = w_pack2[row1 * k_chunks16 + chunk_off];
-        const uint sel1 = uint((m64_1 >> sh) & 0xFul);
-        const uint2 pw2 = w_pack2[row2 * k_chunks16 + chunk_off];
-        const uint sel2 = uint((m64_2 >> sh) & 0xFul);
-        const uint2 pw3 = w_pack2[row3 * k_chunks16 + chunk_off];
-        const uint sel3 = uint((m64_3 >> sh) & 0xFul);
-
-        *reinterpret_cast<threadgroup uint4*>(wb + size_t(r_local) * size_t(kBK) + size_t(c_in_row) * 16u) =
-            unpack_chunk16(pw0, sel0);
-        *reinterpret_cast<threadgroup uint4*>(wb + size_t(r_local + 32u) * size_t(kBK) + size_t(c_in_row) * 16u) =
-            unpack_chunk16(pw1, sel1);
-        *reinterpret_cast<threadgroup uint4*>(wb + size_t(r_local + 64u) * size_t(kBK) + size_t(c_in_row) * 16u) =
-            unpack_chunk16(pw2, sel2);
-        *reinterpret_cast<threadgroup uint4*>(wb + size_t(r_local + 96u) * size_t(kBK) + size_t(c_in_row) * 16u) =
-            unpack_chunk16(pw3, sel3);
-    }
-#endif
-};
-
 struct Stage2Hint4v2S16D16WeightHook {
     QS_STATIC_CONSTEXPR bool uses_tgp_b = true;
     QS_STATIC_CONSTEXPR int kBK = 128;
@@ -260,20 +205,6 @@ struct Stage2Bm64Hint4lPolicyHook {
     QS_STATIC_CONSTEXPR int kBMIn = TNX_COOP_S2_BM_IN;
     QS_STATIC_CONSTEXPR int kSubN = kBMIn / kBM;
     typedef Stage2Hint4lWeightHook weight_t;
-};
-
-struct Stage2Bm32Hint4v2S4D4PolicyHook {
-    QS_STATIC_CONSTEXPR int kBM = 32;
-    QS_STATIC_CONSTEXPR int kBMIn = TNX_COOP_S2_BM_IN;
-    QS_STATIC_CONSTEXPR int kSubN = kBMIn / kBM;
-    typedef Stage2Hint4v2S4D4WeightHook weight_t;
-};
-
-struct Stage2Bm64Hint4v2S4D4PolicyHook {
-    QS_STATIC_CONSTEXPR int kBM = 64;
-    QS_STATIC_CONSTEXPR int kBMIn = TNX_COOP_S2_BM_IN;
-    QS_STATIC_CONSTEXPR int kSubN = kBMIn / kBM;
-    typedef Stage2Hint4v2S4D4WeightHook weight_t;
 };
 
 struct Stage2Bm32Hint4v2S16D16PolicyHook {

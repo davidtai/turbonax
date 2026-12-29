@@ -561,35 +561,6 @@ struct Hint4HalfBitsLevels {
 #endif
 };
 
-/// `Hint4HalfBitsS4D4Levels`: HINT4v2 (4s x 4d, 4.375 bpw). Delegates to `Hint4v2S4D4Params` + `HalfBitsDecode`.
-struct Hint4HalfBitsS4D4Levels {
-    QS_STATIC_CONSTEXPR bool kUsesTable = false;
-    QS_STATIC_CONSTEXPR bool kMs8Bit = Hint4v2S4D4Params::kMs8Bit;
-#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-    static QS_DEVICE QS_FORCEINLINE float dot16_s1(
-        uint2 pw, ulong m64, uint sub, const threadgroup float*,
-        metal::float4 x0, metal::float4 x1, metal::float4 x2, metal::float4 x3
-    ) {
-        float s, d;
-        Hint4v2S4D4Params::decode_sd(uint((m64 >> (sub << 2u)) & 0xFul), s, d);
-        metal::float4 w0, w1, w2, w3;
-        HalfBitsDecode::decode8_scale_shift(pw.x, s, d, w0, w1);
-        HalfBitsDecode::decode8_scale_shift(pw.y, s, d, w2, w3);
-        return ::qs_moeu_detail::CommonMath::h4_s1_dot16_wregs_f32(w0, w1, w2, w3, x0, x1, x2, x3);
-    }
-    static QS_DEVICE QS_FORCEINLINE float dot16_s2(
-        const device bfloat* act_row, uint k0, uint2 pw, ulong m64, uint sub, const threadgroup float*
-    ) {
-        float s, d;
-        Hint4v2S4D4Params::decode_sd(uint((m64 >> (sub << 2u)) & 0xFul), s, d);
-        metal::float4 w0, w1, w2, w3;
-        HalfBitsDecode::decode8_scale_shift(pw.x, s, d, w0, w1);
-        HalfBitsDecode::decode8_scale_shift(pw.y, s, d, w2, w3);
-        return ::qs_moeu_detail::CommonMath::h4_s2_dot16(act_row + k0, w0, w1, w2, w3);
-    }
-#endif
-};
-
 /// `Hint4HalfBitsS16D16Levels`: HINT4v2 (16s x 16d, 4.625 bpw). Delegates to `Hint4v2S16D16Params` + `HalfBitsDecode`.
 struct Hint4HalfBitsS16D16Levels {
     QS_STATIC_CONSTEXPR bool kUsesTable = false;
@@ -646,7 +617,8 @@ struct MoeHint4G16Decoder {
         const threadgroup float* lut_tg,
         uint lane,
         thread float& out_g,
-        thread float& out_u
+        thread float& out_u,
+        bool no_prefetch = false
     ) {
         typedef typename ::qs_moeu_detail::Hint4MsTypes<LevelsT::kMs8Bit>::s1_t MsS1T;
         const uint nb = k_dim >> 8u;
@@ -669,68 +641,97 @@ struct MoeHint4G16Decoder {
         const uint sub0 = chunk32 << 1u;
         const uint sub1 = sub0 + 1u;
 
-        // Exact software double-buffered prefetch matching `Hint4lMoeDecodeS1SharedFastCore`.
-        uint4 pwg_cur = *reinterpret_cast<const device uint4*>(wg_row + w_lane_off);
-        uint4 pwu_cur = *reinterpret_cast<const device uint4*>(wu_row + w_lane_off);
-        const uint ms_init = LevelsT::kMs8Bit ? ((blk4 << 3u) + chunk32) : blk4;
-        MsS1T msg_cur = msg[ms_init];
-        MsS1T msu_cur = msu[ms_init];
-        float wsg_cur = wsg[blk4];
-        float wsu_cur = wsu[blk4];
-
         float acc_g = 0.0f;
         float acc_u = 0.0f;
-        for (uint g0 = 0u; g0 < nb; g0 += 4u) {
-            uint4 pwg_nxt = uint4(0u);
-            uint4 pwu_nxt = uint4(0u);
-            MsS1T msg_nxt = MsS1T(0);
-            MsS1T msu_nxt = MsS1T(0);
-            float wsg_nxt = 0.0f;
-            float wsu_nxt = 0.0f;
-            const uint g0_nxt = g0 + 4u;
-            if (g0_nxt < nb) {
-                const uint g_nxt = g0_nxt + blk4;
-                const uint w_nxt = (g0_nxt << 7u) + w_lane_off;
-                const uint ms_nxt = LevelsT::kMs8Bit ? ((g_nxt << 3u) + chunk32) : g_nxt;
-                pwg_nxt = *reinterpret_cast<const device uint4*>(wg_row + w_nxt);
-                pwu_nxt = *reinterpret_cast<const device uint4*>(wu_row + w_nxt);
-                msg_nxt = msg[ms_nxt];
-                msu_nxt = msu[ms_nxt];
-                wsg_nxt = wsg[g_nxt];
-                wsu_nxt = wsu[g_nxt];
+        if (LevelsT::kMs8Bit && no_prefetch) {
+            // Non-prefetch `g0 += 4` loop for `s16d16` verify (`M = 2..16`, `c4` TG=(32,4,1)):
+            // frees software-prefetch registers across K=2048 while preserving exact 0-ULP order.
+            for (uint g0 = 0u; g0 < nb; g0 += 4u) {
+                const uint g = g0 + blk4;
+                const uint w_off = (g0 << 7u) + w_lane_off;
+                const uint ms_off = (g << 3u) + chunk32;
+                const uint4 pwg_cur = *reinterpret_cast<const device uint4*>(wg_row + w_off);
+                const uint4 pwu_cur = *reinterpret_cast<const device uint4*>(wu_row + w_off);
+                const MsS1T msg_cur = msg[ms_off];
+                const MsS1T msu_cur = msu[ms_off];
+                const float wsg_cur = wsg[g];
+                const float wsu_cur = wsu[g];
+
+                const device bfloat* xp = x_row + (g0 << 8u) + x_lane_off;
+                metal::float4 x0, x1, x2, x3;
+                ::qs_moeu_detail::CommonMath::load_x16_bf16(xp, x0, x1, x2, x3);
+                const float dg0 = LevelsT::dot16_s1(pwg_cur.xy, uint(msg_cur & 0xFFu), sub0, lut_tg, x0, x1, x2, x3);
+                const float du0 = LevelsT::dot16_s1(pwu_cur.xy, uint(msu_cur & 0xFFu), sub0, lut_tg, x0, x1, x2, x3);
+
+                ::qs_moeu_detail::CommonMath::load_x16_bf16(xp + 16u, x0, x1, x2, x3);
+                const float dg1 = LevelsT::dot16_s1(pwg_cur.zw, uint(msg_cur >> 8u), sub1, lut_tg, x0, x1, x2, x3);
+                const float du1 = LevelsT::dot16_s1(pwu_cur.zw, uint(msu_cur >> 8u), sub1, lut_tg, x0, x1, x2, x3);
+
+                acc_g = metal::fma(dg0 + dg1, wsg_cur, acc_g);
+                acc_u = metal::fma(du0 + du1, wsu_cur, acc_u);
             }
+        } else {
+            // Exact software double-buffered prefetch matching `Hint4lMoeDecodeS1SharedFastCore`.
+            uint4 pwg_cur = *reinterpret_cast<const device uint4*>(wg_row + w_lane_off);
+            uint4 pwu_cur = *reinterpret_cast<const device uint4*>(wu_row + w_lane_off);
+            const uint ms_init = LevelsT::kMs8Bit ? ((blk4 << 3u) + chunk32) : blk4;
+            MsS1T msg_cur = msg[ms_init];
+            MsS1T msu_cur = msu[ms_init];
+            float wsg_cur = wsg[blk4];
+            float wsu_cur = wsu[blk4];
 
-            const device bfloat* xp = x_row + (g0 << 8u) + x_lane_off;
-            metal::float4 x0, x1, x2, x3;
-            ::qs_moeu_detail::CommonMath::load_x16_bf16(xp, x0, x1, x2, x3);
-            float dg0, du0;
-            if constexpr (LevelsT::kMs8Bit) {
-                dg0 = LevelsT::dot16_s1(pwg_cur.xy, uint(msg_cur & 0xFFu), sub0, lut_tg, x0, x1, x2, x3);
-                du0 = LevelsT::dot16_s1(pwu_cur.xy, uint(msu_cur & 0xFFu), sub0, lut_tg, x0, x1, x2, x3);
-            } else {
-                dg0 = LevelsT::dot16_s1(pwg_cur.xy, msg_cur, sub0, lut_tg, x0, x1, x2, x3);
-                du0 = LevelsT::dot16_s1(pwu_cur.xy, msu_cur, sub0, lut_tg, x0, x1, x2, x3);
+            for (uint g0 = 0u; g0 < nb; g0 += 4u) {
+                uint4 pwg_nxt = uint4(0u);
+                uint4 pwu_nxt = uint4(0u);
+                MsS1T msg_nxt = MsS1T(0);
+                MsS1T msu_nxt = MsS1T(0);
+                float wsg_nxt = 0.0f;
+                float wsu_nxt = 0.0f;
+                const uint g0_nxt = g0 + 4u;
+                if (g0_nxt < nb) {
+                    const uint g_nxt = g0_nxt + blk4;
+                    const uint w_nxt = (g0_nxt << 7u) + w_lane_off;
+                    const uint ms_nxt = LevelsT::kMs8Bit ? ((g_nxt << 3u) + chunk32) : g_nxt;
+                    pwg_nxt = *reinterpret_cast<const device uint4*>(wg_row + w_nxt);
+                    pwu_nxt = *reinterpret_cast<const device uint4*>(wu_row + w_nxt);
+                    msg_nxt = msg[ms_nxt];
+                    msu_nxt = msu[ms_nxt];
+                    wsg_nxt = wsg[g_nxt];
+                    wsu_nxt = wsu[g_nxt];
+                }
+
+                const device bfloat* xp = x_row + (g0 << 8u) + x_lane_off;
+                metal::float4 x0, x1, x2, x3;
+                ::qs_moeu_detail::CommonMath::load_x16_bf16(xp, x0, x1, x2, x3);
+                float dg0, du0;
+                if constexpr (LevelsT::kMs8Bit) {
+                    dg0 = LevelsT::dot16_s1(pwg_cur.xy, uint(msg_cur & 0xFFu), sub0, lut_tg, x0, x1, x2, x3);
+                    du0 = LevelsT::dot16_s1(pwu_cur.xy, uint(msu_cur & 0xFFu), sub0, lut_tg, x0, x1, x2, x3);
+                } else {
+                    dg0 = LevelsT::dot16_s1(pwg_cur.xy, msg_cur, sub0, lut_tg, x0, x1, x2, x3);
+                    du0 = LevelsT::dot16_s1(pwu_cur.xy, msu_cur, sub0, lut_tg, x0, x1, x2, x3);
+                }
+
+                ::qs_moeu_detail::CommonMath::load_x16_bf16(xp + 16u, x0, x1, x2, x3);
+                float dg1, du1;
+                if constexpr (LevelsT::kMs8Bit) {
+                    dg1 = LevelsT::dot16_s1(pwg_cur.zw, uint(msg_cur >> 8u), sub1, lut_tg, x0, x1, x2, x3);
+                    du1 = LevelsT::dot16_s1(pwu_cur.zw, uint(msu_cur >> 8u), sub1, lut_tg, x0, x1, x2, x3);
+                } else {
+                    dg1 = LevelsT::dot16_s1(pwg_cur.zw, msg_cur, sub1, lut_tg, x0, x1, x2, x3);
+                    du1 = LevelsT::dot16_s1(pwu_cur.zw, msu_cur, sub1, lut_tg, x0, x1, x2, x3);
+                }
+
+                acc_g = metal::fma(dg0 + dg1, wsg_cur, acc_g);
+                acc_u = metal::fma(du0 + du1, wsu_cur, acc_u);
+
+                pwg_cur = pwg_nxt;
+                pwu_cur = pwu_nxt;
+                msg_cur = msg_nxt;
+                msu_cur = msu_nxt;
+                wsg_cur = wsg_nxt;
+                wsu_cur = wsu_nxt;
             }
-
-            ::qs_moeu_detail::CommonMath::load_x16_bf16(xp + 16u, x0, x1, x2, x3);
-            float dg1, du1;
-            if constexpr (LevelsT::kMs8Bit) {
-                dg1 = LevelsT::dot16_s1(pwg_cur.zw, uint(msg_cur >> 8u), sub1, lut_tg, x0, x1, x2, x3);
-                du1 = LevelsT::dot16_s1(pwu_cur.zw, uint(msu_cur >> 8u), sub1, lut_tg, x0, x1, x2, x3);
-            } else {
-                dg1 = LevelsT::dot16_s1(pwg_cur.zw, msg_cur, sub1, lut_tg, x0, x1, x2, x3);
-                du1 = LevelsT::dot16_s1(pwu_cur.zw, msu_cur, sub1, lut_tg, x0, x1, x2, x3);
-            }
-
-            acc_g = metal::fma(dg0 + dg1, wsg_cur, acc_g);
-            acc_u = metal::fma(du0 + du1, wsu_cur, acc_u);
-
-            pwg_cur = pwg_nxt;
-            pwu_cur = pwu_nxt;
-            msg_cur = msg_nxt;
-            msu_cur = msu_nxt;
-            wsg_cur = wsg_nxt;
-            wsu_cur = wsu_nxt;
         }
         out_g = metal::simd_sum(acc_g);
         out_u = metal::simd_sum(acc_u);
@@ -796,7 +797,6 @@ struct NAME { \
 
 QS_DEFINE_HINT4_DECODER(MoeHint4lDecoder, Hint4TableLevels)
 QS_DEFINE_HINT4_DECODER(MoeHint4v2Decoder, Hint4HalfBitsLevels)
-QS_DEFINE_HINT4_DECODER(MoeHint4v2S4D4Decoder, Hint4HalfBitsS4D4Levels)
 QS_DEFINE_HINT4_DECODER(MoeHint4v2S16D16Decoder, Hint4HalfBitsS16D16Levels)
 
 /// oQ4e Affine Q4-G64 Routed Expert Decoder (`[E, N, K/8] u32`, `[E, N, K/64] bf16` scales & biases).
@@ -1487,10 +1487,10 @@ struct MoeUnifiedDecodeS1Core {
                     }
                 }
             } else {
-                // HINT4L: TG = (32, 2, 1), 32 lanes/col -> 1 `(gate, up)` pair/SG = 2 cols/TG (`2,304 * M` TGs at INTER=512).
-                // Stage the 1 KiB G16 LUT once into threadgroup SMEM (`lut_tg[256]`) on routed TGs
-                // (exact S2 pattern) before any per-SG early return or router prologue.
-                const uint col = (tile_x << 1u) + sgid;
+                // HINT4L / HINT4v2 s16d16 M=1: TG = (32, 2, 1), 2 cols/TG.
+                // HINT4v2 s16d16 M=2..16: TG = (32, 4, 1), 4 cols/TG without prefetch (tuned per M5 Ultra paired gate).
+                const bool is_s16_c4 = (RoutedDecoder::Levels::kMs8Bit && (m_rows >= 2u));
+                const uint col = is_s16_c4 ? ((tile_x << 2u) + sgid) : ((tile_x << 1u) + sgid);
 
                 if (is_shared) {
                     if (col >= dim_lim) return;
@@ -1519,7 +1519,7 @@ struct MoeUnifiedDecodeS1Core {
                         return;
                     }
                     float g_val = 0.0f, u_val = 0.0f;
-                    RoutedDecoder::Impl::s1_gate_up_1tok(b, exp_id, col, inter, k_dim, x_row, lut_tg, lane, g_val, u_val);
+                    RoutedDecoder::Impl::s1_gate_up_1tok(b, exp_id, col, inter, k_dim, x_row, lut_tg, lane, g_val, u_val, is_s16_c4);
                     if (lane == 0u) {
                         sw_out[dst_row_off + size_t(col)] = ::qs_moeu_detail::CommonMath::swiglu_f32_hint(g_val, u_val);
                     }

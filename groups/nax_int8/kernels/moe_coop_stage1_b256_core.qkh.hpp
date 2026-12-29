@@ -174,64 +174,6 @@ struct Stage1Hint4lKOuterWeightHook {
 #endif
 };
 
-/// Swappable Stage-1 inline 4-bit HINT4v2 (4s x 4d, `u64` `[E, 2*INTER, K/256]`) weight hook.
-struct Stage1Hint4v2S4D4KOuterWeightHook {
-    QS_STATIC_CONSTEXPR bool is_split_w = false;
-    QS_STATIC_CONSTEXPR bool uses_tgp_b = true;
-    QS_STATIC_CONSTEXPR bool kMs8Bit = false;
-#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-    static QS_DEVICE QS_FORCEINLINE uint4 unpack_chunk16(uint2 pw, uint sel) {
-        float s, d;
-        Hint4v2S4D4Params::decode_sd(sel, s, d);
-        return HalfBitsDecode::unpack_chunk16_scale_shift_i8(pw, s, d);
-    }
-
-    template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE void unpack_dual_bn32(
-        QS_CONST_REF(Bindings) b,
-        threadgroup int8_t* wb_g,
-        threadgroup int8_t* wb_u,
-        size_t gate_row0,
-        size_t up_row0,
-        size_t gate_row1,
-        size_t up_row1,
-        ulong m64_g0,
-        ulong m64_u0,
-        ulong m64_g1,
-        ulong m64_u1,
-        uint r_w,
-        uint c_in_row,
-        int b_i,
-        int hk,
-        int k_dim,
-        int bk
-    ) {
-        const size_t k_chunks16 = size_t(k_dim >> 4);
-        const size_t chunk_off = size_t(b_i * 16 + hk * 8) + size_t(c_in_row);
-        const uint sh = (uint(hk * 8) + c_in_row) << 2;
-        const device uint2* w_pack2 = reinterpret_cast<const device uint2*>(b.qs__op_w_gu_pack);
-
-        const uint2 pw_g0 = w_pack2[gate_row0 * k_chunks16 + chunk_off];
-        const uint sel_g0 = uint((m64_g0 >> sh) & 0xFul);
-        const uint2 pw_u0 = w_pack2[up_row0 * k_chunks16 + chunk_off];
-        const uint sel_u0 = uint((m64_u0 >> sh) & 0xFul);
-        const uint2 pw_g1 = w_pack2[gate_row1 * k_chunks16 + chunk_off];
-        const uint sel_g1 = uint((m64_g1 >> sh) & 0xFul);
-        const uint2 pw_u1 = w_pack2[up_row1 * k_chunks16 + chunk_off];
-        const uint sel_u1 = uint((m64_u1 >> sh) & 0xFul);
-
-        *reinterpret_cast<threadgroup uint4*>(wb_g + size_t(r_w) * size_t(bk) + size_t(c_in_row) * 16u) =
-            unpack_chunk16(pw_g0, sel_g0);
-        *reinterpret_cast<threadgroup uint4*>(wb_u + size_t(r_w) * size_t(bk) + size_t(c_in_row) * 16u) =
-            unpack_chunk16(pw_u0, sel_u0);
-        *reinterpret_cast<threadgroup uint4*>(wb_g + size_t(r_w + 16u) * size_t(bk) + size_t(c_in_row) * 16u) =
-            unpack_chunk16(pw_g1, sel_g1);
-        *reinterpret_cast<threadgroup uint4*>(wb_u + size_t(r_w + 16u) * size_t(bk) + size_t(c_in_row) * 16u) =
-            unpack_chunk16(pw_u1, sel_u1);
-    }
-#endif
-};
-
 /// Swappable Stage-1 inline 4-bit HINT4v2 (16s x 16d, `u8` `[E, 2*INTER, K/16]`) weight hook.
 struct Stage1Hint4v2S16D16KOuterWeightHook {
     QS_STATIC_CONSTEXPR bool is_split_w = false;
