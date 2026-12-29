@@ -51,7 +51,14 @@ fn isNaxMetal(ctx: *qs.Context) bool {
     return ctx.dev.vt.kind == .metal and ctx.dev.info.supportsNax();
 }
 
-// ── Quantizer `#301` (`hint_v2.py::decode_packed`) Golden Level Tables ──────
+// ── Quantizer `#301` (`35d5dd3dabb5dcc3001371d6df5c957e33297681`) Golden Level Tables ──
+// Regenerable verbatim on `main` (`35d5dd3dabb5dcc3001371d6df5c957e33297681`) via:
+//   python3 -c 'import numpy as np; from tools.quantize.formats.formula_lut import HINT_V2_TABLES;
+//   from tools.quantize.formats.block_lut import pack_codes_b256_plane, unpack_lut_moe;
+//   for b in (3,4,5,6):
+//     nc=1<<b; c=np.zeros((1,256,256),np.uint8); c[0,:,:nc]=np.arange(nc);
+//     q,_=unpack_lut_moe(pack_codes_b256_plane(c,b),np.repeat(np.arange(256,dtype=np.uint8)[:,None],16,1)[None],np.ones((1,256,1),np.float32),16,HINT_V2_TABLES[b].table(),b);
+//     open(f"tests/testdata/hint{b}v2_301_decode_packed.bin","wb").write(q[0,:,:nc].astype(np.int8).tobytes())'
 
 const DECODER_301_HINT4_BYTES = @embedFile("testdata/hint4v2_301_decode_packed.bin");
 const DECODER_301_HINT5_BYTES = @embedFile("testdata/hint5v2_301_decode_packed.bin");
@@ -227,26 +234,57 @@ fn verifySha256Hex(bytes: []const u8, expected: []const u8) !void {
     try std.testing.expectEqualStrings(expected, &got);
 }
 
-// ── Host Exact-Level Expression Tests (Pinned vs `#301` `decode_packed`) ────
+/// Independent f64 port of `HalfBitsShiftLut.table()` (`tools/quantize/formats/formula_lut.py:90-104`
+/// at `35d5dd3dabb5dcc3001371d6df5c957e33297681`), using integer spec parameters only and asserting
+/// the `1e-4` non-tie margin before round-to-nearest-even (`np.rint`).
+fn cpuHalfBitsShiftTableF64(
+    bits: u32,
+    step: u16,
+    off: u16,
+    b_off: usize,
+    dm_bp: usize,
+    sel: usize,
+    code: usize,
+) !i8 {
+    const n_mag: usize = @as(usize, 1) << @intCast(bits - 1);
+    const mag: usize = code & (n_mag - 1);
+    const neg: bool = (code & n_mag) != 0;
+    const h_max: f64 = @floatCast(@as(f16, @bitCast(@as(u16, @intCast((n_mag - 1) * step + off)))));
+    const h_mag: f64 = @floatCast(@as(f16, @bitCast(@as(u16, @intCast(mag * step + off)))));
+    const u: f64 = (if (neg) -h_mag else h_mag) / h_max;
+    const m: f64 = @floatFromInt(sel & 0xF);
+    const k: f64 = @floatFromInt(sel >> 4);
+    const dm: f64 = @as(f64, @floatFromInt(dm_bp)) / 100.0;
+    const s: f64 = (m + @as(f64, @floatFromInt(b_off))) / (15.0 + @as(f64, @floatFromInt(b_off)));
+    const d: f64 = dm * (2.0 * k - 15.0) / 15.0;
+    const x: f64 = (s * u + d) * (126.8 / (1.0 + dm));
+    const frac: f64 = x - @floor(x);
+    if (@abs(frac - 0.5) < 1e-4) return error.NearRoundingTie;
+    return @intFromFloat(@round(x));
+}
 
-test "hint4v2 prompt parity: HINT4/5/6 s16d16 f32 FMA level expression == #301 decode_packed int8 levels + signed-zero counts" {
+// ── Host Exact-Level Expression Tests (Pinned vs `#301` `decode_packed` + f64 `table()`) ──
+
+test "hint4v2 prompt parity: HINT4/5/6 s16d16 f64 table() + f32 FMA == #301 decode_packed int8 levels + signed-zero counts" {
     try verifySha256Hex(DECODER_301_HINT4_BYTES, DECODER_301_HINT4_SHA256);
     try verifySha256Hex(DECODER_301_HINT5_BYTES, DECODER_301_HINT5_SHA256);
     try verifySha256Hex(DECODER_301_HINT6_BYTES, DECODER_301_HINT6_SHA256);
 
     const WidthSpec = struct {
         fmt: hyb.HintPromptFormat,
+        bits: u32,
         step: u16,
         off: u16,
         b_off: usize,
+        dm_bp: usize,
         k_scale: f32,
         k_shift: f32,
         expected_neg_zeros: usize,
     };
     const specs = [_]WidthSpec{
-        .{ .fmt = .hint4v2_s16d16, .step = 384, .off = 192, .b_off = 13, .k_scale = 0x1.0f06b0p+14, .k_shift = 0x1.4a1c1ep+0, .expected_neg_zeros = 16 },
-        .{ .fmt = .hint5v2_s16d16, .step = 212, .off = 80, .b_off = 17, .k_scale = 0x1.7e9caap+13, .k_shift = 0x1.cfb9c8p-1, .expected_neg_zeros = 36 },
-        .{ .fmt = .hint6v2_s16d16, .step = 104, .off = 40, .b_off = 18, .k_scale = 0x1.7f7e50p+13, .k_shift = 0x1.4099bap-1, .expected_neg_zeros = 75 },
+        .{ .fmt = .hint4v2_s16d16, .bits = 4, .step = 384, .off = 192, .b_off = 13, .dm_bp = 18, .k_scale = 0x1.0f06b0p+14, .k_shift = 0x1.4a1c1ep+0, .expected_neg_zeros = 16 },
+        .{ .fmt = .hint5v2_s16d16, .bits = 5, .step = 212, .off = 80, .b_off = 17, .dm_bp = 12, .k_scale = 0x1.7e9caap+13, .k_shift = 0x1.cfb9c8p-1, .expected_neg_zeros = 36 },
+        .{ .fmt = .hint6v2_s16d16, .bits = 6, .step = 104, .off = 40, .b_off = 18, .dm_bp = 8, .k_scale = 0x1.7f7e50p+13, .k_shift = 0x1.4099bap-1, .expected_neg_zeros = 75 },
     };
 
     for (specs) |sp| {
@@ -257,6 +295,10 @@ test "hint4v2 prompt parity: HINT4/5/6 s16d16 f32 FMA level expression == #301 d
             const s: f32 = @as(f32, @floatFromInt((sel & 0xF) + sp.b_off)) * sp.k_scale;
             const d: f32 = @mulAdd(f32, @floatFromInt(sel >> 4), 2.0 * sp.k_shift, -15.0 * sp.k_shift);
             for (0..nc) |code| {
+                const f64_lvl = try cpuHalfBitsShiftTableF64(sp.bits, sp.step, sp.off, sp.b_off, sp.dm_bp, sel, code);
+                const want_i8: i8 = cpuHintLevelI8(sp.fmt, sel, code);
+                try std.testing.expectEqual(f64_lvl, want_i8);
+
                 const mag: u16 = @intCast(code & (half_nc - 1));
                 const sign_bit: u16 = if ((code & half_nc) != 0) 0x8000 else 0;
                 const hbits: u16 = (mag * sp.step + sp.off) | sign_bit;
@@ -264,7 +306,6 @@ test "hint4v2 prompt parity: HINT4/5/6 s16d16 f32 FMA level expression == #301 d
                 const raw: f32 = @round(@mulAdd(f32, h, s, d));
                 if (@as(u32, @bitCast(raw)) == 0x8000_0000) neg_zero_cnt += 1;
                 const canon: f32 = raw + 0.0;
-                const want_i8: i8 = cpuHintLevelI8(sp.fmt, sel, code);
                 const want_f32: f32 = @floatFromInt(want_i8);
                 try std.testing.expectEqual(@as(u32, @bitCast(want_f32)), @as(u32, @bitCast(canon)));
                 try std.testing.expect(want_i8 >= -127 and want_i8 <= 127);
@@ -273,6 +314,310 @@ test "hint4v2 prompt parity: HINT4/5/6 s16d16 f32 FMA level expression == #301 d
         try std.testing.expectEqual(sp.expected_neg_zeros, neg_zero_cnt);
     }
 }
+
+// ── Test-Only Unserved-Width GPU Shim (Production Encoders Fail Closed on B1) ─
+
+const TestPromptShim = struct {
+    const oc = qs.op_contract;
+    const Route = enum(u8) { metal };
+    const Arg = enum(u8) { out };
+    const Meta = struct {};
+    const Dims = struct {};
+
+    fn validate(_: *const oc.Facts(Arg), _: Meta) oc.Error!oc.Need(Arg, Dims) {
+        return .{ .dims = .{}, .elems = .init(.{ .out = 1 }) };
+    }
+
+    fn makeContract(comptime kernels: []const [:0]const u8) oc.OpContract(Arg, Route, Meta, Dims) {
+        return .{
+            .args = .init(.{
+                .out = .{
+                    .role = .buffer_wo,
+                    .required = true,
+                    .rank = oc.Rank.range(1, 3),
+                    .dtypes = oc.DTypeSet.fromSlice(&.{ .bfloat16, .int8, .int32 }),
+                    .dtype_as = null,
+                    .layout = .init(.{ .metal = .row_contiguous }),
+                    .extent = .at_least,
+                    .in_place_with = null,
+                },
+            }),
+            .kernels = .init(.{ .metal = kernels }),
+            .dims = validate,
+        };
+    }
+
+    const COLD_S1_C = makeContract(&.{
+        hyb.COLD_S1_HINT5_S16D16_BUNDLE.fn_name_z,
+        hyb.COLD_S1_HINT6_S16D16_BUNDLE.fn_name_z,
+    });
+    const HOT_S1_C = makeContract(&.{
+        hyb.HOT_S1_HINT5_S16D16_BUNDLE.fn_name_z,
+        hyb.HOT_S1_HINT6_S16D16_BUNDLE.fn_name_z,
+    });
+    const COLD_S2_C = makeContract(&.{
+        hyb.COLD_S2_HINT5_S16D16_BUNDLE.fn_name_z,
+        hyb.COLD_S2_HINT6_S16D16_BUNDLE.fn_name_z,
+    });
+    const HOT_S2_C = makeContract(&.{
+        hyb.HOT_S2_HINT5_S16D16_BUNDLE.fn_name_z,
+        hyb.HOT_S2_HINT6_S16D16_BUNDLE.fn_name_z,
+    });
+    const COOP_S1_C = makeContract(&.{
+        coop.COOP_STAGE1_HINT5V2_S16D16_KO32_BUNDLE.fn_name_z,
+        coop.COOP_STAGE1_HINT5V2_S16D16_KO64_BUNDLE.fn_name_z,
+        coop.COOP_STAGE1_HINT6V2_S16D16_KO32_BUNDLE.fn_name_z,
+        coop.COOP_STAGE1_HINT6V2_S16D16_KO64_BUNDLE.fn_name_z,
+    });
+    const COOP_S2_C = makeContract(&.{
+        coop.COOP_STAGE2_HINT5V2_S16D16_BM32_BUNDLE.fn_name_z,
+        coop.COOP_STAGE2_HINT5V2_S16D16_BM64_BUNDLE.fn_name_z,
+        coop.COOP_STAGE2_HINT6V2_S16D16_BM32_BUNDLE.fn_name_z,
+        coop.COOP_STAGE2_HINT6V2_S16D16_BM64_BUNDLE.fn_name_z,
+    });
+    const UNPACK_C = makeContract(&.{
+        nax_int8.hint4v2_unpack.UNPACK_HINT5_S16D16_BUNDLE.fn_name_z,
+        nax_int8.hint4v2_unpack.UNPACK_HINT6_S16D16_BUNDLE.fn_name_z,
+    });
+
+    fn ticketFor(comptime contract: *const oc.OpContract(Arg, Route, Meta, Dims), out: qs.Tensor) !oc.DispatchTicket {
+        const f: oc.Facts(Arg) = .init(.{ .out = out.facts() });
+        const v = try oc.validate(contract, .metal, &f, .{});
+        return v.ticket();
+    }
+
+    fn coldS1WithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: hyb.Hint4lColdS1Spec) !void {
+        if (spec.format.facts().served_expert_prompt) {
+            _ = try hyb.encodeHint4lMoeColdS1WithPso(enc, pso, spec);
+            return;
+        }
+        try std.testing.expectError(error.InvalidDType, hyb.encodeHint4lMoeColdS1WithPso(enc, pso, spec));
+        const tk = try ticketFor(&COLD_S1_C, spec.y);
+        try enc.bindPipeline(tk, pso);
+        try enc.setTensorReadOnly(spec.x_rot, 0);
+        try enc.setTensorReadOnly(spec.w, 1);
+        try enc.setTensorReadOnly(spec.ms, 2);
+        try enc.setTensorReadOnly(spec.ws, 3);
+        try enc.setTensorReadOnly(spec.active_exp, 4);
+        try enc.setTensorReadOnly(spec.exp_off, 5);
+        try enc.setTensorReadOnly(spec.num_active, 6);
+        try enc.setTensorReadOnly(spec.sorted_pair, 7);
+        try enc.setTensorReadOnly(spec.hot_meta, 8);
+        try enc.setTensor(spec.y, 9);
+        const max_u: u32 = @intCast(spec.active_exp.facts().shape[0]);
+        try enc.launchThreadgroups(tk, .{ 1, hyb.S1_COLD_N_BLOCKS, max_u }, .{ 32, hyb.S1_COLD_SGS, 1 });
+    }
+
+    fn coldS1(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, spec: hyb.Hint4lColdS1Spec) !void {
+        if (spec.format.facts().served_expert_prompt) {
+            _ = try hyb.encodeHint4lMoeColdS1(dev, cache, enc, spec);
+            return;
+        }
+        try std.testing.expectError(error.InvalidDType, hyb.encodeHint4lMoeColdS1(dev, cache, enc, spec));
+        const pso = try cache.getOrCompileBundle(dev, hyb.coldS1Bundle(spec.format));
+        try coldS1WithPso(enc, pso, spec);
+    }
+
+    fn hotS1WithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: hyb.Hint4lHotS1Spec) !void {
+        if (spec.format.facts().served_expert_prompt) {
+            _ = try hyb.encodeHint4lMoeHotS1WithPso(enc, pso, spec);
+            return;
+        }
+        try std.testing.expectError(error.InvalidDType, hyb.encodeHint4lMoeHotS1WithPso(enc, pso, spec));
+        const tk = try ticketFor(&HOT_S1_C, spec.y);
+        try enc.bindPipeline(tk, pso);
+        try enc.setTensorReadOnly(spec.x_rot, 0);
+        try enc.setTensorReadOnly(spec.w, 1);
+        try enc.setTensorReadOnly(spec.ms, 2);
+        try enc.setTensorReadOnly(spec.ws, 3);
+        try enc.setTensorReadOnly(spec.hot_tiles, 4);
+        try enc.setTensorReadOnly(spec.hot_meta, 5);
+        try enc.setTensorReadOnly(spec.sorted_pair, 6);
+        try enc.setTensor(spec.y, 7);
+        const max_ht: u32 = @intCast(spec.hot_tiles.facts().shape[0]);
+        try enc.launchThreadgroups(tk, .{ hyb.S1_HOT_N_TILES, max_ht, 1 }, .{ hyb.HOT_TG_THREADS, 1, 1 });
+    }
+
+    fn hotS1(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, spec: hyb.Hint4lHotS1Spec) !void {
+        if (spec.format.facts().served_expert_prompt) {
+            _ = try hyb.encodeHint4lMoeHotS1(dev, cache, enc, spec);
+            return;
+        }
+        try std.testing.expectError(error.InvalidDType, hyb.encodeHint4lMoeHotS1(dev, cache, enc, spec));
+        const pso = try cache.getOrCompileBundle(dev, hyb.hotS1Bundle(spec.format));
+        try hotS1WithPso(enc, pso, spec);
+    }
+
+    fn coldS2WithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: hyb.Hint4lColdS2Spec) !void {
+        if (spec.format.facts().served_expert_prompt) {
+            _ = try hyb.encodeHint4lMoeColdS2WithPso(enc, pso, spec);
+            return;
+        }
+        try std.testing.expectError(error.InvalidDType, hyb.encodeHint4lMoeColdS2WithPso(enc, pso, spec));
+        const tk = try ticketFor(&COLD_S2_C, spec.y);
+        try enc.bindPipeline(tk, pso);
+        try enc.setTensorReadOnly(spec.x_rot, 0);
+        try enc.setTensorReadOnly(spec.w, 1);
+        try enc.setTensorReadOnly(spec.ms, 2);
+        try enc.setTensorReadOnly(spec.ws, 3);
+        try enc.setTensorReadOnly(spec.active_exp, 4);
+        try enc.setTensorReadOnly(spec.exp_off, 5);
+        try enc.setTensorReadOnly(spec.num_active, 6);
+        try enc.setTensorReadOnly(spec.sorted_pair, 7);
+        try enc.setTensorReadOnly(spec.scores, 8);
+        try enc.setTensorReadOnly(spec.hot_meta, 9);
+        try enc.setTensor(spec.y, 10);
+        const max_u: u32 = @intCast(spec.active_exp.facts().shape[0]);
+        try enc.launchThreadgroups(tk, .{ 1, hyb.S2_COLD_N_BLOCKS, max_u }, .{ 32, hyb.S2_COLD_SGS, 1 });
+    }
+
+    fn coldS2(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, spec: hyb.Hint4lColdS2Spec) !void {
+        if (spec.format.facts().served_expert_prompt) {
+            _ = try hyb.encodeHint4lMoeColdS2(dev, cache, enc, spec);
+            return;
+        }
+        try std.testing.expectError(error.InvalidDType, hyb.encodeHint4lMoeColdS2(dev, cache, enc, spec));
+        const pso = try cache.getOrCompileBundle(dev, hyb.coldS2Bundle(spec.format));
+        try coldS2WithPso(enc, pso, spec);
+    }
+
+    fn hotS2WithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: hyb.Hint4lHotS2Spec) !void {
+        if (spec.format.facts().served_expert_prompt) {
+            _ = try hyb.encodeHint4lMoeHotS2WithPso(enc, pso, spec);
+            return;
+        }
+        try std.testing.expectError(error.InvalidDType, hyb.encodeHint4lMoeHotS2WithPso(enc, pso, spec));
+        const tk = try ticketFor(&HOT_S2_C, spec.y);
+        try enc.bindPipeline(tk, pso);
+        try enc.setTensorReadOnly(spec.act_rot, 0);
+        try enc.setTensorReadOnly(spec.w, 1);
+        try enc.setTensorReadOnly(spec.ms, 2);
+        try enc.setTensorReadOnly(spec.ws, 3);
+        try enc.setTensorReadOnly(spec.hot_tiles, 4);
+        try enc.setTensorReadOnly(spec.hot_meta, 5);
+        try enc.setTensorReadOnly(spec.sorted_pair, 6);
+        try enc.setTensorReadOnly(spec.scores, 7);
+        try enc.setTensor(spec.y, 8);
+        const max_ht: u32 = @intCast(spec.hot_tiles.facts().shape[0]);
+        try enc.launchThreadgroups(tk, .{ hyb.S2_HOT_N_TILES, max_ht, 1 }, .{ hyb.HOT_TG_THREADS, 1, 1 });
+    }
+
+    fn hotS2(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, spec: hyb.Hint4lHotS2Spec) !void {
+        if (spec.format.facts().served_expert_prompt) {
+            _ = try hyb.encodeHint4lMoeHotS2(dev, cache, enc, spec);
+            return;
+        }
+        try std.testing.expectError(error.InvalidDType, hyb.encodeHint4lMoeHotS2(dev, cache, enc, spec));
+        const pso = try cache.getOrCompileBundle(dev, hyb.hotS2Bundle(spec.format));
+        try hotS2WithPso(enc, pso, spec);
+    }
+
+    fn coopS1VariantWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: coop.CoopStage1Hint4lSpec, variant: coop.Stage1Hint4lVariant) !void {
+        if (spec.format.facts().served_expert_prompt) {
+            _ = try coop.encodeMoeCoopStage1Hint4lB256VariantWithPso(enc, pso, spec, variant);
+            return;
+        }
+        try std.testing.expectError(error.InvalidDType, coop.encodeMoeCoopStage1Hint4lB256VariantWithPso(enc, pso, spec, variant));
+        try std.testing.expectError(error.InvalidDType, coop.encodeMoeCoopStage1Hint4lB256WithPso(enc, pso, spec));
+        const tk = try ticketFor(&COOP_S1_C, spec.act_sw);
+        const m_rows: u32 = @intCast(spec.xq.facts().shape[0]);
+        const max_tiles: u32 = @intCast(spec.tiles.facts().shape[0]);
+        const p: nax_int8.graphs.MoeRotRouterGateParams = .{ .m_rows = m_rows };
+        try enc.bindPipeline(tk, pso);
+        try enc.setTensorReadOnly(spec.xq, 0);
+        try enc.setTensorReadOnly(spec.w_gu_pack, 1);
+        try enc.setTensorReadOnly(spec.ms_gu, 2);
+        try enc.setTensorReadOnly(spec.xs, 3);
+        try enc.setTensorReadOnly(spec.ws_gu, 4);
+        try enc.setTensorReadOnly(spec.tiles, 5);
+        try enc.setTensorReadOnly(spec.tcount, 6);
+        try enc.setTensorReadOnly(spec.rmap, 7);
+        try enc.setTensor(spec.act_sw, 8);
+        try enc.setValue(nax_int8.graphs.MoeRotRouterGateParams, &p, 9);
+        try enc.launchThreadgroups(tk, .{ coop.S1_KOUTER_N_TILES, max_tiles, 1 }, .{ coop.S1_KOUTER_NT, 1, 1 });
+    }
+
+    fn coopS1Variant(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, spec: coop.CoopStage1Hint4lSpec, variant: coop.Stage1Hint4lVariant) ![]const u8 {
+        if (spec.format.facts().served_expert_prompt) {
+            const res = try coop.encodeMoeCoopStage1Hint4lB256Variant(dev, cache, enc, spec, variant);
+            return res.graph_name;
+        }
+        try std.testing.expectError(error.InvalidDType, coop.encodeMoeCoopStage1Hint4lB256Variant(dev, cache, enc, spec, variant));
+        try std.testing.expectError(error.InvalidDType, coop.encodeMoeCoopStage1Hint4lB256(dev, cache, enc, spec));
+        const b = coop.stage1Hint4Bundle(spec.format, variant);
+        const pso = try cache.getOrCompileBundle(dev, b);
+        try coopS1VariantWithPso(enc, pso, spec, variant);
+        const raw: []const u8 = b.fn_name_z;
+        return if (std.mem.startsWith(u8, raw, "qs_fus__")) raw[8..] else raw;
+    }
+
+    fn coopS2WithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: coop.CoopStage2Det5Hint4lSpec) !void {
+        if (spec.format.facts().served_expert_prompt) {
+            _ = try coop.encodeMoeCoopStage2Det5Hint4lB256WithPso(enc, pso, spec);
+            return;
+        }
+        try std.testing.expectError(error.InvalidDType, coop.encodeMoeCoopStage2Det5Hint4lB256WithPso(enc, pso, spec));
+        const tk = try ticketFor(&COOP_S2_C, spec.y);
+        const max_tiles: u32 = @intCast(spec.tiles.facts().shape[0]);
+        const sub_n: u32 = if (spec.variant == .bm32) 2 else 1;
+        const p: nax_int8.graphs.MoeGroupSmallMParams = .{ .total_pairs = @intCast(spec.order.facts().shape[0]) };
+        try enc.bindPipeline(tk, pso);
+        try enc.setTensorReadOnly(spec.act_q, 0);
+        try enc.setTensorReadOnly(spec.w_dn_pack, 1);
+        try enc.setTensorReadOnly(spec.ms_dn, 2);
+        try enc.setTensorReadOnly(spec.act_s, 3);
+        try enc.setTensorReadOnly(spec.ws_dn, 4);
+        try enc.setTensorReadOnly(spec.tiles, 5);
+        try enc.setTensorReadOnly(spec.tcount, 6);
+        try enc.setTensorReadOnly(spec.order, 7);
+        try enc.setTensorReadOnly(spec.scores, 8);
+        try enc.setTensor(spec.y, 9);
+        try enc.setTensor(spec.ovf_idx, 10);
+        try enc.setTensor(spec.ovf_val, 11);
+        try enc.setTensor(spec.ovf_cnt, 12);
+        try enc.setValue(nax_int8.graphs.MoeGroupSmallMParams, &p, 13);
+        try enc.launchThreadgroups(tk, .{ max_tiles * sub_n, coop.S2_N_BLOCKS, 1 }, .{ coop.S2_NT, 1, 1 });
+    }
+
+    fn coopS2(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, spec: coop.CoopStage2Det5Hint4lSpec) !void {
+        if (spec.format.facts().served_expert_prompt) {
+            _ = try coop.encodeMoeCoopStage2Det5Hint4lB256(dev, cache, enc, spec);
+            return;
+        }
+        try std.testing.expectError(error.InvalidDType, coop.encodeMoeCoopStage2Det5Hint4lB256(dev, cache, enc, spec));
+        const pso = try cache.getOrCompileBundle(dev, coop.stage2Hint4Bundle(spec.format, spec.variant));
+        try coopS2WithPso(enc, pso, spec);
+    }
+
+    fn unpackWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: nax_int8.Hint4v2UnpackSpec) !void {
+        if (spec.format.facts().served_expert_prompt) {
+            _ = try nax_int8.encodeHint4v2UnpackWithPso(enc, pso, spec);
+            return;
+        }
+        try std.testing.expectError(error.InvalidDType, nax_int8.encodeHint4v2UnpackWithPso(enc, pso, spec));
+        const tk = try ticketFor(&UNPACK_C, spec.q_out);
+        const total_chunks16: u64 = @as(u64, spec.total_rows) * (@as(u64, spec.k_dim) / 16);
+        const total_blocks: u32 = @intCast((total_chunks16 + nax_int8.hint4v2_unpack.UNPACK_CHUNKS16_PER_TG - 1) / nax_int8.hint4v2_unpack.UNPACK_CHUNKS16_PER_TG);
+        const launch_blocks: u32 = if (spec.grid_blocks > 0) @min(spec.grid_blocks, total_blocks) else total_blocks;
+        const p: nax_int8.graphs.Hint4v2UnpackParams = .{ .total_rows = spec.total_rows, .k_dim = spec.k_dim, .grid_blocks = launch_blocks };
+        try enc.bindPipeline(tk, pso);
+        try enc.setTensorReadOnly(spec.w_pack, 0);
+        try enc.setTensorReadOnly(spec.m_scales, 1);
+        try enc.setTensor(spec.q_out, 2);
+        try enc.setValue(nax_int8.graphs.Hint4v2UnpackParams, &p, 3);
+        try enc.launchThreadgroups(tk, .{ launch_blocks, 1, 1 }, .{ nax_int8.hint4v2_unpack.UNPACK_TG_THREADS, 1, 1 });
+    }
+
+    fn unpack(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, spec: nax_int8.Hint4v2UnpackSpec) !void {
+        if (spec.format.facts().served_expert_prompt) {
+            _ = try nax_int8.encodeHint4v2Unpack(dev, cache, enc, spec);
+            return;
+        }
+        try std.testing.expectError(error.InvalidDType, nax_int8.encodeHint4v2Unpack(dev, cache, enc, spec));
+        const pso = try cache.getOrCompileBundle(dev, try nax_int8.hint4v2UnpackBundle(spec.format));
+        try unpackWithPso(enc, pso, spec);
+    }
+};
 
 // ── Guarded Buffers & Deterministic Generators ──────────────────────────────
 
@@ -1015,30 +1360,60 @@ test "hint4v2 prompt parity: prewarmHintPrompt precompiles all 9 prompt PSOs per
     if (!isNaxMetal(&ctx)) return error.SkipZigTest;
 
     for (ALL_V2_PROMPT_FMTS) |fmt| {
-        try nax_int8.prewarmHintPrompt(ctx.dev, &ctx.pipelines, fmt);
+        if (fmt.facts().served_expert_prompt) {
+            try nax_int8.prewarmHintPrompt(ctx.dev, &ctx.pipelines, fmt);
 
-        const cache_before = ctx.pipelines.map.count();
-        const rt_before = ctx.dev.runtimeCompileCount();
-        var seen: [9]u64 = undefined;
-        var idx: usize = 0;
-        for (nax_int8.hintPromptBundles(fmt)) |bundle| {
-            const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, bundle);
-            try std.testing.expectEqual(@as(u32, 32), pso.simd_width);
-            try std.testing.expect(pso.max_tg_threads >= 128);
-            for (seen[0..idx]) |prev| try std.testing.expect(prev != pso.kernel_id);
-            seen[idx] = pso.kernel_id;
+            const cache_before = ctx.pipelines.map.count();
+            const rt_before = ctx.dev.runtimeCompileCount();
+            var seen: [9]u64 = undefined;
+            var idx: usize = 0;
+            for (nax_int8.hintPromptBundles(fmt)) |bundle| {
+                const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, bundle);
+                try std.testing.expectEqual(@as(u32, 32), pso.simd_width);
+                try std.testing.expect(pso.max_tg_threads >= 128);
+                for (seen[0..idx]) |prev| try std.testing.expect(prev != pso.kernel_id);
+                seen[idx] = pso.kernel_id;
+                idx += 1;
+            }
+            const ub = try nax_int8.hint4v2UnpackBundle(fmt);
+            const upso = try ctx.pipelines.getOrCompileBundle(ctx.dev, ub);
+            try std.testing.expectEqual(@as(u32, 32), upso.simd_width);
+            try std.testing.expect(upso.max_tg_threads >= 256);
+            for (seen[0..idx]) |prev| try std.testing.expect(prev != upso.kernel_id);
+            seen[idx] = upso.kernel_id;
             idx += 1;
+            try std.testing.expectEqual(@as(usize, 9), idx);
+            try std.testing.expectEqual(cache_before, ctx.pipelines.map.count());
+            try std.testing.expectEqual(rt_before, ctx.dev.runtimeCompileCount());
+        } else {
+            // B1: Untimed prompt widths MUST fail closed on every prewarm entry point with zero compiles.
+            const rt_before = ctx.dev.runtimeCompileCount();
+            try std.testing.expectError(error.InvalidDType, nax_int8.prewarmHintPrompt(ctx.dev, &ctx.pipelines, fmt));
+            try std.testing.expectError(error.InvalidDType, hyb.prewarmHybridPrompt(ctx.dev, &ctx.pipelines, fmt));
+            try std.testing.expectError(error.InvalidDType, coop.prewarmCoopPrompt(ctx.dev, &ctx.pipelines, fmt));
+            try std.testing.expectError(error.InvalidDType, nax_int8.hint4v2_unpack.prewarmHint4v2Unpack(ctx.dev, &ctx.pipelines, fmt));
+            try std.testing.expectEqual(rt_before, ctx.dev.runtimeCompileCount());
+
+            // Generated bundles still compile cleanly with 9 distinct PSOs and valid occupancy floors.
+            var seen: [9]u64 = undefined;
+            var idx: usize = 0;
+            for (nax_int8.hintPromptBundles(fmt)) |bundle| {
+                const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, bundle);
+                try std.testing.expectEqual(@as(u32, 32), pso.simd_width);
+                try std.testing.expect(pso.max_tg_threads >= 128);
+                for (seen[0..idx]) |prev| try std.testing.expect(prev != pso.kernel_id);
+                seen[idx] = pso.kernel_id;
+                idx += 1;
+            }
+            const ub = try nax_int8.hint4v2UnpackBundle(fmt);
+            const upso = try ctx.pipelines.getOrCompileBundle(ctx.dev, ub);
+            try std.testing.expectEqual(@as(u32, 32), upso.simd_width);
+            try std.testing.expect(upso.max_tg_threads >= 256);
+            for (seen[0..idx]) |prev| try std.testing.expect(prev != upso.kernel_id);
+            seen[idx] = upso.kernel_id;
+            idx += 1;
+            try std.testing.expectEqual(@as(usize, 9), idx);
         }
-        const ub = try nax_int8.hint4v2UnpackBundle(fmt);
-        const upso = try ctx.pipelines.getOrCompileBundle(ctx.dev, ub);
-        try std.testing.expectEqual(@as(u32, 32), upso.simd_width);
-        try std.testing.expect(upso.max_tg_threads >= 256);
-        for (seen[0..idx]) |prev| try std.testing.expect(prev != upso.kernel_id);
-        seen[idx] = upso.kernel_id;
-        idx += 1;
-        try std.testing.expectEqual(@as(usize, 9), idx);
-        try std.testing.expectEqual(cache_before, ctx.pipelines.map.count());
-        try std.testing.expectEqual(rt_before, ctx.dev.runtimeCompileCount());
     }
 }
 
@@ -1179,9 +1554,9 @@ test "hint4v2 prompt parity: GPU exact level pin (4096/8192/16384 #301) + 1-leve
                     var cb = try ctx.beginCommandBuffer(false);
                     var enc = try cb.beginCompute();
                     if (!is_hot) {
-                        _ = try hyb.encodeHint4lMoeColdS1(ctx.dev, &ctx.pipelines, &enc, cs1_spec);
+                        try TestPromptShim.coldS1(ctx.dev, &ctx.pipelines, &enc, cs1_spec);
                     } else {
-                        _ = try hyb.encodeHint4lMoeHotS1(ctx.dev, &ctx.pipelines, &enc, hs1_spec);
+                        try TestPromptShim.hotS1(ctx.dev, &ctx.pipelines, &enc, hs1_spec);
                     }
                     enc.end();
                     _ = try cb.commitAndWait();
@@ -1206,9 +1581,9 @@ test "hint4v2 prompt parity: GPU exact level pin (4096/8192/16384 #301) + 1-leve
                     var cb = try ctx.beginCommandBuffer(false);
                     var enc = try cb.beginCompute();
                     if (!is_hot) {
-                        _ = try hyb.encodeHint4lMoeColdS1WithPso(&enc, mut_pso, cs1_spec);
+                        try TestPromptShim.coldS1WithPso(&enc, mut_pso, cs1_spec);
                     } else {
-                        _ = try hyb.encodeHint4lMoeHotS1WithPso(&enc, mut_pso, hs1_spec);
+                        try TestPromptShim.hotS1WithPso(&enc, mut_pso, hs1_spec);
                     }
                     enc.end();
                     _ = try cb.commitAndWait();
@@ -1362,9 +1737,9 @@ test "hint4v2 prompt parity: GPU exact level pin (4096/8192/16384 #301) + 1-leve
                     var cb = try ctx.beginCommandBuffer(false);
                     var enc = try cb.beginCompute();
                     if (!is_hot) {
-                        _ = try hyb.encodeHint4lMoeColdS2(ctx.dev, &ctx.pipelines, &enc, cs2_spec);
+                        try TestPromptShim.coldS2(ctx.dev, &ctx.pipelines, &enc, cs2_spec);
                     } else {
-                        _ = try hyb.encodeHint4lMoeHotS2(ctx.dev, &ctx.pipelines, &enc, hs2_spec);
+                        try TestPromptShim.hotS2(ctx.dev, &ctx.pipelines, &enc, hs2_spec);
                     }
                     enc.end();
                     _ = try cb.commitAndWait();
@@ -1390,9 +1765,9 @@ test "hint4v2 prompt parity: GPU exact level pin (4096/8192/16384 #301) + 1-leve
                         var cb = try ctx.beginCommandBuffer(false);
                         var enc = try cb.beginCompute();
                         if (!is_hot) {
-                            _ = try hyb.encodeHint4lMoeColdS2WithPso(&enc, mut_pso, cs2_spec);
+                            try TestPromptShim.coldS2WithPso(&enc, mut_pso, cs2_spec);
                         } else {
-                            _ = try hyb.encodeHint4lMoeHotS2WithPso(&enc, mut_pso, hs2_spec);
+                            try TestPromptShim.hotS2WithPso(&enc, mut_pso, hs2_spec);
                         }
                         enc.end();
                         _ = try cb.commitAndWait();
@@ -1519,7 +1894,7 @@ test "hint4v2 prompt parity: GPU exact level pin (4096/8192/16384 #301) + 1-leve
                         .rmap = rmap64.t,
                         .act_sw = out_ref.t,
                     });
-                    _ = try coop.encodeMoeCoopStage1Hint4lB256Variant(ctx.dev, &ctx.pipelines, &enc, s1_spec, variant);
+                    _ = try TestPromptShim.coopS1Variant(ctx.dev, &ctx.pipelines, &enc, s1_spec, variant);
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
@@ -1535,7 +1910,7 @@ test "hint4v2 prompt parity: GPU exact level pin (4096/8192/16384 #301) + 1-leve
                     {
                         var cb = try ctx.beginCommandBuffer(false);
                         var enc = try cb.beginCompute();
-                        _ = try coop.encodeMoeCoopStage1Hint4lB256VariantWithPso(&enc, mut_pso, s1_spec, variant);
+                        try TestPromptShim.coopS1VariantWithPso(&enc, mut_pso, s1_spec, variant);
                         enc.end();
                         _ = try cb.commitAndWait();
                     }
@@ -1605,6 +1980,12 @@ test "hint4v2 prompt parity: GPU exact level pin (4096/8192/16384 #301) + 1-leve
         defer ovf_cnt.deinit();
 
         for (ALL_V2_PROMPT_FMTS) |fmt| {
+            @memset(act_q.slice(i8), 0);
+            for (0..tp) |p| act_q.slice(i8)[p * INTER + 0] = 1;
+            @memset(ws_dn.slice(f32), 0.0);
+            for (0..8) |ex| {
+                for (0..S2_N) |col| ws_dn.slice(f32)[(ex * S2_N + col) * S2_NB + 0] = 1.0;
+            }
             const w_row_b = rowBytes(fmt, INTER);
             var w_dn_p = try allocGuarded(&ctx, &.{ e_s2, S2_N, @intCast(w_row_b) }, .uint8, false);
             defer w_dn_p.deinit();
@@ -1646,7 +2027,7 @@ test "hint4v2 prompt parity: GPU exact level pin (4096/8192/16384 #301) + 1-leve
                 {
                     var cb = try ctx.beginCommandBuffer(false);
                     var enc = try cb.beginCompute();
-                    _ = try coop.encodeMoeCoopStage2Det5Hint4lB256(ctx.dev, &ctx.pipelines, &enc, s2_spec);
+                    try TestPromptShim.coopS2(ctx.dev, &ctx.pipelines, &enc, s2_spec);
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
@@ -1670,7 +2051,7 @@ test "hint4v2 prompt parity: GPU exact level pin (4096/8192/16384 #301) + 1-leve
                     {
                         var cb = try ctx.beginCommandBuffer(false);
                         var enc = try cb.beginCompute();
-                        _ = try coop.encodeMoeCoopStage2Det5Hint4lB256WithPso(&enc, mut_pso, s2_spec);
+                        try TestPromptShim.coopS2WithPso(&enc, mut_pso, s2_spec);
                         enc.end();
                         _ = try cb.commitAndWait();
                     }
@@ -1685,6 +2066,59 @@ test "hint4v2 prompt parity: GPU exact level pin (4096/8192/16384 #301) + 1-leve
                         try std.testing.expectEqual(@as(usize, 1), diffs);
                     } else {
                         try std.testing.expect(diffs > 100);
+                    }
+                }
+            }
+
+            // Nit 3: Lanes k = 1..15 hi-plane & lo-nibble extraction pin on Coop S2 DET5 (`bm32` & `bm64`),
+            // verifying every sub-group lane 1..15 across all nc codes.
+            @memset(w_dn_p.slice(u8), 0);
+            @memset(ms_dn8.slice(u8), 0);
+            @memset(ws_dn.slice(f32), 0.0);
+            for (0..nc) |col| {
+                const sel: u8 = @intCast((col * 17 + 5) & 0xFF);
+                ms_dn8.slice(u8)[col * (INTER / 16) + 0] = sel;
+                ws_dn.slice(f32)[col * S2_NB + 0] = 1.0;
+                for (1..16) |lane| {
+                    const code: u8 = @intCast((col + lane * 3) % nc);
+                    writePackedCode(fmt, w_dn_p.slice(u8)[col * w_row_b ..][0..w_row_b], lane, code);
+                }
+            }
+            for ([_]coop.Stage2BmVariant{ .bm32, .bm64 }) |variant| {
+                for (1..16) |lane| {
+                    @memset(act_q.slice(i8), 0);
+                    for (0..tp) |r| act_q.slice(i8)[r * INTER + lane] = 1;
+                    @memset(y_s2.slice(i32), 0);
+                    ovf_cnt.slice(u32)[0] = 0;
+                    {
+                        var cb = try ctx.beginCommandBuffer(false);
+                        var enc = try cb.beginCompute();
+                        try TestPromptShim.coopS2(ctx.dev, &ctx.pipelines, &enc, .{
+                            .format = fmt,
+                            .variant = variant,
+                            .act_q = act_q.t,
+                            .w_dn_pack = w_dn_p.t,
+                            .ms_dn = ms_dn8.t,
+                            .act_s = act_s.t,
+                            .ws_dn = ws_dn.t,
+                            .tiles = tiles_s2.t,
+                            .tcount = tcount_s2.t,
+                            .order = order_s2.t,
+                            .scores = scores_s2.t,
+                            .y = y_s2.t,
+                            .ovf_idx = ovf_idx.t,
+                            .ovf_val = ovf_val.t,
+                            .ovf_cnt = ovf_cnt.t,
+                        });
+                        enc.end();
+                        _ = try cb.commitAndWait();
+                    }
+                    try std.testing.expectEqual(@as(u32, 0), ovf_cnt.slice(u32)[0]);
+                    for (0..nc) |col| {
+                        const sel: usize = (col * 17 + 5) & 0xFF;
+                        const code: usize = (col + lane * 3) % nc;
+                        const lvl: i32 = cpuHintLevelI8(fmt, sel, code);
+                        try std.testing.expectEqual(lvl * 262144, y_s2.slice(i32)[col]);
                     }
                 }
             }
@@ -1831,7 +2265,7 @@ test "hint4v2 prompt parity: S2 cancelling-sum order + all -0.0 row + half-cance
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            _ = try hyb.encodeHint4lMoeColdS2(ctx.dev, &ctx.pipelines, &enc, .{
+            try TestPromptShim.coldS2(ctx.dev, &ctx.pipelines, &enc, .{
                 .format = fmt,
                 .x_rot = act.t,
                 .w = w2.t,
@@ -1899,6 +2333,10 @@ test "hint4v2 prompt parity: S2 cancelling-sum order + all -0.0 row + half-cance
                 for (0..K_DIM) |k| writePackedCode(zs.fmt, r1, k, zs.neg0_code);
                 @memset(ms1_u8.slice(u8)[col * (K_DIM / 16) ..][0 .. K_DIM / 16], zs.neg0_sel);
 
+                const r1_u = w1.slice(u8)[(INTER + col) * w1_rb ..][0..w1_rb];
+                for (0..K_DIM) |k| writePackedCode(zs.fmt, r1_u, k, zs.neg0_code);
+                @memset(ms1_u8.slice(u8)[(INTER + col) * (K_DIM / 16) ..][0 .. K_DIM / 16], zs.neg0_sel);
+
                 const r2 = w2.slice(u8)[col * w2_rb ..][0..w2_rb];
                 for (0..INTER) |k| writePackedCode(zs.fmt, r2, k, zs.neg0_code);
                 @memset(ms2_u8.slice(u8)[col * (INTER / 16) ..][0 .. INTER / 16], zs.neg0_sel);
@@ -1908,6 +2346,12 @@ test "hint4v2 prompt parity: S2 cancelling-sum order + all -0.0 row + half-cance
                 for (0..K_DIM) |k| writePackedCode(zs.fmt, r1, k, zs.nz_code);
                 @memset(ms1_u8.slice(u8)[col * (K_DIM / 16) ..][0 .. K_DIM / 16], zs.nz_sel);
 
+                // Also populate the matching `up` rows (`INTER + 64..INTER + 127`) so Coop S1
+                // `silu(gate) * up` is genuinely non-zero on order-sensitive cancelling sums.
+                const r1_u = w1.slice(u8)[(INTER + col) * w1_rb ..][0..w1_rb];
+                for (0..K_DIM) |k| writePackedCode(zs.fmt, r1_u, k, zs.nz_code);
+                @memset(ms1_u8.slice(u8)[(INTER + col) * (K_DIM / 16) ..][0 .. K_DIM / 16], zs.nz_sel);
+
                 const r2 = w2.slice(u8)[col * w2_rb ..][0..w2_rb];
                 for (0..INTER) |k| writePackedCode(zs.fmt, r2, k, zs.nz_code);
                 @memset(ms2_u8.slice(u8)[col * (INTER / 16) ..][0 .. INTER / 16], zs.nz_sel);
@@ -1915,32 +2359,71 @@ test "hint4v2 prompt parity: S2 cancelling-sum order + all -0.0 row + half-cance
 
             // Pass 1: strictly positive `x = +1.0` across all K -> rows 0..63 (all `-0.0` pairs) MUST
             // canonicalize to `+0.0` (`0x0000`), never `-0.0` (`0x8000`).
-            // Pass 2: `second half = -first half` -> rows 64..127 (`+64` symmetric) MUST cancel to `0x0000`.
+            // Pass 2 (S6): large-magnitude `2^20` cancelling-sum (exact f64 sum == 0.0, non-zero in exact GPU f32 order):
+            //   - Cold S1 (`blk4 = lane >> 3`, `g0 = 0, 4`, `dot16_wregs_f32`): in `g=0` and `g=4`,
+            //     `x[base+0]=-2^20, x[base+4]=-1/64, x[base+8]=+2^20, x[base+16]=+1/64` (`d0` swallows `-1`,
+            //     `d0+d1 = 0`, `dg1 = +1` -> `+2.0f` across `g=0,4`, plus `x[256]=-2^20, x[1280]=+2^20`).
+            //   - Cold S2 (`half_sg = lane >> 4`, `dot16_wregs_f32`): in `g=0` and `g=1`,
+            //     `act[base+0]=-2^20, act[base+4]=-1/64, act[base+8]=+2^20, act[base+16]=+1/64` -> `+2.0f`.
+            //   - Hot S1 (`BK=64`, sequential `g=0..7` `fma`): `x[second half] = -x[first half]` with
+            //     `x[0]=-2^20, x[256]=x[512]=x[768]=-1/64, x[1024]=+2^20, x[1280]=x[1536]=x[1792]=+1/64` -> `+3.0f`.
+            //   - Hot S2 (`BK=64`, sequential `hk=0..3` `op_a` in `g=0`, then `g=1`):
+            //     `act[0]=-2^20, act[64]=act[128]=-1/64, act[192]=+2^20, act[256]=act[320]=+1/64` -> `+2.0f`.
             for ([_]bool{ true, false }) |is_neg0_pass| {
-                if (is_neg0_pass) {
-                    @memset(x1.slice(u16), f32ToBf16Bits(1.0));
-                    @memset(act.slice(u16), f32ToBf16Bits(1.0));
-                } else {
-                    for (0..m) |tok| {
-                        const xr = x1.slice(u16)[tok * K_DIM ..][0..K_DIM];
-                        for (0..K_DIM / 2) |k| {
-                            const v: f32 = @floatFromInt((k & 7) + 1);
-                            xr[k] = f32ToBf16Bits(v);
-                            xr[K_DIM / 2 + k] = f32ToBf16Bits(-v);
-                        }
-                    }
-                    for (0..tp) |r| {
-                        const ar = act.slice(u16)[r * INTER ..][0..INTER];
-                        for (0..INTER / 2) |k| {
-                            const v: f32 = @floatFromInt((k & 7) + 1);
-                            ar[k] = f32ToBf16Bits(v);
-                            ar[INTER / 2 + k] = f32ToBf16Bits(-v);
-                        }
-                    }
-                }
-
                 // Test BOTH Cold (1 row/ex) and Hot (all rows -> ex 0) Hybrid S1 & S2!
                 for ([_]bool{ false, true }) |is_hot| {
+                    if (is_neg0_pass) {
+                        @memset(x1.slice(u16), f32ToBf16Bits(1.0));
+                        @memset(act.slice(u16), f32ToBf16Bits(1.0));
+                    } else {
+                        const big: f32 = 1048576.0; // 2^20 (exact bf16)
+                        const tiny: f32 = 1.0 / 64.0; // 0.015625 (exact bf16, 64 * tiny = 1.0 < 0.5*ulp(2^26))
+                        @memset(x1.slice(u16), 0);
+                        @memset(act.slice(u16), 0);
+                        if (!is_hot) {
+                            for (0..m) |tok| {
+                                const xr = x1.slice(u16)[tok * K_DIM ..][0..K_DIM];
+                                for ([_]usize{ 0, 1024 }) |base| {
+                                    xr[base + 0] = f32ToBf16Bits(-big);
+                                    xr[base + 4] = f32ToBf16Bits(-tiny);
+                                    xr[base + 8] = f32ToBf16Bits(big);
+                                    xr[base + 16] = f32ToBf16Bits(tiny);
+                                }
+                                xr[256] = f32ToBf16Bits(-big);
+                                xr[1280] = f32ToBf16Bits(big);
+                            }
+                            for (0..tp) |r| {
+                                const ar = act.slice(u16)[r * INTER ..][0..INTER];
+                                for ([_]usize{ 0, 256 }) |base| {
+                                    ar[base + 0] = f32ToBf16Bits(-big);
+                                    ar[base + 4] = f32ToBf16Bits(-tiny);
+                                    ar[base + 8] = f32ToBf16Bits(big);
+                                    ar[base + 16] = f32ToBf16Bits(tiny);
+                                }
+                            }
+                        } else {
+                            for (0..m) |tok| {
+                                const xr = x1.slice(u16)[tok * K_DIM ..][0..K_DIM];
+                                xr[0] = f32ToBf16Bits(-big);
+                                xr[256] = f32ToBf16Bits(-tiny);
+                                xr[512] = f32ToBf16Bits(-tiny);
+                                xr[768] = f32ToBf16Bits(-tiny);
+                                xr[1024] = f32ToBf16Bits(big);
+                                xr[1280] = f32ToBf16Bits(tiny);
+                                xr[1536] = f32ToBf16Bits(tiny);
+                                xr[1792] = f32ToBf16Bits(tiny);
+                            }
+                            for (0..tp) |r| {
+                                const ar = act.slice(u16)[r * INTER ..][0..INTER];
+                                ar[0] = f32ToBf16Bits(-big);
+                                ar[64] = f32ToBf16Bits(-tiny);
+                                ar[128] = f32ToBf16Bits(-tiny);
+                                ar[192] = f32ToBf16Bits(big);
+                                ar[256] = f32ToBf16Bits(tiny);
+                                ar[320] = f32ToBf16Bits(tiny);
+                            }
+                        }
+                    }
                     if (!is_hot) {
                         for (0..tp) |i| inds.slice(u32)[i] = @intCast(i % E_FULL);
                     } else {
@@ -1975,7 +2458,7 @@ test "hint4v2 prompt parity: S2 cancelling-sum order + all -0.0 row + half-cance
                         var cb = try ctx.beginCommandBuffer(false);
                         var enc = try cb.beginCompute();
                         if (!is_hot) {
-                            _ = try hyb.encodeHint4lMoeColdS1(ctx.dev, &ctx.pipelines, &enc, .{
+                            try TestPromptShim.coldS1(ctx.dev, &ctx.pipelines, &enc, .{
                                 .format = zs.fmt,
                                 .x_rot = x1.t,
                                 .w = w1.t,
@@ -1988,7 +2471,7 @@ test "hint4v2 prompt parity: S2 cancelling-sum order + all -0.0 row + half-cance
                                 .hot_meta = hot_meta.t,
                                 .y = y1.t,
                             });
-                            _ = try hyb.encodeHint4lMoeColdS2(ctx.dev, &ctx.pipelines, &enc, .{
+                            try TestPromptShim.coldS2(ctx.dev, &ctx.pipelines, &enc, .{
                                 .format = zs.fmt,
                                 .x_rot = act.t,
                                 .w = w2.t,
@@ -2003,7 +2486,7 @@ test "hint4v2 prompt parity: S2 cancelling-sum order + all -0.0 row + half-cance
                                 .y = y2.t,
                             });
                         } else {
-                            _ = try hyb.encodeHint4lMoeHotS1(ctx.dev, &ctx.pipelines, &enc, .{
+                            try TestPromptShim.hotS1(ctx.dev, &ctx.pipelines, &enc, .{
                                 .format = zs.fmt,
                                 .x_rot = x1.t,
                                 .w = w1.t,
@@ -2014,7 +2497,7 @@ test "hint4v2 prompt parity: S2 cancelling-sum order + all -0.0 row + half-cance
                                 .sorted_pair = sorted_pair.t,
                                 .y = y1.t,
                             });
-                            _ = try hyb.encodeHint4lMoeHotS2(ctx.dev, &ctx.pipelines, &enc, .{
+                            try TestPromptShim.hotS2(ctx.dev, &ctx.pipelines, &enc, .{
                                 .format = zs.fmt,
                                 .act_rot = act.t,
                                 .w = w2.t,
@@ -2032,15 +2515,22 @@ test "hint4v2 prompt parity: S2 cancelling-sum order + all -0.0 row + half-cance
                     }
                     const col_lo: usize = if (is_neg0_pass) 0 else 64;
                     const col_hi: usize = if (is_neg0_pass) 64 else 128;
+                    const want_y1: u16 = if (is_neg0_pass) 0x0000 else f32ToBf16Bits(if (is_hot) 3.0 else 2.0);
+                    const want_y2: u16 = if (is_neg0_pass) 0x0000 else f32ToBf16Bits(2.0);
+                    if (!is_neg0_pass) {
+                        try std.testing.expect(want_y1 != 0x0000);
+                        try std.testing.expect(want_y2 != 0x0000);
+                    }
                     for (col_lo..col_hi) |col| {
-                        try std.testing.expectEqual(@as(u16, 0x0000), y1.slice(u16)[r0 * S1_N + col]);
-                        try std.testing.expectEqual(@as(u16, 0x0000), y2.slice(u16)[r0 * S2_N + col]);
+                        try std.testing.expectEqual(want_y1, y1.slice(u16)[r0 * S1_N + col]);
+                        try std.testing.expectEqual(want_y2, y2.slice(u16)[r0 * S2_N + col]);
                     }
                 }
             }
 
-            // Coop S1 (`ko32_f2`/`ko64_f1`) & Coop S2 (`bm32`/`bm64`) half-cancel (`second half = -first half`)
-            // + all-`-0.0` row check (`M = 512`, expert 0 active across all tiles).
+            // Coop S1 (`ko32_f2`/`ko64_f1`) & Coop S2 (`bm32`/`bm64`) large-magnitude `2^20` cancelling-sum
+            // (`xs[4+b] = -xs[b]`, exact f64 == 0, sequential g=0..7 fma gives `+768.0` -> `silu(768)*768 = 589824` != 0)
+            // + all-`-0.0` row check (`0x0000` on cols 0..63).
             {
                 const cm: usize = 512;
                 const ctp: usize = cm * TOPK;
@@ -2048,14 +2538,12 @@ test "hint4v2 prompt parity: S2 cancelling-sum order + all -0.0 row + half-cance
                 defer xq.deinit();
                 var xs = try allocGuarded(&ctx, &.{ S1_NB, @intCast(cm) }, .float32, false);
                 defer xs.deinit();
-                @memset(xs.slice(f32), 1.0);
-                for (0..cm) |tok| {
-                    const xr = xq.slice(i8)[tok * K_DIM ..][0..K_DIM];
-                    for (0..K_DIM / 2) |k| {
-                        const v: i8 = @intCast((k & 7) + 1);
-                        xr[k] = v;
-                        xr[K_DIM / 2 + k] = -v;
-                    }
+                @memset(xq.slice(i8), 1);
+                const big: f32 = 1048576.0; // 2^20
+                const tiny: f32 = 1.0 / 64.0;
+                const blk_scales = [S1_NB]f32{ -big, -tiny, -tiny, -tiny, big, tiny, tiny, tiny };
+                for (0..S1_NB) |blk| {
+                    @memset(xs.slice(f32)[blk * cm ..][0..cm], blk_scales[blk]);
                 }
                 const c_inds = try alloc.alloc(u32, ctp);
                 defer alloc.free(c_inds);
@@ -2072,11 +2560,15 @@ test "hint4v2 prompt parity: S2 cancelling-sum order + all -0.0 row + half-cance
 
                 var c_act_sw = try allocGuarded(&ctx, &.{ @intCast(ctp), INTER }, .bfloat16, true);
                 defer c_act_sw.deinit();
+                // Exact g=0..7 fma order: g=0 -> -2^34, g=1..3 -> +(-256) swallowed (< 0.5*ulp(2^34)=512),
+                // g=4 -> +2^34 cancels to 0, g=5..7 -> +256 survive -> gate=up=+768.0 -> silu(768)*768 = 589824.0!
+                const want_coop_s1 = f32ToBf16Bits(768.0 * 768.0);
+                try std.testing.expect(want_coop_s1 != 0x0000);
                 for ([_]coop.Stage1Hint4lVariant{ .ko32_f2, .ko64_f1 }) |variant| {
                     try c_act_sw.gt.resetSentinel();
                     var cb = try ctx.beginCommandBuffer(false);
                     var enc = try cb.beginCompute();
-                    _ = try coop.encodeMoeCoopStage1Hint4lB256Variant(ctx.dev, &ctx.pipelines, &enc, .{
+                    _ = try TestPromptShim.coopS1Variant(ctx.dev, &ctx.pipelines, &enc, .{
                         .format = zs.fmt,
                         .xq = xq.t,
                         .w_gu_pack = w1.t,
@@ -2090,8 +2582,11 @@ test "hint4v2 prompt parity: S2 cancelling-sum order + all -0.0 row + half-cance
                     }, variant);
                     enc.end();
                     _ = try cb.commitAndWait();
-                    for (0..128) |col| {
+                    for (0..64) |col| {
                         try std.testing.expectEqual(@as(u16, 0x0000), c_act_sw.slice(u16)[col]);
+                    }
+                    for (64..128) |col| {
+                        try std.testing.expectEqual(want_coop_s1, c_act_sw.slice(u16)[col]);
                     }
                 }
 
@@ -2099,15 +2594,10 @@ test "hint4v2 prompt parity: S2 cancelling-sum order + all -0.0 row + half-cance
                 defer c_act_q.deinit();
                 var c_act_s = try allocGuarded(&ctx, &.{ S2_NB, @intCast(ctp) }, .float32, false);
                 defer c_act_s.deinit();
-                @memset(c_act_s.slice(f32), 0.0625);
-                for (0..ctp) |r| {
-                    const ar = c_act_q.slice(i8)[r * INTER ..][0..INTER];
-                    for (0..INTER / 2) |k| {
-                        const v: i8 = @intCast((k & 7) + 1);
-                        ar[k] = v;
-                        ar[INTER / 2 + k] = -v;
-                    }
-                }
+                // Large-magnitude 2^20 block-0 vs block-1 cancellation (`act_s[0] = -2^20`, `act_s[1] = +2^20`).
+                @memset(c_act_q.slice(i8), 1);
+                @memset(c_act_s.slice(f32)[0..ctp], -big);
+                @memset(c_act_s.slice(f32)[ctp .. 2 * ctp], big);
                 var c_scores = try allocGuarded(&ctx, &.{@intCast(ctp)}, .bfloat16, false);
                 defer c_scores.deinit();
                 @memset(c_scores.slice(u16), f32ToBf16Bits(1.0));
@@ -2124,7 +2614,7 @@ test "hint4v2 prompt parity: S2 cancelling-sum order + all -0.0 row + half-cance
                     c_ovf_cnt.slice(u32)[0] = 0;
                     var cb = try ctx.beginCommandBuffer(false);
                     var enc = try cb.beginCompute();
-                    _ = try coop.encodeMoeCoopStage2Det5Hint4lB256(ctx.dev, &ctx.pipelines, &enc, .{
+                    try TestPromptShim.coopS2(ctx.dev, &ctx.pipelines, &enc, .{
                         .format = zs.fmt,
                         .variant = variant,
                         .act_q = c_act_q.t,
@@ -2272,7 +2762,7 @@ fn runHybridFormatParity(alloc: std.mem.Allocator, fmt: hyb.HintPromptFormat) !v
             {
                 var cb = try ctx.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
-                _ = try hyb.encodeHint4lMoeColdS1(ctx.dev, &ctx.pipelines, &enc, .{
+                try TestPromptShim.coldS1(ctx.dev, &ctx.pipelines, &enc, .{
                     .format = fmt,
                     .x_rot = x1.t,
                     .w = w1.t,
@@ -2285,7 +2775,7 @@ fn runHybridFormatParity(alloc: std.mem.Allocator, fmt: hyb.HintPromptFormat) !v
                     .hot_meta = hot_meta.t,
                     .y = y1_v2.t,
                 });
-                _ = try hyb.encodeHint4lMoeHotS1(ctx.dev, &ctx.pipelines, &enc, .{
+                try TestPromptShim.hotS1(ctx.dev, &ctx.pipelines, &enc, .{
                     .format = fmt,
                     .x_rot = x1.t,
                     .w = w1.t,
@@ -2449,7 +2939,7 @@ fn runHybridFormatParity(alloc: std.mem.Allocator, fmt: hyb.HintPromptFormat) !v
             {
                 var cb = try ctx.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
-                _ = try hyb.encodeHint4lMoeColdS2(ctx.dev, &ctx.pipelines, &enc, .{
+                try TestPromptShim.coldS2(ctx.dev, &ctx.pipelines, &enc, .{
                     .format = fmt,
                     .x_rot = act.t,
                     .w = w2.t,
@@ -2463,7 +2953,7 @@ fn runHybridFormatParity(alloc: std.mem.Allocator, fmt: hyb.HintPromptFormat) !v
                     .hot_meta = hot_meta.t,
                     .y = y2_v2.t,
                 });
-                _ = try hyb.encodeHint4lMoeHotS2(ctx.dev, &ctx.pipelines, &enc, .{
+                try TestPromptShim.hotS2(ctx.dev, &ctx.pipelines, &enc, .{
                     .format = fmt,
                     .act_rot = act.t,
                     .w = w2.t,
@@ -2615,7 +3105,7 @@ fn runCoopFormatParity(alloc: std.mem.Allocator, fmt: hyb.HintPromptFormat) !voi
                     .rmap = rmap_ref.t,
                     .act_sw = act_ref.t,
                 });
-                const s1_res = try coop.encodeMoeCoopStage1Hint4lB256(ctx.dev, &ctx.pipelines, &enc, .{
+                const s1_name = try TestPromptShim.coopS1Variant(ctx.dev, &ctx.pipelines, &enc, .{
                     .format = fmt,
                     .xq = xq.t,
                     .w_gu_pack = w_gu_p.t,
@@ -2626,9 +3116,9 @@ fn runCoopFormatParity(alloc: std.mem.Allocator, fmt: hyb.HintPromptFormat) !voi
                     .tcount = tcount_ref.t,
                     .rmap = rmap_ref.t,
                     .act_sw = act_v2.t,
-                });
+                }, c.variant);
                 const want_substr: []const u8 = if (c.variant == .ko32_f2) "ko32_f2" else "ko64_f1";
-                try std.testing.expect(std.mem.indexOf(u8, s1_res.graph_name, want_substr) != null);
+                try std.testing.expect(std.mem.indexOf(u8, s1_name, want_substr) != null);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -2753,7 +3243,7 @@ fn runCoopFormatParity(alloc: std.mem.Allocator, fmt: hyb.HintPromptFormat) !voi
                     .ovf_val = ovf_val_ref.t,
                     .ovf_cnt = ovf_cnt_ref.t,
                 });
-                _ = try coop.encodeMoeCoopStage2Det5Hint4lB256(ctx.dev, &ctx.pipelines, &enc, .{
+                try TestPromptShim.coopS2(ctx.dev, &ctx.pipelines, &enc, .{
                     .format = fmt,
                     .variant = c.variant,
                     .act_q = act_q.t,
@@ -2902,7 +3392,7 @@ test "hint4v2 prompt parity: UnpackG16 HINT4/5/6 s16d16 0-ULP + 4096/8192/16384 
             {
                 var cb = try ctx.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
-                _ = try nax_int8.encodeHint4v2Unpack(ctx.dev, &ctx.pipelines, &enc, spec);
+                try TestPromptShim.unpack(ctx.dev, &ctx.pipelines, &enc, spec);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -2917,7 +3407,7 @@ test "hint4v2 prompt parity: UnpackG16 HINT4/5/6 s16d16 0-ULP + 4096/8192/16384 
                     {
                         var cb = try ctx.beginCommandBuffer(false);
                         var enc = try cb.beginCompute();
-                        _ = try nax_int8.encodeHint4v2UnpackWithPso(&enc, m_case.pso, spec);
+                        try TestPromptShim.unpackWithPso(&enc, m_case.pso, spec);
                         enc.end();
                         _ = try cb.commitAndWait();
                     }
@@ -3009,7 +3499,7 @@ test "hint4v2 prompt parity: UnpackG16 -> DirectB256 S1 & S2 end-to-end 0-ULP at
                     .rmap = rmap.t,
                     .act_sw = act_ref.t,
                 });
-                _ = try nax_int8.encodeHint4v2Unpack(ctx.dev, &ctx.pipelines, &enc, .{
+                try TestPromptShim.unpack(ctx.dev, &ctx.pipelines, &enc, .{
                     .format = fmt,
                     .w_pack = w_gu_p.t,
                     .m_scales = ms_gu8.t,
@@ -3116,7 +3606,7 @@ test "hint4v2 prompt parity: UnpackG16 -> DirectB256 S1 & S2 end-to-end 0-ULP at
                     .ovf_val = ovf_val_ref.t,
                     .ovf_cnt = ovf_cnt_ref.t,
                 });
-                _ = try nax_int8.encodeHint4v2Unpack(ctx.dev, &ctx.pipelines, &enc, .{
+                try TestPromptShim.unpack(ctx.dev, &ctx.pipelines, &enc, .{
                     .format = fmt,
                     .w_pack = w_dn_p.t,
                     .m_scales = ms_dn8.t,

@@ -28,6 +28,8 @@ const bf16_md = nax_bf16.moe_decode;
 const g = @import("moe_unified_graphs.zig");
 const base_dispatch = @import("dispatch.zig");
 
+const hint4l_moe_hybrid = @import("hint4l_moe_hybrid.zig");
+const HintPromptFormat = hint4l_moe_hybrid.HintPromptFormat;
 const op_contract = qs.op_contract;
 pub const DispatchError = base_dispatch.DispatchError;
 pub const DispatchResult = base_dispatch.DispatchResult;
@@ -192,21 +194,23 @@ fn buildMidFwhtFnConstants(key: MidFwhtFcKey) qs.Error!qs.FnConstants {
     return fc;
 }
 
-/// HINT4L and HINTv2 (4/5/6-bit) variants share one buffer slot layout; `hint{4,5,6}v2_s16d16`
-/// use 8-bit `u8` `w_ms` (`[E, N, K/16]`) and `w_q` row width `K * B / 8` bytes.
-fn isHint4(pack: Pack) bool {
-    return pack == .hint4l or pack == .hint4v2_s16d16 or pack == .hint5v2_s16d16 or pack == .hint6v2_s16d16;
-}
-fn isHint4M8(pack: Pack) bool {
-    return pack == .hint4v2_s16d16 or pack == .hint5v2_s16d16 or pack == .hint6v2_s16d16;
-}
-fn hintWeightBytesPerRow(pack: Pack, k_dim: u32) u32 {
+/// Maps a unified `Pack` to its single-owner `HintPromptFormat` table entry (`null` for `hint8`/`oq4e`).
+pub fn packHintFormat(pack: Pack) ?HintPromptFormat {
     return switch (pack) {
-        .hint4l, .hint4v2_s16d16 => (k_dim / 256) * 128,
-        .hint5v2_s16d16 => (k_dim / 256) * 160,
-        .hint6v2_s16d16 => (k_dim / 256) * 192,
+        .hint4l => .hint4l,
+        .hint4v2_s16d16 => .hint4v2_s16d16,
+        .hint5v2_s16d16 => .hint5v2_s16d16,
+        .hint6v2_s16d16 => .hint6v2_s16d16,
+        .hint8, .oq4e => null,
+    };
+}
+
+fn hintWeightBytesPerRow(pack: Pack, k_dim: u32) u32 {
+    if (packHintFormat(pack)) |fmt| return fmt.weightBytesPerRow(k_dim);
+    return switch (pack) {
         .hint8 => k_dim,
         .oq4e => k_dim / 8,
+        else => unreachable,
     };
 }
 comptime {
@@ -628,7 +632,7 @@ fn validateMoeUnifiedS1Dims(
             // FWHT-256 epilogue requires 256-multiple INTER and NS <= 16384 (tnx_sign_mask8_lut bound).
             if ((cfg.inter % 256) != 0 or cfg.inter > 16384) return error.InvalidShape;
             if ((cfg.ns % 256) != 0 or cfg.ns > 16384) return error.InvalidShape;
-            if (isHint4(cfg.pack) and (cfg.k_dim % 1024) != 0) return error.InvalidShape;
+            if (packHintFormat(cfg.pack) != null and (cfg.k_dim % 1024) != 0) return error.InvalidShape;
         },
         .oq4e => {
             // Q4-G64 FAST requires K % 512 == 0, INTER % 8 == 0; Q8-G128 FAST requires K % 256 == 0, NS % 8 == 0.
@@ -705,22 +709,20 @@ fn validateMoeUnifiedS1Dims(
             elems.set(.ws_sgu, try op_contract.checkedMulU64(nb, two_ns));
         },
         .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => {
+            const fmt = packHintFormat(cfg.pack).?;
+            const hf = fmt.facts();
+            if (!hf.served_expert_decode) return error.InvalidDType;
             if (wf.dtype != .uint8) return error.InvalidDType;
-            if (!op_contract.isByteOffsetAligned(wf, 16)) return error.InvalidShape;
-            const w_row_bytes = hintWeightBytesPerRow(cfg.pack, cfg.k_dim);
+            if (!op_contract.isByteOffsetAligned(wf, hf.w_align_bytes)) return error.InvalidShape;
+            const w_row_bytes = fmt.weightBytesPerRow(cfg.k_dim);
             if (wf.shape[0] != cfg.e_dim or wf.shape[1] != two_inter or wf.shape[2] != w_row_bytes) return error.InvalidShape;
             const msf = facts.get(.w_ms) orelse return error.InvalidShape;
             const wsf = facts.get(.w_s) orelse return error.InvalidShape;
             const wsgu = facts.get(.w_sgu) orelse return error.InvalidShape;
             const wssgu = facts.get(.ws_sgu) orelse return error.InvalidShape;
-            const ms_d2: u32 = if (isHint4M8(cfg.pack)) cfg.k_dim / 16 else nb;
-            if (isHint4M8(cfg.pack)) {
-                if (msf.dtype != .uint8) return error.InvalidDType;
-                if (!op_contract.isByteOffsetAligned(msf, 16)) return error.InvalidShape;
-            } else {
-                if (msf.dtype != .uint64) return error.InvalidDType;
-                if (!op_contract.isByteOffsetAligned(msf, 8)) return error.InvalidShape;
-            }
+            const ms_d2: u32 = fmt.msLastDim(cfg.k_dim);
+            if (msf.dtype != hf.ms_dtype) return error.InvalidDType;
+            if (!op_contract.isByteOffsetAligned(msf, hf.ms_align_bytes)) return error.InvalidShape;
             if (!op_contract.isByteOffsetAligned(wsf, 4) or
                 !op_contract.isByteOffsetAligned(wsgu, 16) or !op_contract.isByteOffsetAligned(wssgu, 4))
                 return error.InvalidShape;
@@ -1219,7 +1221,7 @@ fn validateMoeUnifiedS1RouterDims(
         .hint8, .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => {
             if ((cfg.inter % 256) != 0 or cfg.inter > 16384) return error.InvalidShape;
             if ((cfg.ns % 256) != 0 or cfg.ns > 16384) return error.InvalidShape;
-            if (isHint4(cfg.pack) and (cfg.k_dim % 1024) != 0) return error.InvalidShape;
+            if (packHintFormat(cfg.pack) != null and (cfg.k_dim % 1024) != 0) return error.InvalidShape;
         },
         .oq4e => {
             if ((cfg.k_dim % 512) != 0) return error.InvalidShape;
@@ -1315,22 +1317,20 @@ fn validateMoeUnifiedS1RouterDims(
             elems.set(.ws_sgu, try op_contract.checkedMulU64(nb, two_ns));
         },
         .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => {
+            const fmt = packHintFormat(cfg.pack).?;
+            const hf = fmt.facts();
+            if (!hf.served_expert_decode) return error.InvalidDType;
             if (wf.dtype != .uint8) return error.InvalidDType;
-            if (!op_contract.isByteOffsetAligned(wf, 16)) return error.InvalidShape;
-            const w_row_bytes = hintWeightBytesPerRow(cfg.pack, cfg.k_dim);
+            if (!op_contract.isByteOffsetAligned(wf, hf.w_align_bytes)) return error.InvalidShape;
+            const w_row_bytes = fmt.weightBytesPerRow(cfg.k_dim);
             if (wf.shape[0] != cfg.e_dim or wf.shape[1] != two_inter or wf.shape[2] != w_row_bytes) return error.InvalidShape;
             const msf = facts.get(.w_ms) orelse return error.InvalidShape;
             const wsf = facts.get(.w_s) orelse return error.InvalidShape;
             const wsgu = facts.get(.w_sgu) orelse return error.InvalidShape;
             const wssgu = facts.get(.ws_sgu) orelse return error.InvalidShape;
-            const ms_d2: u32 = if (isHint4M8(cfg.pack)) cfg.k_dim / 16 else nb;
-            if (isHint4M8(cfg.pack)) {
-                if (msf.dtype != .uint8) return error.InvalidDType;
-                if (!op_contract.isByteOffsetAligned(msf, 16)) return error.InvalidShape;
-            } else {
-                if (msf.dtype != .uint64) return error.InvalidDType;
-                if (!op_contract.isByteOffsetAligned(msf, 8)) return error.InvalidShape;
-            }
+            const ms_d2: u32 = fmt.msLastDim(cfg.k_dim);
+            if (msf.dtype != hf.ms_dtype) return error.InvalidDType;
+            if (!op_contract.isByteOffsetAligned(msf, hf.ms_align_bytes)) return error.InvalidShape;
             if (!op_contract.isByteOffsetAligned(wsf, 4) or
                 !op_contract.isByteOffsetAligned(wsgu, 16) or !op_contract.isByteOffsetAligned(wssgu, 4))
                 return error.InvalidShape;
@@ -1772,23 +1772,20 @@ fn validateMoeUnifiedS2Dims(
             elems.set(.ws_sdn, try op_contract.checkedMulU64(nb_s, cfg.h_dim));
         },
         .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => {
+            const fmt = packHintFormat(cfg.pack).?;
+            const hf = fmt.facts();
+            if (!hf.served_expert_decode) return error.InvalidDType;
             if (wf.dtype != .uint8) return error.InvalidDType;
-            const w_align: usize = if (isHint4M8(cfg.pack)) 16 else 8;
-            if (!op_contract.isByteOffsetAligned(wf, w_align)) return error.InvalidShape;
-            const w_row_bytes = hintWeightBytesPerRow(cfg.pack, cfg.inter);
+            if (!op_contract.isByteOffsetAligned(wf, hf.s2_w_align_bytes)) return error.InvalidShape;
+            const w_row_bytes = fmt.weightBytesPerRow(cfg.inter);
             if (wf.shape[0] != cfg.e_dim or wf.shape[1] != cfg.h_dim or wf.shape[2] != w_row_bytes) return error.InvalidShape;
             const msf = facts.get(.w_ms) orelse return error.InvalidShape;
             const wsf = facts.get(.w_s) orelse return error.InvalidShape;
             const wsdn = facts.get(.w_sdn) orelse return error.InvalidShape;
             const wssdn = facts.get(.ws_sdn) orelse return error.InvalidShape;
-            const ms_d2: u32 = if (isHint4M8(cfg.pack)) cfg.inter / 16 else nb;
-            if (isHint4M8(cfg.pack)) {
-                if (msf.dtype != .uint8) return error.InvalidDType;
-                if (!op_contract.isByteOffsetAligned(msf, 16)) return error.InvalidShape;
-            } else {
-                if (msf.dtype != .uint64) return error.InvalidDType;
-                if (!op_contract.isByteOffsetAligned(msf, 8)) return error.InvalidShape;
-            }
+            const ms_d2: u32 = fmt.msLastDim(cfg.inter);
+            if (msf.dtype != hf.ms_dtype) return error.InvalidDType;
+            if (!op_contract.isByteOffsetAligned(msf, hf.ms_align_bytes)) return error.InvalidShape;
             if (!op_contract.isByteOffsetAligned(wsf, 4) or
                 !op_contract.isByteOffsetAligned(wsdn, 16) or !op_contract.isByteOffsetAligned(wssdn, 4))
                 return error.InvalidShape;
@@ -3165,6 +3162,22 @@ test "nax_int8/moe_unified: fail-closed Form-2 & decode contracts" {
             .ns = 512,
             .e_dim = 32,
         }));
+
+        // S2 backward compatibility (S2): HINT4v2 S2 loads uint2 (8B), so 8B-aligned w_q is accepted (matching base 8bdc9f06).
+        {
+            var s2_h4_w8 = f_s16d16_s2;
+            var wq_8b = mk(&.{ 32, 2048, 256 }, .uint8, 5);
+            wq_8b.byte_offset = 8;
+            s2_h4_w8.set(.w_q, wq_8b);
+            _ = try op_contract.validate(&MOE_UNIFIED_S2_CONTRACT, .metal, &s2_h4_w8, .{
+                .pack = .hint4v2_s16d16,
+                .mode = .form2_m1_16,
+                .h_dim = 2048,
+                .inter = 512,
+                .ns = 512,
+                .e_dim = 32,
+            });
+        }
 
         // 7. HINT5v2 & HINT6v2 (`b256-plane` K*B/8, 16B align on w_q and w_ms) across S1 and S2.
         for ([_]Pack{ .hint5v2_s16d16, .hint6v2_s16d16 }) |pk| {

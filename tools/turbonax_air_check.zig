@@ -2368,6 +2368,99 @@ fn extractNormalizedFnAndAttrsIr(
     return out.toOwnedSlice(allocator);
 }
 
+/// Resolve a named LLVM metadata list (`!<name> = !{!A, !B, ...}`) to each referenced node's
+/// `= !{...}` payload in order, stripping volatile metadata slot numbers (`!A`, `!B`).
+fn appendResolvedNamedMetadata(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    ir_text: []const u8,
+    md_name: []const u8,
+) !void {
+    const prefix = try std.fmt.allocPrint(allocator, "!{s} = !{{", .{md_name});
+    defer allocator.free(prefix);
+    const pos = std.mem.indexOf(u8, ir_text, prefix) orelse return;
+    const line_end = std.mem.indexOfScalarPos(u8, ir_text, pos, '\n') orelse ir_text.len;
+    const list_body = ir_text[pos + prefix.len .. line_end];
+
+    var scan: usize = 0;
+    var idx: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, list_body, scan, '!')) |npos| {
+        var j = npos + 1;
+        while (j < list_body.len and isAsciiDigit(list_body[j])) : (j += 1) {}
+        if (j > npos + 1) {
+            const node_id = list_body[npos..j];
+            const node_hdr = try std.fmt.allocPrint(allocator, "\n{s} = ", .{node_id});
+            defer allocator.free(node_hdr);
+            if (std.mem.indexOf(u8, ir_text, node_hdr)) |dpos| {
+                const body_start = dpos + node_hdr.len;
+                const body_end = std.mem.indexOfScalarPos(u8, ir_text, body_start, '\n') orelse ir_text.len;
+                const hdr_line = try std.fmt.allocPrint(allocator, "!{s}[{d}] = ", .{ md_name, idx });
+                defer allocator.free(hdr_line);
+                try out.appendSlice(allocator, hdr_line);
+                try out.appendSlice(allocator, ir_text[body_start..body_end]);
+                try out.append(allocator, '\n');
+                idx += 1;
+            }
+        }
+        scan = j;
+    }
+}
+
+/// Extract normalized function body + attribute groups PLUS every module global (`@... = ...`)
+/// referenced by the function or carrying `section "air.fc_initializer"` (constant LUTs,
+/// matmul2d descriptors, TG statics, FC globals; excluding `@llvm.global_ctors` which embeds temp
+/// filenames) PLUS resolved `!air.function_constants` and `!air.compile_options` metadata.
+fn extractNormalizedKernelModuleIr(
+    allocator: std.mem.Allocator,
+    ir_text: []const u8,
+    fn_name: []const u8,
+) ![]u8 {
+    const fn_and_attrs = try extractNormalizedFnAndAttrsIr(allocator, ir_text, fn_name);
+    defer allocator.free(fn_and_attrs);
+
+    const local_pat = try std.fmt.allocPrint(allocator, "@_ZZ{d}{s}", .{ fn_name.len, fn_name });
+    defer allocator.free(local_pat);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    // 1. Referenced module globals & function-constant initializer globals.
+    var line_it = std.mem.splitScalar(u8, ir_text, '\n');
+    while (line_it.next()) |line| {
+        if (line.len < 4 or line[0] != '@') continue;
+        if (std.mem.startsWith(u8, line, "@llvm.global_ctors")) continue;
+        const eq_pos = std.mem.indexOf(u8, line, " = ") orelse continue;
+        const sym = line[0..eq_pos];
+        const norm_sym = if (std.mem.indexOf(u8, sym, local_pat) != null)
+            try std.mem.replaceOwned(u8, allocator, sym, local_pat, "@_ZZ__NORM_FN__")
+        else
+            null;
+        defer if (norm_sym) |ns| allocator.free(ns);
+
+        const lookup = norm_sym orelse sym;
+        const is_fc_init = std.mem.indexOf(u8, line, "section \"air.fc_initializer\"") != null;
+        if (is_fc_init or std.mem.indexOf(u8, fn_and_attrs, lookup) != null) {
+            if (std.mem.indexOf(u8, line, local_pat) != null) {
+                const norm_line = try std.mem.replaceOwned(u8, allocator, line, local_pat, "@_ZZ__NORM_FN__");
+                defer allocator.free(norm_line);
+                try out.appendSlice(allocator, norm_line);
+            } else {
+                try out.appendSlice(allocator, line);
+            }
+            try out.append(allocator, '\n');
+        }
+    }
+
+    // 2. Normalized function body + attribute groups.
+    try out.appendSlice(allocator, fn_and_attrs);
+
+    // 3. Resolved function-constant bindings & compile options metadata.
+    try appendResolvedNamedMetadata(allocator, &out, ir_text, "air.function_constants");
+    try appendResolvedNamedMetadata(allocator, &out, ir_text, "air.compile_options");
+
+    return out.toOwnedSlice(allocator);
+}
+
 fn printFirstDiffLine(ir_gen: []const u8, ir_direct: []const u8) void {
     var it_g = std.mem.splitScalar(u8, ir_gen, '\n');
     var it_d = std.mem.splitScalar(u8, ir_direct, '\n');
@@ -4766,6 +4859,11 @@ const DECODE_SCALE_SHIFT_CALLS_PLANE = [_][]const u8{
     "decode16_canonical(",
     "decode32_bf16_u4(",
 };
+const DECODE_SCALE_SHIFT_CALLS_RAW = [_][]const u8{
+    "decode8_scale_shift_raw(",
+    "decode16_raw(",
+    "unpack16_i8(",
+};
 
 fn sliceContainsAny(haystack: []const u8, needles: []const []const u8) bool {
     for (needles) |needle| {
@@ -4800,9 +4898,19 @@ fn mslActiveCanonicalDecode(msl: []const u8, calls_4b: bool, calls_plane: bool) 
 // Phase 1b: Permanent Base-8bdc9f06 Byte-for-Byte AIR Identity Proofs (34 Pipelines)
 // ---------------------------------------------------------------------------
 // Every pre-existing pipeline across the 10 expert cores reused for HINT5/HINT6 must compile to
-// byte-for-byte identical normalized LLVM AIR against its pinned base-8bdc9f06 generated .metal
-// reference (`tools/air_refs/base_8bdc9f06_*.metal.inc`, SHA-256 verified before compilation)
-// AND catch a live core mutation.
+// byte-for-byte identical normalized LLVM AIR (function body + attributes + referenced module
+// globals / constant LUTs + `!air.function_constants` + `!air.compile_options`) against its pinned
+// base-8bdc9f06 generated `.metal` reference (`tools/air_refs/base_8bdc9f06_*.metal.inc`, SHA-256
+// verified before compilation) AND catch live core, constant-LUT, and function-constant mutants.
+//
+// Exact base-reference capture receipt (`base = 8bdc9f067a177fa551872da5641c785de1a89dbd`):
+//   1. Checkout `8bdc9f067a177fa551872da5641c785de1a89dbd` and run
+//      `zig build -Dprecompile-metal=false` (materializing `turbonax_fusion_generated` `.metal`
+//      files under `.zig-cache/o/*/turbonax_fusion_generated/`).
+//   2. Split each of the 34 pre-existing expert `*_metal.metal` files at its common prelude into
+//      `tools/air_refs/base_8bdc9f06_prefix_{0,1}.metal.inc` + `base_8bdc9f06_<id>.metal.inc`
+//      such that `sha256(prefix + ref_body) == expected_full_sha256` matches the exact generated
+//      `.metal` file from `8bdc9f06` byte for byte.
 
 const BASE_8BDC9F06_PREFIXES = [2][]const u8{
     @embedFile("air_refs/base_8bdc9f06_prefix_0.metal.inc"),
@@ -4970,11 +5078,11 @@ fn runOneBaseAirProof(
     const fn_name = try std.fmt.allocPrint(allocator, "qs_fus__{s}", .{entry.id});
     defer allocator.free(fn_name);
 
-    const norm_ref = try extractNormalizedFnAndAttrsIr(allocator, out_ref.stdout, fn_name);
+    const norm_ref = try extractNormalizedKernelModuleIr(allocator, out_ref.stdout, fn_name);
     defer allocator.free(norm_ref);
-    const norm_cur = try extractNormalizedFnAndAttrsIr(allocator, out_cur.stdout, fn_name);
+    const norm_cur = try extractNormalizedKernelModuleIr(allocator, out_cur.stdout, fn_name);
     defer allocator.free(norm_cur);
-    const norm_mut = try extractNormalizedFnAndAttrsIr(allocator, out_mut.stdout, fn_name);
+    const norm_mut = try extractNormalizedKernelModuleIr(allocator, out_mut.stdout, fn_name);
     defer allocator.free(norm_mut);
 
     if (!std.mem.eql(u8, norm_ref, norm_cur)) {
@@ -5045,8 +5153,53 @@ fn runBase8bdc9f06AirProofs(
     }
     if (failed > 0) return first_err.?;
 
+    // Live module-level mutant proofs on `nax_int8_moe_unified_decode_s1_hint4l_bf16`:
+    // 1. Constant LUT global mutation (`TNX_MOEU_HINT4_LUT_G16_F32` first entry `-36.0f` -> `-37.0f`)
+    // 2. Function-constant index mutation (`tnx_fc_moeu_s1_k` `function_constant(0)` -> `function_constant(99)`)
+    {
+        const s1_id = "nax_int8_moe_unified_decode_s1_hint4l_bf16";
+        const s1_fn = "qs_fus__nax_int8_moe_unified_decode_s1_hint4l_bf16";
+        const cur_path = try std.fs.path.join(allocator, &.{ gen_dir, s1_id ++ "_metal.metal" });
+        defer allocator.free(cur_path);
+        const cur_src = try cwd.readFileAlloc(io, cur_path, allocator, .limited(MAX_SRC_BYTES));
+        defer allocator.free(cur_src);
+
+        var out_cur = try compileMetal4TextAirStdout(allocator, io, tc, cur_path, .mlx_safe, true, false, false);
+        defer out_cur.deinit(allocator);
+        const norm_cur = try extractNormalizedKernelModuleIr(allocator, out_cur.stdout, s1_fn);
+        defer allocator.free(norm_cur);
+
+        const lut_needle = "TNX_MOEU_HINT4_LUT_G16_F32[256] = {\n  -36.0f,";
+        const lut_repl = "TNX_MOEU_HINT4_LUT_G16_F32[256] = {\n  -37.0f,";
+        if (std.mem.indexOf(u8, cur_src, lut_needle) == null) return error.MissingMutantAnchor;
+        const lut_mut_src = try std.mem.replaceOwned(u8, allocator, cur_src, lut_needle, lut_repl);
+        defer allocator.free(lut_mut_src);
+        const lut_mut_path = try std.fs.path.join(allocator, &.{ work_dir, "air_base8bdc_lut_mut.metal" });
+        defer allocator.free(lut_mut_path);
+        try cwd.writeFile(io, .{ .sub_path = lut_mut_path, .data = lut_mut_src });
+        var out_lut = try compileMetal4TextAirStdout(allocator, io, tc, lut_mut_path, .mlx_safe, true, false, false);
+        defer out_lut.deinit(allocator);
+        const norm_lut = try extractNormalizedKernelModuleIr(allocator, out_lut.stdout, s1_fn);
+        defer allocator.free(norm_lut);
+        try checkMutantDiffers("base-8bdc9f06-lut-global-mutant", norm_cur, norm_lut);
+
+        const fc_needle = "tnx_fc_moeu_s1_k       [[function_constant(0)]]";
+        const fc_repl = "tnx_fc_moeu_s1_k       [[function_constant(99)]]";
+        if (std.mem.indexOf(u8, cur_src, fc_needle) == null) return error.MissingMutantAnchor;
+        const fc_mut_src = try std.mem.replaceOwned(u8, allocator, cur_src, fc_needle, fc_repl);
+        defer allocator.free(fc_mut_src);
+        const fc_mut_path = try std.fs.path.join(allocator, &.{ work_dir, "air_base8bdc_fc_mut.metal" });
+        defer allocator.free(fc_mut_path);
+        try cwd.writeFile(io, .{ .sub_path = fc_mut_path, .data = fc_mut_src });
+        var out_fc = try compileMetal4TextAirStdout(allocator, io, tc, fc_mut_path, .mlx_safe, true, false, false);
+        defer out_fc.deinit(allocator);
+        const norm_fc = try extractNormalizedKernelModuleIr(allocator, out_fc.stdout, s1_fn);
+        defer allocator.free(norm_fc);
+        try checkMutantDiffers("base-8bdc9f06-fc-metadata-mutant", norm_cur, norm_fc);
+    }
+
     std.debug.print(
-        "[turbonax-air-check] PASS (base-8bdc9f06-air-identity): {d}/{d} pre-existing expert pipelines byte-for-byte identical + {d}/{d} live mutants caught ({d} workers, {d:.1} ms)\n",
+        "[turbonax-air-check] PASS (base-8bdc9f06-air-identity): {d}/{d} pre-existing expert pipelines byte-for-byte identical (body+attrs+globals+FC metadata) + {d}/{d} core & 2/2 LUT/FC mutants caught ({d} workers, {d:.1} ms)\n",
         .{
             HINT_EXPERT_BASE_8BDC9F06_PROOFS.len,
             HINT_EXPERT_BASE_8BDC9F06_PROOFS.len,
@@ -5086,13 +5239,15 @@ fn irHasZeroCanonicalFadd(ir: []const u8) bool {
     return false;
 }
 
-/// Enforces that every shader referencing `decode8_scale_shift` (which relies on
-/// `(-0.0f) + (+0.0f) == +0.0f`) compiles without fast math (`.mlx_safe` or `.precise`),
-/// and that every active `Hint4v2` caller preserves `fadd <4 x float> ..., zeroinitializer` in AIR.
+/// Enforces that every shader referencing any HINTv2 formula decode (`decode8_scale_shift`,
+/// `decode16_canonical`, `decode32_bf16_u4`, `decode8_scale_shift_raw`, `decode16_raw`,
+/// `unpack16_i8`) compiles without fast math (`.mlx_safe` or `.precise`), and that every active
+/// canonical `+0.0f` caller preserves `fadd <4 x float> ..., zeroinitializer` in AIR.
 fn checkDecodeScaleShiftSafeMath(msl: []const u8, math_mode: MathMode, ir: []const u8) !void {
     const calls_4b = mslCallsOutsideHeader(msl, &DECODE_SCALE_SHIFT_CALLS_4B);
     const calls_plane = mslCallsOutsideHeader(msl, &DECODE_SCALE_SHIFT_CALLS_PLANE);
-    if (!calls_4b and !calls_plane) return;
+    const calls_raw = mslCallsOutsideHeader(msl, &DECODE_SCALE_SHIFT_CALLS_RAW);
+    if (!calls_4b and !calls_plane and !calls_raw) return;
     if (math_mode != .mlx_safe and math_mode != .precise) {
         return error.DecodeScaleShiftRequiresSafeMath;
     }
@@ -5118,11 +5273,24 @@ test "turbonax-air-check: decode8_scale_shift requires safe math mode and preser
         \\#ifndef TNX_HINT4V2_HALFBITS_DECODE_QKH_HPP
         \\static void decode8_scale_shift(uint w, float s, float d, float4& wa, float4& wb) { wa += 0.0f; }
         \\#endif // TNX_HINT4V2_HALFBITS_DECODE_QKH_HPP
-        \\void other_kernel() { decode8_scale_shift_raw(w, s, d, wa, wb); }
-        \\namespace qs_gen__demo { using L = Hint4v2UnpackG16Core; }
+        \\void other_kernel() { }
+        \\namespace qs_gen__demo { using L = OtherCore; }
     ;
-    // Header definition alone + _raw caller is allowed in any math mode without fadd zeroinitializer.
+    // Header definition alone with no outside call is allowed in any math mode.
     try checkDecodeScaleShiftSafeMath(hdr_only_msl, .fast, "define void @k() { ret void }");
+
+    // `_raw` and `unpack16_i8` callers (Coop / Unpack for HINT4/5/6v2) MUST compile with safe math,
+    // without requiring a `+0.0f` canonical fadd (their output is converted directly to int8).
+    const raw_unpack_msl =
+        \\#ifndef TNX_HINT4V2_HALFBITS_DECODE_QKH_HPP
+        \\static void unpack16_i8(uint w, float s, float d) {}
+        \\#endif // TNX_HINT4V2_HALFBITS_DECODE_QKH_HPP
+        \\void unpack_kernel() { HalfBitsPlaneDecode<5u>::unpack16_i8(p, s, d); }
+        \\namespace qs_gen__demo { using L = Hint5v2UnpackG16Core; }
+    ;
+    try checkDecodeScaleShiftSafeMath(raw_unpack_msl, .mlx_safe, "define void @k() { ret void }");
+    try std.testing.expectError(error.DecodeScaleShiftRequiresSafeMath, checkDecodeScaleShiftSafeMath(raw_unpack_msl, .fast, "define void @k() { ret void }"));
+    try std.testing.expectError(error.DecodeScaleShiftRequiresSafeMath, checkDecodeScaleShiftSafeMath(raw_unpack_msl, .relaxed, "define void @k() { ret void }"));
 
     const active_msl =
         \\#ifndef TNX_HINT4V2_HALFBITS_DECODE_QKH_HPP
@@ -5153,4 +5321,42 @@ test "turbonax-air-check: decode8_scale_shift requires safe math mode and preser
     ;
     try checkDecodeScaleShiftSafeMath(sibling_msl, .mlx_safe, bad_ir);
     try std.testing.expectError(error.DecodeScaleShiftRequiresSafeMath, checkDecodeScaleShiftSafeMath(sibling_msl, .fast, bad_ir));
+}
+
+test "turbonax-air-check: extractNormalizedKernelModuleIr catches LUT global and FC metadata mutations" {
+    const a = std.testing.allocator;
+    const base_ir =
+        \\@_ZL26TNX_MOEU_HINT4_LUT_G16_F32 = internal addrspace(2) constant [2 x float] [float -3.600000e+01, float -2.700000e+01]
+        \\@_Z16tnx_fc_moeu_s1_k.MTL_FC_INIT_0_j = constant i32 undef, section "air.fc_initializer", align 4
+        \\@llvm.global_ctors = appending global [1 x { i32, void ()*, i8* }] [{ i32, void ()*, i8* } { i32 65535, void ()* @_GLOBAL__sub_I_a.metal, i8* null }]
+        \\define void @qs_fus__demo() #0 {
+        \\  %p = getelementptr [2 x float], [2 x float] addrspace(2)* @_ZL26TNX_MOEU_HINT4_LUT_G16_F32, i32 0, i32 0
+        \\  ret void
+        \\}
+        \\attributes #0 = { nounwind }
+        \\!air.compile_options = !{!1}
+        \\!air.function_constants = !{!2}
+        \\!1 = !{!"air.compile.fast_math_disable"}
+        \\!2 = !{i32 addrspace(2)* @_Z16tnx_fc_moeu_s1_k.MTL_FC_INIT_0_j, !"uint", !"tnx_fc_moeu_s1_k", i32 0}
+        \\
+    ;
+    const same_diff_tmp = try std.mem.replaceOwned(u8, a, base_ir, "_GLOBAL__sub_I_a.metal", "_GLOBAL__sub_I_b.metal");
+    defer a.free(same_diff_tmp);
+    const lut_mut = try std.mem.replaceOwned(u8, a, base_ir, "-3.600000e+01", "-3.700000e+01");
+    defer a.free(lut_mut);
+    const fc_mut = try std.mem.replaceOwned(u8, a, base_ir, "i32 0}", "i32 99}");
+    defer a.free(fc_mut);
+
+    const n0 = try extractNormalizedKernelModuleIr(a, base_ir, "qs_fus__demo");
+    defer a.free(n0);
+    const n_same = try extractNormalizedKernelModuleIr(a, same_diff_tmp, "qs_fus__demo");
+    defer a.free(n_same);
+    const n_lut = try extractNormalizedKernelModuleIr(a, lut_mut, "qs_fus__demo");
+    defer a.free(n_lut);
+    const n_fc = try extractNormalizedKernelModuleIr(a, fc_mut, "qs_fus__demo");
+    defer a.free(n_fc);
+
+    try std.testing.expectEqualStrings(n0, n_same);
+    try std.testing.expect(!std.mem.eql(u8, n0, n_lut));
+    try std.testing.expect(!std.mem.eql(u8, n0, n_fc));
 }

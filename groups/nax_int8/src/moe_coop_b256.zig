@@ -634,6 +634,7 @@ fn validateCoopStage1Hint4lDims(
     const rmf = facts.get(.rmap) orelse return error.InvalidShape;
     const outf = facts.get(.act_sw) orelse return error.InvalidShape;
 
+    try hint4l_moe_hybrid.requireServedPromptFormat(fmt);
     const m = try op_contract.checkedPosDimU32(xqf.shape[0]);
     if (m < dom.min_m or m > dom.max_m) return error.InvalidShape;
     if (try op_contract.checkedPosDimU32(xqf.shape[1]) != dom.k_dim) return error.InvalidShape;
@@ -888,6 +889,7 @@ pub fn encodeMoeCoopStage1Hint4lB256Variant(
     variant: Stage1Hint4lVariant,
 ) dispatch.DispatchError!dispatch.DispatchResult {
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    try hint4l_moe_hybrid.requireServedPromptFormat(spec.format);
     const pso = try pipelines.getOrCompileBundle(dev, stage1Hint4Bundle(spec.format, variant));
     return encodeMoeCoopStage1Hint4lB256VariantWithPso(enc, pso, spec, variant);
 }
@@ -897,6 +899,7 @@ pub fn encodeMoeCoopStage1Hint4lB256WithPso(
     pso: qs.Pipeline,
     spec: CoopStage1Hint4lSpec,
 ) dispatch.DispatchError!dispatch.DispatchResult {
+    try hint4l_moe_hybrid.requireServedPromptFormat(spec.format);
     const m_rows = op_contract.checkedPosDimU32(spec.xq.facts().shape[0]) catch return error.InvalidShape;
     const variant = selectStage1Hint4lVariant(m_rows);
     return encodeMoeCoopStage1Hint4lB256VariantWithPso(enc, pso, spec, variant);
@@ -909,6 +912,7 @@ pub fn encodeMoeCoopStage1Hint4lB256(
     spec: CoopStage1Hint4lSpec,
 ) dispatch.DispatchError!dispatch.DispatchResult {
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    try hint4l_moe_hybrid.requireServedPromptFormat(spec.format);
     const m_rows = op_contract.checkedPosDimU32(spec.xq.facts().shape[0]) catch return error.InvalidShape;
     const variant = selectStage1Hint4lVariant(m_rows);
     return encodeMoeCoopStage1Hint4lB256Variant(dev, pipelines, enc, spec, variant);
@@ -1253,6 +1257,7 @@ fn validateCoopStage2Hint4lDims(
         try op_contract.checkedPosDimU32(aqf.shape[1]) != dom.k_in)
         return error.InvalidShape;
 
+    try hint4l_moe_hybrid.requireServedPromptFormat(meta.format);
     const e = try op_contract.checkedPosDimU32(wpf.shape[0]);
     if (e < dom.min_e or e > dom.max_e) return error.InvalidShape;
     const w_row_bytes: u32 = meta.format.weightBytesPerRow(dom.k_in);
@@ -1424,6 +1429,7 @@ pub fn coopPromptBundles(fmt: HintPromptFormat) [4]qs.KernelBundle {
 /// Prewarm all 4 inline Coop B256 prompt PSOs for `fmt` at load (`rt_jit == 0`).
 pub fn prewarmCoopPrompt(dev: qs.Device, cache: *qs.PipelineCache, fmt: HintPromptFormat) dispatch.DispatchError!void {
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    try hint4l_moe_hybrid.requireServedPromptFormat(fmt);
     for (coopPromptBundles(fmt)) |b| {
         _ = try cache.getOrCompileBundle(dev, b);
     }
@@ -1512,6 +1518,7 @@ pub fn encodeMoeCoopStage2Det5Hint4lB256(
     spec: CoopStage2Det5Hint4lSpec,
 ) dispatch.DispatchError!dispatch.DispatchResult {
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    try hint4l_moe_hybrid.requireServedPromptFormat(spec.format);
     const bundle = stage2Hint4Bundle(spec.format, spec.variant);
     const pso = try pipelines.getOrCompileBundle(dev, bundle);
     return encodeMoeCoopStage2Det5Hint4lB256WithPso(enc, pso, spec);
@@ -1882,19 +1889,13 @@ test "host: Coop Stage-1 HINT4L inline contract accepts min/max bounds and refus
         bad_s16_ms.set(.ms_gu, makeFacts(&.{ 2, 2 * INTER_DIM, K_DIM / 16 }, .uint8, 3, 8));
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE1_HINT4L_CONTRACT, .metal, &bad_s16_ms, .hint4v2_s16d16));
 
-        // HINT5v2 & HINT6v2: exact K*B/8 byte width accepted; wrong byte width and 8B misaligned `w_gu_pack` or `ms_gu` refused.
+        // Unserved prompt widths (HINT5v2 & HINT6v2 prior to M5 Ultra border sweep) fail closed on both S1 Coop contracts.
         for ([_]HintPromptFormat{ .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
             const wb: usize = fmt.weightBytesPerRow(K_DIM);
             var ok_w = ok_s16_al;
             ok_w.set(.w_gu_pack, makeFacts(&.{ 2, 2 * INTER_DIM, wb }, .uint8, 2, 0));
-            _ = try op_contract.validate(&COOP_STAGE1_HINT4L_CONTRACT, .metal, &ok_w, fmt);
-            try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE1_HINT4L_CONTRACT, .metal, &ok_s16_al, fmt));
-            var bad_w8 = ok_w;
-            bad_w8.set(.w_gu_pack, makeFacts(&.{ 2, 2 * INTER_DIM, wb }, .uint8, 2, 8));
-            try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE1_HINT4L_CONTRACT, .metal, &bad_w8, fmt));
-            var bad_m8 = ok_w;
-            bad_m8.set(.ms_gu, makeFacts(&.{ 2, 2 * INTER_DIM, K_DIM / 16 }, .uint8, 3, 8));
-            try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE1_HINT4L_CONTRACT, .metal, &bad_m8, fmt));
+            try std.testing.expectError(error.InvalidDType, op_contract.validate(&COOP_STAGE1_HINT4L_KO32_CONTRACT, .metal, &ok_w, fmt));
+            try std.testing.expectError(error.InvalidDType, op_contract.validate(&COOP_STAGE1_HINT4L_KO64_CONTRACT, .metal, &ok_w, fmt));
         }
     }
 
@@ -2050,20 +2051,13 @@ test "host: Coop Stage-2 DET5 HINT4L inline contract accepts min/max bounds for 
             bad_s16_ms.set(.ms_dn, makeFacts(&.{ 2, K_DIM, INTER_DIM / 16 }, .uint8, 3, 8));
             try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE2_DET5_HINT4L_CONTRACT, .metal, &bad_s16_ms, m_s16));
 
-            // HINT5v2 & HINT6v2: exact K*B/8 byte width accepted; wrong byte width and 8B misaligned `w_dn_pack` or `ms_dn` refused.
+            // Unserved prompt widths (HINT5v2 & HINT6v2 prior to M5 Ultra border sweep) fail closed on S2 Coop contract.
             for ([_]HintPromptFormat{ .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
                 const m_fmt: Stage2Hint4Meta = .{ .variant = variant, .format = fmt };
                 const wb: usize = fmt.weightBytesPerRow(INTER_DIM);
                 var ok_w = ok_s16_al;
                 ok_w.set(.w_dn_pack, makeFacts(&.{ 2, K_DIM, wb }, .uint8, 2, 0));
-                _ = try op_contract.validate(&COOP_STAGE2_DET5_HINT4L_CONTRACT, .metal, &ok_w, m_fmt);
-                try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE2_DET5_HINT4L_CONTRACT, .metal, &ok_s16_al, m_fmt));
-                var bad_w8 = ok_w;
-                bad_w8.set(.w_dn_pack, makeFacts(&.{ 2, K_DIM, wb }, .uint8, 2, 8));
-                try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE2_DET5_HINT4L_CONTRACT, .metal, &bad_w8, m_fmt));
-                var bad_m8 = ok_w;
-                bad_m8.set(.ms_dn, makeFacts(&.{ 2, K_DIM, INTER_DIM / 16 }, .uint8, 3, 8));
-                try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE2_DET5_HINT4L_CONTRACT, .metal, &bad_m8, m_fmt));
+                try std.testing.expectError(error.InvalidDType, op_contract.validate(&COOP_STAGE2_DET5_HINT4L_CONTRACT, .metal, &ok_w, m_fmt));
             }
         }
 

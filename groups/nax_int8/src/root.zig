@@ -224,70 +224,87 @@ test "nax_int8: HINTv2 s16d16 exact spec hex literals, safe math mode, format fa
     const Cases = [_]struct {
         fmt: HintPromptFormat,
         tag: []const u8,
+        hook_tag: []const u8,
+        param_spec: []const u8,
         kscale: []const u8,
         kshift: []const u8,
     }{
         .{
             .fmt = .hint4v2_s16d16,
             .tag = "hint4v2_s16d16",
+            .hook_tag = "Hint4v2",
+            .param_spec = "struct Hint4v2S16D16Params {",
             .kscale = "0x1.0f06b0p+14f",
             .kshift = "0x1.4a1c1ep+0f",
         },
         .{
             .fmt = .hint5v2_s16d16,
             .tag = "hint5v2_s16d16",
+            .hook_tag = "Hint5v2",
+            .param_spec = "struct HintV2Params<5u> {",
             .kscale = "0x1.7e9caap+13f",
             .kshift = "0x1.cfb9c8p-1f",
         },
         .{
             .fmt = .hint6v2_s16d16,
             .tag = "hint6v2_s16d16",
+            .hook_tag = "Hint6v2",
+            .param_spec = "struct HintV2Params<6u> {",
             .kscale = "0x1.7f7e50p+13f",
             .kshift = "0x1.4099bap-1f",
         },
     };
 
-    for (Cases) |tc| {
-        const h_bundles = hybridPromptBundles(tc.fmt);
-        for (h_bundles) |b| {
+    const checkBundle = struct {
+        fn run(b: qs.KernelBundle, hook_tag: []const u8, param_spec: []const u8, kscale: []const u8, kshift: []const u8) !void {
             const src = b.msl_source orelse return error.TestUnexpectedResult;
             try std.testing.expect(b.math_mode == .mlx_safe or b.math_mode == .precise);
-            try std.testing.expect(std.mem.indexOf(u8, src, tc.kscale) != null);
-            try std.testing.expect(std.mem.indexOf(u8, src, tc.kshift) != null);
+            const p_start = std.mem.indexOf(u8, src, param_spec) orelse return error.TestUnexpectedResult;
+            const p_end = std.mem.indexOfPos(u8, src, p_start, "};") orelse return error.TestUnexpectedResult;
+            const p_body = src[p_start..p_end];
+            try std.testing.expect(std.mem.indexOf(u8, p_body, kscale) != null);
+            try std.testing.expect(std.mem.indexOf(u8, p_body, kshift) != null);
+            const gen_start = std.mem.indexOf(u8, src, "namespace qs_gen__") orelse return error.TestUnexpectedResult;
+            try std.testing.expect(std.mem.indexOf(u8, src[gen_start..], hook_tag) != null);
         }
-        const c_bundles = coopPromptBundles(tc.fmt);
-        for (c_bundles) |b| {
-            const src = b.msl_source orelse return error.TestUnexpectedResult;
-            try std.testing.expect(std.mem.indexOf(u8, src, tc.kscale) != null);
-            try std.testing.expect(std.mem.indexOf(u8, src, tc.kshift) != null);
-        }
-        const u_bundle = try hint4v2UnpackBundle(tc.fmt);
-        const u_src = u_bundle.msl_source orelse return error.TestUnexpectedResult;
-        try std.testing.expect(std.mem.indexOf(u8, u_src, tc.kscale) != null);
-        try std.testing.expect(std.mem.indexOf(u8, u_src, tc.kshift) != null);
+    }.run;
+
+    for (Cases) |tc| {
+        for (hybridPromptBundles(tc.fmt)) |b| try checkBundle(b, tc.hook_tag, tc.param_spec, tc.kscale, tc.kshift);
+        for (coopPromptBundles(tc.fmt)) |b| try checkBundle(b, tc.hook_tag, tc.param_spec, tc.kscale, tc.kshift);
+        try checkBundle(try hint4v2UnpackBundle(tc.fmt), tc.hook_tag, tc.param_spec, tc.kscale, tc.kshift);
 
         var unified_count: usize = 0;
         for (moeUnifiedAllServedBundles()) |b| {
             const fn_name: []const u8 = b.fn_name_z;
             if (std.mem.indexOf(u8, fn_name, tc.tag) != null) {
                 unified_count += 1;
-                const src = b.msl_source orelse return error.TestUnexpectedResult;
-                try std.testing.expect(b.math_mode == .mlx_safe or b.math_mode == .precise);
-                try std.testing.expect(std.mem.indexOf(u8, src, tc.kscale) != null);
-                try std.testing.expect(std.mem.indexOf(u8, src, tc.kshift) != null);
+                try checkBundle(b, tc.hook_tag, tc.param_spec, tc.kscale, tc.kshift);
             }
         }
         try std.testing.expectEqual(@as(usize, 3), unified_count);
     }
 
-    // Single-owner format facts match docs/formats/hint-v2.md (#301).
+    // Single-owner format facts match docs/formats/hint-v2.md (#301) and moe_unified Pack mapping.
     try std.testing.expectEqual(@as(u16, 128), hintFormatFacts(.hint4v2_s16d16).block_bytes);
     try std.testing.expectEqual(@as(u16, 160), hintFormatFacts(.hint5v2_s16d16).block_bytes);
     try std.testing.expectEqual(@as(u16, 192), hintFormatFacts(.hint6v2_s16d16).block_bytes);
+    try std.testing.expectEqual(@as(usize, 8), hintFormatFacts(.hint4l).s2_w_align_bytes);
+    try std.testing.expectEqual(@as(usize, 8), hintFormatFacts(.hint4v2_s16d16).s2_w_align_bytes);
+    try std.testing.expectEqual(@as(usize, 16), hintFormatFacts(.hint5v2_s16d16).s2_w_align_bytes);
+    try std.testing.expectEqual(@as(usize, 16), hintFormatFacts(.hint6v2_s16d16).s2_w_align_bytes);
+    try std.testing.expectEqual(@as(u32, 8), HintPromptFormat.hint4l.msLastDim(2048));
+    try std.testing.expectEqual(@as(u32, 128), HintPromptFormat.hint4v2_s16d16.msLastDim(2048));
+    try std.testing.expectEqual(@as(u32, 128), HintPromptFormat.hint5v2_s16d16.msLastDim(2048));
+    try std.testing.expectEqual(@as(u32, 128), HintPromptFormat.hint6v2_s16d16.msLastDim(2048));
+    try std.testing.expect(hintFormatFacts(.hint5v2_s16d16).served_expert_decode);
+    try std.testing.expect(hintFormatFacts(.hint6v2_s16d16).served_expert_decode);
     try std.testing.expectEqualStrings("hint5v2-g16-m8", hintFormatFacts(.hint5v2_s16d16).format_name);
     try std.testing.expectEqualStrings("hint6v2-g16-m8", hintFormatFacts(.hint6v2_s16d16).format_name);
     try std.testing.expect(!hintFormatFacts(.hint5v2_s16d16).served_expert_prompt);
     try std.testing.expect(!hintFormatFacts(.hint6v2_s16d16).served_expert_prompt);
+    try std.testing.expectEqual(HintPromptFormat.hint5v2_s16d16, moe_unified.packHintFormat(.hint5v2_s16d16).?);
+    try std.testing.expectEqual(HintPromptFormat.hint6v2_s16d16, moe_unified.packHintFormat(.hint6v2_s16d16).?);
 
     // Single-owner picker agrees with EVERY encoder's domain and variant selector at EVERY border.
     const hdom = hint4l_moe_hybrid.HINT4L_HYBRID_DOMAIN;

@@ -3,7 +3,7 @@
 // decoders and scale/shift parameter formulas.
 //
 // Reference spec & packed decoder (`davidtai/turbonax#301`):
-//   - Formula & hex constants : `tools/quantize/formats/formula_lut.py:85-133`
+//   - Formula & hex constants : `tools/quantize/formats/formula_lut.py:141-171` (`verify_f32_fma` `:106-138`)
 //       s = float((sel & 15) + b) * kScale
 //       d = fma(float(sel >> 4), 2.0f * kShift, -15.0f * kShift)
 //       q = rint(fma(h, s, d))
@@ -101,7 +101,7 @@ struct HalfBitsDecode {
 
 /// HINT4v2 (16s x 16d, 4.625 bpw, `halfbits-s384-o192-ns16-nd16-b13-d18-abs`):
 /// 8-bit `u8` selector (`[E, N, K/16]`): low 4 bits = scale `m` in `0..15`, high 4 bits = shift `k` in `0..15`.
-/// Exact FMA order verified against all 4096 `(sel, code)` f64 levels (`tools/quantize/formats/formula_lut.py:100-133`).
+/// Exact FMA order verified against all 4096 `(sel, code)` f64 levels (`tools/quantize/formats/formula_lut.py:106-138`, constants `:141-171`).
 struct Hint4v2S16D16Params {
     QS_STATIC_CONSTEXPR bool kMs8Bit = true;
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
@@ -115,7 +115,8 @@ struct Hint4v2S16D16Params {
 };
 
 /// Width-parameterized HINT v2 (`b256-plane`, 16s x 16d) constants & bit-plane layout descriptors.
-/// Exact constants from `tools/quantize/formats/formula_lut.py:121-133` and `block_lut.py:345-370`.
+/// Exact per-width specs & constants from `tools/quantize/formats/formula_lut.py:141-171`
+/// (`HINT{3,4,5,6}V2_TABLE`, `HINT_V2_CONSTANTS_HEX`) and `block_lut.py:345-370`.
 template <qs_u32 Bits>
 struct HintV2Params;
 
@@ -238,7 +239,7 @@ struct HalfBitsPlaneDecode<5u> {
     static QS_DEVICE QS_FORCEINLINE Pack16 sub0_of(Pack32 p) { return { p.lo.xy, ushort(p.hi & 0xFFFFu) }; }
     static QS_DEVICE QS_FORCEINLINE Pack16 sub1_of(Pack32 p) { return { p.lo.zw, ushort(p.hi >> 16u) }; }
 
-    /// Exact formula matching `formula_lut.py:100-133` (`verify_f32_fma`: 0/8192 diffs vs f64 `table()`).
+    /// Exact formula matching `formula_lut.py:106-138` (`verify_f32_fma`: 0/8192 diffs vs f64 `table()`).
     static QS_DEVICE QS_FORCEINLINE void decode16_raw(
         Pack16 p, float s, float d,
         thread metal::float4& w0, thread metal::float4& w1,
@@ -341,7 +342,7 @@ struct HalfBitsPlaneDecode<6u> {
     static QS_DEVICE QS_FORCEINLINE Pack16 sub0_of(Pack32 p) { return { p.lo.xy, p.hi.x }; }
     static QS_DEVICE QS_FORCEINLINE Pack16 sub1_of(Pack32 p) { return { p.lo.zw, p.hi.y }; }
 
-    /// Exact formula matching `formula_lut.py:100-133` (`verify_f32_fma`: 0/16384 diffs vs f64 `table()`).
+    /// Exact formula matching `formula_lut.py:106-138` (`verify_f32_fma`: 0/16384 diffs vs f64 `table()`).
     static QS_DEVICE QS_FORCEINLINE void decode16_raw(
         Pack16 p, float s, float d,
         thread metal::float4& w0, thread metal::float4& w1,
@@ -445,7 +446,7 @@ struct HalfBitsPlaneDecode<3u> {
     static QS_DEVICE QS_FORCEINLINE Pack16 sub0_of(Pack32 p) { return { p.lo.x, ushort(p.hi & 0xFFFFu) }; }
     static QS_DEVICE QS_FORCEINLINE Pack16 sub1_of(Pack32 p) { return { p.lo.y, ushort(p.hi >> 16u) }; }
 
-    /// Exact formula matching `formula_lut.py:100-133` (`verify_f32_fma`: 0/2048 diffs vs f64 `table()`).
+    /// Exact formula matching `formula_lut.py:106-138` (`verify_f32_fma`: 0/2048 diffs vs f64 `table()`).
     static QS_DEVICE QS_FORCEINLINE void decode16_raw(
         Pack16 p, float s, float d,
         thread metal::float4& w0, thread metal::float4& w1,

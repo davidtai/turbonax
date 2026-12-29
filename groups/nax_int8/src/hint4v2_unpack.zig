@@ -49,6 +49,7 @@ pub fn hint4v2UnpackBundle(fmt: HintPromptFormat) op_contract.Error!qs.KernelBun
 }
 
 pub fn prewarmHint4v2Unpack(dev: qs.Device, cache: *qs.PipelineCache, fmt: HintPromptFormat) dispatch.DispatchError!void {
+    try hint4l_moe_hybrid.requireServedPromptFormat(fmt);
     const bundle = try hint4v2UnpackBundle(fmt);
     _ = try cache.getOrCompileBundle(dev, bundle);
 }
@@ -94,6 +95,7 @@ fn validateHint4v2UnpackDims(
     facts: *const op_contract.Facts(Hint4v2UnpackArg),
     meta: Hint4v2UnpackMeta,
 ) op_contract.Error!op_contract.Need(Hint4v2UnpackArg, Hint4v2UnpackDims) {
+    try hint4l_moe_hybrid.requireServedPromptFormat(meta.format);
     if (meta.format == .hint4l) return error.InvalidDType;
     if (meta.total_rows == 0 or meta.k_dim < 256 or (meta.k_dim % 256) != 0) return error.InvalidShape;
 
@@ -101,11 +103,11 @@ fn validateHint4v2UnpackDims(
     const mf = facts.get(.m_scales) orelse return error.InvalidShape;
     const qf = facts.get(.q_out) orelse return error.InvalidShape;
 
-    const m_want_dt: op_contract.DType = if (meta.format.isMs8Bit()) .uint8 else .uint64;
-    if (mf.dtype != m_want_dt) return error.InvalidDType;
-    if (!op_contract.isByteOffsetAligned(wf, 16) or !op_contract.isByteOffsetAligned(qf, 16))
+    const hf = meta.format.facts();
+    if (mf.dtype != hf.ms_dtype) return error.InvalidDType;
+    if (!op_contract.isByteOffsetAligned(wf, hf.w_align_bytes) or !op_contract.isByteOffsetAligned(qf, 16))
         return error.InvalidShape;
-    if (!op_contract.isByteOffsetAligned(mf, meta.format.msAlignBytes()))
+    if (!op_contract.isByteOffsetAligned(mf, hf.ms_align_bytes))
         return error.InvalidShape;
 
     const rows: u64 = meta.total_rows;
@@ -248,6 +250,7 @@ pub fn encodeHint4v2Unpack(
     enc: *qs.Encoder,
     spec: Hint4v2UnpackSpec,
 ) dispatch.DispatchError!dispatch.DispatchResult {
+    try hint4l_moe_hybrid.requireServedPromptFormat(spec.format);
     const bundle = try hint4v2UnpackBundle(spec.format);
     const pso = try cache.getOrCompileBundle(dev, bundle);
     return encodeHint4v2UnpackWithPso(enc, pso, spec);
@@ -316,7 +319,7 @@ test "hint4v2_unpack: s16d16 contract accepts valid shapes and refuses mismatche
     bad_alias.set(.q_out, fakeFacts(&.{ 256, 1024, k }, .int8, 1, 0));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &bad_alias, .{ .format = .hint4v2_s16d16, .total_rows = rows, .k_dim = k }));
 
-    // HINT5v2 (K*5/8) & HINT6v2 (K*6/8): accept exact width, refuse wrong width and 8B misalignment on w_pack & m_scales.
+    // Unserved prompt widths (HINT5v2 & HINT6v2 prior to M5 Ultra border sweep) fail closed before dispatch.
     for ([_]HintPromptFormat{ .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
         const w_cols: usize = fmt.weightBytesPerRow(k);
         const f_ok = op_contract.Facts(Hint4v2UnpackArg).init(.{
@@ -324,18 +327,6 @@ test "hint4v2_unpack: s16d16 contract accepts valid shapes and refuses mismatche
             .m_scales = fakeFacts(&.{ 256, 1024, k / 16 }, .uint8, 2, 0),
             .q_out = fakeFacts(&.{ 256, 1024, k }, .int8, 3, 0),
         });
-        const v_ok = try op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f_ok, .{ .format = fmt, .total_rows = rows, .k_dim = k });
-        try std.testing.expectEqual(@as(u32, 4096), v_ok.dims.total_blocks);
-
-        // Wrong w_pack byte width (4-bit K/2 passed for 5/6-bit) fails closed.
-        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f_s16, .{ .format = fmt, .total_rows = rows, .k_dim = k }));
-
-        var bad_w8 = f_ok;
-        bad_w8.set(.w_pack, fakeFacts(&.{ 256, 1024, w_cols }, .uint8, 1, 8));
-        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &bad_w8, .{ .format = fmt, .total_rows = rows, .k_dim = k }));
-
-        var bad_m8 = f_ok;
-        bad_m8.set(.m_scales, fakeFacts(&.{ 256, 1024, k / 16 }, .uint8, 2, 8));
-        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &bad_m8, .{ .format = fmt, .total_rows = rows, .k_dim = k }));
+        try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f_ok, .{ .format = fmt, .total_rows = rows, .k_dim = k }));
     }
 }
