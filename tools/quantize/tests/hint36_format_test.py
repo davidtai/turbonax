@@ -16,40 +16,49 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import hint4_v2 as h4v2  # noqa: E402
 import hint_v2 as hv2  # noqa: E402
 import splice_trunk as st  # noqa: E402
-from formats.block_lut import b256_plane_block_bytes, pack_codes_b256_plane, unpack_codes_b256_plane  # noqa: E402
+from formats.block_lut import (  # noqa: E402
+    b256_plane_block_bytes,
+    pack_codes_b256_plane,
+    pack_mscales_g8_m5,
+    unpack_codes_b256_plane,
+    unpack_mscales_g8_m5,
+)
 from formats.formula_lut import HINT_V2_CONSTANTS_HEX, HINT_V2_TABLES, parse  # noqa: E402
 
-# bits: name, step, off, b, k_scale, k_shift, distance of the closest level from a rounding tie, pairs that round to
-# -0.0, sha256 of the int8 level table [256, 2^bits]
+# bits: name, step, off, ns, nd, b, k_scale, k_shift, distance of the closest level from a rounding tie, pairs that
+# round to -0.0, sha256 of the int8 level table [ns*nd, 2^bits]
 SPEC = {
-    3: ("halfbits-w3-s672-o320-ns16-nd16-b10-d26-abs", 672, 320, 10, "0x1.9225a0p+14", "0x1.be8cfap+0", 7.30e-4, 9,
-        "3f50b2d71d453c717425d89ba359994a26c35f06d37eb0a9af24d373fd011cd5"),
-    4: ("halfbits-s384-o192-ns16-nd16-b13-d18-abs", 384, 192, 13, "0x1.0f06b0p+14", "0x1.4a1c1ep+0", 2.59e-4, 16,
-        "0e7a84528fea7ce9a4a66a2f9001367d61b5b54fcf74aed8bb216321232f629e"),
-    5: ("halfbits-w5-s212-o80-ns16-nd16-b17-d12-abs", 212, 80, 17, "0x1.7e9caap+13", "0x1.cfb9c8p-1", 3.52e-4, 36,
-        "a50643c4eff5a3370f5ec71e71a6bb5d84c75056feb6d39565285c9edb389c49"),
-    6: ("halfbits-w6-s104-o40-ns16-nd16-b18-d08-abs", 104, 40, 18, "0x1.7f7e50p+13", "0x1.4099bap-1", 2.47e-4, 75,
-        "f1d4fe8d38b5f297f87ab8d6604bcb7e40060e5a5776946ec65fb16e0a86b8b5"),
+    2: ("halfbits-w2-s1792-o1536-ns4-nd8-b3-d44-abs", 1792, 1536, 4, 8, 3, "0x1.77b426p+15", "0x1.623c24p+2",
+        7.14e-3, 0, "e69cecb6748a8ff712b2b0082796c9d27fe0e279f5e1baf8e787066a50cac90f"),
+    3: ("halfbits-w3-s672-o320-ns16-nd16-b10-d26-abs", 672, 320, 16, 16, 10, "0x1.9225a0p+14", "0x1.be8cfap+0",
+        7.30e-4, 9, "3f50b2d71d453c717425d89ba359994a26c35f06d37eb0a9af24d373fd011cd5"),
+    4: ("halfbits-s384-o192-ns16-nd16-b13-d18-abs", 384, 192, 16, 16, 13, "0x1.0f06b0p+14", "0x1.4a1c1ep+0",
+        2.59e-4, 16, "0e7a84528fea7ce9a4a66a2f9001367d61b5b54fcf74aed8bb216321232f629e"),
+    5: ("halfbits-w5-s212-o80-ns16-nd16-b17-d12-abs", 212, 80, 16, 16, 17, "0x1.7e9caap+13", "0x1.cfb9c8p-1",
+        3.52e-4, 36, "a50643c4eff5a3370f5ec71e71a6bb5d84c75056feb6d39565285c9edb389c49"),
+    6: ("halfbits-w6-s104-o40-ns16-nd16-b18-d08-abs", 104, 40, 16, 16, 18, "0x1.7f7e50p+13", "0x1.4099bap-1",
+        2.47e-4, 75, "f1d4fe8d38b5f297f87ab8d6604bcb7e40060e5a5776946ec65fb16e0a86b8b5"),
 }
 
 
 def spec_values(bits):
-    """fma(h, (m + b) * k_scale, fma(k, 2 * k_shift, -15 * k_shift)) as f32 [256, 2^bits], from the hex constants."""
-    _, step, off, b, ks, kd = SPEC[bits][:6]
+    """fma(h, (m + b) * k_scale, fma(k, 2 * k_shift, -(nd - 1) * k_shift)) as f32 [ns*nd, 2^bits], from hex constants."""
+    _, step, off, ns, nd, b, ks, kd = SPEC[bits][:8]
     ks, kd = np.float32(float.fromhex(ks)), np.float32(float.fromhex(kd))
     c = np.arange(1 << bits)
     half = ((c & ((1 << (bits - 1)) - 1)) * step + off) | ((c >> (bits - 1)) << 15)
     h = half.astype(np.uint16).view(np.float16).astype(np.float64)
-    n = np.arange(16, dtype=np.float32)
-    s = ((n + np.float32(b)) * ks).astype(np.float64)
-    d = (n.astype(np.float64) * np.float64(np.float32(2) * kd) + np.float64(np.float32(-15) * kd)).astype(np.float32)
-    return (h * s[None, :, None] + d[:, None, None].astype(np.float64)).astype(np.float32).reshape(256, 1 << bits)
+    m = np.arange(ns, dtype=np.float32)
+    k = np.arange(nd, dtype=np.float32)
+    s = ((m + np.float32(b)) * ks).astype(np.float64)
+    d = (k.astype(np.float64) * np.float64(np.float32(2) * kd) + np.float64(np.float32(-(nd - 1)) * kd)).astype(np.float32)
+    return (h * s[None, :, None] + d[:, None, None].astype(np.float64)).astype(np.float32).reshape(ns * nd, 1 << bits)
 
 
 def bit_position(bits, w, bit):
     """(byte, bit) of one bit of weight w's code in its 256-weight block."""
     g, j = divmod(w, 16)
-    lo_bits = 2 if bits == 3 else 4
+    lo_bits = 2 if bits in (2, 3) else 4
     if bit < lo_bits:
         base, field, pos = 0, lo_bits, bit
     else:
@@ -73,9 +82,10 @@ def spec_pack(codes, bits):
 def levels():
     assert set(HINT_V2_TABLES) == set(HINT_V2_CONSTANTS_HEX) == set(SPEC)
     failed = []
-    for bits, (name, _, _, _, ks, kd, tie, neg_zero, sha) in SPEC.items():
+    for bits, (name, _, _, _, _, _, ks, kd, tie, neg_zero, sha) in SPEC.items():
         f = HINT_V2_TABLES[bits]
         assert f.name == name and parse(name) == f and HINT_V2_CONSTANTS_HEX[bits] == (ks, kd), name
+        assert f.verify_f32_fma() == (0, 0, 0), f"HINT{bits}: f32 FMA/muladd mismatch"
         v = spec_values(bits)
         q = np.rint(v)
         t = f.table()
@@ -106,28 +116,43 @@ def packing():
         two = rng.integers(0, 1 << bits, (3, 512), dtype=np.uint8)
         want = np.concatenate([spec_pack(two[:, :256], bits), spec_pack(two[:, 256:], bits)], axis=1)
         assert np.array_equal(pack_codes_b256_plane(two, bits), want), f"HINT{bits}: the planes are per 256-weight block"
+    # Verify HINT2 G8 5-bit split-plane selector packing (20 B / 256w) round-trips bit-for-bit.
+    sels = rng.integers(0, 32, (4, 64), dtype=np.uint8)
+    packed_ms = pack_mscales_g8_m5(sels)
+    assert packed_ms.shape == (4, 40) and np.array_equal(unpack_mscales_g8_m5(packed_ms), sels)
 
 
 def decode():
     """Every (selector, code) pair through decode_packed, as an expert bank and as a trunk linear."""
     for bits in SPEC:
-        n_codes = max(16, 1 << bits)
-        codes = np.tile(np.arange(n_codes, dtype=np.uint8) % (1 << bits), 256)
-        sel = np.repeat(np.arange(256, dtype=np.uint8), n_codes // 16)
+        gs = 8 if bits == 2 else 16
+        n_rows = SPEC[bits][3] * SPEC[bits][4]
+        n_codes = max(gs, 1 << bits)
+        # Ensure K is a multiple of 256 and covers all (row, code) pairs.
+        n_grps_per_row = n_codes // gs
+        reps = max(1, 256 // (n_rows * n_codes))
+        codes = np.tile(np.arange(n_codes, dtype=np.uint8) % (1 << bits), n_rows * reps)
+        sel = np.tile(np.repeat(np.arange(n_rows, dtype=np.uint8), n_grps_per_row), reps)
         sel2 = np.stack([sel, sel[::-1]])
         codes2 = np.stack([codes, codes])
         packed = np.stack([spec_pack(r.reshape(-1, 256), bits).reshape(-1) for r in codes2])
-        want = np.rint(spec_values(bits)).astype(np.int8)[np.repeat(sel2, 16, axis=1), codes2]
+        want = np.rint(spec_values(bits)).astype(np.int8)[np.repeat(sel2, gs, axis=1), codes2]
         t = HINT_V2_TABLES[bits].table()
-        assert np.array_equal(hv2.decode_packed(packed[None], sel2[None], t, bits, stacked=True)[0], want), f"HINT{bits} bank"
-        ms = np.ascontiguousarray(sel2.T)
-        assert np.array_equal(hv2.decode_packed(packed, ms, t, bits, stacked=False), want), f"HINT{bits} trunk"
+        ms_row = pack_mscales_g8_m5(sel2) if bits == 2 else sel2
+        assert np.array_equal(hv2.decode_packed(packed[None], ms_row[None], t, bits, stacked=True)[0], want), f"HINT{bits} bank"
+        ms_bm = np.ascontiguousarray(ms_row.T)
+        assert np.array_equal(hv2.decode_packed(packed, ms_bm, t, bits, stacked=False), want), f"HINT{bits} trunk"
 
 
 def record(bits):
     return {
-        "bits": bits, "format": f"hint{bits}v2-g16-m8", "layout": f"L{bits}G16M8-H256-B256F-V2", "packing": "b256-plane",
-        "table": SPEC[bits][0], "levels": np.rint(spec_values(bits)).astype(int).tolist(), "tensors": [BANK],
+        "bits": bits,
+        "format": "hint2v2-g8-m5" if bits == 2 else f"hint{bits}v2-g16-m8",
+        "layout": "L2G8M5-H256-B256F-V2" if bits == 2 else f"L{bits}G16M8-H256-B256F-V2",
+        "packing": "b256-plane",
+        "table": SPEC[bits][0],
+        "levels": np.rint(spec_values(bits)).astype(int).tolist(),
+        "tensors": [BANK],
     }
 
 
@@ -142,8 +167,10 @@ def metadata():
         assert got_bits == bits and got_lut.tolist() == good["levels"]
         other = 3 if bits == 6 else bits + 1
         changed = [list(r) for r in good["levels"]]
-        changed[255][0] -= 1
+        changed[-1][0] -= 1
         unregistered = parse("halfbits-s384-o192-ns16-nd16-b11-d16-abs")
+        other_fmt = "hint2v2-g8-m5" if other == 2 else f"hint{other}v2-g16-m8"
+        other_lay = "L2G8M5-H256-B256F-V2" if other == 2 else f"L{other}G16M8-H256-B256F-V2"
         accepted = []
         for what, bad in (
             ("the width of another format", {"experts": {**good, "bits": other}}),
@@ -152,8 +179,8 @@ def metadata():
             ("no levels", {"experts": {k: v for k, v in good.items() if k != "levels"}}),
             ("an unregistered table",
              {"experts": {**good, "table": unregistered.name, "levels": unregistered.table().tolist()}}),
-            ("the format of another width", {"experts": {**good, "format": f"hint{other}v2-g16-m8"}}),
-            ("the layout of another width", {"experts": {**good, "layout": f"L{other}G16M8-H256-B256F-V2"}}),
+            ("the format of another width", {"experts": {**good, "format": other_fmt}}),
+            ("the layout of another width", {"experts": {**good, "layout": other_lay}}),
             ("another packing", {"experts": {**good, "packing": "contiguous"}}),
             ("no packing", {"experts": {k: v for k, v in good.items() if k != "packing"}}),
             ("no tensor list", {"experts": {k: v for k, v in good.items() if k != "tensors"}}),
@@ -164,7 +191,7 @@ def metadata():
             except SystemExit:
                 continue
             accepted.append(what)
-        for what, bad in (("of another width", {"expert_format": f"hint{other}v2-g16-m8"}), ("missing", {})):
+        for what, bad in (("of another width", {"expert_format": other_fmt}), ("missing", {})):
             try:
                 hv2.resolve_pack_specs({**cfg, "hint4l_quant": bad}, ("experts",))
             except SystemExit:
@@ -182,14 +209,17 @@ SHAPES = {BANK: (8, 512), Q_PROJ: (4, 256), SHARED: (4, 512)}  # the bank is [2,
 def random_tensor(rng, b, bits):
     """(codes, selectors, scales, int8) as stored, from random codes; int8 comes from the formula."""
     n, k = SHAPES[b]
+    gs = 8 if bits == 2 else 16
+    n_rows = SPEC[bits][3] * SPEC[bits][4]
     codes = rng.integers(0, 1 << bits, (n, k), dtype=np.uint8)
-    sel = rng.integers(0, 256, (n, k // 16), dtype=np.uint8)
+    sel = rng.integers(0, n_rows, (n, k // gs), dtype=np.uint8)
     sc = rng.random((n, k // 256), dtype=np.float32)
-    q = np.rint(spec_values(bits)).astype(np.int8)[np.repeat(sel, 16, axis=1), codes]
+    q = np.rint(spec_values(bits)).astype(np.int8)[np.repeat(sel, gs, axis=1), codes]
     packed = spec_pack(codes.reshape(-1, 256), bits).reshape(n, -1)
+    ms_packed = pack_mscales_g8_m5(sel) if bits == 2 else sel
     if b == BANK:
-        return tuple(x.reshape(2, 4, -1) for x in (packed, sel, sc, q))
-    return packed, np.ascontiguousarray(sel.T), np.ascontiguousarray(sc.T), q
+        return tuple(x.reshape(2, 4, -1) for x in (packed, ms_packed, sc, q))
+    return packed, np.ascontiguousarray(ms_packed.T), np.ascontiguousarray(sc.T), q
 
 
 def packed_entries(b, tensor):
@@ -352,7 +382,8 @@ def rebuild_experts():
             assert hv2.main(["build", "--src", str(root / "base"), "--hessians", td, "--base", str(root / "base"),
                              "--dst", str(dst), "--bits", str(bits)]) == 0
             cfg = config(dst)
-            assert cfg["hint4l_quant"]["expert_format"] == cfg["hint_v2"]["experts"]["format"] == f"hint{bits}v2-g16-m8"
+            want_fmt = "hint2v2-g8-m5" if bits == 2 else f"hint{bits}v2-g16-m8"
+            assert cfg["hint4l_quant"]["expert_format"] == cfg["hint_v2"]["experts"]["format"] == want_fmt
             assert ("hint4_v2" in cfg) == (bits == 4), f"HINT{bits}: hint4_v2 record of the base"
             assert hv2.main(["check", "--base", str(root / "base"), "--pack", str(dst)]) == 0
 
@@ -394,7 +425,7 @@ def mixed_width_roundtrip_and_guards():
 
         # Pre-generate deterministic mock outputs per (kind, bits) so build+expand == build --emit-as-hint8.
         fixed = {}
-        for bits in (3, 4, 5, 6):
+        for bits in (2, 3, 4, 5, 6):
             fixed[(GU_BANK, bits)] = random_tensor(rng, BANK, bits)
             fixed[(BANK, bits)] = random_tensor(rng, BANK, bits)
             fixed[(Q_PROJ, bits)] = random_tensor(rng, Q_PROJ, bits)
@@ -473,22 +504,66 @@ def mixed_width_roundtrip_and_guards():
             assert "hint4_v2" in cfg_t6e4 and "down_proj" not in cfg_t6e4["hint_v2"]["experts"]
             assert hv2.main(["check", "--base", str(base), "--pack", str(p_t6_e4), "--scope", "all"]) == 0
 
-            # 4. Fail-closed CLI flag guards (must leave no .partial or dst).
+            # 3b. One-pass HINT4/2 (HINT4 trunk + HINT2 G8 4s x 8d experts) AND HINT4 down + HINT2 gate_up!
+            p_42 = root / "mix-h4t-h2e"
+            x_42 = root / "mix-h4t-h2e-i8"
+            assert hv2.main([
+                "build", "--src", str(base_src), "--hessians", td, "--base", str(base), "--dst", str(p_42),
+                "--bits", "2", "--trunk-bits", "4", "--scope", "all",
+            ]) == 0
+            cfg42 = config(p_42)
+            assert cfg42["hint4l_quant"]["expert_format"] == "hint2v2-g8-m5"
+            assert cfg42["hint4l_quant"]["trunk_format"] == "hint4v2-g16-m8"
+            assert "hint4_v2" not in cfg42
+            assert hv2.main(["expand", "--pack", str(p_42), "--dst", str(x_42), "--scope", "all"]) == 0
+            assert hv2.main([
+                "check", "--base", str(base), "--pack", str(p_42), "--expanded", str(x_42),
+                "--bits", "2", "--trunk-bits", "4", "--scope", "all",
+            ]) == 0
+
+            p_42d = root / "mix-h4d-h2gu"
+            x_42d = root / "mix-h4d-h2gu-i8"
+            assert hv2.main([
+                "build", "--src", str(base_src), "--hessians", td, "--base", str(base), "--dst", str(p_42d),
+                "--bits", "2", "--down-bits", "4", "--scope", "experts",
+            ]) == 0
+            cfg42d = config(p_42d)
+            assert cfg42d["hint4l_quant"]["expert_format"] == "hint2+down4v2-g8-m5"
+            assert cfg42d["hint4l_quant"]["expert_layout"] == "L2+D4G8M5-H256-B256F-V2"
+            assert hv2.main(["expand", "--pack", str(p_42d), "--dst", str(x_42d), "--scope", "experts"]) == 0
+            assert hv2.main([
+                "check", "--base", str(base), "--pack", str(p_42d), "--expanded", str(x_42d),
+                "--bits", "2", "--down-bits", "4", "--scope", "experts",
+            ]) == 0
+
+            # 4. Fail-closed CLI flag guards across build, expand, AND check (must leave no .partial or dst).
             for label, bad_argv in (
-                ("trunk-bits with experts scope",
+                ("build trunk-bits with experts scope",
                  ["build", "--src", str(base_src), "--hessians", td, "--base", str(base),
                   "--dst", str(root / "bad-tb"), "--bits", "3", "--trunk-bits", "5", "--scope", "experts"]),
-                ("down-bits with trunk scope",
+                ("build down-bits with trunk scope",
                  ["build", "--src", str(base_src), "--hessians", td, "--base", str(base),
                   "--dst", str(root / "bad-db"), "--bits", "3", "--down-bits", "5", "--scope", "trunk"]),
+                ("expand trunk-bits with experts scope",
+                 ["expand", "--pack", str(p_53), "--dst", str(root / "bad-etb"),
+                  "--trunk-bits", "5", "--scope", "experts"]),
+                ("expand down-bits with trunk scope",
+                 ["expand", "--pack", str(p_53), "--dst", str(root / "bad-edb"),
+                  "--down-bits", "5", "--scope", "trunk"]),
+                ("check trunk-bits with experts scope",
+                 ["check", "--base", str(base), "--pack", str(p_53),
+                  "--trunk-bits", "5", "--scope", "experts"]),
+                ("check down-bits with trunk scope",
+                 ["check", "--base", str(base), "--pack", str(p_53),
+                  "--down-bits", "5", "--scope", "trunk"]),
             ):
                 try:
                     hv2.main(bad_argv)
                 except SystemExit:
                     continue
                 raise AssertionError(f"expected refusal for {label}")
-            assert not (root / "bad-tb").exists() and not (root / "bad-tb.partial").exists()
-            assert not (root / "bad-db").exists() and not (root / "bad-db.partial").exists()
+            for nm in ("bad-tb", "bad-db", "bad-etb", "bad-edb"):
+                assert not (root / nm).exists() and not (root / f"{nm}.partial").exists()
 
             # 5. --down-bits on a single-bank base (no gate_up_proj) fails closed before begin().
             one_bank = root / "one-bank"

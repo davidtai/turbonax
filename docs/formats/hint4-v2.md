@@ -221,11 +221,12 @@ All quantizer code lives in [`tools/quantize/`](../../tools/quantize/README.md):
 
 ## Scope and HINT v2 family extension
 
-Like HINT4, locked `HINT4 v2` serves routed expert banks (`B256F`, `K` multiple of 256) and 128-value PLE n-gram rows
+Like HINT4, locked `HINT4 v2` covers routed expert banks (`B256F`, `K` multiple of 256) and 128-value PLE n-gram rows
 with a `HINT8` dense trunk.
 
-The same `16s × 16d` half-bits formula and single-tensor `b256-plane` layout extend across **`HINT3–HINT6 v2`** (and
-mixed-width combinations such as `HINT5+HINT3` and `HINT6+HINT4` across both experts and 2D trunk linears), alongside
-sub-3-bit `HINT2` (`G8` and `I8-MUL1` trellis) evaluation. See [HINT v2 family (`hint-v2.md`)](hint-v2.md) for the
-complete family specification, post-`H256` synthetic SQNR shootouts, `G8` vs. `G16` crossover analysis, and Apple M5
-Ultra 12-arm cold-DRAM speed charts across `HINT3–HINT6` and `HINT8`.
+The same table-free half-bits formula and single-tensor `b256-plane` layout extend across **`HINT2–HINT6 v2`** (`HINT2`
+at `G8 4s × 8d`, `2.750 bpw`; `HINT3–HINT6` at `G16 16s × 16d`, `3.625–6.625 bpw`, plus one-pass mixed-width packs such
+as `HINT4/2`, `HINT5+HINT3`, and `HINT6+HINT4` across both experts and 2D trunk linears, keeping PLE n-gram tables at
+`HINT4 v2`). See [HINT v2 family (`hint-v2.md`)](hint-v2.md) for the complete family specification, SSD-streaming
+alignment table, post-`H256` synthetic SQNR shootouts, `G8` vs. `G16` crossover analysis, and Apple M5 Ultra 12-arm
+cold-DRAM speed charts.

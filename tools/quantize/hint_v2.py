@@ -46,7 +46,9 @@ import splice_trunk as st  # noqa: E402
 from formats.block_lut import (  # noqa: E402
     HINT4_LUT_G16,
     b256_plane_block_bytes,
+    pack_mscales_g8_m5,
     unpack_codes_b256_plane,
+    unpack_mscales_g8_m5,
 )
 from formats.formula_lut import (  # noqa: E402
     HINT_V2_CONSTANTS_HEX,
@@ -57,21 +59,33 @@ from formats.formula_lut import (  # noqa: E402
 from formats.gpu_lut import RoundForm, round_tensor  # noqa: E402
 from formats.job_memory import after_tensor, read_range  # noqa: E402
 
-VALID_BITS = (3, 4, 5, 6)
+VALID_BITS = (2, 3, 4, 5, 6)
 VALID_SCOPES = ("experts", "trunk", "all")
-_LEVELS_TO_BITS = {8: 3, 16: 4, 32: 5, 64: 6}
+_LEVELS_TO_BITS = {4: 2, 8: 3, 16: 4, 32: 5, 64: 6}
+
+
+def group_size_for_bits(bits: int) -> int:
+    if bits not in HINT_V2_TABLES:
+        raise ValueError(f"unsupported bits={bits}; expected one of {VALID_BITS}")
+    return HINT_V2_TABLES[bits].group_size
+
+
+def mscales_block_bytes(bits: int) -> int:
+    if bits not in HINT_V2_TABLES:
+        raise ValueError(f"unsupported bits={bits}; expected one of {VALID_BITS}")
+    return 20 if bits == 2 else 16
 
 
 def format_id(bits: int) -> str:
     if bits not in HINT_V2_TABLES:
         raise ValueError(f"unsupported bits={bits}; expected one of {VALID_BITS}")
-    return f"hint{bits}v2-g16-m8"
+    return "hint2v2-g8-m5" if bits == 2 else f"hint{bits}v2-g16-m8"
 
 
 def layout_id(bits: int) -> str:
     if bits not in HINT_V2_TABLES:
         raise ValueError(f"unsupported bits={bits}; expected one of {VALID_BITS}")
-    return f"L{bits}G16M8-H256-B256F-V2"
+    return "L2G8M5-H256-B256F-V2" if bits == 2 else f"L{bits}G16M8-H256-B256F-V2"
 
 
 def expert_format_id(bits: int, down_bits: Optional[int] = None) -> str:
@@ -79,7 +93,8 @@ def expert_format_id(bits: int, down_bits: Optional[int] = None) -> str:
         return format_id(bits)
     if bits not in HINT_V2_TABLES or down_bits not in HINT_V2_TABLES:
         raise ValueError(f"unsupported bits={bits}, down_bits={down_bits}; expected one of {VALID_BITS}")
-    return f"hint{bits}+down{down_bits}v2-g16-m8"
+    suf = "g8-m5" if bits == 2 else "g16-m8"
+    return f"hint{bits}+down{down_bits}v2-{suf}"
 
 
 def expert_layout_id(bits: int, down_bits: Optional[int] = None) -> str:
@@ -87,7 +102,8 @@ def expert_layout_id(bits: int, down_bits: Optional[int] = None) -> str:
         return layout_id(bits)
     if bits not in HINT_V2_TABLES or down_bits not in HINT_V2_TABLES:
         raise ValueError(f"unsupported bits={bits}, down_bits={down_bits}; expected one of {VALID_BITS}")
-    return f"L{bits}+D{down_bits}G16M8-H256-B256F-V2"
+    suf = "G8M5" if bits == 2 else "G16M8"
+    return f"L{bits}+D{down_bits}{suf}-H256-B256F-V2"
 
 
 def is_down_expert_bank(base: str) -> bool:
@@ -117,7 +133,7 @@ def recipe_form(lut: np.ndarray, bits: Optional[int] = None, stacked: bool = Tru
     return RoundForm(
         f"hint{bits}",
         stacked=stacked,
-        group_size=16,
+        group_size=group_size_for_bits(bits),
         lut=lut,
         passes=s["passes"],
         alphas=alphas,
@@ -319,11 +335,17 @@ def decode_packed(
         raise ValueError(f"decode_packed(bits={bits}): codes shape {list(codes.shape)} last axis not divisible by {blk_bytes}")
     idx = unpack_codes_b256_plane(codes, bits)  # [..., K] u8
     K = idx.shape[-1]
-    n_grp = K // 16
+    gs = group_size_for_bits(bits)
+    n_grp = K // gs
+    n_blk = K // 256
 
     if stacked:
         E, N, _ = codes.shape
-        if lut.shape[0] > 16:
+        if bits == 2 and lut.shape[0] == 32:
+            if ms.shape != (E, N, n_blk * 20) or ms.dtype != np.uint8:
+                raise ValueError(f"decode_packed(stacked=True, HINT2 g8-m5): bad mscales {ms.dtype} {list(ms.shape)}")
+            sel = unpack_mscales_g8_m5(ms).astype(np.intp)
+        elif lut.shape[0] > 16:
             if ms.shape != (E, N, n_grp) or ms.dtype != np.uint8:
                 raise ValueError(f"decode_packed(stacked=True, 256-row): bad mscales {ms.dtype} {list(ms.shape)}")
             sel = ms.astype(np.intp)
@@ -331,10 +353,14 @@ def decode_packed(
             sel = (
                 (ms[..., None] >> (np.arange(16, dtype=np.uint64) * np.uint64(4))) & np.uint64(15)
             ).astype(np.intp).reshape(E, N, n_grp)
-        return np.ascontiguousarray(lut[sel[:, :, :, None], idx.reshape(E, N, n_grp, 16)].reshape(E, N, K), dtype=np.int8)
+        return np.ascontiguousarray(lut[sel[:, :, :, None], idx.reshape(E, N, n_grp, gs)].reshape(E, N, K), dtype=np.int8)
 
     N, _ = codes.shape
-    if lut.shape[0] > 16:
+    if bits == 2 and lut.shape[0] == 32:
+        if ms.shape != (n_blk * 20, N) or ms.dtype != np.uint8:
+            raise ValueError(f"decode_packed(stacked=False, HINT2 g8-m5): expected mscales u8 [{n_blk * 20}, {N}], got {ms.dtype} {list(ms.shape)}")
+        sel = unpack_mscales_g8_m5(np.ascontiguousarray(ms.T)).astype(np.intp)
+    elif lut.shape[0] > 16:
         if ms.shape != (n_grp, N) or ms.dtype != np.uint8:
             raise ValueError(f"decode_packed(stacked=False, 256-row): expected mscales u8 [{n_grp}, {N}], got {ms.dtype} {list(ms.shape)}")
         sel = np.ascontiguousarray(ms.T, dtype=np.intp)
@@ -342,7 +368,7 @@ def decode_packed(
         sel = (
             (ms.T.astype(np.uint64)[..., None] >> (np.arange(16, dtype=np.uint64) * np.uint64(4))) & np.uint64(15)
         ).astype(np.intp).reshape(N, n_grp)
-    return np.ascontiguousarray(lut[sel[:, :, None], idx.reshape(N, n_grp, 16)].reshape(N, K), dtype=np.int8)
+    return np.ascontiguousarray(lut[sel[:, :, None], idx.reshape(N, n_grp, gs)].reshape(N, K), dtype=np.int8)
 
 
 def _table_record_validate(
@@ -766,14 +792,20 @@ def build(a: argparse.Namespace) -> int:
 
 def expand(a: argparse.Namespace) -> int:
     req_scopes = scope_parts(a.scope)
+    trunk_bits_arg = getattr(a, "trunk_bits", None)
+    down_bits_arg = getattr(a, "down_bits", None)
+    if trunk_bits_arg is not None and "trunk" not in req_scopes:
+        raise SystemExit("expand: --trunk-bits requires --scope trunk or --scope all")
+    if down_bits_arg is not None and "experts" not in req_scopes:
+        raise SystemExit("expand: --down-bits requires --scope experts or --scope all")
     wm = json.loads((a.pack / "model.safetensors.index.json").read_text())["weight_map"]
     cfg = json.loads((a.pack / "config.json").read_text())
     specs = resolve_pack_specs(
         cfg,
         req_scopes,
         expect_bits=a.bits,
-        expect_trunk_bits=getattr(a, "trunk_bits", None),
-        expect_down_bits=getattr(a, "down_bits", None),
+        expect_trunk_bits=trunk_bits_arg,
+        expect_down_bits=down_bits_arg,
     )
     active_scopes = tuple(sc for sc in req_scopes if sc in specs)
     down_spec = resolve_expert_down_spec(cfg) if "experts" in active_scopes else None
@@ -826,11 +858,12 @@ def expand(a: argparse.Namespace) -> int:
             if (stacked and len(w_sh) != 3) or (not stacked and len(w_sh) != 2) or w_sh[-1] % blk_bytes != 0:
                 raise SystemExit(f"{b}.weight: invalid packed shape {w_sh} for bits={bits}")
             K = (w_sh[-1] // blk_bytes) * 256
+            ms_blk = mscales_block_bytes(bits)
             if stacked:
-                want_m = [w_sh[0], w_sh[1], K // 16] if lut.shape[0] > 16 else [w_sh[0], w_sh[1], K // 256]
+                want_m = [w_sh[0], w_sh[1], (K // 256) * ms_blk] if lut.shape[0] > 16 else [w_sh[0], w_sh[1], K // 256]
                 want_s = [w_sh[0], w_sh[1], K // 256]
             else:
-                want_m = [K // 16, w_sh[0]] if lut.shape[0] > 16 else [K // 256, w_sh[0]]
+                want_m = [(K // 256) * ms_blk, w_sh[0]] if lut.shape[0] > 16 else [K // 256, w_sh[0]]
                 want_s = [K // 256, w_sh[0]]
             if m_sh != want_m or s_sh != want_s:
                 raise SystemExit(f"{b}: bad shapes mscales={m_sh} (want {want_m}), scales={s_sh} (want {want_s})")
@@ -897,19 +930,19 @@ def expand(a: argparse.Namespace) -> int:
     return 0
 
 
-def groups_off_table(q: np.ndarray, lut: np.ndarray) -> int:
-    """How many 16-weight groups of int8 `q` hold a set of levels that no single row of `lut` has."""
+def groups_off_table(q: np.ndarray, lut: np.ndarray, group_size: int = 16) -> int:
+    """How many `group_size`-weight groups of int8 `q` hold a set of levels that no single row of `lut` has."""
     n_rows = int(lut.shape[0])
     n_words = (n_rows + 63) // 64
     rows = np.zeros((256, n_words), dtype=np.uint64)  # level (as u8) -> bitmask of rows that have it
     for r in range(n_rows):
         rows[lut[r].view(np.uint8), r // 64] |= np.uint64(1 << (r % 64))
-    groups = q.view(np.uint8).reshape(-1, 16)
+    groups = q.view(np.uint8).reshape(-1, group_size)
     off = 0
     for i in range(0, len(groups), 1 << 18):
         g = groups[i : i + (1 << 18)]
         hit = rows[g[:, 0]].copy()
-        for j in range(1, 16):
+        for j in range(1, group_size):
             hit &= rows[g[:, j]]
         off += int(np.sum(~hit.any(axis=1)))
     return off
@@ -918,6 +951,12 @@ def groups_off_table(q: np.ndarray, lut: np.ndarray) -> int:
 def check(a: argparse.Namespace) -> int:
     bad: List[str] = []
     req_scopes = scope_parts(a.scope)
+    trunk_bits_arg = getattr(a, "trunk_bits", None)
+    down_bits_arg = getattr(a, "down_bits", None)
+    if trunk_bits_arg is not None and "trunk" not in req_scopes:
+        raise SystemExit("check: --trunk-bits requires --scope trunk or --scope all")
+    if down_bits_arg is not None and "experts" not in req_scopes:
+        raise SystemExit("check: --down-bits requires --scope experts or --scope all")
     wb = json.loads((a.base / "model.safetensors.index.json").read_text())["weight_map"]
     wp = json.loads((a.pack / "model.safetensors.index.json").read_text())["weight_map"]
     cfg_p = json.loads((a.pack / "config.json").read_text())
@@ -925,8 +964,8 @@ def check(a: argparse.Namespace) -> int:
         cfg_p,
         req_scopes,
         expect_bits=a.bits,
-        expect_trunk_bits=getattr(a, "trunk_bits", None),
-        expect_down_bits=getattr(a, "down_bits", None),
+        expect_trunk_bits=trunk_bits_arg,
+        expect_down_bits=down_bits_arg,
     )
     active_scopes = tuple(sc for sc in req_scopes if sc in specs)
     down_spec = resolve_expert_down_spec(cfg_p) if "experts" in active_scopes else None
@@ -1009,9 +1048,10 @@ def check(a: argparse.Namespace) -> int:
                 want_s = [w_sh[0]] if K == 256 else [K // 256, w_sh[0]]
             if s_sh != want_s:
                 bad.append(f"{b}: bad emit-as-hint8 scales shape {s_sh} (want {want_s})")
-            off = groups_off_table(np.frombuffer(w_raw, np.int8), lut)
+            gs = group_size_for_bits(bits)
+            off = groups_off_table(np.frombuffer(w_raw, np.int8), lut, group_size=gs)
             if off:
-                bad.append(f"{b}.weight: {off} of {len(w_raw) // 16} groups are not levels of the {bits}-bit table")
+                bad.append(f"{b}.weight: {off} of {len(w_raw) // gs} groups are not levels of the {bits}-bit table")
             continue
         m_dt, m_sh, _ = P.read(f"{b}.mscales")
         want_m_dt = "U8" if lut.shape[0] > 16 else "U64"
@@ -1023,13 +1063,14 @@ def check(a: argparse.Namespace) -> int:
             bad.append(f"{b}.weight: packed width {w_sh[-1]} not divisible by {blk_bytes}")
             continue
         K = (w_sh[-1] // blk_bytes) * 256
+        ms_blk = mscales_block_bytes(bits)
         if stacked:
             E, N = w_sh[0], w_sh[1]
-            want_m = [E, N, K // 16] if lut.shape[0] > 16 else [E, N, K // 256]
+            want_m = [E, N, (K // 256) * ms_blk] if lut.shape[0] > 16 else [E, N, K // 256]
             want_s = [E, N, K // 256]
         else:
             N = w_sh[0]
-            want_m = [K // 16, N] if lut.shape[0] > 16 else [K // 256, N]
+            want_m = [(K // 256) * ms_blk, N] if lut.shape[0] > 16 else [K // 256, N]
             want_s = [K // 256, N]
         if m_sh != want_m or s_sh != want_s:
             bad.append(f"{b}: bad shapes mscales={m_sh} (want {want_m}), scales={s_sh} (want {want_s})")
