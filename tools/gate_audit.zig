@@ -4,7 +4,8 @@
 //! `tools/strict_test_runner.zig` fails a run with no tests and a test that returns `error.SkipZigTest`. It cannot
 //! see a test that returns early without an error, and it does nothing for a binary that is built without it. This
 //! audit refuses both:
-//!   1. In `build.zig`, an `addTest(` call that does not name a `.test_runner` (outside `addStrictTest`).
+//!   1. In `build.zig`, an `addTest(` or `Compile.create(` call outside `addStrictTest`, whatever runner it names: the
+//!      value may be null.
 //!   2. In `tests/**/*.zig`, a bare `return` in a statement, or in a block, that depends on the device or on the
 //!      environment (`device_signals`), directly or through a local variable. Return `error.SkipZigTest` or the
 //!      real error.
@@ -212,28 +213,23 @@ fn auditBuildSource(allocator: std.mem.Allocator, src: []const u8, quiet: bool) 
         break :blk .{ at, source_scan.findMatchingBrace(code, open) orelse return error.UnbalancedSource };
     };
     var refused: usize = 0;
-    var i: usize = 0;
-    while (std.mem.indexOfPos(u8, code, i, "addTest(")) |at| {
-        i = at + "addTest(".len;
-        if (at > 0 and source_scan.isIdentChar(code[at - 1])) continue;
-        if (at > owner[0] and at < owner[1]) continue;
-        var depth: usize = 1;
-        const end = for (code[i..], i..) |c, k| {
-            if (c == '(') depth += 1;
-            if (c == ')') depth -= 1;
-            if (depth == 0) break k;
-        } else return error.UnbalancedSource;
-        if (std.mem.indexOf(u8, code[i..end], ".test_runner") != null) continue;
-        refused += 1;
-        if (!quiet) std.debug.print(
-            "FAIL: build.zig:{d}: addTest without a test runner; use addStrictTest\n",
-            .{lineOf(src, at)},
-        );
+    for ([_][]const u8{ "addTest(", "Compile.create(" }) |call| {
+        var i: usize = 0;
+        while (std.mem.indexOfPos(u8, code, i, call)) |at| {
+            i = at + call.len;
+            if (at > 0 and source_scan.isIdentChar(code[at - 1])) continue;
+            if (at > owner[0] and at < owner[1]) continue;
+            refused += 1;
+            if (!quiet) std.debug.print(
+                "FAIL: build.zig:{d}: {s}...) can make a test program without the strict runner; use addStrictTest\n",
+                .{ lineOf(src, at), call },
+            );
+        }
     }
     return refused;
 }
 
-/// Every test binary in `build.zig` has a named test runner.
+/// Every test binary in `build.zig` comes from `addStrictTest`.
 pub fn expectStrictRunners(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
     const src = try std.Io.Dir.cwd().readFileAlloc(io, "build.zig", allocator, .limited(4 * 1024 * 1024));
     defer allocator.free(src);
@@ -373,15 +369,16 @@ test "gate audit: self-test, ordinary returns are accepted" {
     );
 }
 
-test "gate audit: self-test, addTest needs a runner" {
+test "gate audit: self-test, only addStrictTest makes a test program" {
     const allocator = std.testing.allocator;
-    try std.testing.expectEqual(@as(usize, 1), try auditBuildSource(allocator,
+    try std.testing.expectEqual(@as(usize, 3), try auditBuildSource(allocator,
         \\fn addStrictTest(b: *std.Build, options: Options) *Compile {
         \\    return b.addTest(opts);
         \\}
-        \\const good = b.addTest(.{ .root_module = m(b.path("a")), .test_runner = runner });
         \\const strict = addStrictTest(b, .{ .root_module = m });
+        \\const maybe_null = b.addTest(.{ .root_module = m(b.path("a")), .test_runner = runner });
         \\const bad = b.addTest(.{ .root_module = m(b.path("a")), .filters = f });
+        \\const direct = std.Build.Step.Compile.create(b, .{ .kind = .@"test", .root_module = m });
         \\const other = .{ .test_runner = runner };
     , true));
 }
