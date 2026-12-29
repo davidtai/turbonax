@@ -3506,16 +3506,19 @@ fn runProof(
 }
 
 // ---------------------------------------------------------------------------
-// Phase 1b: 0-Byte Verbatim-Main Metal 4.0 AIR Proofs for MoE Prefill BM=64
+// Phase 1b: 0-Byte Verbatim-Main Metal 4.0 AIR Proofs for MoE Prefill (>1024)
 // ---------------------------------------------------------------------------
+// Compares all 5 served kernels above 1,024 rows (hist, scan_tiles, scatter,
+// gateup_swiglu, down) directly against verbatim `main` (9dbc4e5b) generated
+// `.metal` sources — covering core, hooks, graph definitions, SMEM, signatures,
+// and codegen wrappers — plus a live mutant per kernel.
 
 const VerbatimMainAirProof = struct {
     name: []const u8,
     filename: []const u8,
     fn_name: []const u8,
-    guard_start: []const u8,
-    guard_end: []const u8,
-    ref_header: []const u8,
+    ref_body: []const u8,
+    expected_full_sha256: [64]u8,
     mut_needle: []const u8,
     mut_replacement: []const u8,
     file_gen: []const u8,
@@ -3523,17 +3526,27 @@ const VerbatimMainAirProof = struct {
     file_mut: []const u8,
 };
 
-const MAIN_9DBC4E5B_MOE_ROUTE_HDR = @embedFile("air_refs/main_9dbc4e5b_nax_bf16_moe_prefill_route_core.qkh.hpp");
-const MAIN_9DBC4E5B_MOE_COMPACT_HDR = @embedFile("air_refs/main_9dbc4e5b_nax_bf16_moe_compact_q4g64_core.qkh.hpp");
+const MAIN_9DBC4E5B_QS_KERNEL_PREFIX = @embedFile("air_refs/main_9dbc4e5b_qs_kernel_prefix.h");
 
 const MOE_BM64_VERBATIM_MAIN_PROOFS = [_]VerbatimMainAirProof{
+    .{
+        .name = "main_9dbc4e5b_verbatim_moe_route_hist",
+        .filename = "nax_bf16_moe_prefill_route_hist_metal.metal",
+        .fn_name = "qs_fus__nax_bf16_moe_prefill_route_hist",
+        .ref_body = @embedFile("air_refs/main_9dbc4e5b_nax_bf16_moe_prefill_route_hist.metal.inc"),
+        .expected_full_sha256 = "48bde0883c47e8ceabd738c6a9d974c77b502f6cfc8bafd289564d42f854aca6".*,
+        .mut_needle = "Store::storeCount(b, block * E + lane, c);",
+        .mut_replacement = "Store::storeCount(b, block * E + lane, c + 1u);",
+        .file_gen = "air_moe_main_hist_gen.metal",
+        .file_ref = "air_moe_main_hist_ref.metal",
+        .file_mut = "air_moe_main_hist_mut.metal",
+    },
     .{
         .name = "main_9dbc4e5b_verbatim_moe_route_scan_tiles_bm64",
         .filename = "nax_bf16_moe_prefill_route_scan_tiles_metal.metal",
         .fn_name = "qs_fus__nax_bf16_moe_prefill_route_scan_tiles",
-        .guard_start = "#ifndef QS_NAX_BF16_MOE_PREFILL_ROUTE_CORE_QKH_HPP",
-        .guard_end = "#endif // QS_NAX_BF16_MOE_PREFILL_ROUTE_CORE_QKH_HPP",
-        .ref_header = MAIN_9DBC4E5B_MOE_ROUTE_HDR,
+        .ref_body = @embedFile("air_refs/main_9dbc4e5b_nax_bf16_moe_prefill_route_scan_tiles.metal.inc"),
+        .expected_full_sha256 = "8b364984427eafbce0e2866c4fecebcbf4028f5fe8a2ce6e9d4c4b5b5b5d753c".*,
         .mut_needle = "Store::storeTileCount(b, total_tiles);",
         .mut_replacement = "Store::storeTileCount(b, total_tiles + 1u);",
         .file_gen = "air_moe_main_scan64_gen.metal",
@@ -3541,12 +3554,23 @@ const MOE_BM64_VERBATIM_MAIN_PROOFS = [_]VerbatimMainAirProof{
         .file_mut = "air_moe_main_scan64_mut.metal",
     },
     .{
+        .name = "main_9dbc4e5b_verbatim_moe_route_scatter",
+        .filename = "nax_bf16_moe_prefill_route_scatter_metal.metal",
+        .fn_name = "qs_fus__nax_bf16_moe_prefill_route_scatter",
+        .ref_body = @embedFile("air_refs/main_9dbc4e5b_nax_bf16_moe_prefill_route_scatter.metal.inc"),
+        .expected_full_sha256 = "1ff6be76dcc0143771c52dd230a0b0bcb5590e33a19ccadc97575c9d5a05aab9".*,
+        .mut_needle = "Store::storePair(b, i, pos, i / topk);",
+        .mut_replacement = "Store::storePair(b, i, pos + 1u, i / topk);",
+        .file_gen = "air_moe_main_scat_gen.metal",
+        .file_ref = "air_moe_main_scat_ref.metal",
+        .file_mut = "air_moe_main_scat_mut.metal",
+    },
+    .{
         .name = "main_9dbc4e5b_verbatim_moe_compact_gateup_swiglu_bm64",
         .filename = "nax_bf16_moe_compact_q4_g64_gateup_swiglu_metal.metal",
         .fn_name = "qs_fus__nax_bf16_moe_compact_q4_g64_gateup_swiglu",
-        .guard_start = "#ifndef QS_NAX_BF16_MOE_COMPACT_Q4G64_CORE_QKH_HPP",
-        .guard_end = "#endif // QS_NAX_BF16_MOE_COMPACT_Q4G64_CORE_QKH_HPP",
-        .ref_header = MAIN_9DBC4E5B_MOE_COMPACT_HDR,
+        .ref_body = @embedFile("air_refs/main_9dbc4e5b_nax_bf16_moe_compact_q4_g64_gateup_swiglu.metal.inc"),
+        .expected_full_sha256 = "89041d4cde342fc6af009ed9a8b8ed5681848e38f4fc3a79d88a348aa5c6105f".*,
         .mut_needle = "bfloat(a0 * bfloat(u4[0]))",
         .mut_replacement = "bfloat(a0 * bfloat(u4[0]) + bfloat(1.0f))",
         .file_gen = "air_moe_main_gu64_gen.metal",
@@ -3557,9 +3581,8 @@ const MOE_BM64_VERBATIM_MAIN_PROOFS = [_]VerbatimMainAirProof{
         .name = "main_9dbc4e5b_verbatim_moe_compact_down_bm64",
         .filename = "nax_bf16_moe_compact_q4_g64_down_metal.metal",
         .fn_name = "qs_fus__nax_bf16_moe_compact_q4_g64_down",
-        .guard_start = "#ifndef QS_NAX_BF16_MOE_COMPACT_Q4G64_CORE_QKH_HPP",
-        .guard_end = "#endif // QS_NAX_BF16_MOE_COMPACT_Q4G64_CORE_QKH_HPP",
-        .ref_header = MAIN_9DBC4E5B_MOE_COMPACT_HDR,
+        .ref_body = @embedFile("air_refs/main_9dbc4e5b_nax_bf16_moe_compact_q4_g64_down.metal.inc"),
+        .expected_full_sha256 = "5cbd230fa4c08a9b284e1012f8051423a16869c5746e4af188e6d5c956d91c58".*,
         .mut_needle = "bfloat(v0[0])",
         .mut_replacement = "bfloat(v0[0] + 1.0f)",
         .file_gen = "air_moe_main_dn64_gen.metal",
@@ -3568,22 +3591,8 @@ const MOE_BM64_VERBATIM_MAIN_PROOFS = [_]VerbatimMainAirProof{
     },
 };
 
-fn spliceGuardedHeader(
-    allocator: std.mem.Allocator,
-    generated_src: []const u8,
-    guard_start: []const u8,
-    guard_end: []const u8,
-    replacement_header: []const u8,
-) ![]u8 {
-    const start_pos = std.mem.indexOf(u8, generated_src, guard_start) orelse return error.MissingVerbatimHeaderStart;
-    const end_pos = std.mem.indexOfPos(u8, generated_src, start_pos + guard_start.len, guard_end) orelse return error.MissingVerbatimHeaderEnd;
-    const ref_start = std.mem.indexOf(u8, replacement_header, guard_start) orelse return error.MissingVerbatimRefStart;
-    const ref_end = std.mem.indexOfPos(u8, replacement_header, ref_start + guard_start.len, guard_end) orelse return error.MissingVerbatimRefEnd;
-    return std.mem.concat(allocator, u8, &.{
-        generated_src[0..start_pos],
-        replacement_header[ref_start .. ref_end + guard_end.len],
-        generated_src[end_pos + guard_end.len ..],
-    });
+fn buildVerbatimMainMetal(allocator: std.mem.Allocator, ref_body: []const u8) ![]u8 {
+    return std.mem.concat(allocator, u8, &.{ MAIN_9DBC4E5B_QS_KERNEL_PREFIX, ref_body });
 }
 
 fn runVerbatimMainAirProof(
@@ -3607,19 +3616,19 @@ fn runVerbatimMainAirProof(
     };
     defer allocator.free(src);
 
-    const ref_src = try spliceGuardedHeader(allocator, src, proof.guard_start, proof.guard_end, proof.ref_header);
+    const ref_src = try buildVerbatimMainMetal(allocator, proof.ref_body);
     defer allocator.free(ref_src);
 
-    if (std.mem.indexOf(u8, proof.ref_header, proof.mut_needle) == null) {
+    if (std.mem.indexOf(u8, proof.ref_body, proof.mut_needle) == null) {
         std.debug.print(
-            "[turbonax-air-check] FAIL ({s}): missing mutant anchor '{s}' in embedded main reference\n",
+            "[turbonax-air-check] FAIL ({s}): missing mutant anchor '{s}' in embedded main generated .metal\n",
             .{ proof.name, proof.mut_needle },
         );
         return error.MissingMutantAnchor;
     }
-    const mut_hdr = try std.mem.replaceOwned(u8, allocator, proof.ref_header, proof.mut_needle, proof.mut_replacement);
-    defer allocator.free(mut_hdr);
-    const mut_src = try spliceGuardedHeader(allocator, src, proof.guard_start, proof.guard_end, mut_hdr);
+    const mut_body = try std.mem.replaceOwned(u8, allocator, proof.ref_body, proof.mut_needle, proof.mut_replacement);
+    defer allocator.free(mut_body);
+    const mut_src = try buildVerbatimMainMetal(allocator, mut_body);
     defer allocator.free(mut_src);
 
     const p_gen = try std.fs.path.join(allocator, &.{ work_dir, proof.file_gen });
@@ -4954,36 +4963,15 @@ test "turbonax-air-check: NONFINITE_ALLOWLIST is sorted, unique, and enforces re
     );
 }
 
-test "turbonax-air-check: spliceGuardedHeader replaces guarded region and fails closed on missing guards" {
+test "turbonax-air-check: verbatim main 9dbc4e5b generated .metal references match pinned SHA-256s" {
     const a = std.testing.allocator;
-    const gen =
-        \\// prefix
-        \\#ifndef MY_HDR
-        \\#define MY_HDR
-        \\int v = 2;
-        \\#endif // MY_HDR
-        \\// suffix
-        \\
-    ;
-    const ref =
-        \\// ref comment
-        \\#ifndef MY_HDR
-        \\#define MY_HDR
-        \\int v = 1;
-        \\#endif // MY_HDR
-        \\
-    ;
-    const spliced = try spliceGuardedHeader(a, gen, "#ifndef MY_HDR", "#endif // MY_HDR", ref);
-    defer a.free(spliced);
-    try std.testing.expectEqualStrings(
-        \\// prefix
-        \\#ifndef MY_HDR
-        \\#define MY_HDR
-        \\int v = 1;
-        \\#endif // MY_HDR
-        \\// suffix
-        \\
-    , spliced);
-    try std.testing.expectError(error.MissingVerbatimHeaderStart, spliceGuardedHeader(a, gen, "#ifndef MISSING", "#endif // MY_HDR", ref));
-    try std.testing.expectError(error.MissingVerbatimHeaderEnd, spliceGuardedHeader(a, gen, "#ifndef MY_HDR", "#endif // MISSING", ref));
+    for (MOE_BM64_VERBATIM_MAIN_PROOFS) |proof| {
+        const full = try buildVerbatimMainMetal(a, proof.ref_body);
+        defer a.free(full);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(full, &digest, .{});
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        try std.testing.expectEqualStrings(&proof.expected_full_sha256, &hex);
+        try std.testing.expect(std.mem.indexOf(u8, proof.ref_body, proof.mut_needle) != null);
+    }
 }
