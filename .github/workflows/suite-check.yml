@@ -61,6 +61,9 @@ jobs:
       - name: Test of the format check
         if: matrix.part == 'tests'
         run: bash scripts/test-check-zig-fmt.sh
+      - name: Python numpy for quantize host tests
+        if: matrix.part == 'tests' || matrix.part == 'dir-watch'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-numpy
       - name: Table check and host tests
         if: matrix.part == 'tests'
         run: |
