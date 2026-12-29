@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""HINT3–HINT6 v2 width-parameterized quantizer test suite (turbonax #292, Gate 1).
+"""HINT2–HINT6 v2 width-parameterized quantizer test suite (turbonax #292, Gate 1).
 
 Run on Apple Silicon with MLX Metal (never on a CPU-only host):
     qs-run.sh --gpu -- <quantizer-venv>/bin/python -I tools/quantize/tests/hint36_v2_test.py
@@ -33,6 +33,7 @@ from formats.block_lut import (  # noqa: E402
     unpack_lut_to_int8,
 )
 from formats.formula_lut import (  # noqa: E402
+    HINT2V2_TABLE,
     HINT3V2_TABLE,
     HINT4V2_TABLE,
     HINT5V2_TABLE,
@@ -55,18 +56,19 @@ from formats.mlx_f32 import mx  # noqa: E402
 
 def test_formula_tables() -> None:
     expected = {
-        3: ("halfbits-w3-s672-o320-ns16-nd16-b10-d26-abs", HINT3V2_TABLE, "0x1.9225a0p+14", "0x1.be8cfap+0"),
-        4: ("halfbits-s384-o192-ns16-nd16-b13-d18-abs", HINT4V2_TABLE, "0x1.0f06b0p+14", "0x1.4a1c1ep+0"),
-        5: ("halfbits-w5-s212-o80-ns16-nd16-b17-d12-abs", HINT5V2_TABLE, "0x1.7e9caap+13", "0x1.cfb9c8p-1"),
-        6: ("halfbits-w6-s104-o40-ns16-nd16-b18-d08-abs", HINT6V2_TABLE, "0x1.7f7e50p+13", "0x1.4099bap-1"),
+        2: ("halfbits-w2-s1792-o1536-ns4-nd8-b3-d44-abs", HINT2V2_TABLE, "0x1.77b426p+15", "0x1.623c24p+2", 32),
+        3: ("halfbits-w3-s672-o320-ns16-nd16-b10-d26-abs", HINT3V2_TABLE, "0x1.9225a0p+14", "0x1.be8cfap+0", 256),
+        4: ("halfbits-s384-o192-ns16-nd16-b13-d18-abs", HINT4V2_TABLE, "0x1.0f06b0p+14", "0x1.4a1c1ep+0", 256),
+        5: ("halfbits-w5-s212-o80-ns16-nd16-b17-d12-abs", HINT5V2_TABLE, "0x1.7e9caap+13", "0x1.cfb9c8p-1", 256),
+        6: ("halfbits-w6-s104-o40-ns16-nd16-b18-d08-abs", HINT6V2_TABLE, "0x1.7f7e50p+13", "0x1.4099bap-1", 256),
     }
-    assert set(HINT_V2_TABLES) == {3, 4, 5, 6}
-    for bits, (want_name, tbl, want_ks, want_kd) in expected.items():
+    assert set(HINT_V2_TABLES) == {2, 3, 4, 5, 6}
+    for bits, (want_name, tbl, want_ks, want_kd, want_rows) in expected.items():
         assert HINT_V2_TABLES[bits] == tbl
         assert tbl.bits == bits
         assert tbl.n_levels == (1 << bits)
         assert tbl.n_mag == (1 << (bits - 1))
-        assert tbl.rows == 256
+        assert tbl.rows == want_rows
         assert tbl.name == want_name, f"got {tbl.name!r}, want {want_name!r}"
         assert parse(want_name) == tbl
 
@@ -79,7 +81,7 @@ def test_formula_tables() -> None:
         mism = tbl.verify_f32_fma()
         assert mism == (0, 0, 0), f"HINT{bits}: verify_f32_fma returned {mism}"
 
-        # Check min_tie >= 1e-4, max |x64| <= 126.8, and 100% unique int8 levels across all 256 rows.
+        # Check min_tie >= 1e-4, max |x64| <= 126.8, and 100% unique int8 levels across all rows.
         h64 = (np.arange(tbl.n_mag) * tbl.step + tbl.off).astype(np.uint16).view(np.float16).astype(np.float64)
         u64 = np.concatenate([h64, -h64]) / h64[-1]
         s64 = (np.arange(tbl.n_scale, dtype=np.float64) + tbl.b) / (tbl.n_scale - 1 + tbl.b)
@@ -93,15 +95,15 @@ def test_formula_tables() -> None:
         assert max_abs <= 126.8 + 1e-12, f"HINT{bits}: max_abs={max_abs:.6f} > 126.8"
 
         t = tbl.table()
-        assert t.shape == (256, 1 << bits) and t.dtype == np.int8
+        assert t.shape == (want_rows, 1 << bits) and t.dtype == np.int8
         assert int(t.min()) == -127 and int(t.max()) == 127
-        for r in range(256):
+        for r in range(want_rows):
             assert len(np.unique(t[r])) == tbl.n_levels, f"HINT{bits} row {r}: duplicate int8 levels"
 
     # Strict canonical parse refusals (including -w4, invalid widths, leading zeros).
     for bad in (
         "halfbits-w4-s384-o192-ns16-nd16-b13-d18-abs",
-        "halfbits-w2-s672-o320-ns16-nd16-b10-d26-abs",
+        "halfbits-w1-s672-o320-ns16-nd16-b10-d26-abs",
         "halfbits-w7-s104-o40-ns16-nd16-b18-d08-abs",
         "halfbits-w03-s672-o320-ns16-nd16-b10-d26-abs",
         "halfbits-w6-s104-o40-ns16-nd16-b18-d8-abs",
@@ -114,7 +116,7 @@ def test_formula_tables() -> None:
         raise AssertionError(f"parse must reject non-canonical name {bad!r}")
 
     # Invalid HalfBitsShiftLut width refused.
-    for bad_bits in (2, 7):
+    for bad_bits in (1, 7):
         try:
             HalfBitsShiftLut(384, 192, 16, 16, 13, 18, bits=bad_bits)
         except ValueError:
@@ -127,7 +129,7 @@ def test_b256_plane_packing() -> None:
     rng = np.random.default_rng(2026)
 
     # 1. Non-circular hand-constructed single-block byte-layout checks for every width.
-    for bits in (3, 4, 5, 6):
+    for bits in (2, 3, 4, 5, 6):
         n_lvl = 1 << bits
         blk_bytes = b256_plane_block_bytes(bits)
         assert blk_bytes == 32 * bits
@@ -143,7 +145,14 @@ def test_b256_plane_packing() -> None:
         # Manually verify every byte of every group against the Metal decoder spec.
         for g in range(16):
             w = codes[0, g * 16 : (g + 1) * 16]
-            if bits == 3:
+            if bits == 2:
+                t = w & 3
+                exp_b0 = int(t[0] | (t[1] << 2) | (t[2] << 4) | (t[3] << 6))
+                exp_b1 = int(t[8] | (t[9] << 2) | (t[10] << 4) | (t[11] << 6))
+                exp_b2 = int(t[4] | (t[5] << 2) | (t[6] << 4) | (t[7] << 6))
+                exp_b3 = int(t[12] | (t[13] << 2) | (t[14] << 4) | (t[15] << 6))
+                assert list(packed_np[0, g * 4 : g * 4 + 4]) == [exp_b0, exp_b1, exp_b2, exp_b3]
+            elif bits == 3:
                 t = w & 3
                 sgn = (w >> 2) & 1
                 exp_b0 = int(t[0] | (t[1] << 2) | (t[2] << 4) | (t[3] << 6))
@@ -269,9 +278,9 @@ def test_sorted_bsearch_vs_linear_gpu() -> None:
     xs_mx = mx.array(xs_np)
     nx = len(xs_np)
 
-    for bits in (3, 4, 5, 6):
+    for bits in (2, 3, 4, 5, 6):
         n_lvl = 1 << bits
-        # 1. Real 256-row formula table (+ real 16-row HINT4_LUT_G16 at bits=4).
+        # 1. Real formula table (+ real 16-row HINT4_LUT_G16 at bits=4).
         # 2. Synthetic duplicate-level LUT: narrow range [-3, 3], all-equal row, and reversed-order duplicates.
         dup_lut = rng.integers(-3, 4, size=(32, n_lvl), dtype=np.int8)
         dup_lut[0, :] = 11  # all identical
@@ -415,9 +424,11 @@ def test_round_tensor_and_hint_v2_e2e() -> None:
     # 1. Fail-closed RoundForm width/lut contract checks.
     w2 = np.zeros((8, 256), dtype=np.float32)
     for bad_form in (
+        RoundForm("hint2", lut=None),
         RoundForm("hint3", lut=None),
         RoundForm("hint5", lut=None),
         RoundForm("hint6", lut=None),
+        RoundForm("hint2", lut=HINT3V2_TABLE.table()),
         RoundForm("hint3", lut=HINT4V2_TABLE.table()),
         RoundForm("hint4", lut=HINT3V2_TABLE.table()),
         RoundForm("hint5", lut=HINT6V2_TABLE.table()),
@@ -436,36 +447,40 @@ def test_round_tensor_and_hint_v2_e2e() -> None:
         h_q = np.load(hess / "layers.0.self_attn.q_proj.npy")
         h_sh = np.load(hess / "layers.0.mlp.shared_expert.down_proj.npy")
 
-        # 2. Direct round_tensor (RTN + GPTQ LDLQ+CD) across all 4 widths for 3D + 2D (K=256, K=512).
+        # 2. Direct round_tensor (RTN + GPTQ LDLQ+CD) across all 5 widths for 3D + 2D (K=256, K=512).
         exp_errs = {}
         trunk_errs = {}
-        for bits in (3, 4, 5, 6):
+        for bits in (2, 3, 4, 5, 6):
             lut = HINT_V2_TABLES[bits].table()
+            gs = hv2.group_size_for_bits(bits)
+            ms_blk = hv2.mscales_block_bytes(bits)
             # RTN 2D
-            c_r, m_r, s_r, q_r = round_tensor(rot_q, None, RoundForm(f"hint{bits}", stacked=False, lut=lut))
-            assert c_r.shape == (16, (256 * bits) // 8) and m_r.shape == (16, 16) and s_r.shape == (1, 16)
+            c_r, m_r, s_r, q_r = round_tensor(rot_q, None, RoundForm(f"hint{bits}", group_size=gs, stacked=False, lut=lut))
+            assert c_r.shape == (16, (256 * bits) // 8) and m_r.shape == (ms_blk, 16) and s_r.shape == (1, 16)
             assert np.array_equal(hv2.decode_packed(c_r, m_r, lut, bits, stacked=False), q_r)
-            assert np.array_equal(unpack_lut_to_int8(c_r, m_r, s_r, group_size=16, lut=lut)[0], q_r)
+            assert np.array_equal(unpack_lut_to_int8(c_r, m_r, s_r, group_size=gs, lut=lut)[0], q_r)
 
             # GPTQ + LDLQ + CD 3D
             c_e, m_e, s_e, q_e = round_tensor(rot_exp, h_exp, hv2.recipe_form(lut, bits=bits, stacked=True))
-            assert c_e.shape == (3, 8, (512 * bits) // 8) and m_e.shape == (3, 8, 32) and s_e.shape == (3, 8, 2)
+            assert c_e.shape == (3, 8, (512 * bits) // 8) and m_e.shape == (3, 8, 2 * ms_blk) and s_e.shape == (3, 8, 2)
             assert np.array_equal(hv2.decode_packed(c_e, m_e, lut, bits, stacked=True), q_e)
-            assert np.array_equal(unpack_lut_moe(c_e, m_e, s_e, group_size=16, lut=lut)[0], q_e)
+            assert np.array_equal(unpack_lut_moe(c_e, m_e, s_e, group_size=gs, lut=lut)[0], q_e)
             exp_errs[bits] = hv2.h_error(rot_exp, q_e, s_e, h_exp)
 
             # GPTQ + LDLQ + CD 2D (K=512 full H)
             c_s, m_s, s_s, q_s = round_tensor(rot_sh, h_sh, hv2.recipe_form(lut, bits=bits, stacked=False))
-            assert c_s.shape == (12, (512 * bits) // 8) and m_s.shape == (32, 12) and s_s.shape == (2, 12)
+            assert c_s.shape == (12, (512 * bits) // 8) and m_s.shape == (2 * ms_blk, 12) and s_s.shape == (2, 12)
             assert np.array_equal(hv2.decode_packed(c_s, m_s, lut, bits, stacked=False), q_s)
             trunk_errs[bits] = hv2.h_error(rot_sh, q_s, s_s, h_sh)
 
-        # Higher bit-width strictly reduces quantization error: 3 > 4 > 5 > 6.
-        assert exp_errs[3] > exp_errs[4] > exp_errs[5] > exp_errs[6], f"non-monotonic expert errs: {exp_errs}"
-        assert trunk_errs[3] > trunk_errs[4] > trunk_errs[5] > trunk_errs[6], f"non-monotonic trunk errs: {trunk_errs}"
+        # Higher bit-width strictly reduces quantization error: 2 > 3 > 4 > 5 > 6.
+        assert exp_errs[2] > exp_errs[3] > exp_errs[4] > exp_errs[5] > exp_errs[6], f"non-monotonic expert errs: {exp_errs}"
+        assert trunk_errs[2] > trunk_errs[3] > trunk_errs[4] > trunk_errs[5] > trunk_errs[6], f"non-monotonic trunk errs: {trunk_errs}"
 
-        # 3. End-to-end hint_v2 build + expand + check for ALL 4 widths with --scope all.
-        for bits in (3, 4, 5, 6):
+        # 3. End-to-end hint_v2 build + expand + check for ALL 5 widths with --scope all.
+        for bits in (2, 3, 4, 5, 6):
+            want_fmt = hv2.format_id(bits)
+            want_lay = hv2.layout_id(bits)
             pack = root / f"v2-w{bits}-all"
             exp_dir = root / f"v2-w{bits}-all-i8"
             assert hv2.main(["build", "--src", str(src), "--hessians", str(hess), "--base", str(base),
@@ -474,16 +489,16 @@ def test_round_tensor_and_hint_v2_e2e() -> None:
             assert os.path.samefile(base / "b.safetensors", pack / "b.safetensors")
 
             cfg = json.loads((pack / "config.json").read_text())
-            assert cfg["hint4l_quant"]["expert_format"] == f"hint{bits}v2-g16-m8"
-            assert cfg["hint4l_quant"]["expert_layout"] == f"L{bits}G16M8-H256-B256F-V2"
-            assert cfg["hint4l_quant"]["trunk_format"] == f"hint{bits}v2-g16-m8"
-            assert cfg["hint4l_quant"]["trunk_layout"] == f"L{bits}G16M8-H256-B256F-V2"
+            assert cfg["hint4l_quant"]["expert_format"] == want_fmt
+            assert cfg["hint4l_quant"]["expert_layout"] == want_lay
+            assert cfg["hint4l_quant"]["trunk_format"] == want_fmt
+            assert cfg["hint4l_quant"]["trunk_layout"] == want_lay
             assert set(cfg["hint_v2"]) == {"experts", "trunk"}
             for sc_name in ("experts", "trunk"):
                 rec = cfg["hint_v2"][sc_name]
                 assert rec["bits"] == bits
-                assert rec["format"] == f"hint{bits}v2-g16-m8"
-                assert rec["layout"] == f"L{bits}G16M8-H256-B256F-V2"
+                assert rec["format"] == want_fmt
+                assert rec["layout"] == want_lay
                 assert rec["packing"] == "b256-plane"
                 assert rec["table"] == HINT_V2_TABLES[bits].name
             assert ("hint4_v2" in cfg) == (bits == 4)
@@ -602,6 +617,103 @@ def test_round_tensor_and_hint_v2_e2e() -> None:
         else:
             raise AssertionError("expand must fail closed on wrong mscales dtype before begin()")
 
+        # 5f. One-pass mixed-width GPU e2e: --scope all --bits 3 --trunk-bits 5 --down-bits 5 (packed + expand + emit-as-hint8).
+        # Build a two-bank expert + 2D trunk synthetic fixture (gate_up_proj + down_proj).
+        rng2 = np.random.default_rng(77)
+        E, N_exp, K_exp = rot_exp.shape
+        N_q, K_q = rot_q.shape
+        N_sh, K_sh = rot_sh.shape
+        b_gu = "model.language_model.layers.0.mlp.experts.gate_up_proj"
+        src2 = root / "src2"
+        base2 = root / "base2"
+        hess2 = root / "hess2"
+        src2.mkdir()
+        base2.mkdir()
+        hess2.mkdir()
+        w_gu = (rng2.standard_normal((E, N_exp, K_exp)) * 0.2).astype(np.float32)
+        h_gu = np.tile(np.eye(256, dtype=np.float32), (E, K_exp // 256, 1, 1))
+        for p in hess.iterdir():
+            (hess2 / p.name).write_bytes(p.read_bytes())
+        np.save(hess2 / "layers.0.mlp.experts.gate_up_proj.npy", h_gu)
+        np.save(hess2 / "layers.0.mlp.experts.gate_up_proj.bank.npy", h_gu[0])
+        np.save(hess2 / "layers.0.mlp.experts.gate_up_proj.tokens.npy", np.full((E,), 1024, dtype=np.int64))
+        S_orig = st.Source(src)
+        _, norm_sh, norm_raw = S_orig.read("model.norm.weight")
+        src2_ents = [
+            (f"{b_gu}.weight", "F32", [E, N_exp, K_exp], w_gu.tobytes()),
+            (f"{b_exp}.weight", "F32", [E, N_exp, K_exp], S_orig.read(b_exp)[2]),
+            (f"{b_q}.weight", "F32", [N_q, K_q], S_orig.read(f"{b_q}.weight")[2]),
+            (f"{b_sh}.weight", "F32", [N_sh, K_sh], S_orig.read(f"{b_sh}.weight")[2]),
+            ("model.norm.weight", "F32", list(norm_sh), norm_raw),
+        ]
+        st.write_shard(src2 / "a.safetensors", None, src2_ents)
+        (src2 / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {e[0]: "a.safetensors" for e in src2_ents}}))
+        (src2 / "config.json").write_text(json.dumps({"model_type": "qwen4"}))
+        base2_ents = [
+            (f"{b_gu}.weight", "U8", [E, N_exp, K_exp // 2], np.zeros((E, N_exp, K_exp // 2), dtype=np.uint8).tobytes()),
+            (f"{b_gu}.mscales", "U64", [E, N_exp, K_exp // 256], np.zeros((E, N_exp, K_exp // 256), dtype=np.uint64).tobytes()),
+            (f"{b_gu}.scales", "F32", [E, N_exp, K_exp // 256], np.ones((E, N_exp, K_exp // 256), dtype=np.float32).tobytes()),
+            (f"{b_exp}.weight", "U8", [E, N_exp, K_exp // 2], np.zeros((E, N_exp, K_exp // 2), dtype=np.uint8).tobytes()),
+            (f"{b_exp}.mscales", "U64", [E, N_exp, K_exp // 256], np.zeros((E, N_exp, K_exp // 256), dtype=np.uint64).tobytes()),
+            (f"{b_exp}.scales", "F32", [E, N_exp, K_exp // 256], np.ones((E, N_exp, K_exp // 256), dtype=np.float32).tobytes()),
+            (f"{b_q}.weight", "I8", [N_q, K_q], np.zeros((N_q, K_q), dtype=np.int8).tobytes()),
+            (f"{b_q}.scales", "F32", [N_q], np.ones((N_q,), dtype=np.float32).tobytes()),
+            (f"{b_sh}.weight", "I8", [N_sh, K_sh], np.zeros((N_sh, K_sh), dtype=np.int8).tobytes()),
+            (f"{b_sh}.scales", "F32", [K_sh // 256, N_sh], np.ones((K_sh // 256, N_sh), dtype=np.float32).tobytes()),
+            ("model.norm.weight", "F32", list(norm_sh), norm_raw),
+        ]
+        st.write_shard(base2 / "a.safetensors", None, base2_ents)
+        (base2 / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {e[0]: "a.safetensors" for e in base2_ents}}))
+        (base2 / "config.json").write_text(json.dumps({"hint4l_quant": {"expert_format": "hint4l-g16", "trunk_format": "hint8"}}))
+
+        p_mix = root / "v2-mix-h5d-h3gu-h5t"
+        x_mix = root / "v2-mix-h5d-h3gu-h5t-i8"
+        e_mix = root / "v2-mix-h5d-h3gu-h5t-emit"
+        assert hv2.main(["build", "--src", str(src2), "--hessians", str(hess2), "--base", str(base2),
+                         "--dst", str(p_mix), "--bits", "3", "--down-bits", "5", "--trunk-bits", "5", "--scope", "all"]) == 0
+        assert hv2.main(["expand", "--pack", str(p_mix), "--dst", str(x_mix), "--scope", "all"]) == 0
+        assert hv2.main(["check", "--base", str(base2), "--pack", str(p_mix), "--expanded", str(x_mix),
+                         "--bits", "3", "--down-bits", "5", "--trunk-bits", "5", "--scope", "all"]) == 0
+        assert hv2.main(["build", "--src", str(src2), "--hessians", str(hess2), "--base", str(base2),
+                         "--dst", str(e_mix), "--bits", "3", "--down-bits", "5", "--trunk-bits", "5",
+                         "--scope", "all", "--emit-as-hint8"]) == 0
+        assert hv2.main(["check", "--base", str(base2), "--pack", str(e_mix),
+                         "--bits", "3", "--down-bits", "5", "--trunk-bits", "5", "--scope", "all"]) == 0
+        XM, EM = st.Source(x_mix), st.Source(e_mix)
+        assert sorted(XM.wm.keys()) == sorted(EM.wm.keys())
+        for k in sorted(XM.wm.keys()):
+            assert XM.read(k) == EM.read(k), f"mixed-width GPU emit-as-hint8 mismatch on {k}"
+        # Verify packed widths on disk (K_exp=512 = 2 blocks, K_q=256 = 1 block):
+        # gate_up_proj is 3-bit (2x96=192 B), down_proj is 5-bit (2x160=320 B), trunk q_proj is 5-bit (1x160=160 B).
+        PM = st.Source(p_mix)
+        assert PM.read(f"{b_gu}.weight")[1] == [E, N_exp, (K_exp // 256) * 96]
+        assert PM.read(f"{b_exp}.weight")[1] == [E, N_exp, (K_exp // 256) * 160]
+        assert PM.read(f"{b_q}.weight")[1] == [N_q, (K_q // 256) * 160]
+
+        # 5g. One-pass HINT4/2 GPU e2e (HINT4 trunk + canonical HINT2 G8 4s x 8d experts, packed + expand + emit-as-hint8).
+        p_h42 = root / "v2-mix-h4t-h2e"
+        x_h42 = root / "v2-mix-h4t-h2e-i8"
+        e_h42 = root / "v2-mix-h4t-h2e-emit"
+        assert hv2.main(["build", "--src", str(src2), "--hessians", str(hess2), "--base", str(base2),
+                         "--dst", str(p_h42), "--bits", "2", "--trunk-bits", "4", "--scope", "all"]) == 0
+        assert hv2.main(["expand", "--pack", str(p_h42), "--dst", str(x_h42), "--scope", "all"]) == 0
+        assert hv2.main(["check", "--base", str(base2), "--pack", str(p_h42), "--expanded", str(x_h42),
+                         "--bits", "2", "--trunk-bits", "4", "--scope", "all"]) == 0
+        assert hv2.main(["build", "--src", str(src2), "--hessians", str(hess2), "--base", str(base2),
+                         "--dst", str(e_h42), "--bits", "2", "--trunk-bits", "4", "--scope", "all",
+                         "--emit-as-hint8"]) == 0
+        assert hv2.main(["check", "--base", str(base2), "--pack", str(e_h42),
+                         "--bits", "2", "--trunk-bits", "4", "--scope", "all"]) == 0
+        X42, E42 = st.Source(x_h42), st.Source(e_h42)
+        assert sorted(X42.wm.keys()) == sorted(E42.wm.keys())
+        for k in sorted(X42.wm.keys()):
+            assert X42.read(k) == E42.read(k), f"HINT4/2 GPU emit-as-hint8 mismatch on {k}"
+        P42 = st.Source(p_h42)
+        # HINT2 experts: 64 B/256w codes (2x64=128 B) and 20 B/256w split-plane mscales (2x20=40 B); HINT4 trunk: 128 B/256w.
+        assert P42.read(f"{b_gu}.weight")[1] == [E, N_exp, (K_exp // 256) * 64]
+        assert P42.read(f"{b_gu}.mscales")[1] == [E, N_exp, (K_exp // 256) * 20]
+        assert P42.read(f"{b_q}.weight")[1] == [N_q, (K_q // 256) * 128]
+
         # 6. Probe across scope=all at bits=3 and bits=5.
         probe_out = root / "probe.json"
         assert hv2.main(["probe", "--src", str(src), "--hessians", str(hess), "--out", str(probe_out),
@@ -700,4 +812,4 @@ if __name__ == "__main__":
     test_sorted_bsearch_vs_linear_gpu()
     test_main_9dbc4e5b_round_tensor_parity()
     test_round_tensor_and_hint_v2_e2e()
-    print("ALL HINT3-6 V2 TESTS PASSED")
+    print("ALL HINT2-6 V2 TESTS PASSED")
