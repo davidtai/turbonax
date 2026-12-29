@@ -187,4 +187,25 @@ fi
 cp "$TMP_REAL/hint36_format_test.orig" "$target_q"
 zig build test "${ZIG_OPTS[@]}"
 echo "PASS T6: warm cache caught broken tools/quantize/ file and recovered on restore"
+
+# ── F: a run with -Dfilter passes only if a named test with that text passed ──
+# filtered <label> <pass|fail> <expected text> <step> <filter>
+filtered() {
+  local log_file="$TMP_REAL/$1.txt" got=pass
+  zig build "$4" "${ZIG_OPTS[@]}" "-Dfilter=$5" --summary all > "$log_file" 2>&1 || got=fail
+  if [ "$got" != "$2" ] || ! grep -Fq "$3" "$log_file"; then
+    echo "FAIL $1: zig build $4 -Dfilter='$5' gave $got, expected $2 with '$3'" >&2
+    grep -E "Build Summary|error:|no test" "$log_file" | tail -n 30 >&2 || tail -n 30 "$log_file" >&2
+    exit 1
+  fi
+}
+filtered F1 fail "zig build test: no test has the text" test no_such_test_name
+filtered F2 fail "zig build pkg-d-refusal-parity-test: no test has the text" pkg-d-refusal-parity-test no_such_test_name
+# Only the nameless `test {}` blocks have this text in their name.
+filtered F3 fail "zig build v2-test: no test has the text" v2-test .test_0
+# One program has the test. The others say that they have none, and do not fail.
+filtered F4 pass "no test to run with this text in its name" test "sign_lut matches splitmixSignBit"
+printf '\ntest "filter probe" {\n    return error.SkipZigTest;\n}\n' >> "$WORK/groups/common/sign_lut.zig"
+filtered F5 fail "0/1 tests passed (1 failed)" test "filter probe"
+echo "PASS F: a filter without a named test that passes fails the step, in one program or in all"
 echo "turbonax test-build-dir-watch: ALL CHECKS PASSED"
