@@ -143,6 +143,7 @@ struct Dflash2AttnMergeLoader {
                 den += s_sp * w;
             }
         }
+        // Drafter attention keeps this minimal check instead of QsSplitAttnRule: a NaN here only costs a rejected draft, never a wrong token.
         if (bad || qs_is_nonfinite_f32(den)) return qs_qnan_f32();
         return qs_safe_div_or_zero_f32(num, (den > 0.0f) ? den : 0.0f);
     }

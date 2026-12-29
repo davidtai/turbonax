@@ -20,6 +20,8 @@ constant int tnx_fc_lane_gqa  [[function_constant(0)]];
 constant int tnx_fc_lane_maxd [[function_constant(1)]];
 #endif
 
+#include "common/split_attn_nonfinite.qkh.hpp"
+
 namespace qs_hooks {
 
 struct AttnLanePartialLoaderD256 {
@@ -317,8 +319,10 @@ struct AttnLanePartialBf16Core {
             y1 += simd_shuffle_xor(y1, ushort(1));
             y1 += simd_shuffle_xor(y1, ushort(8));
 
-            if (x0 != -INFINITY) { l0 = l0 * f0 + y0; m0 = nm0; }
-            if (x1 != -INFINITY) { l1 = l1 * f1 + y1; m1 = nm1; }
+            l0 = l0 * f0 + y0;
+            m0 = nm0;
+            l1 = l1 * f1 + y1;
+            m1 = nm1;
 
             #pragma clang loop unroll(full)
             for (int i = 0; i < 64; ++i) {
@@ -345,10 +349,12 @@ struct AttnLanePartialBf16Core {
             *(device float4*)(dst + 128) = float4(Ohi[4 * q], Ohi[4 * q + 1], Ohi[4 * q + 2], Ohi[4 * q + 3]);
         }
         if ((lane & 9) == 0) {
-            PM[base + r0] = m0;
-            PL[base + r0] = l0;
-            PM[base + r1] = m1;
-            PL[base + r1] = l1;
+            const ::qs_hooks::QsSplitAttnRule::MlPair ml0 = ::qs_hooks::QsSplitAttnRule::canonical_ml(m0, l0);
+            const ::qs_hooks::QsSplitAttnRule::MlPair ml1 = ::qs_hooks::QsSplitAttnRule::canonical_ml(m1, l1);
+            PM[base + r0] = ml0.m;
+            PL[base + r0] = ml0.l;
+            PM[base + r1] = ml1.m;
+            PL[base + r1] = ml1.l;
         }
 #else
         (void)b;
@@ -556,8 +562,10 @@ struct AttnLaneTailBf16Core {
                 y1 += simd_shuffle_xor(y1, ushort(1));
                 y1 += simd_shuffle_xor(y1, ushort(8));
 
-                if (x0 != -INFINITY) { l0 = l0 * f0 + y0; m0 = nm0; }
-                if (x1 != -INFINITY) { l1 = l1 * f1 + y1; m1 = nm1; }
+                l0 = l0 * f0 + y0;
+                m0 = nm0;
+                l1 = l1 * f1 + y1;
+                m1 = nm1;
 
                 for (int i = 0; i < 64; ++i) {
                     const float f = (i & 4) ? f1 : f0;
@@ -597,10 +605,12 @@ struct AttnLaneTailBf16Core {
             *(device float4*)(dst + 128) = float4(Ohi[4 * q], Ohi[4 * q + 1], Ohi[4 * q + 2], Ohi[4 * q + 3]);
         }
         if ((lane & 9) == 0) {
-            PM[base + r0] = m0;
-            PL[base + r0] = l0;
-            PM[base + r1] = m1;
-            PL[base + r1] = l1;
+            const ::qs_hooks::QsSplitAttnRule::MlPair ml0 = ::qs_hooks::QsSplitAttnRule::canonical_ml(m0, l0);
+            const ::qs_hooks::QsSplitAttnRule::MlPair ml1 = ::qs_hooks::QsSplitAttnRule::canonical_ml(m1, l1);
+            PM[base + r0] = ml0.m;
+            PL[base + r0] = ml0.l;
+            PM[base + r1] = ml1.m;
+            PL[base + r1] = ml1.l;
         }
 #else
         (void)b;
@@ -653,14 +663,16 @@ struct AttnLaneMergeBf16Core {
         float4 o1 = float4(0.0f);
 
         // 32-bit element indices are guaranteed strictly < 2^32 by op_contract Step 4 (ElementLimitExceeded).
+        bool all_ok = true;
         uint row_a = (hk * ca) * rpa + g * w + node;
         for (uint c = 0; c < ct; ++c, row_a += rpa) {
             const float mc = pma[row_a];
-            if (mc == -INFINITY) continue;
             const float lc = pla[row_a];
-            const float nm = metal::max(m, mc);
-            const float e1 = metal::fast::exp(m - nm);
-            const float e2 = metal::fast::exp(mc - nm);
+            all_ok &= ::qs_hooks::QsSplitAttnRule::ml_ok(mc, lc);
+            if (lc == 0.0f) continue;
+            const float nm = (lc > 0.0f) ? metal::max(m, mc) : m;
+            const float e1 = (m == -INFINITY) ? 0.0f : metal::fast::exp(m - nm);
+            const float e2 = (lc > 0.0f) ? metal::fast::exp(mc - nm) : 0.0f;
             l = l * e1 + lc * e2;
             const device float* src = poa + row_a * uint(D);
             o0 = o0 * e1 + *(const device float4*)(src + 0) * e2;
@@ -672,11 +684,12 @@ struct AttnLaneMergeBf16Core {
         const uint step_b = w * 16u;
         for (uint c = 0; c < ncb; ++c, row_b += step_b) {
             const float mc = pmb[row_b];
-            if (mc == -INFINITY) continue;
             const float lc = plb[row_b];
-            const float nm = metal::max(m, mc);
-            const float e1 = metal::fast::exp(m - nm);
-            const float e2 = metal::fast::exp(mc - nm);
+            all_ok &= ::qs_hooks::QsSplitAttnRule::ml_ok(mc, lc);
+            if (lc == 0.0f) continue;
+            const float nm = (lc > 0.0f) ? metal::max(m, mc) : m;
+            const float e1 = (m == -INFINITY) ? 0.0f : metal::fast::exp(m - nm);
+            const float e2 = (lc > 0.0f) ? metal::fast::exp(mc - nm) : 0.0f;
             l = l * e1 + lc * e2;
             const device float* src = pob + row_b * uint(D);
             o0 = o0 * e1 + *(const device float4*)(src + 0) * e2;
@@ -684,14 +697,19 @@ struct AttnLaneMergeBf16Core {
             m = nm;
         }
 
+        const float denom = ::qs_hooks::QsSplitAttnRule::merge_denom(l, all_ok);
         const uint h = hk * gqa_val + g;
         device bfloat* dst = out + (h * w + node) * uint(D) + lane * uint(DP);
         const vec<bfloat, 4> b0(
-            static_cast<bfloat>(o0.x / l), static_cast<bfloat>(o0.y / l),
-            static_cast<bfloat>(o0.z / l), static_cast<bfloat>(o0.w / l));
+            static_cast<bfloat>(::qs_hooks::QsSplitAttnRule::finish(o0.x, denom)),
+            static_cast<bfloat>(::qs_hooks::QsSplitAttnRule::finish(o0.y, denom)),
+            static_cast<bfloat>(::qs_hooks::QsSplitAttnRule::finish(o0.z, denom)),
+            static_cast<bfloat>(::qs_hooks::QsSplitAttnRule::finish(o0.w, denom)));
         const vec<bfloat, 4> b1(
-            static_cast<bfloat>(o1.x / l), static_cast<bfloat>(o1.y / l),
-            static_cast<bfloat>(o1.z / l), static_cast<bfloat>(o1.w / l));
+            static_cast<bfloat>(::qs_hooks::QsSplitAttnRule::finish(o1.x, denom)),
+            static_cast<bfloat>(::qs_hooks::QsSplitAttnRule::finish(o1.y, denom)),
+            static_cast<bfloat>(::qs_hooks::QsSplitAttnRule::finish(o1.z, denom)),
+            static_cast<bfloat>(::qs_hooks::QsSplitAttnRule::finish(o1.w, denom)));
         *(device ulong2*)dst = ulong2(as_type<ulong>(b0), as_type<ulong>(b1));
 #else
         (void)b;

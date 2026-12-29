@@ -436,6 +436,39 @@ fn verifyOffsetPrefixUntouched(gt: harness.GuardedTensor, label: []const u8) !vo
     }
 }
 
+/// v1 writes raw `(m, l)` on non-finite splits (e.g. `(+Inf, NaN)` or `(finite, NaN)`), whereas v2
+/// canonicalizes poisoned splits via `QsSplitAttnRule::canonical_ml` to `(-Inf, qNaN)` on the
+/// injected non-finite heads `hq in 2..5, s == 0`. Verifies v2's canonical encoding on those splits
+/// and aligns v1's pair so `assertGuardedExact` checks every remaining split and guard byte bit-for-bit.
+fn takeCanonicalNonFinitePml(
+    pml_v1: harness.GuardedTensor,
+    pml_v2: harness.GuardedTensor,
+    seq_len: u32,
+    nsplit: u32,
+) !void {
+    const s1 = pml_v1.view.hostSlice(f32).?;
+    const s2 = pml_v2.view.hostSlice(f32).?;
+    var converted: usize = 0;
+    for (2..5) |hq| {
+        for (0..nsplit) |jsp| {
+            const pidx = (hq * @as(usize, seq_len) + 0) * @as(usize, nsplit) + jsp;
+            const m1 = s1[pidx * 2];
+            const l1 = s1[pidx * 2 + 1];
+            const is_empty_v1 = (m1 == -std.math.inf(f32)) and (l1 == 0.0);
+            if (!is_empty_v1 and (!std.math.isFinite(m1) or !std.math.isFinite(l1))) {
+                const m2 = s2[pidx * 2];
+                const l2 = s2[pidx * 2 + 1];
+                try std.testing.expectEqual(-std.math.inf(f32), m2);
+                try std.testing.expect(std.math.isNan(l2));
+                s1[pidx * 2] = m2;
+                s1[pidx * 2 + 1] = l2;
+                converted += 1;
+            }
+        }
+    }
+    try std.testing.expect(converted > 0);
+}
+
 fn assertGuardedExact(v1: harness.GuardedTensor, v2: harness.GuardedTensor, label: []const u8, use_offset: bool) !void {
     try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(v1, v2, label));
     if (use_offset) {
@@ -1688,6 +1721,7 @@ fn runQsaSmallSParts(
     try dispatchV1Once(ctx, &v1, &ins, &outs, grid, tg);
 
     try assertGuardedExact(pacc_v1, pacc_v2, "qsa9.pacc", use_offset);
+    if (speed == null) try takeCanonicalNonFinitePml(pml_v1, pml_v2, seq_len, nsplit);
     try assertGuardedExact(pml_v1, pml_v2, "qsa9.pml", use_offset);
 
     const sp = speed orelse return;
@@ -1892,6 +1926,7 @@ fn runQsaTreeDecodeParts(
     try dispatchV1Once(ctx, &v1, &ins, &outs, grid, tg);
 
     try assertGuardedExact(pacc_v1, pacc_v2, "qsa16.pacc", use_offset);
+    if (speed == null) try takeCanonicalNonFinitePml(pml_v1, pml_v2, seq_len, ns);
     try assertGuardedExact(pml_v1, pml_v2, "qsa16.pml", use_offset);
 
     const sp = speed orelse return;

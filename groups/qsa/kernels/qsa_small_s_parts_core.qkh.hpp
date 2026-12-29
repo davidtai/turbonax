@@ -20,6 +20,8 @@
 #include <metal_simdgroup_matrix>
 #endif
 
+#include "common/split_attn_nonfinite.qkh.hpp"
+
 #ifndef TNX_QSA_HEAD_DIM
 #error "TNX_QSA_HEAD_DIM must be defined by turbonax-fusion-gen from groups/qsa/src/graphs.zig"
 #endif
@@ -320,7 +322,7 @@ struct QsaSmallSPartsCore {
         #define QSA_S9_DECL_O(i) float2 of_##i = float2(0.0f);
         QSA_S9_FOR32(QSA_S9_DECL_O)
         #undef QSA_S9_DECL_O
-        float max_score = -3.0e38f;
+        float max_score = -INFINITY;
         float sum_score = 0.0f;
 
         for (int t0 = t_lo; t0 < t_hi; t0 += BK) {
@@ -403,10 +405,12 @@ struct QsaSmallSPartsCore {
             float new_max = max_score;
             new_max = metal::max(new_max, ::qs_qsa_small_s_detail::sg_row_max(sf0));
             new_max = metal::max(new_max, ::qs_qsa_small_s_detail::sg_row_max(sf1));
-            sf0 = metal::exp2(sf0 - new_max);
-            sf1 = metal::exp2(sf1 - new_max);
+            sf0.x = (sf0.x == -INFINITY) ? 0.0f : metal::exp2(sf0.x - new_max);
+            sf0.y = (sf0.y == -INFINITY) ? 0.0f : metal::exp2(sf0.y - new_max);
+            sf1.x = (sf1.x == -INFINITY) ? 0.0f : metal::exp2(sf1.x - new_max);
+            sf1.y = (sf1.y == -INFINITY) ? 0.0f : metal::exp2(sf1.y - new_max);
             const float rowsum = ::qs_qsa_small_s_detail::sg_row_sum(sf0) + ::qs_qsa_small_s_detail::sg_row_sum(sf1);
-            const float factor = (max_score == -3.0e38f) ? 0.0f : metal::exp2(max_score - new_max);
+            const float factor = (max_score == -INFINITY) ? 0.0f : metal::exp2(max_score - new_max);
             max_score = new_max;
             sum_score = sum_score * factor + rowsum;
             #define QSA_S9_SCALE_O(i) of_##i *= factor;
@@ -430,8 +434,9 @@ struct QsaSmallSPartsCore {
             QSA_S9_FOR32(QSA_S9_STORE_O)
             #undef QSA_S9_STORE_O
             if (sn == 0) {
-                const bool empty = (t_lo >= t_hi) || (sum_score <= 0.0f);
-                StoreT::store_pml(b, pidx, empty ? -INFINITY : max_score, empty ? 0.0f : sum_score);
+                const ::qs_hooks::QsSplitAttnRule::MlPair ml =
+                    ::qs_hooks::QsSplitAttnRule::canonical_ml(max_score, sum_score);
+                StoreT::store_pml(b, pidx, ml.m, ml.l);
             }
         }
         #undef QSA_S9_FOR32

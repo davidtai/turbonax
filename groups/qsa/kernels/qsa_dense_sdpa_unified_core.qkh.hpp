@@ -41,6 +41,7 @@
 
 // Requires SIGN_LUT_HEADER (tnx_sign_mask8_lut) via qsa/qsa_merge_gate_unified_core.qkh.hpp.
 #include "qsa/qsa_merge_gate_unified_core.qkh.hpp"
+#include "common/split_attn_nonfinite.qkh.hpp"
 
 namespace qs_hooks {
 
@@ -546,20 +547,20 @@ struct AttnDenseSdpaUnifiedCombineCore {
         uint d_local,
         uint simd_lid,
         float factor,
-        float sum_exp
+        float denom
     ) {
         const float v = metal::simd_sum(smem[d_local * 32u + p1_swz_bank(d_local, simd_lid)] * factor);
-        return (sum_exp == 0.0f) ? v : (v / sum_exp);
+        return ::qs_hooks::QsSplitAttnRule::finish(v, denom);
     }
 
     static QS_DEVICE QS_FORCEINLINE float combine_p2_smem(
         const threadgroup float* smem,
         uint d_local,
         uint simd_lid,
-        float sum_exp
+        float denom
     ) {
         const float v = metal::simd_sum(smem[d_local * 32u + p2_swz_bank(d_local, simd_lid)]);
-        return (sum_exp == 0.0f) ? v : (v / sum_exp);
+        return ::qs_hooks::QsSplitAttnRule::finish(v, denom);
     }
 #endif
 
@@ -623,6 +624,7 @@ struct AttnDenseSdpaUnifiedCombineCore {
                 const float sum_lane = sums[c0 + simd_lid];
                 const float new_max = qs_simd_max_nan_f32(max_score);
                 const float factor = metal::fast::exp(max_score - new_max);
+                // `sum_exp` is bounded by `n_keys <= 16384` (never overflows); `NaN` and `0/0` propagate via `finish`.
                 const float sum_exp = metal::simd_sum(sum_lane * factor);
 
                 const uint dl0 = d4 * 4u;
@@ -749,6 +751,7 @@ struct AttnDenseSdpaUnifiedCombineCore {
                 const float sum_lane = sums[c0 + simd_lid];
                 const float new_max = qs_simd_max_nan_f32(max_score);
                 const float factor = metal::fast::exp(max_score - new_max);
+                // `sum_exp` is bounded by `n_keys <= 16384` (never overflows); `NaN` and `0/0` propagate via `finish`.
                 const float sum_exp = metal::simd_sum(sum_lane * factor);
 
                 const uint lane_hi = simd_lid >> 4;
