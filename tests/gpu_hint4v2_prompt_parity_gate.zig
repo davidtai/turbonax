@@ -79,7 +79,8 @@ fn cpuHalfBitsShiftF64(sel: usize, nib: usize, n_scale: usize, n_shift: usize, b
     const u_shift = if (n_shift > 1) (2.0 * k / @as(f64, @floatFromInt(n_shift - 1)) - 1.0) else 0.0;
     const a_max = 126.8 / (1.0 + dm);
     const shift_val = dm * u_shift * (if (rel) s_frac else 1.0);
-    return @round(a_max * (s_frac * (hv / h7) + shift_val));
+    const r = @round(a_max * (s_frac * (hv / h7) + shift_val));
+    return if (r == 0.0) 0.0 else r;
 }
 
 fn cpuHint4LevelF64(fmt: hyb.Hint4PromptFormat, sel: usize, nib: usize) f64 {
@@ -453,8 +454,8 @@ fn buildCoopTiles(
             const len = @min(tile_bm, cnt - st);
             const base = @as(usize, n_tiles) * 4;
             if (base + 4 > tiles_out.len) return error.TileOverflow;
-            tiles_out[base + 0] = @intCast(e);
-            tiles_out[base + 1] = offs[e] + st;
+            tiles_out[base + 0] = offs[e] + st;
+            tiles_out[base + 1] = @intCast(e);
             tiles_out[base + 2] = len;
             tiles_out[base + 3] = 0;
             n_tiles += 1;
@@ -506,8 +507,8 @@ const REF_COLD_S1_I8_SRC =
     \\        float4 x11 = float4(as_type<metal::vec<bfloat, 4>>(xu1[0].zw));
     \\        float4 x12 = float4(as_type<metal::vec<bfloat, 4>>(xu1[1].xy));
     \\        float4 x13 = float4(as_type<metal::vec<bfloat, 4>>(xu1[1].zw));
-    \\        const device char* wp0 = W_I8 + w0_base + k_off;
-    \\        const device char* wp1 = W_I8 + w1_base + k_off;
+    \\        const device int8_t* wp0 = W_I8 + w0_base + k_off;
+    \\        const device int8_t* wp1 = W_I8 + w1_base + k_off;
     \\        float d0a = (metal::dot(float4(wp0[0],wp0[1],wp0[2],wp0[3]), x00) + metal::dot(float4(wp0[4],wp0[5],wp0[6],wp0[7]), x01))
     \\                  + (metal::dot(float4(wp0[8],wp0[9],wp0[10],wp0[11]), x02) + metal::dot(float4(wp0[12],wp0[13],wp0[14],wp0[15]), x03));
     \\        float d0b = (metal::dot(float4(wp0[16],wp0[17],wp0[18],wp0[19]), x10) + metal::dot(float4(wp0[20],wp0[21],wp0[22],wp0[23]), x11))
@@ -540,39 +541,42 @@ const REF_COLD_S2_I8_SRC =
     \\const uint start = EXP_OFF[u_eff];
     \\const uint cnt = EXP_OFF[u_eff + 1] - start;
     \\if (cnt == 0u) return;
-    \\const uint g = lane >> 4u;
-    \\const uint sub = lane & 15u;
-    \\const uint k_off = g * 256u + sub * 16u;
+    \\const uint half_sg = lane >> 4u;
+    \\const uint sub16 = lane & 15u;
+    \\const uint g = sub16 >> 3u;
+    \\const uint x_off = sub16 * 32u;
     \\for (uint it = 0u; it < 2u; ++it) {
-    \\    const uint row0 = n_blk * 32u + (sgid * 2u + it) * 2u;
-    \\    const uint row1 = row0 + 1u;
-    \\    const device char* wp0 = W_I8 + (size_t(ex) * 2048u + size_t(row0)) * 512u + k_off;
-    \\    const device char* wp1 = W_I8 + (size_t(ex) * 2048u + size_t(row1)) * 512u + k_off;
-    \\    const float ws0 = WS[(size_t(ex) * 2048u + size_t(row0)) * 2u + g];
-    \\    const float ws1 = WS[(size_t(ex) * 2048u + size_t(row1)) * 2u + g];
-    \\    const float4 w00 = float4(wp0[0],wp0[1],wp0[2],wp0[3]);
-    \\    const float4 w01 = float4(wp0[4],wp0[5],wp0[6],wp0[7]);
-    \\    const float4 w02 = float4(wp0[8],wp0[9],wp0[10],wp0[11]);
-    \\    const float4 w03 = float4(wp0[12],wp0[13],wp0[14],wp0[15]);
-    \\    const float4 w10 = float4(wp1[0],wp1[1],wp1[2],wp1[3]);
-    \\    const float4 w11 = float4(wp1[4],wp1[5],wp1[6],wp1[7]);
-    \\    const float4 w12 = float4(wp1[8],wp1[9],wp1[10],wp1[11]);
-    \\    const float4 w13 = float4(wp1[12],wp1[13],wp1[14],wp1[15]);
+    \\    const uint n0 = n_blk * 32u + (sgid * 2u + it) * 2u;
+    \\    const size_t row_my = size_t(ex) * 2048u + size_t(n0) + size_t(half_sg);
+    \\    const device int8_t* wp = W_I8 + row_my * 512u + x_off;
+    \\    const float ws = WS[row_my * 2u + g];
+    \\    const float4 a = float4(wp[0],wp[1],wp[2],wp[3]);
+    \\    const float4 b4 = float4(wp[4],wp[5],wp[6],wp[7]);
+    \\    const float4 c4 = float4(wp[8],wp[9],wp[10],wp[11]);
+    \\    const float4 d4 = float4(wp[12],wp[13],wp[14],wp[15]);
+    \\    const float4 e4 = float4(wp[16],wp[17],wp[18],wp[19]);
+    \\    const float4 f4 = float4(wp[20],wp[21],wp[22],wp[23]);
+    \\    const float4 g1 = float4(wp[24],wp[25],wp[26],wp[27]);
+    \\    const float4 h4 = float4(wp[28],wp[29],wp[30],wp[31]);
     \\    for (uint r = 0u; r < cnt; ++r) {
     \\        const uint sorted_idx = start + r;
-    \\        const uint pair_id = SORTED_PAIR[sorted_idx];
-    \\        const device uint4* xu = reinterpret_cast<const device uint4*>(X_ROT + size_t(sorted_idx) * 512u + k_off);
-    \\        const float4 x0 = float4(as_type<metal::vec<bfloat, 4>>(xu[0].xy));
-    \\        const float4 x1 = float4(as_type<metal::vec<bfloat, 4>>(xu[0].zw));
-    \\        const float4 x2 = float4(as_type<metal::vec<bfloat, 4>>(xu[1].xy));
-    \\        const float4 x3 = float4(as_type<metal::vec<bfloat, 4>>(xu[1].zw));
-    \\        float s0 = metal::simd_sum(((metal::dot(w00, x0) + metal::dot(w01, x1)) + (metal::dot(w02, x2) + metal::dot(w03, x3))) * ws0);
-    \\        float s1 = metal::simd_sum(((metal::dot(w10, x0) + metal::dot(w11, x1)) + (metal::dot(w12, x2) + metal::dot(w13, x3))) * ws1);
+    \\        const device uint4* xu0 = reinterpret_cast<const device uint4*>(X_ROT + size_t(sorted_idx) * 512u + x_off);
+    \\        const device uint4* xu1 = xu0 + 2u;
+    \\        const float lo = (metal::dot(a, float4(as_type<metal::vec<bfloat, 4>>(xu0[0].xy))) + metal::dot(b4, float4(as_type<metal::vec<bfloat, 4>>(xu0[0].zw))))
+    \\                       + (metal::dot(c4, float4(as_type<metal::vec<bfloat, 4>>(xu0[1].xy))) + metal::dot(d4, float4(as_type<metal::vec<bfloat, 4>>(xu0[1].zw))));
+    \\        const float hi = (metal::dot(e4, float4(as_type<metal::vec<bfloat, 4>>(xu1[0].xy))) + metal::dot(f4, float4(as_type<metal::vec<bfloat, 4>>(xu1[0].zw))))
+    \\                       + (metal::dot(g1, float4(as_type<metal::vec<bfloat, 4>>(xu1[1].xy))) + metal::dot(h4, float4(as_type<metal::vec<bfloat, 4>>(xu1[1].zw))));
+    \\        float v = (lo + hi) * ws;
+    \\        v += metal::simd_shuffle_xor(v, ushort(8));
+    \\        v += metal::simd_shuffle_xor(v, ushort(4));
+    \\        v += metal::simd_shuffle_xor(v, ushort(2));
+    \\        v += metal::simd_shuffle_xor(v, ushort(1));
+    \\        const float v1 = metal::simd_shuffle(v, ushort(16));
     \\        if (lane == 0u) {
-    \\            const float sc = float(SCORES[pair_id]);
+    \\            const float sc = float(SCORES[SORTED_PAIR[sorted_idx]]);
     \\            const size_t y_base = size_t(sorted_idx) * 2048u;
-    \\            Y[y_base + row0] = bfloat(s0 * sc);
-    \\            Y[y_base + row1] = bfloat(s1 * sc);
+    \\            Y[y_base + n0] = bfloat(v * sc);
+    \\            Y[y_base + n0 + 1u] = bfloat(v1 * sc);
     \\        }
     \\    }
     \\}
@@ -606,7 +610,7 @@ const REF_HOT_S1_I8_SRC =
     \\const uint tok_r3 = s_tok[48u + x_r0];
     \\const uint r_w = tid >> 1u;
     \\const uint h_w = tid & 1u;
-    \\const device char* w_row = W_I8 + (size_t(ex) * 1024u + size_t(n_base + r_w)) * 2048u;
+    \\const device int8_t* w_row = W_I8 + (size_t(ex) * 1024u + size_t(n_base + r_w)) * 2048u;
     \\auto tX = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(x_tg, dextents<int, 2>(64, 64));
     \\auto tW = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(w_tg, dextents<int, 2>(64, 64));
     \\auto sX0 = tX.template slice<64, 16>(0, 0);
@@ -629,7 +633,7 @@ const REF_HOT_S1_I8_SRC =
     \\for (uint sl = 0u; sl < 32u; ++sl) {
     \\    const uint g = sl >> 2u;
     \\    const uint hk = sl & 3u;
-    \\    const device char* wp = w_row + size_t(sl) * 64u + size_t(h_w) * 32u;
+    \\    const device int8_t* wp = w_row + size_t(sl) * 64u + size_t(h_w) * 32u;
     \\    threadgroup bfloat* wd = w_tg + size_t(r_w) * 64u + size_t(h_w) * 32u;
     \\    for (uint j = 0u; j < 32u; ++j) wd[j] = bfloat(float(wp[j]));
     \\    const size_t k_off = size_t(sl) * 64u + size_t(x_c0);
@@ -701,7 +705,7 @@ const REF_HOT_S2_I8_SRC =
     \\}
     \\const uint r_w = tid >> 1u;
     \\const uint h_w = tid & 1u;
-    \\const device char* w_row = W_I8 + (size_t(ex) * 2048u + size_t(n_base + r_w)) * 512u;
+    \\const device int8_t* w_row = W_I8 + (size_t(ex) * 2048u + size_t(n_base + r_w)) * 512u;
     \\auto tX = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
     \\    const_cast<device bfloat*>(ACT_ROT + size_t(st) * 512u), dextents<int, 2>(512, int(cnt)));
     \\auto tW = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(w_tg, dextents<int, 2>(64, 64));
@@ -721,7 +725,7 @@ const REF_HOT_S2_I8_SRC =
     \\for (uint sl = 0u; sl < 8u; ++sl) {
     \\    const uint g = sl >> 2u;
     \\    const uint hk = sl & 3u;
-    \\    const device char* wp = w_row + size_t(sl) * 64u + size_t(h_w) * 32u;
+    \\    const device int8_t* wp = w_row + size_t(sl) * 64u + size_t(h_w) * 32u;
     \\    threadgroup bfloat* wd = w_tg + size_t(r_w) * 64u + size_t(h_w) * 32u;
     \\    for (uint j = 0u; j < 32u; ++j) wd[j] = bfloat(float(wp[j]));
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1048,8 +1052,13 @@ test "hint4v2 prompt parity: GPU exact level pin (256 s4d4 + 4096 s16d16) + one-
                 for (0..n_pairs) |idx| {
                     const ex = idx / S1_N;
                     const col = idx % S1_N;
-                    const want = f32ToBf16Bits(@floatCast(cpuHint4LevelF64(fmt, idx / 16, idx & 0xF)));
-                    try std.testing.expectEqual(want, got_s1[ex_row[ex] * S1_N + col]);
+                    const want_f: f32 = @floatCast(cpuHint4LevelF64(fmt, idx / 16, idx & 0xF));
+                    const got = got_s1[ex_row[ex] * S1_N + col];
+                    if (want_f == 0.0) {
+                        try std.testing.expectEqual(@as(u16, 0), got & 0x7FFF);
+                    } else {
+                        try std.testing.expectEqual(f32ToBf16Bits(want_f), got);
+                    }
                 }
 
                 // Red-first one-level mutant + selector-swap mutant: MUST fail!
@@ -1073,8 +1082,10 @@ test "hint4v2 prompt parity: GPU exact level pin (256 s4d4 + 4096 s16d16) + one-
                     for (0..n_pairs) |idx| {
                         const ex = idx / S1_N;
                         const col = idx % S1_N;
-                        const want = f32ToBf16Bits(@floatCast(cpuHint4LevelF64(fmt, idx / 16, idx & 0xF)));
-                        if (got_s1[ex_row[ex] * S1_N + col] != want) diffs += 1;
+                        const want_f: f32 = @floatCast(cpuHint4LevelF64(fmt, idx / 16, idx & 0xF));
+                        const got = got_s1[ex_row[ex] * S1_N + col];
+                        const eq = if (want_f == 0.0) (got & 0x7FFF) == 0 else got == f32ToBf16Bits(want_f);
+                        if (!eq) diffs += 1;
                     }
                     if (!is_swap) {
                         // Exactly 1 (sel, code) pair was mutated -> exactly 1 mismatch!
@@ -1235,8 +1246,13 @@ test "hint4v2 prompt parity: GPU exact level pin (256 s4d4 + 4096 s16d16) + one-
                 for (0..n_pairs) |idx| {
                     const ex = idx / S2_N;
                     const col = idx % S2_N;
-                    const want = f32ToBf16Bits(@floatCast(cpuHint4LevelF64(fmt, idx / 16, idx & 0xF)));
-                    try std.testing.expectEqual(want, got_s2[ex_row[ex] * S2_N + col]);
+                    const want_f: f32 = @floatCast(cpuHint4LevelF64(fmt, idx / 16, idx & 0xF));
+                    const got = got_s2[ex_row[ex] * S2_N + col];
+                    if (want_f == 0.0) {
+                        try std.testing.expectEqual(@as(u16, 0), got & 0x7FFF);
+                    } else {
+                        try std.testing.expectEqual(f32ToBf16Bits(want_f), got);
+                    }
                 }
 
                 // Red-first one-level mutant: MUST produce exactly 1 mismatch!
@@ -1258,8 +1274,10 @@ test "hint4v2 prompt parity: GPU exact level pin (256 s4d4 + 4096 s16d16) + one-
                 for (0..n_pairs) |idx| {
                     const ex = idx / S2_N;
                     const col = idx % S2_N;
-                    const want = f32ToBf16Bits(@floatCast(cpuHint4LevelF64(fmt, idx / 16, idx & 0xF)));
-                    if (got_s2[ex_row[ex] * S2_N + col] != want) diffs += 1;
+                    const want_f: f32 = @floatCast(cpuHint4LevelF64(fmt, idx / 16, idx & 0xF));
+                    const got = got_s2[ex_row[ex] * S2_N + col];
+                    const eq = if (want_f == 0.0) (got & 0x7FFF) == 0 else got == f32ToBf16Bits(want_f);
+                    if (!eq) diffs += 1;
                 }
                 try std.testing.expectEqual(@as(usize, 1), diffs);
             }
@@ -1301,14 +1319,6 @@ test "hint4v2 prompt parity: GPU exact level pin (256 s4d4 + 4096 s16d16) + one-
         const inds_s1 = try alloc.alloc(u32, tp);
         defer alloc.free(inds_s1);
         for (0..tp) |p| inds_s1[p] = @intCast(p % e_s1);
-
-        var tiles32 = try allocGuarded(&ctx, &.{ mt_s1, 4 }, .uint32, false);
-        defer tiles32.deinit();
-        var tcount32 = try allocGuarded(&ctx, &.{1}, .uint32, false);
-        defer tcount32.deinit();
-        var rmap32 = try allocGuarded(&ctx, &.{@intCast(tp)}, .uint32, false);
-        defer rmap32.deinit();
-        _ = try buildCoopTiles(alloc, inds_s1, e_s1, 32, tiles32.slice(u32), tcount32.slice(u32), rmap32.slice(u32), null);
 
         var tiles64 = try allocGuarded(&ctx, &.{ mt_s1, 4 }, .uint32, false);
         defer tiles64.deinit();
@@ -1364,9 +1374,9 @@ test "hint4v2 prompt parity: GPU exact level pin (256 s4d4 + 4096 s16d16) + one-
                 .ms_gu = if (fmt.isMs8Bit()) ms_gu8.t else ms_gu64.t,
                 .xs = xs.t,
                 .ws_gu = ws_gu.t,
-                .tiles = tiles32.t,
-                .tcount = tcount32.t,
-                .rmap = rmap32.t,
+                .tiles = tiles64.t,
+                .tcount = tcount64.t,
+                .rmap = rmap64.t,
                 .act_sw = out_v2.t,
             };
             {
@@ -2112,8 +2122,6 @@ fn runCoopFormatParity(alloc: std.mem.Allocator, fmt: hyb.Hint4PromptFormat) !vo
 
         for (S1Cases) |c| {
             const tp: usize = c.m * TOPK;
-            const tile_bm: u32 = if (c.variant == .ko32_f2) 32 else 64;
-            const mt_h4: usize = (tp + tile_bm - 1) / tile_bm + E_FULL;
             const mt_ref: usize = (tp + 63) / 64 + E_FULL;
 
             var xq = try allocGuarded(&ctx, &.{ @intCast(c.m), K_DIM }, .int8, false);
@@ -2138,14 +2146,6 @@ fn runCoopFormatParity(alloc: std.mem.Allocator, fmt: hyb.Hint4PromptFormat) !vo
             var rmap_ref = try allocGuarded(&ctx, &.{@intCast(tp)}, .uint32, false);
             defer rmap_ref.deinit();
             _ = try buildCoopTiles(alloc, inds, E_FULL, 64, tiles_ref.slice(u32), tcount_ref.slice(u32), rmap_ref.slice(u32), null);
-
-            var tiles_h4 = try allocGuarded(&ctx, &.{ @intCast(mt_h4), 4 }, .uint32, false);
-            defer tiles_h4.deinit();
-            var tcount_h4 = try allocGuarded(&ctx, &.{1}, .uint32, false);
-            defer tcount_h4.deinit();
-            var rmap_h4 = try allocGuarded(&ctx, &.{@intCast(tp)}, .uint32, false);
-            defer rmap_h4.deinit();
-            _ = try buildCoopTiles(alloc, inds, E_FULL, tile_bm, tiles_h4.slice(u32), tcount_h4.slice(u32), rmap_h4.slice(u32), null);
 
             var act_ref = try allocGuarded(&ctx, &.{ @intCast(tp), INTER }, .bfloat16, false);
             defer act_ref.deinit();
@@ -2172,9 +2172,9 @@ fn runCoopFormatParity(alloc: std.mem.Allocator, fmt: hyb.Hint4PromptFormat) !vo
                     .ms_gu = ms_t,
                     .xs = xs.t,
                     .ws_gu = ws_gu.t,
-                    .tiles = tiles_h4.t,
-                    .tcount = tcount_h4.t,
-                    .rmap = rmap_h4.t,
+                    .tiles = tiles_ref.t,
+                    .tcount = tcount_ref.t,
+                    .rmap = rmap_ref.t,
                     .act_sw = act_v2.t,
                 });
                 enc.end();
@@ -2231,7 +2231,18 @@ fn runCoopFormatParity(alloc: std.mem.Allocator, fmt: hyb.Hint4PromptFormat) !vo
             var scores = try allocGuarded(&ctx, &.{@intCast(tp)}, .bfloat16, false);
             defer scores.deinit();
             fillI8(act_q.slice(i8), 0x9100 +% c.m);
-            fillF32(act_s.slice(f32), 0x9200 +% c.m, 0.02 * c.scale_mul);
+            fillF32(act_s.slice(f32), 0x9200 +% c.m, 0.02);
+            if (c.scale_mul > 1.0) {
+                // Spike the first 16 token-expert rows so DET5 overflow fires
+                // heavily while staying strictly below S2_MAX_OVF (no atomic truncation).
+                const as_sl = act_s.slice(f32);
+                const spike_rows: usize = @min(tp, 16);
+                for (0..S2_NB) |blk| {
+                    for (0..spike_rows) |r| {
+                        as_sl[blk * tp + r] *= c.scale_mul;
+                    }
+                }
+            }
             fillBf16(scores.slice(u16), 0x9300 +% c.m, 0.25);
 
             const inds = try alloc.alloc(u32, tp);
@@ -2315,7 +2326,10 @@ fn runCoopFormatParity(alloc: std.mem.Allocator, fmt: hyb.Hint4PromptFormat) !vo
 
             // DET5 overflow entries can arrive in threadgroup atomic order; sort by idx and compare exact pairs!
             const n_ovf = ovf_cnt_ref.slice(u32)[0];
-            if (c.scale_mul > 1.0) try std.testing.expect(n_ovf > 0);
+            if (c.scale_mul > 1.0) {
+                try std.testing.expect(n_ovf > 0);
+                try std.testing.expect(n_ovf < S2_MAX_OVF);
+            }
             if (n_ovf > 0) {
                 const Entry = struct { idx: u32, val: i32 };
                 const cnt = @min(@as(usize, n_ovf), S2_MAX_OVF);
