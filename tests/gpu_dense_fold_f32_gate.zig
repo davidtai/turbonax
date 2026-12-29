@@ -308,12 +308,38 @@ test "gpu-dense-fold-f32-parity: DeepSeek heads 0 ULP against v1, host fold and 
 
 const SpeedArm = struct {
     ctx: *qs.Context,
-    v1_a: *const V1Fold,
-    v1_b: *const V1Fold,
+    v1_cfg: tune.Config,
+    m: u32,
+    n: u32,
+    k: u32,
+    v1_a: ?V1Fold = null,
+    v1_b: ?V1Fold = null,
     ins: [4]qs.Tensor,
     spec: fold.DenseFoldSpec,
 
-    fn runV1(a: *const @This(), v1: *const V1Fold, batch: usize) !void {
+    /// The kernel's name holds the tag, so "a" and "b" are two programs of one kernel.
+    fn compileV1(a: *@This(), tag: []const u8) !V1Fold {
+        return V1Fold.compile(std.testing.allocator, a.ctx, a.v1_cfg, a.m, a.n, a.k, tag, &a.ins, &.{a.spec.y});
+    }
+
+    fn makeOldA(a: *@This()) anyerror!void {
+        a.v1_a = try a.compileV1("a");
+    }
+
+    fn makeOldB(a: *@This()) anyerror!void {
+        a.v1_b = try a.compileV1("b");
+    }
+
+    /// Encoding compiles the pipeline. Nothing runs: the command buffer is dropped.
+    fn makeNew(a: *@This()) anyerror!void {
+        var cb = try a.ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        defer enc.end();
+        _ = try fold.encodeDenseFold(a.ctx.dev, &a.ctx.pipelines, &enc, a.spec);
+    }
+
+    fn runV1(a: *@This(), v1: *const V1Fold, batch: usize) !void {
         const outs = [_]qs.Tensor{a.spec.y};
         var cb = try a.ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
@@ -325,15 +351,15 @@ const SpeedArm = struct {
         _ = try cb.commitAndWait();
     }
 
-    fn runOldA(a: *const @This(), batch: usize) anyerror!void {
-        return a.runV1(a.v1_a, batch);
+    fn runOldA(a: *@This(), batch: usize) anyerror!void {
+        return a.runV1(&a.v1_a.?, batch);
     }
 
-    fn runOldB(a: *const @This(), batch: usize) anyerror!void {
-        return a.runV1(a.v1_b, batch);
+    fn runOldB(a: *@This(), batch: usize) anyerror!void {
+        return a.runV1(&a.v1_b.?, batch);
     }
 
-    fn runNew(a: *const @This(), batch: usize) anyerror!void {
+    fn runNew(a: *@This(), batch: usize) anyerror!void {
         var cb = try a.ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         for (0..batch) |i| {
@@ -358,35 +384,43 @@ test "gpu-dense-fold-f32-paired: DeepSeek heads against v1, weights from DRAM" {
     defer arena.deinit();
 
     // Every weight matrix is larger than the SLC, so each launch reads it from DRAM.
-    const cases = [_]struct { label: []const u8, ctl: []const u8, m: u32, n: u32, k: u32 }{
-        .{ .label = "lm_head_17x129280x5120_64x128", .ctl = "ctl_17x129280x5120", .m = 17, .n = 129_280, .k = 5120 },
-        .{ .label = "lm_head_64x129280x5120_64x128", .ctl = "ctl_64x129280x5120", .m = 64, .n = 129_280, .k = 5120 },
-        .{ .label = "draft_head_32x65536x5120_64x128", .ctl = "ctl_32x65536x5120", .m = 32, .n = 65_536, .k = 5120 },
-        .{ .label = "draft_head_32x65536x7168_64x128", .ctl = "ctl_32x65536x7168", .m = 32, .n = 65_536, .k = 7168 },
-        .{ .label = "wide_8192x32768x5120_128x64", .ctl = "ctl_8192x32768x5120", .m = 8192, .n = 32_768, .k = 5120 },
-        .{ .label = "wide_8192x24576x7168_128x64", .ctl = "ctl_8192x24576x7168", .m = 8192, .n = 24_576, .k = 7168 },
+    const Shape = struct { label: []const u8, m: u32, n: u32, k: u32 };
+    const cases = [_]Shape{
+        .{ .label = "lm_head_17x129280x5120_64x128", .m = 17, .n = 129_280, .k = 5120 },
+        .{ .label = "lm_head_64x129280x5120_64x128", .m = 64, .n = 129_280, .k = 5120 },
+        .{ .label = "draft_head_32x65536x5120_64x128", .m = 32, .n = 65_536, .k = 5120 },
+        .{ .label = "draft_head_32x65536x7168_64x128", .m = 32, .n = 65_536, .k = 7168 },
+        .{ .label = "wide_8192x32768x5120_128x64", .m = 8192, .n = 32_768, .k = 5120 },
+        .{ .label = "wide_8192x24576x7168_128x64", .m = 8192, .n = 24_576, .k = 7168 },
     };
-    const cfg: mb.GateConfig = .{ .rounds = 11, .min_cb_ns = 2_000_000.0, .max_noise_retries = 3 };
-    var gate: mb.PairedGate = .{};
-    for (cases, 0..) |c, i| {
-        try arena.reset();
-        const in = try Inputs.alloc(&arena, c.m, c.n, c.k);
-        in.fill(.random, 0x9100 + i * 16);
-        const y = try arena.allocTensor(&.{ @intCast(c.m), @intCast(c.n) }, .float32);
-        const ins = in.array();
-        const outs = [_]qs.Tensor{y};
-        const v1_cfg = try v1Config(&ctx, c.m, c.n, c.k);
-        var v1_a = try V1Fold.compile(allocator, &ctx, v1_cfg, c.m, c.n, c.k, "a", &ins, &outs);
-        defer v1_a.deinit(allocator);
-        var v1_b = try V1Fold.compile(allocator, &ctx, v1_cfg, c.m, c.n, c.k, "b", &ins, &outs);
-        defer v1_b.deinit(allocator);
+    const c = try harness.pairedCase(Shape, &cases);
+    const in = try Inputs.alloc(&arena, c.m, c.n, c.k);
+    in.fill(.random, 0x9100);
+    const y = try arena.allocTensor(&.{ @intCast(c.m), @intCast(c.n) }, .float32);
+    var arm: SpeedArm = .{
+        .ctx = &ctx,
+        .v1_cfg = try v1Config(&ctx, c.m, c.n, c.k),
+        .m = c.m,
+        .n = c.n,
+        .k = c.k,
+        .ins = in.array(),
+        .spec = in.spec(y, .auto),
+    };
+    defer if (arm.v1_a) |*v| v.deinit(allocator);
+    defer if (arm.v1_b) |*v| v.deinit(allocator);
 
-        const arm: SpeedArm = .{ .ctx = &ctx, .v1_a = &v1_a, .v1_b = &v1_b, .ins = ins, .spec = in.spec(y, .auto) };
-        const pbufs = [_]mb.ParityBuffer{harness.parityBuffer("fold_f32.y", y)};
-        _ = try gate.time(allocator, .control, c.ctl, &arm, SpeedArm.runOldA, SpeedArm.runOldB, &pbufs, cfg);
-        _ = try gate.time(allocator, .pair, c.label, &arm, SpeedArm.runOldA, SpeedArm.runNew, &pbufs, cfg);
-    }
-    try gate.finish(cases.len, "dense_fold_f32");
+    // No retries: the paired gate counts a noisy row too, and averages over its processes.
+    const cfg: mb.GateConfig = .{ .rounds = 11, .min_cb_ns = 2_000_000.0, .max_noise_retries = 0 };
+    const pbufs = [_]mb.ParityBuffer{harness.parityBuffer("fold_f32.y", y)};
+    var gate: mb.PairedGate = .{};
+    try gate.build(&arm, &.{
+        .{ .name = "v1", .make = SpeedArm.makeOldA },
+        .{ .name = "copy", .make = SpeedArm.makeOldB },
+        .{ .name = "v2", .make = SpeedArm.makeNew },
+    });
+    _ = try gate.time(allocator, .control, c.label, &arm, SpeedArm.runOldA, SpeedArm.runOldB, &pbufs, cfg);
+    _ = try gate.time(allocator, .pair, c.label, &arm, SpeedArm.runOldA, SpeedArm.runNew, &pbufs, cfg);
+    try gate.finish(1, "dense_fold_f32");
     try harness.doneSpeedGate();
     speed_done = true;
 }
