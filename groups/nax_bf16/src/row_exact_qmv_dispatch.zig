@@ -248,14 +248,14 @@ pub const RowFamily = enum { q8_single, q8_group4, q6_single, bf16 };
 /// Rows per threadgroup of the row-exact kernel that serves `m_rows` (`1..16`): the faster form in
 /// paired timing on an M5 Ultra with weights larger than the cache. A kernel of 5 rows and more takes
 /// fewer passes over the weights than the one of 4 but owns 2 columns instead of 4. So it wins where
-/// it saves a pass at 9 to 14 rows, and two full passes of 4 rows beat one of 8, except for the LM
-/// head (Q6), which is limited by memory. The router (BF16) keeps 4 for 13 to 15 rows.
+/// it saves a pass at 9 to 14 rows, and at 8 and 16 rows the kernel of 4 beats the one of 8, except for
+/// the LM head (Q6), which is limited by memory. The router (BF16) keeps 4 for 13 to 15 rows.
 pub fn kernelRowsForM(family: RowFamily, m_rows: u32) u32 {
     return switch (m_rows) {
         1, 2, 5, 6 => m_rows,
         3 => if (family == .q6_single) 3 else 4,
         7 => if (family == .bf16) 4 else 7,
-        8 => if (family == .q6_single) 8 else 4,
+        8, 16 => if (family == .q6_single) 8 else 4,
         9, 10 => 5,
         11, 12 => 6,
         13, 14 => if (family == .bf16) 4 else 7,
@@ -990,7 +990,7 @@ test "row_exact_qmv: kernel rows of every family for 1 to 16 rows, and the Q8 li
     const want = std.EnumArray(RowFamily, [16]u32).init(.{
         .q8_single = .{ 1, 2, 4, 4, 5, 6, 7, 4, 5, 5, 6, 6, 7, 7, 8, 4 },
         .q8_group4 = .{ 1, 2, 4, 4, 5, 6, 7, 4, 5, 5, 6, 6, 7, 7, 4, 4 },
-        .q6_single = .{ 1, 2, 3, 4, 5, 6, 7, 8, 5, 5, 6, 6, 7, 7, 8, 4 },
+        .q6_single = .{ 1, 2, 3, 4, 5, 6, 7, 8, 5, 5, 6, 6, 7, 7, 8, 8 },
         .bf16 = .{ 1, 2, 4, 4, 5, 6, 4, 4, 5, 5, 6, 6, 4, 4, 4, 4 },
     });
     for (std.enums.values(RowFamily)) |family| {
