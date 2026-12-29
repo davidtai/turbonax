@@ -194,7 +194,7 @@ Post-`H256` Hadamard SQNR (RTN on `Student-t(5)` and `2%@8×` channel-outlier bl
 
 *\*At `M = 4` only, `2-shape`/`4-shape` lower their runtime `step`/`off` operands to register-operand `imad` rather than constant `* 384`, shifting AGX `M = 4` scheduling (`0.60–0.72%` spread vs `0.07–0.12%` for other arms); at `M = 1` and `M = 8` they match `s16d16` within `0.14%`.*
 
-After `H256` Hadamard rotation, every alternative formula and even an ideal 16-entry Lloyd-Max LUT lands within `±0.06 dB` of `pg_halfbits_s16d16`, while `pg_halfbits_s16d16` has the lowest AIR instruction count (`114` ops, `0 B` SMEM, `0` SFU) and beats every LUT and every non-`half` formula at `M = 1` (`1,031 GB/s`).
+After `H256` Hadamard rotation, all `16s × 16d`-class formulas (`2-shape`, `4-shape`, 2-piece PWL, cubic, reciprocal, and inv-sqrt) sit within `±0.04 dB` of `pg_halfbits_s16d16`, quadratic sits `~0.15–0.19 dB` below, and an ideal 16-entry Lloyd-Max LUT adds only `+0.07 / +0.03 dB` (while running `+7.5%` to `+28.0%` slower). Meanwhile `pg_halfbits_s16d16` has the lowest AIR instruction count (`114` ops, `0 B` SMEM, `0` SFU) and beats every LUT and every non-`half` formula at `M = 1` (`1,031 GB/s`).
 
 ## Quantizer and verification
 

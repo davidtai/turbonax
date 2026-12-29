@@ -2,7 +2,7 @@
 """HINT4 v2 routed-expert quantizer (turbonax #268): locked 16s x 16d half-bits formula (4.625 bpw, zero LUT).
 
     hint4_v2.py probe  --src <16-bit source> --hessians <dir> --out <probe.json> [--layers 5,20,35] [--experts 32]
-    hint4_v2.py build  --src <16-bit source> --hessians <dir> --base <HINT4L pack> --dst <pack> [--table <name>]
+    hint4_v2.py build  --src <16-bit source> --hessians <dir> --base <HINT4L pack> --dst <pack>
     hint4_v2.py expand --pack <HINT4L or v2 pack> --dst <int8 pack>
     hint4_v2.py check  --base <HINT4L pack> --pack <v2 pack> [--expanded <int8 pack>]
 
@@ -153,9 +153,7 @@ def pack_banks(base: Path):
 
 
 def build(a: argparse.Namespace) -> int:
-    f = parse(a.table)
-    if f.rows != 256:
-        raise SystemExit(f"{f.name}: HINT4 v2 requires a 256-row (8-bit selector) table")
+    f = HINT4V2_TABLE
     lut = f.table()
     part = begin(a.dst)
     wm, _cfg, by = pack_banks(a.base)
@@ -203,7 +201,9 @@ def table_of(cfg: Dict[str, Any]) -> np.ndarray:
     v2 = cfg.get("hint4_v2")
     if v2 is None:
         return HINT4_LUT_G16
-    t = parse(v2["table"]).table()
+    if v2.get("table") != HINT4V2_TABLE.name:
+        raise SystemExit(f"config.json: hint4_v2.table is {v2.get('table')!r}, want {HINT4V2_TABLE.name!r}")
+    t = HINT4V2_TABLE.table()
     if t.tolist() != v2["levels"]:
         raise SystemExit("config.json: hint4_v2.levels are not the levels of its table")
     return t
@@ -268,7 +268,6 @@ def main() -> int:
     p = sub.add_parser("build"); p.set_defaults(fn=build)
     for x in ("src", "hessians", "base", "dst"):
         p.add_argument(f"--{x}", type=Path, required=True)
-    p.add_argument("--table", default=HINT4V2_TABLE.name, help="canonical HalfBitsShiftLut table name")
     p = sub.add_parser("expand"); p.set_defaults(fn=expand)
     p.add_argument("--pack", type=Path, required=True); p.add_argument("--dst", type=Path, required=True)
     p = sub.add_parser("check"); p.set_defaults(fn=check)

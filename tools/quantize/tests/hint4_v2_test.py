@@ -22,8 +22,9 @@ def tables():
     assert ple.name == "L4G16M8-B128F-V2" and ple.row_bytes == 76 and ple.lut_name == f.name
     assert np.array_equal(ple.lut, t)
     assert qn.FORMAT_KEYS == ("hint4l", "hint4xl", "hint4v2")
-    # Verify the GPU f32 FMA expression using the exact f64-rounded-once hex float constants matches f64 table()
-    # across all 4,096 (row, code) pairs.
+    # Verify both exact single-rounded f32 FMA (matching Metal's fma(h, s, d) and fma(k, 2*k_shift, -15*k_shift))
+    # and two-rounding mul+add using the literal f64-rounded-once hex float constants match f64 table() across all
+    # 4,096 (row, code) pairs, and pin the doc's tie-margin (2.59e-4) and negative-zero-interval (16 pairs) claims.
     code = np.arange(16)
     bits = ((code & 7) * f.step + f.off) | ((code & 8) << 12)
     h = bits.astype(np.uint16).view(np.float16).astype(np.float32)
@@ -35,9 +36,24 @@ def tables():
     assert k_scale == np.float32(float.fromhex(HINT4V2_K_SCALE_HEX)), f"{float(k_scale).hex()} != {HINT4V2_K_SCALE_HEX}"
     assert k_shift == np.float32(float.fromhex(HINT4V2_K_SHIFT_HEX)), f"{float(k_shift).hex()} != {HINT4V2_K_SHIFT_HEX}"
     s32 = (m + np.float32(f.b)) * k_scale
+    # Exact binary32 FMA via float64 (53-bit significand >= 2*24 bits makes float32*float32 exact before adding).
+    d_fma = (k.astype(np.float64) * np.float64(np.float32(2.0) * k_shift)
+             + np.float64(np.float32(-15.0) * k_shift)).astype(np.float32)
+    got_fma = (h[None, None, :].astype(np.float64) * s32[None, :, None].astype(np.float64)
+               + d_fma[:, None, None].astype(np.float64)).astype(np.float32).reshape(f.rows, 16)
+    assert (np.rint(got_fma).astype(int) == t).all(), f"{f.name} fma mismatch"
     sh32 = (np.float32(2.0) * k - np.float32(f.n_shift - 1)) * k_shift
-    got = (s32[None, :, None] * h[None, None, :] + sh32[:, None, None]).reshape(f.rows, 16)
-    assert (np.rint(got).astype(int) == t).all(), f.name
+    got_muladd = (s32[None, :, None] * h[None, None, :] + sh32[:, None, None]).reshape(f.rows, 16)
+    assert (np.rint(got_muladd).astype(int) == t).all(), f"{f.name} mul+add mismatch"
+    # Pin spec claims: min tie distance (~2.59e-4) and exact count of pairs in (-0.5, 0.0) (16 pairs).
+    h64 = (np.arange(8) * f.step + f.off).astype(np.uint16).view(np.float16).astype(np.float64)
+    u64 = np.concatenate([h64, -h64]) / h64[-1]
+    s64 = (np.arange(f.n_scale, dtype=np.float64) + f.b) / (f.n_scale - 1 + f.b)
+    d64 = f.dm * (2.0 * np.arange(f.n_shift, dtype=np.float64) - (f.n_shift - 1)) / (f.n_shift - 1)
+    x64 = ((s64[None, :, None] * u64[None, None, :] + d64[:, None, None]) * scale_all).reshape(f.rows, 16)
+    min_tie = float(np.min(np.abs(np.abs(x64 - np.floor(x64)) - 0.5)))
+    assert abs(min_tie - 2.59e-4) < 5e-6, f"unexpected min_tie={min_tie:.6e}"
+    assert int(np.sum((got_fma > -0.5) & (got_fma < 0.0))) == 16, "expected 16 pairs in (-0.5, 0.0)"
     for bad in (
         "cubic-c0.008-b11",
         "affine-b9",
@@ -113,8 +129,23 @@ def packs():
         assert not np.array_equal(lut8[k_hit * 16 + m_hit], lut8[m_hit * 16 + k_hit])  # low=m, high=k is distinguishable
         assert json.loads((x8 / "config.json").read_text())["hint4l_quant"]["expert_format"] == "hint8"
         assert v2.check(argparse.Namespace(base=base, pack=pack8, expanded=x8)) == 0
-        # Planted faults: another pack's expansion, and a changed tensor outside the banks.
+        # Planted faults: another pack's expansion, another canonical table name (must fail closed), and a changed tensor.
         assert v2.check(argparse.Namespace(base=base, pack=pack8, expanded=xb)) == 1
+        bad_pack = Path(d) / "v2-bad-table"
+        bad_pack.mkdir()
+        for p in pack8.iterdir():
+            (bad_pack / p.name).write_bytes(p.read_bytes())
+        bad_cfg = json.loads((bad_pack / "config.json").read_text())
+        other_name = "halfbits-s384-o192-ns16-nd16-b11-d16-abs"
+        bad_cfg["hint4_v2"]["table"] = other_name
+        bad_cfg["hint4_v2"]["levels"] = parse(other_name).table().tolist()
+        (bad_pack / "config.json").write_text(json.dumps(bad_cfg))
+        try:
+            v2.expand(argparse.Namespace(pack=bad_pack, dst=Path(d) / "v2-bad-i8"))
+        except SystemExit as exc:
+            assert other_name in str(exc) and f8.name in str(exc), str(exc)
+        else:
+            raise AssertionError("expand must refuse a non-locked canonical table name")
         raw = bytearray((pack8 / "a.safetensors").read_bytes())
         i = bytes(raw).index(norm.tobytes()); raw[i] ^= 1
         (pack8 / "a.safetensors").write_bytes(raw)
