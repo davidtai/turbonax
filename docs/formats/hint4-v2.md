@@ -40,20 +40,20 @@ bits = ((c & 7) * 384 + 192) | ((c & 8) << 12)
 h    = float(half_from_bits(uint16(bits)))
 ```
 
-Reinterpreting `t * 384 + 192` as an IEEE-754 `half` exploits the transition from subnormal (`t = 0..4`) to normal (`t = 5..7`) exponents to produce eight uneven magnitudes dense near zero:
+Reinterpreting `t * 384 + 192` as an IEEE-754 `half` exploits gradual underflow (`exp = 0` subnormals at `t = 0..2` and `exp = 1` lowest normals at `t = 3..4` share the exact same `2^-24` ULP, giving a tight linear core) followed by the slope-doubling transition into `exp = 2` (`t = 5..7`, ULP `2^-23`) to produce eight uneven magnitudes dense near zero:
 
 ![HINT4 v2 IEEE-754 half-float bit trick vs. true Gaussian](assets/hint4-v2-halfbits-gaussian.png)
 
-| `t` | `t * 384 + 192` | `u = h(t) / h(7)` (exact fraction) | `u` (decimal) |
-|---:|---:|---:|---:|
-| `0` | `192` (`0x00C0`) | `3 / 58` | `0.05172` |
-| `1` | `576` (`0x0240`) | `9 / 58` | `0.15517` |
-| `2` | `960` (`0x03C0`) | `15 / 58` | `0.25862` |
-| `3` | `1344` (`0x0540`) | `21 / 58` | `0.36207` |
-| `4` | `1728` (`0x06C0`) | `27 / 58` | `0.46552` |
-| `5` | `2112` (`0x0840`) | `34 / 58` | `0.58621` |
-| `6` | `2496` (`0x09C0`) | `46 / 58` | `0.79310` |
-| `7` | `2880` (`0x0B40`) | `58 / 58` | `1.00000` |
+| `t` | `t * 384 + 192` | IEEE `half` band | `u = h(t) / h(7)` (exact fraction) | `u` (decimal) |
+|---:|---:|---|---:|---:|
+| `0` | `192` (`0x00C0`) | `exp = 0` (subnormal) | `3 / 58` | `0.05172` |
+| `1` | `576` (`0x0240`) | `exp = 0` (subnormal) | `9 / 58` | `0.15517` |
+| `2` | `960` (`0x03C0`) | `exp = 0` (subnormal) | `15 / 58` | `0.25862` |
+| `3` | `1344` (`0x0540`) | `exp = 1` (normal, same ULP) | `21 / 58` | `0.36207` |
+| `4` | `1728` (`0x06C0`) | `exp = 1` (normal, same ULP) | `27 / 58` | `0.46552` |
+| `5` | `2112` (`0x0840`) | `exp = 2` (normal, 2× ULP) | `34 / 58` | `0.58621` |
+| `6` | `2496` (`0x09C0`) | `exp = 2` (normal, 2× ULP) | `46 / 58` | `0.79310` |
+| `7` | `2880` (`0x0B40`) | `exp = 2` (normal, 2× ULP) | `58 / 58` | `1.00000` |
 
 Here `h_max = h(7) = 29 / 131072` (`0x1.d000000000000p-13`, `0.00022125244140625`). Codes `0..7` are positive and `8..15` are negative.
 
