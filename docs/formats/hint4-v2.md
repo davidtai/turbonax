@@ -126,6 +126,8 @@ A HINT4 v2 pack records both the container format and the canonical formula name
 
 ## Measured quality & M5 Ultra benchmarks
 
+![HINT4 v2 Apple M5 Ultra performance benchmarks](assets/hint4-v2-m5ultra-perf.png)
+
 ### 1. Complete-pack accuracy (Qwen4-35B-A3B, `H256` + GPTQ, BF16 reference)
 
 Measured across 294,876 positions on complete packs (`HINT8` trunk, shared experts, and MTP unchanged from published `HINT4L`):
