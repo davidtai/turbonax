@@ -184,6 +184,8 @@ pub const WY_STATE_OUT_CONTRACT: op_contract.OpContract(WyStateOutArg, common.Ro
             fusion_gen.gdn_wy_state_out_v6_dv8_f32_aligned_init_metal_fn,
             fusion_gen.gdn_wy_state_out_v6_dv8_f32_tail_metal_fn,
             fusion_gen.gdn_wy_state_out_v6_dv8_f32_tail_init_metal_fn,
+            fusion_gen.gdn_wy_state_out_v6_dv8_smem10k_f32_tail_metal_fn,
+            fusion_gen.gdn_wy_state_out_v6_dv4_nsg8_f32_tail_metal_fn,
         },
     }),
     .dims = validateWyStateOutDims,
@@ -288,6 +290,88 @@ pub fn encodeWyStateOutV6Dv8(
     }
     try enc.launchThreadgroups(v.ticket(), grid, tg);
     return .{ .graph_name = common.graphNameFromBundle(bundle), .grid = grid, .tg = tg, .metrics = metrics };
+}
+
+fn encodeCandidateF32Tail(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: WyStateOutSpec,
+    bundle: qs.KernelBundle,
+    dv_split: u32,
+    tg_threads: u32,
+    smem_bytes: u32,
+) common.DispatchError!common.DispatchResult {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const facts: op_contract.Facts(WyStateOutArg) = .init(.{
+        .q = spec.q.facts(),
+        .k = spec.k.facts(),
+        .w = spec.w.facts(),
+        .u = spec.u.facts(),
+        .a = spec.a.facts(),
+        .g_cum = spec.g_cum.facts(),
+        .state_in = if (spec.state_in) |si| si.facts() else null,
+        .y = spec.y.facts(),
+        .state_out = spec.state_out.facts(),
+    });
+    const v = try op_contract.validate(&WY_STATE_OUT_CONTRACT, .metal, &facts, {});
+    if (!v.dims.state_f32 or v.dims.has_ssm_init) return error.InvalidDType;
+    if (smem_bytes == graphs.WY_STATE_OUT_SMEM10K_BYTES and (spec.u.byteOffset() % 16) != 0) return error.InvalidShape;
+    const pso = try cache.getOrCompileBundle(dev, bundle);
+    const metrics: common.PsoMetrics = .{
+        .max_total_threads_per_threadgroup = pso.max_tg_threads,
+        .thread_execution_width = pso.simd_width,
+        .static_tg_memory_bytes = smem_bytes,
+    };
+    if (metrics.thread_execution_width != SIMD_WIDTH) return error.OccupancyFloorFailed;
+    if (metrics.max_total_threads_per_threadgroup < tg_threads) return error.OccupancyFloorFailed;
+
+    const p: graphs.WyStateOutParams = .{
+        .n_chunks = v.dims.n_chunks,
+        .seq_len = v.dims.seq_len,
+    };
+    const grid: [3]u32 = .{ SUPPORTED_HV * dv_split, v.dims.batch, 1 };
+    const tg: [3]u32 = .{ tg_threads, 1, 1 };
+    const root = graphs.graph_gdn_wy_state_out_v6_dv8_bf16_tail.single;
+
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(spec.q, comptime common.bufSlot(root, "q"));
+    try enc.setTensorReadOnly(spec.k, comptime common.bufSlot(root, "k"));
+    try enc.setTensorReadOnly(spec.w, comptime common.bufSlot(root, "w"));
+    try enc.setTensorReadOnly(spec.u, comptime common.bufSlot(root, "u"));
+    try enc.setTensorReadOnly(spec.a, comptime common.bufSlot(root, "a"));
+    try enc.setTensorReadOnly(spec.g_cum, comptime common.bufSlot(root, "g_cum"));
+    try enc.setTensor(spec.y, comptime common.bufSlot(root, "y"));
+    try enc.setTensor(spec.state_out, comptime common.bufSlot(root, "state_out"));
+    try enc.setValue(graphs.WyStateOutParams, &p, comptime common.paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+    return .{ .graph_name = common.graphNameFromBundle(bundle), .grid = grid, .tg = tg, .metrics = metrics };
+}
+
+pub fn encodeWyStateOutV6Dv8Smem10k(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: WyStateOutSpec,
+) common.DispatchError!common.DispatchResult {
+    return encodeCandidateF32Tail(dev, cache, enc, spec, .{
+        .fn_name_z = fusion_gen.gdn_wy_state_out_v6_dv8_smem10k_f32_tail_metal_fn,
+        .msl_source = fusion_gen.gdn_wy_state_out_v6_dv8_smem10k_f32_tail_metal_msl,
+        .math_mode = fusion_gen.gdn_wy_state_out_v6_dv8_smem10k_f32_tail_metal_math_mode,
+    }, 8, 128, graphs.WY_STATE_OUT_SMEM10K_BYTES);
+}
+
+pub fn encodeWyStateOutV6Dv4Nsg8(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: WyStateOutSpec,
+) common.DispatchError!common.DispatchResult {
+    return encodeCandidateF32Tail(dev, cache, enc, spec, .{
+        .fn_name_z = fusion_gen.gdn_wy_state_out_v6_dv4_nsg8_f32_tail_metal_fn,
+        .msl_source = fusion_gen.gdn_wy_state_out_v6_dv4_nsg8_f32_tail_metal_msl,
+        .math_mode = fusion_gen.gdn_wy_state_out_v6_dv4_nsg8_f32_tail_metal_math_mode,
+    }, 4, 256, graphs.WY_STATE_OUT_DV4_SMEM_BYTES);
 }
 
 test "gdn/wy_state_out: comptime ABI slots and fail-closed contract" {

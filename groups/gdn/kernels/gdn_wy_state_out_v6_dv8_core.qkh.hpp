@@ -36,21 +36,29 @@
 #error "TNX_GDN_{HK,HV,DK,DV,CHUNK_BT,DV_SPLIT,SERIAL_NSG,WY_SO_SMEM_BYTES} must be defined by turbonax-fusion-gen from groups/gdn/src/graphs.zig"
 #endif
 
-static_assert(TNX_GDN_DV_SPLIT == 8 && TNX_GDN_SERIAL_NSG == 4, "GdnWyStateOutV6Dv8Core requires DV_SPLIT == 8 and SERIAL_NSG == 4 (u_pref staging assumes 128 threads x 16 cols)");
+static_assert(TNX_GDN_DV_SPLIT == 8 && TNX_GDN_SERIAL_NSG == 4, "GdnWyStateOutV6Dv8Core base defines require DV_SPLIT == 8 and SERIAL_NSG == 4");
 static_assert(TNX_GDN_DK == 128 && TNX_GDN_DV == 128 && TNX_GDN_CHUNK_BT == 64, "GdnWyStateOutV6Dv8Core requires DK == 128, DV == 128, CHUNK_BT == 64");
 static_assert(TNX_GDN_HK >= 1 && TNX_GDN_HV >= TNX_GDN_HK && (TNX_GDN_HV % TNX_GDN_HK) == 0, "GdnWyStateOutV6Dv8Core requires HV >= HK >= 1 and HV % HK == 0");
 
 namespace qs_hooks {
 
-template <bool StateIsF32, bool HasSsmInit>
+// UStageMode:
+//   0 = direct cooperative tensor `d_u.load(tU)` (0 SMEM for `u`, 2 barriers/chunk)
+//   1 = coalesced `uint4` `u_pref` into disjoint `tg_u` (+2 KB SMEM, 2 barriers/chunk)
+template <bool StateIsF32, bool HasSsmInit, int DvSplitVal = TNX_GDN_DV_SPLIT, int SerialNsgVal = TNX_GDN_SERIAL_NSG, int UStageModeVal = 0>
 struct GdnWyStateOutLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR int kHk = TNX_GDN_HK;
     QS_STATIC_CONSTEXPR int kHv = TNX_GDN_HV;
-    QS_STATIC_CONSTEXPR int kDvSplit = TNX_GDN_DV_SPLIT;
-    QS_STATIC_CONSTEXPR int kSerialNsg = TNX_GDN_SERIAL_NSG;
+    QS_STATIC_CONSTEXPR int kDvSplit = DvSplitVal;
+    QS_STATIC_CONSTEXPR int kSerialNsg = SerialNsgVal;
+    QS_STATIC_CONSTEXPR int kUStageMode = UStageModeVal;
+    QS_STATIC_CONSTEXPR int kDvRows = TNX_GDN_DV / DvSplitVal;
+    QS_STATIC_CONSTEXPR int kSmemBytes = (kDvRows * TNX_GDN_DK + ((UStageModeVal == 1) ? 3 : 2) * TNX_GDN_CHUNK_BT * kDvRows) * 2;
     QS_STATIC_CONSTEXPR bool kHasSsmInit = HasSsmInit;
+    static_assert((DvSplitVal == 8 && SerialNsgVal == 4) || (DvSplitVal == 4 && SerialNsgVal == 8), "GdnWyStateOutLoader supports (DV_SPLIT=8,NSG=4) or (DV_SPLIT=4,NSG=8)");
+    static_assert(UStageModeVal == 0 || (UStageModeVal == 1 && DvSplitVal == 8 && SerialNsgVal == 4), "UStageMode == 1 requires DV_SPLIT == 8 and SERIAL_NSG == 4");
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
@@ -74,8 +82,8 @@ struct GdnWyStateOutLoader {
     }
 
     template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE const device bfloat* uPtr(QS_CONST_REF(Bindings) b) {
-        return reinterpret_cast<const device bfloat*>(b.qs__op_u);
+    static QS_DEVICE QS_FORCEINLINE device bfloat* uPtr(QS_CONST_REF(Bindings) b) {
+        return reinterpret_cast<device bfloat*>(const_cast<device qs_bf16*>(b.qs__op_u));
     }
 
     template <typename Bindings>
@@ -100,25 +108,37 @@ struct GdnWyStateOutLoader {
 };
 
 struct GdnWyStateOutBf16NoInitLoader {
-    typedef GdnWyStateOutLoader<false, false> Impl;
+    typedef GdnWyStateOutLoader<false, false, 8, 4, 0> Impl;
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
 };
 
 struct GdnWyStateOutBf16InitLoader {
-    typedef GdnWyStateOutLoader<false, true> Impl;
+    typedef GdnWyStateOutLoader<false, true, 8, 4, 0> Impl;
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
 };
 
 struct GdnWyStateOutF32NoInitLoader {
-    typedef GdnWyStateOutLoader<true, false> Impl;
+    typedef GdnWyStateOutLoader<true, false, 8, 4, 0> Impl;
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
 };
 
 struct GdnWyStateOutF32InitLoader {
-    typedef GdnWyStateOutLoader<true, true> Impl;
+    typedef GdnWyStateOutLoader<true, true, 8, 4, 0> Impl;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
+};
+
+struct GdnWyStateOutF32NoInitSmem10kLoader {
+    typedef GdnWyStateOutLoader<true, false, 8, 4, 1> Impl;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
+};
+
+struct GdnWyStateOutF32NoInitDv4Nsg8Loader {
+    typedef GdnWyStateOutLoader<true, false, 4, 8, 0> Impl;
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
 };
@@ -203,10 +223,28 @@ static QS_DEVICE QS_FORCEINLINE ulong qs_gdn_wy_so_held_mask(thread C& c, thread
 }
 #endif
 
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+template <int DvRows, int UStageMode>
+struct WyStateOutSmem {
+    bfloat tg_h[DvRows * TNX_GDN_DK];
+    bfloat tg_vn[TNX_GDN_CHUNK_BT * DvRows];
+    bfloat tg_vn_dec[TNX_GDN_CHUNK_BT * DvRows];
+};
+
+template <int DvRows>
+struct WyStateOutSmem<DvRows, 1> {
+    bfloat tg_h[DvRows * TNX_GDN_DK];
+    bfloat tg_vn[TNX_GDN_CHUNK_BT * DvRows];
+    bfloat tg_vn_dec[TNX_GDN_CHUNK_BT * DvRows];
+    bfloat tg_u[TNX_GDN_CHUNK_BT * DvRows];
+};
+#endif
+
 struct GdnWyStateOutV6Dv8Core {
     template <typename Binding>
     static constexpr qs_u32 smem_bytes() {
-        return TNX_GDN_WY_SO_SMEM_BYTES;
+        typedef typename Binding::in_t::Impl InLoader;
+        return qs_u32(InLoader::kSmemBytes);
     }
 
     template <typename Binding, typename Bindings, typename Params>
@@ -226,23 +264,27 @@ struct GdnWyStateOutV6Dv8Core {
         constexpr int DV = TNX_GDN_DV;
         constexpr int BT = TNX_GDN_CHUNK_BT;
         constexpr int DV_SPLIT = InLoader::kDvSplit;
-        constexpr int DV_ROWS = DV / DV_SPLIT; // 16
-        constexpr int NSG = InLoader::kSerialNsg; // 4
-        constexpr int TG_THREADS = NSG * 32; // 128
+        constexpr int DV_ROWS = DV / DV_SPLIT; // 16 (DV_SPLIT=8) or 32 (DV_SPLIT=4)
+        constexpr int NSG = InLoader::kSerialNsg; // 4 or 8
+        constexpr int U_STAGE_MODE = InLoader::kUStageMode;
+        constexpr int TG_THREADS = NSG * 32; // 128 or 256
         constexpr int QK_ROW_STRIDE = HK * DK;
+        constexpr uint DV_SHIFT = (DV_SPLIT == 8) ? 3u : 2u;
+        constexpr uint DV_MASK = uint(DV_SPLIT - 1);
 
         const uint gx = QS_BLOCK_IDX_X();
         const int b = (int)QS_BLOCK_IDX_Y();
         const uint sg = QS_HW_WARP_ID();
         const uint lane = QS_HW_LANE_ID();
         const uint tid = sg * 32u + lane;
+        (void)tid;
 
         const int n_chunks = (int)p.qs__op_n_chunks;
         const int S_qk = n_chunks * BT;
         const int S_out = Store::kSOutTail ? (int)p.qs__op_seq_len : S_qk;
 
-        const uint hv_u = gx >> 3; // DV_SPLIT == 8 (static_asserted above)
-        const uint dv_blk_u = gx & 7u;
+        const uint hv_u = gx >> DV_SHIFT;
+        const uint dv_blk_u = gx & DV_MASK;
         const int hv = int(hv_u);
         const int dv0 = int(dv_blk_u) * DV_ROWS;
         const int hk = int(hv_u / uint(HV / HK));
@@ -252,15 +294,8 @@ struct GdnWyStateOutV6Dv8Core {
         const size_t a_head = (size_t(b) * size_t(HV) + size_t(hv)) * size_t(n_chunks) * size_t(BT) * size_t(BT);
         const size_t gc_head = (size_t(b) * size_t(HV) + size_t(hv)) * size_t(n_chunks) * size_t(BT);
 
-        struct StateOutSmem {
-            bfloat tg_h[DV_ROWS * DK];
-            bfloat tg_vn[BT * DV_ROWS];
-            union {
-                bfloat tg_vn_dec[BT * DV_ROWS];
-                bfloat tg_u[BT * DV_ROWS];
-            } u_dec;
-        };
-        static_assert(sizeof(StateOutSmem) <= TNX_GDN_WY_SO_SMEM_BYTES, "StateOutSmem must fit TNX_GDN_WY_SO_SMEM_BYTES");
+        typedef WyStateOutSmem<DV_ROWS, U_STAGE_MODE> StateOutSmem;
+        static_assert(sizeof(StateOutSmem) == size_t(InLoader::kSmemBytes), "StateOutSmem must match InLoader::kSmemBytes");
         threadgroup StateOutSmem& smem = *reinterpret_cast<threadgroup StateOutSmem*>(qs__tg_smem);
 
         constexpr auto upd_desc = matmul2d_descriptor(DV_ROWS, 128, 64, true, false, false, matmul2d_descriptor::mode::multiply_accumulate);
@@ -272,13 +307,12 @@ struct GdnWyStateOutV6Dv8Core {
 
         threadgroup bfloat* const p_tg_h = smem.tg_h;
         threadgroup bfloat* const p_tg_vn = smem.tg_vn;
-        threadgroup bfloat* const p_tg_vn_dec = smem.u_dec.tg_vn_dec;
-        threadgroup bfloat* const p_tg_u = smem.u_dec.tg_u;
+        threadgroup bfloat* const p_tg_vn_dec = smem.tg_vn_dec;
 
         device bfloat* const q = InLoader::qPtr(b_args);
         device bfloat* const k = InLoader::kPtr(b_args);
         device bfloat* const w = InLoader::wPtr(b_args);
-        const device bfloat* const u = InLoader::uPtr(b_args);
+        device bfloat* const u = InLoader::uPtr(b_args);
         device bfloat* const a = InLoader::aPtr(b_args);
         const device float* const g_cum = InLoader::gCumPtr(b_args);
         device bfloat* const y = Store::yPtr(b_args);
@@ -344,13 +378,22 @@ struct GdnWyStateOutV6Dv8Core {
             }
         };
 
-        const uint u_r = tid >> 1;
-        const uint u_c8 = (tid & 1u) << 3;
         uint4 u_pref = uint4(0u);
-        if (0 < n_chunks) {
-            u_pref = *reinterpret_cast<const device uint4*>(u + wuk_head + size_t(u_r) * 128u + size_t(dv0) + size_t(u_c8));
+        if constexpr (U_STAGE_MODE == 1) {
+            const uint u_r = tid >> 1;
+            const uint u_c8 = (tid & 1u) << 3;
+            if (0 < n_chunks) {
+                u_pref = *reinterpret_cast<const device uint4*>(u + wuk_head + size_t(u_r) * 128u + size_t(dv0) + size_t(u_c8));
+            }
+        } else {
+            (void)u_pref;
         }
 
+        // 2-barrier-per-chunk loop (disjoint tg_h, tg_vn, tg_vn_dec [and tg_u when U_STAGE_MODE==1]):
+        //   - tg_h:      written before B1 -> read by op_wh between B1..B2 -> next written after B2 (c+1)
+        //   - tg_u:      written before B1 -> read between B1..B2          -> next written after B2 (c+1)
+        //   - tg_vn:     written between B1..B2 -> read by op_av after B2  -> next written after B1 (c+1)
+        //   - tg_vn_dec: written between B1..B2 -> read by op_upd after B2 -> next written after B1 (c+1)
         for (int c = 0; c < n_chunks; ++c) {
             const size_t wuk_off = wuk_head + size_t(c) * 64u * 128u;
             const size_t a_off = a_head + size_t(c) * 64u * 64u;
@@ -375,7 +418,18 @@ struct GdnWyStateOutV6Dv8Core {
                 }
                 d_H.store(tH_tg);
             }
-            *reinterpret_cast<threadgroup uint4*>(p_tg_u + size_t(u_r) * 16u + size_t(u_c8)) = u_pref;
+
+            auto d_u = op_wh.template get_destination_cooperative_tensor<decltype(tW), decltype(tH_tg), bfloat>();
+            if constexpr (U_STAGE_MODE == 1) {
+                (void)d_u;
+                const uint u_r = tid >> 1;
+                const uint u_c8 = (tid & 1u) << 3;
+                *reinterpret_cast<threadgroup uint4*>(smem.tg_u + size_t(u_r) * 16u + size_t(u_c8)) = u_pref;
+            } else {
+                metal::tensor<device bfloat, metal::dextents<int32_t, 2>, metal::tensor_inline> tU(
+                    u + wuk_off + size_t(dv0), metal::dextents<int32_t, 2>(DV_ROWS, 64), metal::array<int32_t, 2>({1, 128}));
+                d_u.load(tU);
+            }
 
             const float gc0 = g_cum[gc_off + size_t(lane)];
             const float gc1 = g_cum[gc_off + 32u + size_t(lane)];
@@ -392,7 +446,6 @@ struct GdnWyStateOutV6Dv8Core {
 
             metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-            auto d_vn_dec = op_wh.template get_destination_cooperative_tensor<decltype(tW), decltype(tH_tg), bfloat>();
             auto c_av = op_av.template get_destination_cooperative_tensor<decltype(tA), decltype(tVN_tg), float>();
             {
                 auto c_wh = op_wh.template get_destination_cooperative_tensor<decltype(tW), decltype(tH_tg), float>();
@@ -400,13 +453,20 @@ struct GdnWyStateOutV6Dv8Core {
                 op_wh.run(tW, tH_tg, c_wh);
                 op_wh.run(tQ, tH_tg, c_qh);
                 auto d_vn = op_wh.template get_destination_cooperative_tensor<decltype(tW), decltype(tH_tg), bfloat>();
+                auto d_vn_dec = op_wh.template get_destination_cooperative_tensor<decltype(tW), decltype(tH_tg), bfloat>();
                 if (metal::simd_all(!over_wh && hm_wh == TNX_FULL_MASK(WH_CAP))) {
 #pragma clang loop unroll(full)
                     TNX_FOR_ALL_IN(WH_CAP, c_wh, i, row, col) {
                         const float ed_lo = metal::simd_shuffle(ed0, ushort(row & 31));
                         const float ed_hi = metal::simd_shuffle(ed1, ushort(row & 31));
                         const float dec = (row < 32) ? ed_lo : ed_hi;
-                        const float u_val = float(p_tg_u[row * DV_ROWS + col]);
+                        float u_val;
+                        if constexpr (U_STAGE_MODE == 1) {
+                            u_val = float(smem.tg_u[row * DV_ROWS + col]);
+                        } else {
+                            (void)col;
+                            u_val = float(d_u[i]);
+                        }
                         const float vn_val = u_val - c_wh[i];
                         d_vn[i] = bfloat(vn_val);
                         d_vn_dec[i] = bfloat(vn_val * dec);
@@ -414,13 +474,20 @@ struct GdnWyStateOutV6Dv8Core {
                 } else {
                     TNX_FOR_HELD(c_wh, i, row, col) {
                         const float dec = metal::fast::exp2((gc_last - g_cum[gc_off + size_t(row)]) * 1.4426950408889634f);
-                        const float u_val = float(p_tg_u[row * DV_ROWS + col]);
+                        float u_val;
+                        if constexpr (U_STAGE_MODE == 1) {
+                            u_val = float(smem.tg_u[row * DV_ROWS + col]);
+                        } else {
+                            (void)col;
+                            u_val = float(d_u[i]);
+                        }
                         const float vn_val = u_val - c_wh[i];
                         d_vn[i] = bfloat(vn_val);
                         d_vn_dec[i] = bfloat(vn_val * dec);
                     }
                 }
                 d_vn.store(tVN_tg);
+                d_vn_dec.store(tVNdec_tg);
                 if (metal::simd_all(!over_wh && hm_wh == TNX_FULL_MASK(WH_CAP) && !over_av && hm_av == TNX_FULL_MASK(WH_CAP))) {
 #pragma clang loop unroll(full)
                     TNX_FOR_ALL_IN(WH_CAP, c_qh, i, row, col) {
@@ -440,15 +507,16 @@ struct GdnWyStateOutV6Dv8Core {
             }
             metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-            d_vn_dec.store(tVNdec_tg);
-            if (c + 1 < n_chunks) {
-                const int nc = c + 1;
-                u_pref = *reinterpret_cast<const device uint4*>(
-                    u + wuk_head + size_t(nc) * 64u * 128u + size_t(u_r) * 128u + size_t(dv0) + size_t(u_c8));
+            if constexpr (U_STAGE_MODE == 1) {
+                if (c + 1 < n_chunks) {
+                    const uint u_r = tid >> 1;
+                    const uint u_c8 = (tid & 1u) << 3;
+                    const int nc = c + 1;
+                    u_pref = *reinterpret_cast<const device uint4*>(
+                        u + wuk_head + size_t(nc) * 64u * 128u + size_t(u_r) * 128u + size_t(dv0) + size_t(u_c8));
+                }
             }
             op_av.run(tA, tVN_tg, c_av);
-            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-
             metal::tensor<device bfloat, metal::dextents<int32_t, 2>, metal::tensor_inline> tK(
                 k + qk_base, metal::dextents<int32_t, 2>(128, 64), metal::array<int32_t, 2>({1, QK_ROW_STRIDE}));
             if (!over_h && hm_h == TNX_FULL_MASK(H_CAP)) {
@@ -459,9 +527,6 @@ struct GdnWyStateOutV6Dv8Core {
             }
             op_upd.run(tVNdec_tg, tK, c_H);
             store_y(c, y_base, c_av);
-            if (c + 1 < n_chunks) {
-                metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-            }
         }
 
         TNX_FOR_HELD(c_H, i, row, col) {

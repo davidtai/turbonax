@@ -45,6 +45,8 @@ pub const SUPPORTED_WY_MAX_BATCH: u32 = 1;
 pub const ROT_AND_AB_SMEM_BYTES: u32 = SUPPORTED_ROT_K * 2 + 8 * 2 * 16 * 4; // 5120
 pub const WY_PREP_SMEM_BYTES: u32 = 16384;
 pub const WY_STATE_OUT_SMEM_BYTES: u32 = 8192;
+pub const WY_STATE_OUT_SMEM10K_BYTES: u32 = 10240;
+pub const WY_STATE_OUT_DV4_SMEM_BYTES: u32 = 16384;
 pub const OQ4E_STEP_S1_SMEM_BYTES: u32 = ((1 * 1030 + 15) / 16) * 16; // 1040
 pub const OQ4E_STEP_S4_SMEM_BYTES: u32 = ((4 * 1030 + 15) / 16) * 16; // 4128
 pub const OQ4E_STEP_S16_SMEM_BYTES: u32 = ((16 * 1030 + 15) / 16) * 16; // 16480
@@ -740,16 +742,19 @@ pub const node_gdn_wy_so_bf16_noinit_loader = makeWyStateOutLoader("gdn_wy_so_bf
 pub const node_gdn_wy_so_bf16_init_loader = makeWyStateOutLoader("gdn_wy_so_bf16_init_loader", "GdnWyStateOutBf16InitLoader", VT_BF16, true);
 pub const node_gdn_wy_so_f32_noinit_loader = makeWyStateOutLoader("gdn_wy_so_f32_noinit_loader", "GdnWyStateOutF32NoInitLoader", VT_F32, false);
 pub const node_gdn_wy_so_f32_init_loader = makeWyStateOutLoader("gdn_wy_so_f32_init_loader", "GdnWyStateOutF32InitLoader", VT_F32, true);
+pub const node_gdn_wy_so_f32_noinit_smem10k_loader = makeWyStateOutLoader("gdn_wy_so_f32_noinit_smem10k_loader", "GdnWyStateOutF32NoInitSmem10kLoader", VT_F32, false);
+pub const node_gdn_wy_so_f32_noinit_dv4_nsg8_loader = makeWyStateOutLoader("gdn_wy_so_f32_noinit_dv4_nsg8_loader", "GdnWyStateOutF32NoInitDv4Nsg8Loader", VT_F32, false);
 
 pub const node_gdn_wy_so_bf16_aligned_store = makeWyStateOutStore("gdn_wy_so_bf16_aligned_store", "GdnWyStateOutBf16AlignedStore", VT_BF16);
 pub const node_gdn_wy_so_bf16_tail_store = makeWyStateOutStore("gdn_wy_so_bf16_tail_store", "GdnWyStateOutBf16TailStore", VT_BF16);
 pub const node_gdn_wy_so_f32_aligned_store = makeWyStateOutStore("gdn_wy_so_f32_aligned_store", "GdnWyStateOutF32AlignedStore", VT_F32);
 pub const node_gdn_wy_so_f32_tail_store = makeWyStateOutStore("gdn_wy_so_f32_tail_store", "GdnWyStateOutF32TailStore", VT_F32);
 
-fn makeWyStateOutGraph(
+fn makeWyStateOutGraphWithSmem(
     comptime id: []const u8,
     comptime loader: *const tree.KernelNode,
     comptime store: *const tree.KernelNode,
+    comptime smem_bytes: u32,
 ) tree.Graph {
     return .{
         .single = .{
@@ -776,7 +781,7 @@ fn makeWyStateOutGraph(
                     .cpp_header = "gdn/gdn_wy_state_out_v6_dv8_core.qkh.hpp",
                 },
                 ROOT_OPERAND_CONSTRAINTS,
-                WY_STATE_OUT_SMEM_BYTES,
+                smem_bytes,
                 refStub("gdn_wy_state_out_v6_dv8_core"),
                 METAL_ONLY_BACKEND,
                 .{
@@ -787,6 +792,14 @@ fn makeWyStateOutGraph(
             ),
         },
     };
+}
+
+fn makeWyStateOutGraph(
+    comptime id: []const u8,
+    comptime loader: *const tree.KernelNode,
+    comptime store: *const tree.KernelNode,
+) tree.Graph {
+    return makeWyStateOutGraphWithSmem(id, loader, store, WY_STATE_OUT_SMEM_BYTES);
 }
 
 pub const graph_gdn_wy_state_out_v6_dv8_bf16_aligned = makeWyStateOutGraph(
@@ -828,6 +841,18 @@ pub const graph_gdn_wy_state_out_v6_dv8_f32_tail_init = makeWyStateOutGraph(
     "gdn_wy_state_out_v6_dv8_f32_tail_init",
     &node_gdn_wy_so_f32_init_loader,
     &node_gdn_wy_so_f32_tail_store,
+);
+pub const graph_gdn_wy_state_out_v6_dv8_smem10k_f32_tail = makeWyStateOutGraphWithSmem(
+    "gdn_wy_state_out_v6_dv8_smem10k_f32_tail",
+    &node_gdn_wy_so_f32_noinit_smem10k_loader,
+    &node_gdn_wy_so_f32_tail_store,
+    WY_STATE_OUT_SMEM10K_BYTES,
+);
+pub const graph_gdn_wy_state_out_v6_dv4_nsg8_f32_tail = makeWyStateOutGraphWithSmem(
+    "gdn_wy_state_out_v6_dv4_nsg8_f32_tail",
+    &node_gdn_wy_so_f32_noinit_dv4_nsg8_loader,
+    &node_gdn_wy_so_f32_tail_store,
+    WY_STATE_OUT_DV4_SMEM_BYTES,
 );
 
 // ============================================================================
@@ -1102,6 +1127,8 @@ const LEGACY_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_gdn_wy_state_out_v6_dv8_f32_aligned_init },
     .{ .graph = graph_gdn_wy_state_out_v6_dv8_f32_tail },
     .{ .graph = graph_gdn_wy_state_out_v6_dv8_f32_tail_init },
+    .{ .graph = graph_gdn_wy_state_out_v6_dv8_smem10k_f32_tail },
+    .{ .graph = graph_gdn_wy_state_out_v6_dv4_nsg8_f32_tail },
     .{ .graph = graph_gdn_oq4e_decode_step_s1_f32 },
     .{ .graph = graph_gdn_oq4e_decode_step_s4_f32 },
     .{ .graph = graph_gdn_oq4e_decode_step_s16_f32 },
