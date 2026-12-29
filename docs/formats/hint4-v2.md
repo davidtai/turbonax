@@ -2,13 +2,13 @@
 
 [Documentation](../README.md) · [HINT8](hint8.md) · [HINT4](hint4.md) · [HINT v2 family](hint-v2.md) · [Expert kernels](../kernels/hint4-moe.md) · [Quantizer](../../tools/quantize/README.md)
 
-Date: 2026-12-28. Status: **Locked (`#268`)** — single unified **`16s × 16d`** (`halfbits-s384-o192-ns16-nd16-b13-d18-abs`, `4.625` bits/weight) format for both routed experts and PLE n-gram tables.
+Date: 2026-12-28. Status: **Locked (`#268`)** — single unified **`16s × 16d`** (`halfbits-s384-o192-ns16-nd16-b13-d18-abs`) formula: `4.625` bits/weight for routed experts and `4.750` bits/weight for PLE n-gram rows.
 
 ## Summary
 
 HINT4 v2 replaces [HINT4](hint4.md)'s lookup tables (`HINT4_LUT_G16`, `HINT4_LUT_G16_M8`) with a small register-only formula built from the bit pattern of an IEEE-754 half-precision float plus a per-group scale and additive shift.
 
-Like HINT4, every 4-bit code decodes to a signed `int8` level in `[−127, 127]` inside a 256-value `H256`-rotated block that shares one `f32` block scale (`B256F`, see [hint8.md](hint8.md)). Decoded blocks therefore match `HINT8` exactly: prefill keeps `int8 × int8 -> int32` NAX matrix math, decode/verify matches prefill bit for bit, and a single model mixes a `HINT8` trunk with HINT4 v2 routed experts and HINT4 v2 PLE n-gram tables using the exact same formula.
+For routed experts, every 4-bit code decodes to a signed `int8` level in `[−127, 127]` inside a 256-value `H256`-rotated block that shares one `f32` block scale (`B256F`, see [hint8.md](hint8.md)), so decoded expert blocks match `HINT8` exactly: prefill keeps `int8 × int8 -> int32` NAX matrix math and decode/verify matches prefill bit for bit. PLE n-gram tables apply the exact same level formula to unrotated 128-value rows sharing one `f32` row scale (`L4G16M8-B128F-V2`, `76 B`/row), allowing a single model to mix a `HINT8` trunk with HINT4 v2 routed experts and HINT4 v2 PLE n-gram tables under one formula.
 
 ## Why a formula instead of a lookup table
 
@@ -91,7 +91,7 @@ Prefill multiplies `q` against `HINT8` activations on int8 matrix units and fold
 
 Codes pack two to a byte with the even column in the low nibble (`c_even = byte & 0xF`, `c_odd = byte >> 4`).
 
-| Tensor | Dtype & Shape | Meaning | Alignment |
+| Tensor | Dtype & Shape | Meaning | Required buffer alignment |
 |---|---|---|---|
 | `weight` | `U8 [E, N, K/2]` | Packed 4-bit codes (low nibble even, high nibble odd) | 16 B |
 | `mscales` | `U8 [E, N, K/16]` | One selector byte per 16-weight group (`low = m`, `high = k`) | 16 B |
@@ -138,6 +138,18 @@ Measured across 294,876 positions on complete packs (`HINT8` trunk, shared exper
 | **`HINT4 v2 16s × 16d` (locked)** | **`33.3 GiB`** | **`0.029105`** (`93.09%`, **`-13.2%`**) | **`0.040650`** (`95.73%`, **`-15.0%`**) | **`0.035070`** (`92.60%`, **`-12.8%`**) |
 | `HINT4 v2 4s × 4d` *(evaluated, not shipped)* | `31.7 GiB` | `0.033832` (`92.66%`) | `0.049531` (`95.29%`) | `0.039876` (`92.08%`) |
 | Published `HINT4L` (`4.375` experts + `4.625` HINT4XL engrams) | `32.3 GiB` | `0.033528` (`92.70%`) | `0.047800` (`95.37%`) | `0.040220` (`92.15%`) |
+
+#### GPQA Diamond (complete pack: routed experts + PLE n-gram table)
+
+Standard GPQA Diamond (`198` examples, card sampling, `n_repeats = 1`, `max_tokens = 32,768`, DFlash2):
+
+| Format | `0–99` | `100–197` | Together | Cut at 32,768 tokens |
+|---|---:|---:|---:|---:|
+| **`HINT4 v2 16s × 16d`** | `87` | `81` | **`168 / 198` (`84.8%`)** | `12` |
+| `oQ4e` | `83` | `84` | `167 / 198` (`84.3%`) | `15` |
+| `HINT4L` | `84` | `82` | `166 / 198` (`83.8%`) | `15` |
+
+*Limits:* One sampling repeat per arm — all three scores agree within statistical chance (1 SD is ~5 questions on 198 examples). The `HINT4 v2` run evaluated the losslessly expanded `int8` representation of the `HINT4 v2` weights on the reference `HINT8` kernels, checking the quantization format rather than the new runtime kernels.
 
 ### 2. End-to-end `16K/1024` server benchmarks (Apple M5 Ultra, cold prefill, 3 coding prompts)
 
