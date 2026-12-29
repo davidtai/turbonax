@@ -96,9 +96,15 @@ pub fn build(b: *std.Build) void {
     ) orelse false;
     const v2_filter = b.option([]const u8, "filter", "Run only v2/PR1 tests whose names contain this text");
     const v2_filters: []const []const u8 = if (v2_filter) |f| b.dupeStrings(&.{f}) else &.{};
+    const quantize_python = b.option(
+        []const u8,
+        "quantize-python",
+        "Python executable with numpy for tools/quantize CPU host tests (default: python3)",
+    ) orelse "python3";
 
     const groups_files = collectTrackedDirFiles(b, "groups");
     const tests_files = collectTrackedDirFiles(b, "tests");
+    const quantize_files = collectTrackedDirFiles(b, "tools/quantize");
 
     const sign_lut_mod = b.createModule(.{
         .root_source_file = b.path("groups/common/sign_lut.zig"),
@@ -877,6 +883,22 @@ pub fn build(b: *std.Build) void {
     addTrackedFileInputs(b, table_check_cmd, groups_files, &.{".zig"});
     v2_step.dependOn(&table_check_cmd.step);
     step.dependOn(&table_check_cmd.step);
+
+    // CPU-only tools/quantize host tests (fail closed if numpy is missing; override with -Dquantize-python=<path>).
+    const quantize_cpu_tests = b.addSystemCommand(&.{
+        quantize_python,
+        "-I",
+        "tools/quantize/tests/run_cpu_tests.py",
+        "--stamp",
+    });
+    quantize_cpu_tests.setName("quantize-cpu-tests");
+    quantize_cpu_tests.setCwd(b.path("."));
+    _ = quantize_cpu_tests.addOutputFileArg("quantize_cpu_tests.ok");
+    addTrackedFileInputs(b, quantize_cpu_tests, quantize_files, &.{ ".py", ".npy", ".json" });
+    const quantize_test_step = b.step("quantize-test", "Run CPU-only tools/quantize host tests");
+    quantize_test_step.dependOn(&quantize_cpu_tests.step);
+    v2_step.dependOn(&quantize_cpu_tests.step);
+    step.dependOn(&quantize_cpu_tests.step);
 
     // Metal 4.0 AIR zero-overhead proof (m1 + m4), strict 0-alloca all-shader lint, and
     // shared `qs_nonfinite_lint` source gate over `groups/` kernel headers.
