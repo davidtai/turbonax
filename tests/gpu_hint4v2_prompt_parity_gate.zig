@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 //! GPU 0-ULP Parity, Exact Level Pin, One-Level Mutant, Reduction-Order, and Prewarm Gate
-//! for HINT4v2 Scale+Shift Prompt Expert Kernels (`M = 17..18432`):
+//! for HINT4v2 Scale+Shift Prompt Expert Kernels (`M = 17..63488`):
 //!   - `hint4v2_s16d16` (`halfbits-s384-o192-ns16-nd16-b13-d18-abs`, 4.625 bpw, `u8` `[E, N, K/16]`)
 //!
 //! Covers all 9 served prompt expert graphs:
 //!   1. Hybrid W4A16 BF16 (`M = 17..511`, `E = 256, K = 2048, INTER = 512, TOPK = 8`):
 //!        Cold S1, Hot S1, Cold S2, Hot S2 -> 0-ULP vs independent direct-`int8` Metal reference
 //!        consuming CPU `f64`-decoded `w_ref_i8`, PLUS independent CPU `f64` matmul oracle.
-//!   2. Inline 4-bit Coop B256 NAX INT8 (`M = 512..4096`, `K = 2048, INTER = 512, TOPK = 8`):
-//!        Stage-1 (`ko32_f2` `512..2048`, `ko64_f1` `2049..4096`) -> 0-ULP vs `encodeMoeCoopStage1DirectB256`
-//!        Stage-2 DET5 (`bm32` `512..1004`, `bm64` `1005..4096`) -> 0-ULP vs `encodeMoeCoopStage2Det5B256`
-//!   3. Large-Prefill UnpackG16 -> INT8 (`M = 5121..18432`, `cosched40` persistent stride + tail).
+//!   2. Inline 4-bit Coop B256 NAX INT8 (`M = 512..7168`, `K = 2048, INTER = 512, TOPK = 8`):
+//!        Stage-1 (`ko32_f2` `512..2048`, `ko64_f1` `2049..5120`) -> 0-ULP vs `encodeMoeCoopStage1DirectB256`
+//!        Stage-2 DET5 (`bm32` `512..1004`, `bm64` `1005..7168`) -> 0-ULP vs `encodeMoeCoopStage2Det5B256`
+//!   3. Large-Prefill UnpackG16 -> INT8 (`S1: 5121..63488`, `S2: 7169..63488`, `cosched40` persistent stride + tail).
 //!   4. GPU exact level pin across ALL 4096 `(sel, code)` pairs on all 7 prompt cores, shown red
 //!      with a single-level mutant (`(sel=255, code=7)` `-1`) and a selector-bit swap mutant.
 //!   5. S2 cancelling-sum reduction-order parity matching HINT4L (Cold S2 paired dot16 order +
@@ -2343,7 +2343,7 @@ test "hint4v2 prompt parity: Coop B256 M=512..7168 s16d16 Stage-1 (top 5120) & S
     try runCoopFormatParity(std.testing.allocator, .hint4v2_s16d16);
 }
 
-// ── Test 8: Large-Prefill UnpackG16 -> INT8 (M=5121..18432, cosched40 + tail + level pin + mutant) ─
+// ── Test 8: Large-Prefill UnpackG16 -> INT8 (S1: 5121..63488, S2: 7169..63488, cosched40 + tail + level pin + mutant) ─
 
 test "hint4v2 prompt parity: UnpackG16 s16d16 0-ULP + 4096 exact level pin + 1-level mutant + cosched40 + partial block 16383" {
     const alloc = std.testing.allocator;

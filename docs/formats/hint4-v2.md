@@ -87,7 +87,7 @@ Prefill multiplies `q` against `HINT8` activations on int8 matrix units and fold
 
 ## Tensor and on-disk layouts
 
-### Routed expert banks (`[E, N, K]`, `K` multiple of 256)
+### Routed expert banks (`[E, N, K]`, `K` multiple of 256; served unified S1/S1Router requires `K % 1024 == 0`)
 
 Codes pack two to a byte with the even column in the low nibble (`c_even = byte & 0xF`, `c_odd = byte >> 4`).
 
@@ -221,4 +221,4 @@ All quantizer code lives in [`tools/quantize/`](../../tools/quantize/README.md):
 
 ## Scope
 
-Like HINT4, HINT4 v2 covers routed expert banks (`B256F`, `K` multiple of 256) and 128-value PLE n-gram rows. Dense 2-D trunk tensors remain `HINT8`.
+Like HINT4, HINT4 v2 covers routed expert banks (`B256F`, `K` multiple of 256 on disk; served unified Stage-1 / fused-router decode & verify in `groups/nax_int8/src/moe_unified.zig` require `K % 1024 == 0`) and 128-value PLE n-gram rows. Dense 2-D trunk tensors remain `HINT8`.

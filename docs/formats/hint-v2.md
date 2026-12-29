@@ -121,7 +121,7 @@ For 4 bits this is the packing of the locked `HINT4 v2` format, byte for byte.
 | `mscales` | `U8 [E, N, K / 16]` | `U8 [K / 16, N]` |
 | `scales` | `F32 [E, N, K / 256]` | `F32 [K / 256, N]` |
 
-`K` is a multiple of 256. In a trunk linear the selectors and scales are stored group first, not row first, as the scales
+`K` is a multiple of 256 on disk (served unified routed Stage-1 / fused-router decode & verify in `groups/nax_int8/src/moe_unified.zig` additionally require `K % 1024 == 0`). In a trunk linear the selectors and scales are stored group first, not row first, as the scales
 of a HINT8 trunk are.
 
 ## Pack metadata
