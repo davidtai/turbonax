@@ -103,27 +103,27 @@ pub const DOWN_BM64_BUNDLE: qs.KernelBundle = .{
 
 /// Single-owner border (`plan.num_tokens <= DOWN_BM128_MAX_TOKENS`) where `Down` uses
 /// `BM=128` (`TG=256`, `18,432 B` double-buffered SMEM). Above this border, `Down` uses
-/// `BM=64` (`TG=128`, `9,216 B` SMEM) slicing each `BM=128` route tile into two 64-row halves.
+/// verbatim `main` `BM=64` (`TG=128`, `9,216 B` SMEM) over the dense `BM=64` active-tile region
+/// emitted by `RouteScanTiles` inside the same `tiles` buffer.
 pub const DOWN_BM128_MAX_TOKENS: u32 = 1024;
 
 pub const CompactTilePolicy = struct {
     bm: u32,
     tg_threads: u32,
     smem_bytes: u32,
-    grid_y_mul: u32,
     bundle: qs.KernelBundle,
 };
 
 /// Single-owner block-size dispatch rule for `NaxBf16MoeCompactQ4G64Core`:
-///   - `GateUpSwiglu`: always `BM=128` (`18,432 B` SMEM, `TG=256`, `grid_y_mul=1`).
-///   - `Down`: `BM=128` for `num_tokens <= DOWN_BM128_MAX_TOKENS`, `BM=64` (`grid_y_mul=2`) above.
+///   - `GateUpSwiglu`: always `BM=128` (`18,432 B` SMEM, `TG=256`, dense `BM=128` tiles).
+///   - `Down`: `BM=128` for `num_tokens <= DOWN_BM128_MAX_TOKENS`; verbatim `main` `BM=64`
+///     (dense `BM=64` tiles) above.
 pub fn selectCompactTilePolicy(pair_swiglu: bool, num_tokens: u32) CompactTilePolicy {
     if (pair_swiglu) {
         return .{
             .bm = mg.COMPACT_BM,
             .tg_threads = mg.COMPACT_TG_THREADS,
             .smem_bytes = mg.COMPACT_SMEM_BYTES,
-            .grid_y_mul = 1,
             .bundle = GATEUP_SWIGLU_BUNDLE,
         };
     }
@@ -132,7 +132,6 @@ pub fn selectCompactTilePolicy(pair_swiglu: bool, num_tokens: u32) CompactTilePo
             .bm = mg.COMPACT_BM,
             .tg_threads = mg.COMPACT_TG_THREADS,
             .smem_bytes = mg.COMPACT_SMEM_BYTES,
-            .grid_y_mul = 1,
             .bundle = DOWN_BUNDLE,
         };
     }
@@ -140,7 +139,6 @@ pub fn selectCompactTilePolicy(pair_swiglu: bool, num_tokens: u32) CompactTilePo
         .bm = mg.COMPACT_BM64,
         .tg_threads = mg.COMPACT_BM64_TG_THREADS,
         .smem_bytes = mg.COMPACT_BM64_SMEM_BYTES,
-        .grid_y_mul = mg.COMPACT_BM / mg.COMPACT_BM64,
         .bundle = DOWN_BM64_BUNDLE,
     };
 }
@@ -190,13 +188,48 @@ pub fn validateBundleMatchesPolicy(bundle: qs.KernelBundle, policy: CompactTileP
 
 pub const DispatchError = disp.DispatchError;
 
-/// Tight worst-case upper bound on `BM=128` active tiles for `ta` assignments across `num_experts`
-/// experts: with `k <= min(ta, num_experts)` non-empty experts,
-/// `sum ceil(c_e / 128) <= floor((ta - k) / 128) + k`, maximized at `k = min(ta, num_experts)`.
-pub fn maxActiveTilesBound(ta: u32, num_experts: u32) u32 {
+/// Tight worst-case upper bound on active tiles of block size `bm` for `ta` assignments across
+/// `num_experts` experts: with `k <= min(ta, num_experts)` non-empty experts,
+/// `sum ceil(c_e / bm) <= floor((ta - k) / bm) + k`, maximized at `k = min(ta, num_experts)`.
+pub fn maxActiveTilesBoundForBm(ta: u32, num_experts: u32, bm: u32) u32 {
     if (ta == 0 or num_experts == 0) return 0;
     const k_max = @min(ta, num_experts);
-    return (ta - k_max) / mg.COMPACT_BM + k_max;
+    return (ta - k_max) / bm + k_max;
+}
+
+pub fn maxActiveTilesBoundBm128(ta: u32, num_experts: u32) u32 {
+    return maxActiveTilesBoundForBm(ta, num_experts, mg.COMPACT_BM);
+}
+
+pub fn maxActiveTilesBoundBm64(ta: u32, num_experts: u32) u32 {
+    return maxActiveTilesBoundForBm(ta, num_experts, mg.COMPACT_BM64);
+}
+
+/// Total `uint4` tile slots required in `tiles` for the compact MoE prefill pipeline:
+///   - `[0 .. m128 - 1]`: dense `BM=128` active tiles (`GateUpSwiglu`, and `Down` <= border)
+///   - `[m128]`: 16-byte aligned metadata slot storing `tile_count_64` in `.x`
+///   - `[m128 + 1 .. m128 + m64]`: dense `BM=64` active tiles (`Down` > border)
+pub fn maxActiveTilesBound(ta: u32, num_experts: u32) u32 {
+    if (ta == 0 or num_experts == 0) return 0;
+    const total: u64 = @as(u64, maxActiveTilesBoundBm128(ta, num_experts)) +
+        1 +
+        @as(u64, maxActiveTilesBoundBm64(ta, num_experts));
+    return @intCast(@min(total, std.math.maxInt(u32)));
+}
+
+fn sliceContiguousTensor(
+    base: qs.Tensor,
+    add_byte_off: usize,
+    shape: []const i32,
+) qs.Error!qs.Tensor {
+    const new_off = std.math.add(usize, base.byteOffset(), add_byte_off) catch return error.InvalidShape;
+    const new_host: ?[*]u8 = if (base.hostPtr()) |hp|
+        @as([*]u8, @ptrCast(hp)) + add_byte_off
+    else
+        null;
+    var v = try qs.Tensor.initContiguous(base.mtlBuf(), new_off, new_host, shape, base.dtype);
+    v.owner = base.owner;
+    return v;
 }
 
 fn ceilDivPos(a: u32, b: u32) u32 {
@@ -459,10 +492,20 @@ pub fn encodeMoePrefillRoutePack(
     }
     enc.memoryBarrierBuffers();
 
-    // 2. Exclusive prefix sums + compact BM=64 active tile list.
+    // 2. Exclusive prefix sums + dense BM=128 active tile list (+ dense BM=64 region when Down uses BM=64).
+    const num_tokens = v.dims.ta / v.dims.topk;
+    const dn_policy = selectCompactTilePolicy(false, num_tokens);
+    const bm64_tiles_base: u32 = if (dn_policy.bm == mg.COMPACT_BM64)
+        maxActiveTilesBoundBm128(v.dims.ta, v.dims.num_experts) + 1
+    else
+        0;
     {
         const root = mg.graph_nax_bf16_moe_prefill_route_scan_tiles.single;
-        const p: mg.MoePrefillRouteScanTilesParams = .{ .num_blocks = v.dims.num_blocks, .num_experts = v.dims.num_experts };
+        const p: mg.MoePrefillRouteScanTilesParams = .{
+            .num_blocks = v.dims.num_blocks,
+            .num_experts = v.dims.num_experts,
+            .bm64_tiles_base = bm64_tiles_base,
+        };
         try enc.bindPipeline(ticket, pso_scan);
         try enc.setTensorReadOnly(spec.counts, comptime bufSlot(root, "counts"));
         try enc.setTensor(spec.offsets, comptime bufSlot(root, "offsets"));
@@ -637,15 +680,17 @@ fn compactDims(
     if (try op_contract.checkedPosDimU32(tc_f.shape[0]) < 1) return error.InvalidShape;
 
     const policy = selectCompactTilePolicy(scalars.pair_swiglu, plan.num_tokens);
-    const grid_y64 = try op_contract.checkedMulU64(@as(u64, plan.max_active_tiles), @as(u64, policy.grid_y_mul));
-    if (grid_y64 > std.math.maxInt(u32)) return error.InvalidShape;
+    const grid_y: u32 = if (policy.bm == mg.COMPACT_BM)
+        maxActiveTilesBoundBm128(plan.total_assignments, plan.num_experts)
+    else
+        maxActiveTilesBoundBm64(plan.total_assignments, plan.num_experts);
 
     return .{
         .dims = .{
             .n_dim = n_dim,
             .k_dim = k_dim,
             .grid_x = grid_x,
-            .grid_y = @intCast(grid_y64),
+            .grid_y = grid_y,
         },
         .elems = .init(.{
             .x = try op_contract.checkedMulU64(@as(u64, x_rows), k64),
@@ -882,8 +927,19 @@ pub fn encodeMoeCompactQ4G64DownBundle(
     try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
     try enc.setTensorReadOnly(spec.w_s, comptime bufSlot(root, "w_s"));
     try enc.setTensorReadOnly(spec.w_b, comptime bufSlot(root, "w_b"));
-    try enc.setTensorReadOnly(spec.tiles, comptime bufSlot(root, "tiles"));
-    try enc.setTensorReadOnly(spec.tile_count, comptime bufSlot(root, "tile_count"));
+    if (policy.bm == mg.COMPACT_BM64) {
+        const m128 = maxActiveTilesBoundBm128(spec.plan.total_assignments, spec.plan.num_experts);
+        const m64 = maxActiveTilesBoundBm64(spec.plan.total_assignments, spec.plan.num_experts);
+        const tc_off = std.math.mul(usize, @as(usize, m128), 16) catch return error.InvalidShape;
+        const tiles_off = std.math.mul(usize, @as(usize, m128) + 1, 16) catch return error.InvalidShape;
+        const tc64 = try sliceContiguousTensor(spec.tiles, tc_off, &.{1});
+        const tiles64 = try sliceContiguousTensor(spec.tiles, tiles_off, &.{ @intCast(m64), 4 });
+        try enc.setTensorReadOnly(tiles64, comptime bufSlot(root, "tiles"));
+        try enc.setTensorReadOnly(tc64, comptime bufSlot(root, "tile_count"));
+    } else {
+        try enc.setTensorReadOnly(spec.tiles, comptime bufSlot(root, "tiles"));
+        try enc.setTensorReadOnly(spec.tile_count, comptime bufSlot(root, "tile_count"));
+    }
     try enc.setTensor(spec.down_out, comptime bufSlot(root, "y"));
     try enc.setValue(mg.MoeCompactQ4G64Params, &p, comptime paramsSlot(root));
     try enc.launchThreadgroups(ticket, .{ v.dims.grid_x, v.dims.grid_y, 1 }, .{ policy.tg_threads, 1, 1 });
@@ -1186,11 +1242,18 @@ test "moe_prefill_dispatch: comptime ABI slots and maxActiveTilesBound" {
     try std.testing.expectEqual(@as(u32, 6), bufSlot(mg.graph_nax_bf16_moe_gather_reduce_shared_bf16.single, "y_out"));
     try std.testing.expectEqual(@as(u32, 7), paramsSlot(mg.graph_nax_bf16_moe_gather_reduce_shared_bf16.single));
 
-    try std.testing.expectEqual(@as(u32, 8), maxActiveTilesBound(8, 256));
-    try std.testing.expectEqual(@as(u32, 258), maxActiveTilesBound(512, 256));
-    try std.testing.expectEqual(@as(u32, 510), maxActiveTilesBound(32768, 256));
-    try std.testing.expectEqual(@as(u32, 2), maxActiveTilesBound(129, 2));
-    try std.testing.expectEqual(@as(u32, 3), maxActiveTilesBound(130, 2));
+    try std.testing.expectEqual(@as(u32, 8), maxActiveTilesBoundBm128(8, 256));
+    try std.testing.expectEqual(@as(u32, 258), maxActiveTilesBoundBm128(512, 256));
+    try std.testing.expectEqual(@as(u32, 510), maxActiveTilesBoundBm128(32768, 256));
+    try std.testing.expectEqual(@as(u32, 2), maxActiveTilesBoundBm128(129, 2));
+    try std.testing.expectEqual(@as(u32, 3), maxActiveTilesBoundBm128(130, 2));
+
+    try std.testing.expectEqual(@as(u32, 8), maxActiveTilesBoundBm64(8, 256));
+    try std.testing.expectEqual(@as(u32, 260), maxActiveTilesBoundBm64(512, 256));
+    try std.testing.expectEqual(@as(u32, 764), maxActiveTilesBoundBm64(32768, 256));
+    try std.testing.expectEqual(@as(u32, 17), maxActiveTilesBound(8, 256));
+    try std.testing.expectEqual(@as(u32, 519), maxActiveTilesBound(512, 256));
+    try std.testing.expectEqual(@as(u32, 1275), maxActiveTilesBound(32768, 256));
 }
 
 test "moe_prefill_dispatch: single-owner tile policy and prewarm bundle completeness" {
@@ -1201,7 +1264,6 @@ test "moe_prefill_dispatch: single-owner tile policy and prewarm bundle complete
         try std.testing.expectEqual(mg.COMPACT_BM, gu.bm);
         try std.testing.expectEqual(mg.COMPACT_TG_THREADS, gu.tg_threads);
         try std.testing.expectEqual(mg.COMPACT_SMEM_BYTES, gu.smem_bytes);
-        try std.testing.expectEqual(@as(u32, 1), gu.grid_y_mul);
         try std.testing.expectEqualStrings(GATEUP_SWIGLU_BUNDLE.fn_name_z, gu.bundle.fn_name_z);
 
         const dn = selectCompactTilePolicy(false, m);
@@ -1209,13 +1271,11 @@ test "moe_prefill_dispatch: single-owner tile policy and prewarm bundle complete
             try std.testing.expectEqual(mg.COMPACT_BM, dn.bm);
             try std.testing.expectEqual(mg.COMPACT_TG_THREADS, dn.tg_threads);
             try std.testing.expectEqual(mg.COMPACT_SMEM_BYTES, dn.smem_bytes);
-            try std.testing.expectEqual(@as(u32, 1), dn.grid_y_mul);
             try std.testing.expectEqualStrings(DOWN_BUNDLE.fn_name_z, dn.bundle.fn_name_z);
         } else {
             try std.testing.expectEqual(mg.COMPACT_BM64, dn.bm);
             try std.testing.expectEqual(mg.COMPACT_BM64_TG_THREADS, dn.tg_threads);
             try std.testing.expectEqual(mg.COMPACT_BM64_SMEM_BYTES, dn.smem_bytes);
-            try std.testing.expectEqual(@as(u32, 2), dn.grid_y_mul);
             try std.testing.expectEqualStrings(DOWN_BM64_BUNDLE.fn_name_z, dn.bundle.fn_name_z);
         }
 
@@ -1232,7 +1292,7 @@ test "moe_prefill_dispatch: single-owner tile policy and prewarm bundle complete
         }
     }
 
-    // Verify grid_y doubles cleanly across the border in op_contract dims.
+    // Verify grid_y switches from tight BM=128 bound to tight BM=64 bound across the border.
     const plan_lo: MoePrefillRoutePlan = .{
         .num_tokens = DOWN_BM128_MAX_TOKENS,
         .topk = 8,
@@ -1252,7 +1312,7 @@ test "moe_prefill_dispatch: single-owner tile policy and prewarm bundle complete
         .y = try fakeFacts(.bfloat16, &.{ @intCast(plan_lo.total_assignments), 128 }, 56),
     });
     const v_lo = try op_contract.validate(&COMPACT_DOWN_CONTRACT, .metal, &dn_lo, .{ .plan = plan_lo, .pair_swiglu = false });
-    try std.testing.expectEqual(plan_lo.max_active_tiles, v_lo.dims.grid_y);
+    try std.testing.expectEqual(maxActiveTilesBoundBm128(plan_lo.total_assignments, 256), v_lo.dims.grid_y);
 
     const m_hi: u32 = DOWN_BM128_MAX_TOKENS + 1;
     const plan_hi: MoePrefillRoutePlan = .{
@@ -1274,7 +1334,7 @@ test "moe_prefill_dispatch: single-owner tile policy and prewarm bundle complete
         .y = try fakeFacts(.bfloat16, &.{ @intCast(plan_hi.total_assignments), 128 }, 66),
     });
     const v_hi = try op_contract.validate(&COMPACT_DOWN_CONTRACT, .metal, &dn_hi, .{ .plan = plan_hi, .pair_swiglu = false });
-    try std.testing.expectEqual(plan_hi.max_active_tiles * 2, v_hi.dims.grid_y);
+    try std.testing.expectEqual(maxActiveTilesBoundBm64(plan_hi.total_assignments, 256), v_hi.dims.grid_y);
 
     // B1 fail-closed bundle/policy mismatch guard on both sides of DOWN_BM128_MAX_TOKENS:
     // DOWN_BM64_BUNDLE at M=1024 and DOWN_BUNDLE at M=1025 must both fail closed.
@@ -1292,7 +1352,7 @@ test "moe_prefill_dispatch: negative contract tests fail closed" {
         .r_inds = try fakeFacts(.uint32, &.{128}, 1),
         .counts = try fakeFacts(.uint32, &.{256}, 2),
         .offsets = try fakeFacts(.uint32, &.{256}, 3),
-        .tiles = try fakeFacts(.uint32, &.{ 128, 4 }, 4),
+        .tiles = try fakeFacts(.uint32, &.{ @intCast(maxActiveTilesBound(128, 256)), 4 }, 4),
         .tile_count = try fakeFacts(.uint32, &.{1}, 5),
         .inv_order = try fakeFacts(.uint32, &.{128}, 6),
         .row_map = try fakeFacts(.uint32, &.{128}, 7),
@@ -1311,14 +1371,14 @@ test "moe_prefill_dispatch: negative contract tests fail closed" {
         .topk = 8,
         .total_assignments = 128,
         .num_experts = 4,
-        .max_active_tiles = maxActiveTilesBound(128, 4), // 4
+        .max_active_tiles = maxActiveTilesBound(128, 4), // 4 + 1 + 5 = 10
     };
     const good_gu: op_contract.Facts(CompactArg) = .init(.{
         .x = try fakeFacts(.bfloat16, &.{ 16, 128 }, 10),
         .w_q = try fakeFacts(.uint32, &.{ 4, 128, 16 }, 11),
         .w_s = try fakeFacts(.bfloat16, &.{ 4, 128, 2 }, 12),
         .w_b = try fakeFacts(.bfloat16, &.{ 4, 128, 2 }, 13),
-        .tiles = try fakeFacts(.uint32, &.{ 8, 4 }, 14),
+        .tiles = try fakeFacts(.uint32, &.{ @intCast(good_plan.max_active_tiles), 4 }, 14),
         .tile_count = try fakeFacts(.uint32, &.{1}, 15),
         .row_map = try fakeFacts(.uint32, &.{128}, 16),
         .sigtab = try fakeFacts(.bfloat16, &.{65536}, 17),
@@ -1326,29 +1386,30 @@ test "moe_prefill_dispatch: negative contract tests fail closed" {
     });
     _ = try op_contract.validate(&COMPACT_GATEUP_CONTRACT, .metal, &good_gu, .{ .plan = good_plan, .pair_swiglu = true });
 
-    // (a) Undersized max_active_tiles (e.g. ceil(TA/128) instead of maxActiveTilesBound(TA, E)) rejected.
+    // (a) Undersized max_active_tiles (e.g. only BM=128 bound instead of dual-region bound) rejected.
     var under_tiles_plan = good_plan;
-    under_tiles_plan.max_active_tiles = 1; // ceil(128/128) = 1 < 4
+    under_tiles_plan.max_active_tiles = maxActiveTilesBoundBm128(128, 4);
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&COMPACT_GATEUP_CONTRACT, .metal, &good_gu, .{ .plan = under_tiles_plan, .pair_swiglu = true }));
 
-    // (b) TA=512, E=256 with max_active_tiles=4 (ceil(512/128)) instead of bound 258 rejected.
+    // (b) TA=512, E=256 with max_active_tiles=258 (BM=128 only) instead of dual-region bound 519 rejected.
+    const big_e_tiles = maxActiveTilesBound(512, 256);
     const big_e_gu: op_contract.Facts(CompactArg) = .init(.{
         .x = try fakeFacts(.bfloat16, &.{ 64, 128 }, 30),
         .w_q = try fakeFacts(.uint32, &.{ 256, 128, 16 }, 31),
         .w_s = try fakeFacts(.bfloat16, &.{ 256, 128, 2 }, 32),
         .w_b = try fakeFacts(.bfloat16, &.{ 256, 128, 2 }, 33),
-        .tiles = try fakeFacts(.uint32, &.{ 258, 4 }, 34),
+        .tiles = try fakeFacts(.uint32, &.{ @intCast(big_e_tiles), 4 }, 34),
         .tile_count = try fakeFacts(.uint32, &.{1}, 35),
         .row_map = try fakeFacts(.uint32, &.{512}, 36),
         .sigtab = try fakeFacts(.bfloat16, &.{65536}, 37),
         .y = try fakeFacts(.bfloat16, &.{ 512, 64 }, 38),
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&COMPACT_GATEUP_CONTRACT, .metal, &big_e_gu, .{
-        .plan = .{ .num_tokens = 64, .topk = 8, .total_assignments = 512, .num_experts = 256, .max_active_tiles = 4 },
+        .plan = .{ .num_tokens = 64, .topk = 8, .total_assignments = 512, .num_experts = 256, .max_active_tiles = 258 },
         .pair_swiglu = true,
     }));
     _ = try op_contract.validate(&COMPACT_GATEUP_CONTRACT, .metal, &big_e_gu, .{
-        .plan = .{ .num_tokens = 64, .topk = 8, .total_assignments = 512, .num_experts = 256, .max_active_tiles = 258 },
+        .plan = .{ .num_tokens = 64, .topk = 8, .total_assignments = 512, .num_experts = 256, .max_active_tiles = big_e_tiles },
         .pair_swiglu = true,
     });
 
@@ -1363,7 +1424,7 @@ test "moe_prefill_dispatch: negative contract tests fail closed" {
     half_bank_gu.set(.w_s, try fakeFacts(.bfloat16, &.{ 128, 128, 2 }, 32));
     half_bank_gu.set(.w_b, try fakeFacts(.bfloat16, &.{ 128, 128, 2 }, 33));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&COMPACT_GATEUP_CONTRACT, .metal, &half_bank_gu, .{
-        .plan = .{ .num_tokens = 64, .topk = 8, .total_assignments = 512, .num_experts = 256, .max_active_tiles = 260 },
+        .plan = .{ .num_tokens = 64, .topk = 8, .total_assignments = 512, .num_experts = 256, .max_active_tiles = big_e_tiles },
         .pair_swiglu = true,
     }));
 
@@ -1399,7 +1460,7 @@ test "moe_prefill_dispatch: negative contract tests fail closed" {
         .w_q = try fakeFacts(.uint32, &.{ 4, 128, 8 }, 41),
         .w_s = try fakeFacts(.bfloat16, &.{ 4, 128, 1 }, 42),
         .w_b = try fakeFacts(.bfloat16, &.{ 4, 128, 1 }, 43),
-        .tiles = try fakeFacts(.uint32, &.{ 8, 4 }, 44),
+        .tiles = try fakeFacts(.uint32, &.{ @intCast(good_plan.max_active_tiles), 4 }, 44),
         .tile_count = try fakeFacts(.uint32, &.{1}, 45),
         .row_map = null,
         .sigtab = null,

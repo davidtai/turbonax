@@ -342,7 +342,7 @@ pub const graph_nax_bf16_moe_prefill_route_scan_tiles: tree.Graph = .{
                 .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
                 .width_ratio = RATIO_1_1,
                 .output_transform = .none,
-                .operands = &.{ scalarU32("num_blocks"), scalarU32("num_experts") },
+                .operands = &.{ scalarU32("num_blocks"), scalarU32("num_experts"), scalarU32("bm64_tiles_base") },
                 .needs_context = c.ContextMask.empty,
                 .load_schedule = .default,
                 .block_m = 1,

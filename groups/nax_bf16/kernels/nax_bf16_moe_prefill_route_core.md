@@ -36,9 +36,9 @@ The hooks are buffer accessors. The cores call `loadInd`, `loadCount`, `loadOffs
 | scatter | `inv_order` | U32 | at least `[TA]` | Sorted position of assignment `i` |
 | scatter | `row_map` | U32 | at least `[TA]` | Token id of sorted row `pos` |
 
-`max_tiles` is `maxActiveTilesBound(TA, E) = (TA - min(TA, E)) / 128 + min(TA, E)` in `groups/nax_bf16/src/moe_prefill_dispatch.zig`. Sorted rows of one expert are in ascending assignment order (block order first, then lane order in the block).
+`max_tiles` is `maxActiveTilesBound(TA, E) = maxActiveTilesBoundBm128(TA, E) + 1 + maxActiveTilesBoundBm64(TA, E)` in `groups/nax_bf16/src/moe_prefill_dispatch.zig` (reserving dense `BM=128` tiles `[0..m128-1]`, `tile_count_64` slot `[m128]`, and dense `BM=64` tiles `[m128+1..m128+m64]`). Sorted rows of one expert are in ascending assignment order (block order first, then lane order in the block).
 
-Params, per graph: `MoePrefillRouteHistParams { ta, num_experts }`; `MoePrefillRouteScanTilesParams { num_blocks, num_experts }`; `MoePrefillRouteScatterParams { ta, num_experts, topk }`. The tile is `m = 1, n = 256, k = 256` (`TILES_ROUTE`).
+Params, per graph: `MoePrefillRouteHistParams { ta, num_experts }`; `MoePrefillRouteScanTilesParams { num_blocks, num_experts, bm64_tiles_base }`; `MoePrefillRouteScatterParams { ta, num_experts, topk }`. When `bm64_tiles_base != 0` (`M > DOWN_BM128_MAX_TOKENS`), `ScanTilesCore` also emits the dense `BM=64` tile list at `tiles[bm64_tiles_base..]` and its count at `tiles[bm64_tiles_base - 1].x`. The tile is `m = 1, n = 256, k = 256` (`TILES_ROUTE`).
 
 ## Parts that can be swapped
 

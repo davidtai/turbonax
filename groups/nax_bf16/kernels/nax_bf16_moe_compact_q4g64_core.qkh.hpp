@@ -18,18 +18,16 @@
 //     (prefetch next Q4-G64 block overlapped with NAX MMA). Used by `GateUpSwiglu` at all row
 //     counts and `Down` up to `DOWN_BM128_MAX_TOKENS`.
 //   - `BM=64, BN=64, BK=64`: `TG=128` (4 simdgroups `2x2`), `BKP=72`, single-buffered weight
-//     tile `SMEM = 64 * 72 * 2 = 9,216 B`, 2 `threadgroup_barrier`s per K=64 step (higher
-//     Dynamic Caching occupancy for `Down` above `DOWN_BM128_MAX_TOKENS`). Slices each `BM=128`
-//     route-pack tile into two 64-row halves (`grid.y = 2 * max_active_tiles`) so the route
-//     pack stays single-owner with zero extra launches or buffers.
+//     tile `SMEM = 64 * 72 * 2 = 9,216 B`, 2 `threadgroup_barrier`s per K=64 step (verbatim
+//     main kernel + dense `BM=64` active tiles emitted by `RouteScanTiles` for `M > border`).
 // All accumulators, fragments, and row offsets stay in explicit named SSA registers
 // (0 LLVM AIR stack allocas across all graphs).
 //
 // Grid:
-//   - Gate+Up SwiGLU (`BM=128`): `(half_n / 32, max_active_tiles, 1)`
-//   - Down (`BM=128`):           `(n_dim / 64,  max_active_tiles, 1)`
-//   - Down (`BM=64`):            `(n_dim / 64,  2 * max_active_tiles, 1)`
-//   Threadgroups with `tile_idx >= tile_count[0]` (or empty upper 64-row half) exit immediately.
+//   - Gate+Up SwiGLU (`BM=128`): `(half_n / 32, max_active_tiles_bm128, 1)`
+//   - Down (`BM=128`):           `(n_dim / 64,  max_active_tiles_bm128, 1)`
+//   - Down (`BM=64`):            `(n_dim / 64,  max_active_tiles_bm64,  1)`
+//   Threadgroups with `gid.y >= tile_count[0]` exit immediately in 1 cycle.
 
 #ifndef QS_NAX_BF16_MOE_COMPACT_Q4G64_CORE_QKH_HPP
 #define QS_NAX_BF16_MOE_COMPACT_Q4G64_CORE_QKH_HPP
@@ -407,28 +405,12 @@ struct NaxBf16MoeCompactQ4G64Core {
         constexpr int kTile = 64 * BKP; // 4,608 bfloat = 9,216 B per buffer
         constexpr bool kDoubleBuf = (Loader::kBm == 128);
 
-        int row_start;
-        uint32_t expert;
-        int tile_rows;
-        if constexpr (Loader::kBm == 128) {
-            const uint tile_idx = QS_BLOCK_IDX_Y();
-            if (tile_idx >= Loader::loadTileCount(b)) return;
-            const uint4 desc = Loader::loadTileDesc(b, tile_idx);
-            row_start = int(desc.x);
-            expert = desc.y;
-            tile_rows = int(desc.z);
-        } else {
-            const uint raw_y = QS_BLOCK_IDX_Y();
-            const uint tile_idx = raw_y >> 1u;
-            if (tile_idx >= Loader::loadTileCount(b)) return;
-            const uint4 desc = Loader::loadTileDesc(b, tile_idx);
-            const int sub_off = int((raw_y & 1u) << 6u);
-            const int rem = int(desc.z) - sub_off;
-            if (rem <= 0) return;
-            row_start = int(desc.x) + sub_off;
-            expert = desc.y;
-            tile_rows = rem < 64 ? rem : 64;
-        }
+        const uint tile_idx = QS_BLOCK_IDX_Y();
+        if (tile_idx >= Loader::loadTileCount(b)) return;
+        const uint4 desc = Loader::loadTileDesc(b, tile_idx);
+        const int row_start = int(desc.x);
+        const uint32_t expert = desc.y;
+        const int tile_rows = int(desc.z);
         if (tile_rows <= 0) return;
 
         const int N = int(params.qs__op_n_dim);

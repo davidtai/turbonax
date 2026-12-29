@@ -446,8 +446,8 @@ fn runMoePrefillGate(comptime run_timing: bool) !void {
     const sigtab_host = sigtab.hostSlice(u16).?;
 
     // ── 1. Route Pack bit-exact CPU oracle across shapes & distributions ────
-    std.debug.print("\n[gpu-nax-bf16-moe-prefill] 1. Route pack bit-exact vs CPU oracle...\n", .{});
-    const route_ms = [_]usize{ 1, 17, 64, 65, 256, 1024 };
+    std.debug.print("\n[gpu-nax-bf16-moe-prefill] 1. Route pack bit-exact vs CPU oracle (BM=128 + BM=64 above border)...\n", .{});
+    const route_ms = [_]usize{ 1, 17, 64, 65, 256, 1024, 1025 };
     const route_es = [_]usize{ 16, 256 };
     for (route_es) |e_cnt| {
         for (route_ms) |m| {
@@ -456,6 +456,7 @@ fn runMoePrefillGate(comptime run_timing: bool) !void {
                 const ta = m * topk;
                 const nb = (ta + 255) / 256;
                 const max_tiles = mpf.maxActiveTilesBound(@intCast(ta), @intCast(e_cnt));
+                const m128 = mpf.maxActiveTilesBoundBm128(@intCast(ta), @intCast(e_cnt));
 
                 var arena = try ctx.createArena(16 * 1024 * 1024);
                 defer arena.deinit();
@@ -466,6 +467,10 @@ fn runMoePrefillGate(comptime run_timing: bool) !void {
                 const g_tc = try allocGuardedU32(&arena, &.{1});
                 const g_inv = try allocGuardedU32(&arena, &.{@intCast(ta)});
                 const g_rmap = try allocGuardedU32(&arena, &.{@intCast(ta)});
+
+                // Pre-fill BM=64 region with a sentinel to prove M<=border does not touch it.
+                const bm64_sentinel: u32 = 0xDEAD_BEEF;
+                @memset(g_tiles.backing.hostSlice(u32).?[m128 * 4 .. max_tiles * 4], bm64_sentinel);
 
                 fillRoutes(r_inds.hostSlice(u32).?, m, topk, e_cnt, skewed, 0x7001 +% m * 31 +% e_cnt);
                 var ref = try buildCpuRouteRef(allocator, r_inds.hostSlice(u32).?, null, e_cnt, topk);
@@ -506,12 +511,42 @@ fn runMoePrefillGate(comptime run_timing: bool) !void {
                     try std.testing.expectEqual(ref.tiles[t][2], got_tiles[t * 4 + 2]);
                     try std.testing.expectEqual(ref.tiles[t][3], got_tiles[t * 4 + 3]);
                 }
+                if (m <= mpf.DOWN_BM128_MAX_TOKENS) {
+                    for (got_tiles[m128 * 4 .. max_tiles * 4]) |w| {
+                        try std.testing.expectEqual(bm64_sentinel, w);
+                    }
+                } else {
+                    var exp_tc64: u32 = 0;
+                    for (0..e_cnt) |e| {
+                        const c = ref.expert_offsets[e + 1] - ref.expert_offsets[e];
+                        exp_tc64 += @intCast((c + 63) / 64);
+                    }
+                    const got_tc64 = got_tiles[m128 * 4 + 0];
+                    try std.testing.expectEqual(exp_tc64, got_tc64);
+                    const bm64_base = m128 + 1;
+                    var ti64: usize = 0;
+                    for (0..e_cnt) |e| {
+                        const base_row = ref.expert_offsets[e];
+                        const c = ref.expert_offsets[e + 1] - base_row;
+                        var off: usize = 0;
+                        while (off < c) : (off += 64) {
+                            const tr = @min(c - off, 64);
+                            const idx = (bm64_base + ti64) * 4;
+                            try std.testing.expectEqual(@as(u32, @intCast(base_row + off)), got_tiles[idx + 0]);
+                            try std.testing.expectEqual(@as(u32, @intCast(e)), got_tiles[idx + 1]);
+                            try std.testing.expectEqual(@as(u32, @intCast(tr)), got_tiles[idx + 2]);
+                            try std.testing.expectEqual(@as(u32, 0), got_tiles[idx + 3]);
+                            ti64 += 1;
+                        }
+                    }
+                    try std.testing.expectEqual(@as(usize, exp_tc64), ti64);
+                }
                 try std.testing.expectEqualSlices(u32, ref.inv_order, g_inv.backing.hostSlice(u32).?[0..ta]);
                 try std.testing.expectEqualSlices(u32, ref.row_map, g_rmap.backing.hostSlice(u32).?[0..ta]);
             }
         }
     }
-    std.debug.print("  PASS: 24/24 route-pack cases bit-exact vs CPU counting sort.\n", .{});
+    std.debug.print("  PASS: 28/28 route-pack cases bit-exact vs CPU counting sort (incl. M=1025 dense BM=64 region).\n", .{});
 
     // ── 2. Single-Expert Unsplit NAX 0-ULP Proof vs Stock `qmm_t_nax` ───────
     std.debug.print("[gpu-nax-bf16-moe-prefill] 2. Single-expert 0-ULP proof vs Stock qmm_t_nax (M=72)...\n", .{});
@@ -533,7 +568,7 @@ fn runMoePrefillGate(comptime run_timing: bool) !void {
         const r_inds = try arena.allocTensor(&.{M1}, .uint32);
         const counts = try arena.allocTensor(&.{1}, .uint32);
         const offsets = try arena.allocTensor(&.{1}, .uint32);
-        const tiles = try arena.allocTensor(&.{ 2, 4 }, .uint32);
+        const tiles = try arena.allocTensor(&.{ @intCast(mpf.maxActiveTilesBound(M1, 1)), 4 }, .uint32);
         const tc = try arena.allocTensor(&.{1}, .uint32);
         const inv = try arena.allocTensor(&.{M1}, .uint32);
         const rmap = try arena.allocTensor(&.{M1}, .uint32);
@@ -1540,7 +1575,7 @@ fn runMoePrefillGate(comptime run_timing: bool) !void {
             enc_s.end();
             _ = try cb_s.commitAndWait();
 
-            // S3: Assert all three BM=64 half-tile regimes actually execute at M=1025.
+            // S3: Assert both BM=128 tile regimes and dense BM=64 tile region at M=1025.
             if (m == mpf.DOWN_BM128_MAX_TOKENS + 1) {
                 const n_tiles: usize = tc.hostSlice(u32).?[0];
                 const t_sl = tiles.hostSlice(u32).?;
@@ -1557,8 +1592,17 @@ fn runMoePrefillGate(comptime run_timing: bool) !void {
                         n_full128 += 1;
                     }
                 }
-                std.debug.print("  M={d} half-tile regimes: le64={d} partial_hi(65..127)={d} full128={d}\n", .{ m, n_le64, n_partial_hi, n_full128 });
-                try std.testing.expect(n_le64 > 0 and n_partial_hi > 0 and n_full128 > 0);
+                const m128 = mpf.maxActiveTilesBoundBm128(@intCast(ta), E_Q);
+                const tc64 = t_sl[m128 * 4 + 0];
+                var rows64_sum: usize = 0;
+                for (0..tc64) |ti| {
+                    const tr64 = t_sl[(m128 + 1 + ti) * 4 + 2];
+                    try std.testing.expect(tr64 >= 1 and tr64 <= 64);
+                    rows64_sum += tr64;
+                }
+                try std.testing.expectEqual(ta, rows64_sum);
+                std.debug.print("  M={d} tile regimes: bm128(le64={d} partial_hi={d} full128={d}) dense_bm64(tc={d} rows={d})\n", .{ m, n_le64, n_partial_hi, n_full128, tc64, rows64_sum });
+                try std.testing.expect(n_le64 > 0 and n_partial_hi > 0 and n_full128 > 0 and tc64 > n_tiles);
             }
 
             const ref_act = try allocator.alloc(u16, ta * I_Q);
