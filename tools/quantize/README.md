@@ -305,7 +305,7 @@ Run every test on a box with the quantizer venv, never on a laptop.
 | `collect_h1.py` | Collects the GPTQ Hessians (H1) from oMLX's BF16 forward; `compare` diffs two H1 directories |
 | `quantize_ple_ngram.py` | The PLE n-gram table: `assemble` puts a table next to a pack; `convert` and `table` rebuild one |
 | `hint_spec.py` | The HINT rules on the quantizer side: the rotation, the HINT8 and HINT4XL blocks and layouts, the HINT4XL table hash and the source guard |
-| `hint4_v2.py`, `hint_v2.py` | Rounds and packs HINT4 v2 experts; the same at 3 to 6 bits, for experts and trunk linears |
+| `hint_v2.py`, `hint4_v2.py` | Rounds, packs, expands and checks the HINT v2 family at 3 to 6 bits, for experts and trunk linears; `hint4_v2.py` is its command line for HINT4 v2 experts only |
 | `formats/formula_lut.py` | The formula tables of the HINT v2 family, their constants and their names |
 | `formats/block_lut.py` | The HINT4 tables, GPTQ's float64 factor (`_ldlq_factor`), pack and unpack, and the `b256-plane` packing |
 | `formats/block_lm16.py` | A 16-level Lloyd-Max codebook whose scale constant the HINT4 rounders use |

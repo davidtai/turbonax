@@ -156,18 +156,20 @@ def metadata():
             ("the layout of another width", {"experts": {**good, "layout": f"L{other}G16M8-H256-B256F-V2"}}),
             ("another packing", {"experts": {**good, "packing": "contiguous"}}),
             ("no packing", {"experts": {k: v for k, v in good.items() if k != "packing"}}),
+            ("no tensor list", {"experts": {k: v for k, v in good.items() if k != "tensors"}}),
+            ("an empty tensor list", {"experts": {**good, "tensors": []}}),
         ):
             try:
                 hv2.resolve_pack_specs({"hint_v2": bad, "hint4l_quant": marker}, ("experts",))
             except SystemExit:
                 continue
             accepted.append(what)
-        try:
-            hv2.resolve_pack_specs({**cfg, "hint4l_quant": {"expert_format": f"hint{other}v2-g16-m8"}}, ("experts",))
-        except SystemExit:
-            pass
-        else:
-            accepted.append("the hint4l_quant marker of another width")
+        for what, bad in (("of another width", {"expert_format": f"hint{other}v2-g16-m8"}), ("missing", {})):
+            try:
+                hv2.resolve_pack_specs({**cfg, "hint4l_quant": bad}, ("experts",))
+            except SystemExit:
+                continue
+            accepted.append(f"the hint4l_quant format {what}")
         assert not accepted, f"HINT{bits}: records accepted with {accepted}"
 
 
@@ -257,6 +259,46 @@ def expand():
             assert hv2.main(["check", "--base", str(root / "base"), "--pack", str(pack), "--expanded", str(i8)]) == 0
 
 
+def expand_hint4_v2_experts_with_v2_trunk():
+    """Experts recorded by hint4_v2 beside a trunk recorded by hint_v2: expand must decode both."""
+    rng = np.random.default_rng(297)
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        for bits in SPEC:
+            tensors = {b: random_tensor(rng, b, 4 if b == BANK else bits) for b in SHAPES}
+            cfg = full_config(bits)
+            experts = record(4)
+            del cfg["hint_v2"]["experts"]
+            cfg["hint4_v2"] = {"table": experts["table"], "levels": experts["levels"]}
+            cfg["hint4l_quant"]["expert_format"] = experts["format"]
+            pack, i8 = root / f"w{bits}", root / f"w{bits}-i8"
+            write_pack(pack, [e for b, t in tensors.items() for e in packed_entries(b, t)], cfg)
+            assert hv2.main(["expand", "--pack", str(pack), "--dst", str(i8)]) == 0
+            got = st.Source(i8)
+            for b, t in tensors.items():
+                for k, *v in hint8_entries(b, t):
+                    assert list(got.read(k)) == v, f"HINT{bits} trunk: expanded {k}"
+
+
+def refused_expand_leaves_nothing():
+    """expand must refuse a wrong selector dtype before it creates anything, or every later run stops at the leftover."""
+    rng = np.random.default_rng(298)
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        entries = [e for b in SHAPES for e in packed_entries(b, random_tensor(rng, b, 5))]
+        k, _, shape, raw = entries[-2]
+        assert k == f"{SHARED}.mscales"
+        entries[-2] = (k, "I8", shape, raw)
+        write_pack(root / "pack", entries, full_config(5))
+        try:
+            hv2.main(["expand", "--pack", str(root / "pack"), "--dst", str(root / "i8")])
+        except SystemExit as exc:
+            assert k in str(exc), str(exc)
+        else:
+            raise AssertionError("expand must refuse I8 selectors")
+        assert [p.name for p in root.iterdir()] == ["pack"], sorted(p.name for p in root.iterdir())
+
+
 def unconverted_tensor():
     """check must refuse a pack whose record lists a trunk linear that kept the base's HINT8 bytes."""
     rng = np.random.default_rng(295)
@@ -321,6 +363,8 @@ if __name__ == "__main__":
     metadata()
     levels()
     expand()
+    expand_hint4_v2_experts_with_v2_trunk()
+    refused_expand_leaves_nothing()
     unconverted_tensor()
     emitted_pack()
     rebuild_experts()
