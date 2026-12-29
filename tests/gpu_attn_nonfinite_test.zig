@@ -2887,10 +2887,10 @@ test "gpu-attn-nonfinite: All 9 split/dense producers obey QsSplitAttnRule (+Inf
 
     // 1) QsaDecodePartsCore: M=1 (encodeDecodeParts), M=2,4,8 (encodeDecodePartsBatched), M=4 tree (encodeDecodePartsTree)
     {
-        // 1a) M=1: partly empty (16 keys vs NS=65), all-masked split (blocks=-1 -> pml=(-Inf,0) matching v1), and all-empty head (blocks=INT_MAX -> 0)
+        // 1a) M=1: partly empty (16 keys vs NS=64), all-masked split (blocks=-1 -> pml=(-Inf,0) matching v1), and all-empty head (blocks=INT_MAX -> 0)
         try arena.reset();
-        const k_len: u32 = 16;
-        const kb: u32 = 4;
+        const k_len: u32 = 2048;
+        const kb: u32 = 512;
         const plan = try qsa.decode.QsaDecodeSplitPlan.init(k_len, kb, 4);
         const q = try arena.allocTensor(&.{ 1, @intCast(hq), 1, @intCast(d) }, .bfloat16);
         const k = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(k_len), @intCast(d) }, .bfloat16);
@@ -2905,8 +2905,8 @@ test "gpu-attn-nonfinite: All 9 split/dense producers obey QsSplitAttnRule (+Inf
         for (0..(hkv * k_len)) |r| k.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
         for (0..3) |qi| q.hostSlice(u16).?[(qi + 1) * d + 3] = q_bad_vals[qi];
 
-        // Partly empty: 16 visible keys in split 0, splits 1..64 empty
-        for (0..kb) |bi| blocks.hostSlice(i32).?[bi] = @intCast(bi);
+        // Partly empty: 16 visible keys in split 0, splits 1..63 empty
+        for (0..kb) |bi| blocks.hostSlice(i32).?[bi] = if (bi < 4) @intCast(bi) else std.math.maxInt(i32);
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
@@ -2962,12 +2962,14 @@ test "gpu-attn-nonfinite: All 9 split/dense producers obey QsSplitAttnRule (+Inf
         // 1b) M=2,4,8 batched (encodeDecodePartsBatched + encodeDecodeMergeGate)
         for ([_]u32{ 2, 4, 8 }) |m_rows| {
             try arena.reset();
-            const kv_cap: u32 = 32;
-            const plan_b = try qsa.decode.QsaDecodeBatchedSplitPlan.init(kv_cap - m_rows, m_rows, 8, 4);
+            const kv_len_base: u32 = 2048;
+            const kv_cap: u32 = kv_len_base + m_rows - 1;
+            const kb_b: u32 = 512;
+            const plan_b = try qsa.decode.QsaDecodeBatchedSplitPlan.init(kv_len_base, m_rows, kb_b, 4);
             const qb = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(m_rows), @intCast(d) }, .bfloat16);
             const kb_t = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(kv_cap), @intCast(d) }, .bfloat16);
             const vb_t = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(kv_cap), @intCast(d) }, .bfloat16);
-            const blb = try arena.allocTensor(&.{ 1, @intCast(m_rows), 8 }, .int32);
+            const blb = try arena.allocTensor(&.{ 1, @intCast(m_rows), @intCast(kb_b) }, .int32);
             const pacc_b = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(hq), @intCast(plan_b.n_splits), @intCast(d) }, .float32);
             const pml_b = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(hq), @intCast(plan_b.n_splits), 2 }, .float32);
             const gate_b = try arena.allocTensor(&.{ @intCast(m_rows), 4096 }, .bfloat16);
@@ -2979,7 +2981,7 @@ test "gpu-attn-nonfinite: All 9 split/dense producers obey QsSplitAttnRule (+Inf
             for (0..(hkv * kv_cap)) |r| kb_t.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
             for (0..m_rows) |r| {
                 for (0..3) |qi| qb.hostSlice(u16).?[((qi + 1) * m_rows + r) * d + 3] = q_bad_vals[qi];
-                for (0..8) |bi| blb.hostSlice(i32).?[r * 8 + bi] = if (bi < 4) @intCast(bi) else std.math.maxInt(i32);
+                for (0..kb_b) |bi| blb.hostSlice(i32).?[r * kb_b + bi] = if (bi < 4) @intCast(bi) else std.math.maxInt(i32);
             }
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
@@ -2999,9 +3001,9 @@ test "gpu-attn-nonfinite: All 9 split/dense producers obey QsSplitAttnRule (+Inf
         {
             try arena.reset();
             const m_rows: u32 = 4;
-            const p0: u32 = 16;
-            const kb_t_n: u32 = 4;
-            const plan_t = try qsa.decode.QsaDecodeTreeSplitPlan.init(p0, m_rows, m_rows, 4, true, kb_t_n, 4);
+            const p0: u32 = 2048;
+            const kb_t_n: u32 = 512;
+            const plan_t = try qsa.decode.QsaDecodeTreeSplitPlan.init(p0, m_rows, m_rows, 512, true, kb_t_n, 4);
             const qt = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(m_rows), @intCast(d) }, .bfloat16);
             const kt = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(p0), @intCast(d) }, .bfloat16);
             const vt = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(p0), @intCast(d) }, .bfloat16);
@@ -3023,7 +3025,7 @@ test "gpu-attn-nonfinite: All 9 split/dense producers obey QsSplitAttnRule (+Inf
             for (0..(hkv * m_rows)) |r| nkt.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
             for (0..m_rows) |r| {
                 for (0..3) |qi| qt.hostSlice(u16).?[((qi + 1) * m_rows + r) * d + 3] = q_bad_vals[qi];
-                for (0..kb_t_n) |bi| blt.hostSlice(i32).?[r * kb_t_n + bi] = if (r == 0) -1 else @intCast(bi);
+                for (0..kb_t_n) |bi| blt.hostSlice(i32).?[r * kb_t_n + bi] = if (r == 0) -1 else if (bi < 4) @intCast(bi) else std.math.maxInt(i32);
             }
             @memcpy(ancb.hostSlice(u32).?, &[_]u32{ 0, 0b0011, 0b0101, 0b1101 });
             var cb = try ctx.beginCommandBuffer(false);
@@ -3217,7 +3219,7 @@ test "gpu-attn-nonfinite: All 9 split/dense producers obey QsSplitAttnRule (+Inf
     {
         try arena.reset();
         const ql: u32 = 4;
-        const k_len: u32 = 16;
+        const k_len: u32 = 15;
         const kb: u32 = 4;
         const ns: u32 = 16;
         const q = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
@@ -3233,9 +3235,9 @@ test "gpu-attn-nonfinite: All 9 split/dense producers obey QsSplitAttnRule (+Inf
         for (0..(hkv * k_len)) |r| k.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
         for (0..ql) |s| {
             for (0..3) |qi| q.hostSlice(u16).?[((qi + 1) * ql + s) * d + 3] = q_bad_vals[qi];
-            for (0..kb) |bi| blocks.hostSlice(i32).?[s * kb + bi] = if (s == 0) -1 else @intCast(bi);
+            for (0..kb) |bi| blocks.hostSlice(i32).?[s * kb + bi] = if (s == 0) -1 else if (bi < 3) @intCast(bi) else std.math.maxInt(i32);
         }
-        // offset=11 -> s=0 has tok_end=12 (ntail=0, blocks=-1 all masked -> 0.0); s=1..3 active -> NaN
+        // offset=11 (= k_len - ql) -> s=0 has tok_end=12 (ntail=0, blocks=-1 all masked -> 0.0); s=1..3 active -> NaN
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
         _ = try qsa.legacy_qsa.encodeSmallSParts(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .blocks = blocks, .pacc = pacc, .pml = pml, .offset = 11, .ratio = 4, .scale = 1.0 / 16.0 });
