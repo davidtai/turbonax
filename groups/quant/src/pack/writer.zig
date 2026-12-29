@@ -290,12 +290,11 @@ test "pack writer: a source written as a hint8-rf pack and read back: every kept
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // A fresh folder for this run (nothing is removed; a later run takes another folder).
-    var stamp: [32]u8 = undefined;
-    const root = try std.fmt.allocPrint(a, ".zig-cache/tnx-v2-pack-writer-test-{s}", .{try std.fmt.bufPrint(&stamp, "{d}", .{std.c.getpid()})});
-    _ = std.c.mkdir((try a.dupeSentinel(u8, ".zig-cache", 0)).ptr, 0o755);
-    const src = try std.fmt.allocPrint(a, "{s}-src", .{root});
-    const out = try std.fmt.allocPrint(a, "{s}-out", .{root});
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const src = try std.fmt.allocPrint(a, "{s}/src", .{root});
+    const out = try std.fmt.allocPrint(a, "{s}/out", .{root});
     try testing.expect(std.c.mkdir((try a.dupeSentinel(u8, src, 0)).ptr, 0o755) == 0);
     // The source: one shard with a quantized linear (U32 codes, BF16 scales and biases) and a norm, and config.json.
     const wq: [16]u8 = @splat(7);
@@ -351,11 +350,11 @@ test "pack writer: a source written as a hint8-rf pack and read back: every kept
     try testing.expectEqualSlices(u8, codes, cb);
 
     // Refusals: the source is a pack now (writing it again), an output folder inside the source, an occupied output.
-    try testing.expectError(error.Hint8PackRefused, Writer.init(testing.allocator, out, try std.fmt.allocPrint(a, "{s}-again", .{root})));
+    try testing.expectError(error.Hint8PackRefused, Writer.init(testing.allocator, out, try std.fmt.allocPrint(a, "{s}/again", .{root})));
     try testing.expectError(error.Hint8PackRefused, Writer.init(testing.allocator, src, try std.fmt.allocPrint(a, "{s}/inside", .{src})));
     try testing.expectError(error.Hint8PackRefused, Writer.init(testing.allocator, src, out));
     // A converted tensor whose h does not divide its K (h 64 on `q`, K 96) is refused before it is written.
-    var w2 = try Writer.init(testing.allocator, src, try std.fmt.allocPrint(a, "{s}-out2", .{root}));
+    var w2 = try Writer.init(testing.allocator, src, try std.fmt.allocPrint(a, "{s}/out2", .{root}));
     defer w2.deinit();
     try testing.expectError(error.Hint8PackRefused, w2.addShard("x.safetensors", &.{.{ .base = "m.l0.q", .codes = codes[0..192], .codes_shape = &.{ 2, 96 }, .scales = &scales, .scales_shape = &.{2} }}, &mk));
     // A source tensor that does not exist is refused.

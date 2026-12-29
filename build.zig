@@ -96,9 +96,15 @@ pub fn build(b: *std.Build) void {
     ) orelse false;
     const v2_filter = b.option([]const u8, "filter", "Run only v2/PR1 tests whose names contain this text");
     const v2_filters: []const []const u8 = if (v2_filter) |f| b.dupeStrings(&.{f}) else &.{};
+    const quantize_python = b.option(
+        []const u8,
+        "quantize-python",
+        "Python executable with numpy for tools/quantize CPU host tests (default: python3)",
+    ) orelse "python3";
 
     const groups_files = collectTrackedDirFiles(b, "groups");
     const tests_files = collectTrackedDirFiles(b, "tests");
+    const quantize_files = collectTrackedDirFiles(b, "tools/quantize");
 
     const sign_lut_mod = b.createModule(.{
         .root_source_file = b.path("groups/common/sign_lut.zig"),
@@ -878,6 +884,22 @@ pub fn build(b: *std.Build) void {
     v2_step.dependOn(&table_check_cmd.step);
     step.dependOn(&table_check_cmd.step);
 
+    // CPU-only tools/quantize host tests (fail closed if numpy is missing; override with -Dquantize-python=<path>).
+    const quantize_cpu_tests = b.addSystemCommand(&.{
+        quantize_python,
+        "-I",
+        "tools/quantize/tests/run_cpu_tests.py",
+        "--stamp",
+    });
+    quantize_cpu_tests.setName("quantize-cpu-tests");
+    quantize_cpu_tests.setCwd(b.path("."));
+    _ = quantize_cpu_tests.addOutputFileArg("quantize_cpu_tests.ok");
+    addTrackedFileInputs(b, quantize_cpu_tests, quantize_files, &.{ ".py", ".npy", ".json" });
+    const quantize_test_step = b.step("quantize-test", "Run CPU-only tools/quantize host tests");
+    quantize_test_step.dependOn(&quantize_cpu_tests.step);
+    v2_step.dependOn(&quantize_cpu_tests.step);
+    step.dependOn(&quantize_cpu_tests.step);
+
     // Metal 4.0 AIR zero-overhead proof (m1 + m4), strict 0-alloca all-shader lint, and
     // shared `qs_nonfinite_lint` source gate over `groups/` kernel headers.
     const nonfinite_lint_host_mod = qs_host_dep.module("qs_nonfinite_lint");
@@ -1562,7 +1584,7 @@ pub fn build(b: *std.Build) void {
     run_narrow_rf_parity.has_side_effects = true;
     gpu_narrow_rf_parity_step.dependOn(&run_narrow_rf_parity.step);
 
-    const gpu_narrow_rf_gate_step = b.step("gpu-narrow-rf-gate", "Run dense_int8 narrow RF Inkling 2 PairedGate speed gate (invoke via paired.py)");
+    const gpu_narrow_rf_gate_step = b.step("gpu-narrow-rf-gate", "Run one process of the dense_int8 narrow RF Inkling 2 PairedGate, case TNX_PAIRED_CASE (a verdict needs paired.py)");
     const run_narrow_rf_paired = b.addRunArtifact(narrow_rf_gpu_paired_test);
     run_narrow_rf_paired.has_side_effects = true;
     gpu_narrow_rf_gate_step.dependOn(&run_narrow_rf_paired.step);
@@ -1601,7 +1623,7 @@ pub fn build(b: *std.Build) void {
     run_dense_fold_f32_parity.has_side_effects = true;
     gpu_dense_fold_f32_parity_step.dependOn(&run_dense_fold_f32_parity.step);
 
-    const gpu_dense_fold_f32_gate_step = b.step("gpu-dense-fold-f32-gate", "Run the DeepSeek F32 head fold PairedGate speed gate (invoke via paired.py)");
+    const gpu_dense_fold_f32_gate_step = b.step("gpu-dense-fold-f32-gate", "Run one process of the DeepSeek F32 head fold PairedGate, case TNX_PAIRED_CASE (a verdict needs paired.py)");
     const run_dense_fold_f32_paired = b.addRunArtifact(dense_fold_f32_paired_test);
     run_dense_fold_f32_paired.has_side_effects = true;
     gpu_dense_fold_f32_gate_step.dependOn(&run_dense_fold_f32_paired.step);
@@ -3175,10 +3197,10 @@ fn collectGpuStepCompiles(
 }
 
 const MICROBENCH_PINNED_FILES = [_]struct { name: []const u8, sha256: [64]u8 }{
-    // Pinned to `llm-test-infra` `3cc0f0b6` (#86, PairedGate takes its cost from time ratios).
-    .{ .name = "core.zig", .sha256 = "a92bc07a72e911cd11c752b88a727a5412d1d3a6e814885d276867a1afaba8a5".* },
+    // Pinned to `llm-test-infra` `5900b634` (#98, every version of a PairedGate is a program of its own).
+    .{ .name = "core.zig", .sha256 = "59e2a7fdcabced9f28a40018605566b5f3297e059d3d9ccf08cd223a37e2fc8c".* },
     .{ .name = "gputime.zig", .sha256 = "298b0a49c659761041c9e207cc6bcf299718457aad68cd6301387ab398e18d81".* },
-    .{ .name = "pipeinfo_core.zig", .sha256 = "9ce42f42d19d875032d125f7d18ccced6c8e36ca09931daf948b8064723d1e76".* },
+    .{ .name = "pipeinfo_core.zig", .sha256 = "11177723c74f923461216ba8a872c1344b3f4794585426c475a56e6c601a3b0a".* },
 };
 
 fn microbenchPinRefusal(b: *std.Build, mb_dir: []const u8) ?[]const u8 {
