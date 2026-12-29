@@ -32,6 +32,10 @@ fn isBf16NonFinite(bits: u16) bool {
     return (bits & 0x7F80) == 0x7F80;
 }
 
+fn isBf16NaN(bits: u16) bool {
+    return (bits & 0x7F80) == 0x7F80 and (bits & 0x007F) != 0;
+}
+
 fn f32ToBf16(x: f32) u16 {
     const bits: u32 = @bitCast(x);
     return @intCast(bits >> 16);
@@ -128,10 +132,10 @@ fn dispatchRawPso(
     try enc.launchThreadgroups(ticket, grid, tg);
 }
 
-fn expectRowNonFinite(buf: []const u16, row_off: usize, d: usize, label: []const u8) !void {
+fn expectRowNaN(buf: []const u16, row_off: usize, d: usize, label: []const u8) !void {
     for (buf[row_off .. row_off + d], 0..) |bits, c| {
-        if (!isBf16NonFinite(bits)) {
-            std.debug.print("[FAIL {s}] c={d} got bf16=0x{x:0>4} (expected non-finite)\n", .{ label, c, bits });
+        if (!isBf16NaN(bits)) {
+            std.debug.print("[FAIL {s}] c={d} got bf16=0x{x:0>4} (expected NaN)\n", .{ label, c, bits });
             return error.TestUnexpectedResult;
         }
     }
@@ -249,7 +253,7 @@ test "gpu-attn-nonfinite: QsaDecodeMergeCore propagates NaN and Inf" {
         const got = out.hostSlice(u16).?;
         for (0..hq) |h| {
             if (h == 3) {
-                try expectRowNonFinite(got, h * d, d, tc.label);
+                try expectRowNaN(got, h * d, d, tc.label);
             } else {
                 try std.testing.expectEqualSlices(u16, base[h * d .. (h + 1) * d], got[h * d .. (h + 1) * d]);
             }
@@ -312,7 +316,7 @@ test "gpu-attn-nonfinite: QsaDecodeParts+Merge propagates K=NaN and Q=-Inf all-s
         const got = out.hostSlice(u16).?;
         for (0..hq) |h| {
             if (h >= 8) {
-                try expectRowNonFinite(got, h * d, d, "QsaDecodeParts+Merge K=NaN");
+                try expectRowNaN(got, h * d, d, "QsaDecodeParts+Merge K=NaN");
             } else {
                 try std.testing.expectEqualSlices(u16, base[h * d .. (h + 1) * d], got[h * d .. (h + 1) * d]);
             }
@@ -329,7 +333,7 @@ test "gpu-attn-nonfinite: QsaDecodeParts+Merge propagates K=NaN and Q=-Inf all-s
         const got = out.hostSlice(u16).?;
         for (0..hq) |h| {
             if (h == 2) {
-                try expectRowNonFinite(got, h * d, d, "QsaDecodeParts+Merge Q=-Inf all-scores -Inf");
+                try expectRowNaN(got, h * d, d, "QsaDecodeParts+Merge Q=-Inf all-scores -Inf");
             } else {
                 try std.testing.expectEqualSlices(u16, base[h * d .. (h + 1) * d], got[h * d .. (h + 1) * d]);
             }
@@ -380,7 +384,7 @@ test "gpu-attn-nonfinite: QsaSmallSMergeCore NS=8 fast path propagates NaN and I
         const got = out.hostSlice(u16).?;
         for (0..(hq * ql)) |r| {
             if (r == target_row) {
-                try expectRowNonFinite(got, r * d, d, tc.label);
+                try expectRowNaN(got, r * d, d, tc.label);
             } else {
                 try std.testing.expectEqualSlices(u16, base[r * d .. (r + 1) * d], got[r * d .. (r + 1) * d]);
             }
@@ -431,7 +435,7 @@ test "gpu-attn-nonfinite: QsaSmallSMergeCore NS=136 general path propagates NaN 
         const got = out.hostSlice(u16).?;
         for (0..(hq * ql)) |r| {
             if (r == target_row) {
-                try expectRowNonFinite(got, r * d, d, tc.label);
+                try expectRowNaN(got, r * d, d, tc.label);
             } else {
                 try std.testing.expectEqualSlices(u16, base[r * d .. (r + 1) * d], got[r * d .. (r + 1) * d]);
             }
@@ -479,7 +483,7 @@ test "gpu-attn-nonfinite: SparseDecodeMergeCore propagates NaN and Inf" {
         const got = out.hostSlice(u16).?;
         for (0..hq) |h| {
             if (h == 7) {
-                try expectRowNonFinite(got, h * d, d, tc.label);
+                try expectRowNaN(got, h * d, d, tc.label);
             } else {
                 try std.testing.expectEqualSlices(u16, base[h * d .. (h + 1) * d], got[h * d .. (h + 1) * d]);
             }
@@ -542,7 +546,7 @@ test "gpu-attn-nonfinite: SparseDecodeParts+Merge propagates K=NaN and Q=-Inf al
         const got = out.hostSlice(u16).?;
         for (0..hq) |h| {
             if (h >= 8) {
-                try expectRowNonFinite(got, h * d, d, "SparseDecodeParts+Merge K=NaN");
+                try expectRowNaN(got, h * d, d, "SparseDecodeParts+Merge K=NaN");
             } else {
                 try std.testing.expectEqualSlices(u16, base[h * d .. (h + 1) * d], got[h * d .. (h + 1) * d]);
             }
@@ -559,7 +563,7 @@ test "gpu-attn-nonfinite: SparseDecodeParts+Merge propagates K=NaN and Q=-Inf al
         const got = out.hostSlice(u16).?;
         for (0..hq) |h| {
             if (h == 4) {
-                try expectRowNonFinite(got, h * d, d, "SparseDecodeParts+Merge Q=-Inf all-scores -Inf");
+                try expectRowNaN(got, h * d, d, "SparseDecodeParts+Merge Q=-Inf all-scores -Inf");
             } else {
                 try std.testing.expectEqualSlices(u16, base[h * d .. (h + 1) * d], got[h * d .. (h + 1) * d]);
             }
@@ -620,7 +624,7 @@ test "gpu-attn-nonfinite: SparseGatherSdpaPrefillCore propagates K=NaN and Q=-In
         const got = out.hostSlice(u16).?;
         for (0..hq) |h| {
             try std.testing.expectEqualSlices(u16, base[(h * s_len + 0) * d .. (h * s_len + 1) * d], got[(h * s_len + 0) * d .. (h * s_len + 1) * d]);
-            try expectRowNonFinite(got, (h * s_len + 1) * d, d, "SparseGatherSdpaPrefill K=NaN");
+            try expectRowNaN(got, (h * s_len + 1) * d, d, "SparseGatherSdpaPrefill K=NaN");
         }
     }
 
@@ -640,7 +644,7 @@ test "gpu-attn-nonfinite: SparseGatherSdpaPrefillCore propagates K=NaN and Q=-In
             for (0..s_len) |s| {
                 const off = (h * s_len + s) * d;
                 if (h == 3 and s == 2) {
-                    try expectRowNonFinite(got, off, d, "SparseGatherSdpaPrefill Q=-Inf all-scores -Inf");
+                    try expectRowNaN(got, off, d, "SparseGatherSdpaPrefill Q=-Inf all-scores -Inf");
                 } else {
                     try std.testing.expectEqualSlices(u16, base[off .. off + d], got[off .. off + d]);
                 }
@@ -696,7 +700,7 @@ test "gpu-attn-nonfinite: Dflash2AttnMergeLoader propagates NaN and Inf" {
         const got = out_m.hostSlice(u16).?;
         for (0..rows) |row| {
             if (row == 3) {
-                try expectRowNonFinite(got, row * d, d, tc.label);
+                try expectRowNaN(got, row * d, d, tc.label);
             } else {
                 try std.testing.expectEqualSlices(u16, base_m[row * d .. (row + 1) * d], got[row * d .. (row + 1) * d]);
             }
@@ -768,7 +772,7 @@ test "gpu-attn-nonfinite: Dflash2AttnPartCore split-K + Merge propagates kb=NaN 
         try runSK(&ctx, pso_part, pso_merge, q, kb, vb, k_ctx, v_ctx, meta, part2, ml2, out_sk);
         kb.hostSlice(u16).?[kb_idx] = kb_saved;
         const got_sk = out_sk.hostSlice(u16).?;
-        for (0..8) |h| try expectRowNonFinite(got_sk, (2 * hq + h) * d, d, "Dflash2AttnSplitK+Merge kb=NaN");
+        for (0..8) |h| try expectRowNaN(got_sk, (2 * hq + h) * d, d, "Dflash2AttnSplitK+Merge kb=NaN");
     }
 
     // Sub-case B: Q[h=1, fm=2, col=3] = -Inf with K[..., col=3] > 0 -> all scores -Inf -> MUST be non-finite!
@@ -783,7 +787,7 @@ test "gpu-attn-nonfinite: Dflash2AttnPartCore split-K + Merge propagates kb=NaN 
             for (0..hq) |h| {
                 const off = (fm * hq + h) * d;
                 if (fm == 2 and h == 1) {
-                    try expectRowNonFinite(got_sk, off, d, "Dflash2AttnSplitK+Merge Q=-Inf all-scores -Inf");
+                    try expectRowNaN(got_sk, off, d, "Dflash2AttnSplitK+Merge Q=-Inf all-scores -Inf");
                 } else {
                     try std.testing.expectEqualSlices(u16, base_sk[off .. off + d], got_sk[off .. off + d]);
                 }
@@ -856,7 +860,7 @@ test "gpu-attn-nonfinite: QsaSmallSMergeCore NS<=128 empty-split stale NaN/Inf i
             _ = try cb.commitAndWait();
         }
         const got = out.hostSlice(u16).?;
-        try expectRowNonFinite(got, 0, d, "QsaSmallSMerge all-empty -> NaN (Rule 3)");
+        try expectRowNaN(got, 0, d, "QsaSmallSMerge all-empty -> NaN (Rule 3)");
         for (1..(hq * ql)) |r| {
             try std.testing.expectEqualSlices(u16, base[r * d .. (r + 1) * d], got[r * d .. (r + 1) * d]);
         }
@@ -933,7 +937,7 @@ test "gpu-attn-nonfinite: Merge contract (L1) across QsaDecodeMerge, MergeGate, 
                 _ = try cb.commitAndWait();
                 const got = out.hostSlice(u16).?;
                 for (0..hq) |h| {
-                    if (h == 4) try expectRowNonFinite(got, h * d, d, tc.label) else try std.testing.expectEqualSlices(u16, base[h * d .. (h + 1) * d], got[h * d .. (h + 1) * d]);
+                    if (h == 4) try expectRowNaN(got, h * d, d, tc.label) else try std.testing.expectEqualSlices(u16, base[h * d .. (h + 1) * d], got[h * d .. (h + 1) * d]);
                 }
             }
         }
@@ -1018,7 +1022,7 @@ test "gpu-attn-nonfinite: Merge contract (L1) across QsaDecodeMerge, MergeGate, 
                 const got = out.hostSlice(u16).?;
                 for (0..(m_rows * hq)) |slot| {
                     if (slot == tgt_slot) {
-                        try expectRowNonFinite(got, slot * d, d, tc.label);
+                        try expectRowNaN(got, slot * d, d, tc.label);
                     } else {
                         try std.testing.expectEqualSlices(u16, base[slot * d .. (slot + 1) * d], got[slot * d .. (slot + 1) * d]);
                     }
@@ -1067,7 +1071,7 @@ test "gpu-attn-nonfinite: Merge contract (L1) across QsaDecodeMerge, MergeGate, 
             _ = try cb.commitAndWait();
             const got = out.hostSlice(u16).?;
             for (0..hq) |h| {
-                if (h == 6) try expectRowNonFinite(got, h * d, d, tc.label) else try std.testing.expectEqualSlices(u16, base[h * d .. (h + 1) * d], got[h * d .. (h + 1) * d]);
+                if (h == 6) try expectRowNaN(got, h * d, d, tc.label) else try std.testing.expectEqualSlices(u16, base[h * d .. (h + 1) * d], got[h * d .. (h + 1) * d]);
             }
         }
     }
@@ -1115,7 +1119,7 @@ test "gpu-attn-nonfinite: Merge contract (L1) across QsaDecodeMerge, MergeGate, 
                     _ = try cb.commitAndWait();
                     const got = out.hostSlice(u16).?;
                     for (0..(hq * ql)) |r| {
-                        if (r == target_row) try expectRowNonFinite(got, r * d, d, tc.label) else try std.testing.expectEqualSlices(u16, base[r * d .. (r + 1) * d], got[r * d .. (r + 1) * d]);
+                        if (r == target_row) try expectRowNaN(got, r * d, d, tc.label) else try std.testing.expectEqualSlices(u16, base[r * d .. (r + 1) * d], got[r * d .. (r + 1) * d]);
                     }
                 }
             }
@@ -1180,7 +1184,7 @@ test "gpu-attn-nonfinite: Merge contract (L1) across QsaDecodeMerge, MergeGate, 
             _ = try cb.commitAndWait();
             const got = out_m.hostSlice(u16).?;
             for (0..rows) |row| {
-                if (row == 3) try expectRowNonFinite(got, row * d, d, tc.label) else try std.testing.expectEqualSlices(u16, base[row * d .. (row + 1) * d], got[row * d .. (row + 1) * d]);
+                if (row == 3) try expectRowNaN(got, row * d, d, tc.label) else try std.testing.expectEqualSlices(u16, base[row * d .. (row + 1) * d], got[row * d .. (row + 1) * d]);
             }
         }
 
@@ -1249,7 +1253,7 @@ test "gpu-attn-nonfinite: F1 (K=-Inf, Q finite) across all served split-attentio
         _ = try cb.commitAndWait();
         const got = out.hostSlice(u16).?;
         for (0..8) |h| for (got[h * d .. (h + 1) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
-        for (8..hq) |h| try expectRowNonFinite(got, h * d, d, "F1-K QsaDecodeParts+Merge");
+        for (8..hq) |h| try expectRowNaN(got, h * d, d, "F1-K QsaDecodeParts+Merge");
 
         // Revert mutant: restoring `(denom == 0.0f) ? 0.0f : ...` in QsaDecodeMergeCore returns finite 0!
         const mut_pso = try compilePatchedBundleFc(
@@ -1315,7 +1319,7 @@ test "gpu-attn-nonfinite: F1 (K=-Inf, Q finite) across all served split-attentio
             const got = out.hostSlice(u16).?;
             for (0..m_rows) |r| {
                 for (0..8) |h| for (got[(r * hq + h) * d .. (r * hq + h + 1) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
-                for (8..hq) |h| try expectRowNonFinite(got, (r * hq + h) * d, d, "F1-K DecodePartsBatched+MergeGate");
+                for (8..hq) |h| try expectRowNaN(got, (r * hq + h) * d, d, "F1-K DecodePartsBatched+MergeGate");
             }
         }
 
@@ -1396,7 +1400,7 @@ test "gpu-attn-nonfinite: F1 (K=-Inf, Q finite) across all served split-attentio
             const got = out.hostSlice(u16).?;
             for (0..m_rows) |r| {
                 for (0..8) |h| for (got[(r * hq + h) * d .. (r * hq + h + 1) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
-                for (8..hq) |h| try expectRowNonFinite(got, (r * hq + h) * d, d, "F1-K DecodePartsTree+MergeGate");
+                for (8..hq) |h| try expectRowNaN(got, (r * hq + h) * d, d, "F1-K DecodePartsTree+MergeGate");
             }
         }
     }
@@ -1438,7 +1442,7 @@ test "gpu-attn-nonfinite: F1 (K=-Inf, Q finite) across all served split-attentio
         const got = out_sk.hostSlice(u16).?;
         for (0..ql) |fm| {
             for (0..8) |h| for (got[(fm * hq + h) * dd .. (fm * hq + h + 1) * dd]) |b| try std.testing.expect(!isBf16NonFinite(b));
-            for (8..hq) |h| try expectRowNonFinite(got, (fm * hq + h) * dd, dd, "F1-K Dflash2AttnSplitK+Merge");
+            for (8..hq) |h| try expectRowNaN(got, (fm * hq + h) * dd, dd, "F1-K Dflash2AttnSplitK+Merge");
         }
 
         // Revert mutant restoring qs_safe_div_or_zero_f32 in Dflash2AttnMergeLoader
@@ -1488,7 +1492,7 @@ test "gpu-attn-nonfinite: F1 (K=-Inf, Q finite) across all served split-attentio
         _ = try cb.commitAndWait();
         const got = out.hostSlice(u16).?;
         for (0..8) |h| for (got[h * d .. (h + 1) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
-        for (8..hq) |h| try expectRowNonFinite(got, h * d, d, "F1-K SparseDecodeParts+Merge");
+        for (8..hq) |h| try expectRowNaN(got, h * d, d, "F1-K SparseDecodeParts+Merge");
 
         // Revert mutant on SparseDecodeMergeCore: restoring `(denom == 0.0f) ? 0.0f : ...` returns finite 0!
         const sparse_merge_bundle = qsa.bf16.kernelBundle(.qsa_gather_decode_merge_bf16);
@@ -1517,7 +1521,7 @@ test "gpu-attn-nonfinite: F1 (K=-Inf, Q finite) across all served split-attentio
     }
 }
 
-test "gpu-attn-nonfinite: F1 (K=-Inf & Q=-Inf) on AttnDenseSdpaUnified (Plan 1 & 2, both epilogues, linear/tree/sep-cand) + revert mutant" {
+test "gpu-attn-nonfinite: F1 (K=-Inf & Q=-Inf), K=NaN, and Q*K=+Inf on AttnDenseSdpaUnified (Plan 1 & 2, both epilogues, linear/tree/sep-cand) + revert mutants" {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
@@ -1598,7 +1602,7 @@ test "gpu-attn-nonfinite: F1 (K=-Inf & Q=-Inf) on AttnDenseSdpaUnified (Plan 1 &
             .scratch = .{ .maxs = maxs, .sums = sums, .p1_outs = p1_outs, .p2_partials = p2_partials },
         };
 
-        // Sub-case A (F1-Q): Q[h=1, row=2, col=3] = -Inf with K[..., col=3] > 0 -> non-finite!
+        // Sub-case A (F1-Q): Q[h=1, row=2, col=3] = -Inf with K[..., col=3] > 0 -> NaN!
         {
             const q_idx: usize = (1 * rows + 2) * d + 3;
             const saved = q.hostSlice(u16).?[q_idx];
@@ -1610,11 +1614,170 @@ test "gpu-attn-nonfinite: F1 (K=-Inf & Q=-Inf) on AttnDenseSdpaUnified (Plan 1 &
             _ = try cb.commitAndWait();
             q.hostSlice(u16).?[q_idx] = saved;
             const got = out.hostSlice(u16).?;
-            try expectRowNonFinite(got, (2 * hq + 1) * d, d, tc.label);
+            try expectRowNaN(got, (2 * hq + 1) * d, d, tc.label);
             for (got[(2 * hq + 0) * d .. (2 * hq + 1) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
         }
 
-        // Sub-case B (F1-K): Q finite, K[kvh=1, all visible, col=3] = -Inf -> heads 8..15 non-finite!
+        // Sub-case C (K=NaN): one K=NaN key in chain 5 (pos=5) with a dominant finite score
+        // in chain 0 (pos=0, score ~ 256 so chain 5 has factor == 0.0f in CombineCore, exercising
+        // both fast::exp(NaN)=NaN in ChainsCore and 0.0f*NaN=NaN in CombineCore) -> heads 8..15 NaN!
+        {
+            const q_slice = q.hostSlice(u16).?;
+            const k_slice = k.hostSlice(u16).?;
+            const k_nan_idx: usize = (1 * kv_seq + 5) * d + 3;
+            const k_dom_idx: usize = (1 * kv_seq + 0) * d + 0;
+            const saved_k_nan = k_slice[k_nan_idx];
+            const saved_k_dom = k_slice[k_dom_idx];
+            var saved_q_col0: [8 * 4]u16 = undefined;
+            const bf16_64: u16 = f32ToBf16(64.0);
+            for (8..hq) |h| {
+                for (0..rows) |r| {
+                    const qi = (h * rows + r) * d + 0;
+                    saved_q_col0[(h - 8) * rows + r] = q_slice[qi];
+                    q_slice[qi] = bf16_64;
+                }
+            }
+            k_slice[k_dom_idx] = bf16_64;
+            k_slice[k_nan_idx] = BF16_QNAN;
+
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.qsa_unified.encodeDenseSdpaUnified(ctx.dev, &ctx.pipelines, &enc, spec);
+            enc.end();
+            _ = try cb.commitAndWait();
+            const got = out.hostSlice(u16).?;
+            for (0..rows) |r| {
+                for (0..8) |h| for (got[(r * hq + h) * d .. (r * hq + h + 1) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
+                for (8..hq) |h| try expectRowNaN(got, (r * hq + h) * d, d, tc.label);
+            }
+
+            // Revert mutants on Plan 1 (ci==0) and Plan 2 (ci==6) ChainsCore: forcing exp_score=0 on
+            // NaN score turns the K=NaN rows finite, proving fast::exp(NaN) + 0*NaN in combine is live.
+            if (ci == 0 or ci == 6) {
+                const c_idx: usize = if (ci == 6) 1 else 0;
+                const m_idx: usize = if (ci == 6) 2 else 0;
+                const mut_label = if (ci == 6) "dense_sdpa_p2_chains_nan_exp_zero_revert" else "dense_sdpa_p1_chains_nan_exp_zero_revert";
+                const mut_chains = try compilePatchedBundleFc(
+                    allocator,
+                    &ctx,
+                    qsa.qsa_unified.DENSE_SDPA_CHAINS_BUNDLES[c_idx],
+                    &qs.FnConstants.none,
+                    mut_label,
+                    "const float exp_score = metal::fast::exp(score - new_max);",
+                    "const float exp_score = ((qs_f32_to_bits(score) & 0x7FFFFFFFu) > 0x7F800000u) ? 0.0f : metal::fast::exp(score - new_max);",
+                );
+                const fc_c = try qsa.qsa_unified.makeDenseSdpaCombineFnConstants(4096, .pre_sigmoid_bf16);
+                const pso_comb = try ctx.pipelines.getOrCompileBundleFc(ctx.dev, qsa.qsa_unified.DENSE_SDPA_COMBINE_BUNDLES[m_idx], &fc_c);
+                const cp: qsa.unified_graphs.DenseSdpaUnifiedChainsParams = .{
+                    .rows = rows,
+                    .n_keys = tc.n_keys,
+                    .kv_pos = kv_pos,
+                    .kv_max_seq = kv_seq,
+                    .cand_kv_cap = 0,
+                    .h_total = @intCast(hq),
+                    .scale = spec.scale,
+                    .q_row_off = 0,
+                    .q_total_rows = rows,
+                };
+                const mp: qsa.unified_graphs.DenseSdpaUnifiedCombineParams = .{ .h_total = @intCast(hq), .out_row_off = 0, .out_total_rows = rows };
+                var cb_m = try ctx.beginCommandBuffer(false);
+                var enc_m = try cb_m.beginCompute();
+                const tk_m = qs.op_contract.mintTestTicket();
+                try enc_m.bindPipeline(tk_m, mut_chains);
+                if (ci == 0) {
+                    const rc = qsa.unified_graphs.graph_qsa_dense_sdpa_u_p1_chains_bf16.single;
+                    try enc_m.setTensorReadOnly(q, comptime qsa.prep.bufSlot(rc, "queries"));
+                    try enc_m.setTensorReadOnly(k, comptime qsa.prep.bufSlot(rc, "keys"));
+                    try enc_m.setTensorReadOnly(v, comptime qsa.prep.bufSlot(rc, "values"));
+                    try enc_m.setTensor(maxs, comptime qsa.prep.bufSlot(rc, "maxs"));
+                    try enc_m.setTensor(sums, comptime qsa.prep.bufSlot(rc, "sums"));
+                    try enc_m.setTensor(p1_outs.?, comptime qsa.prep.bufSlot(rc, "outs"));
+                    try enc_m.setValue(qsa.unified_graphs.DenseSdpaUnifiedChainsParams, &cp, comptime qsa.prep.paramsSlot(rc));
+                    try enc_m.launchThreadgroups(tk_m, .{ 32, @intCast(hkv), rows }, .{ 128, 1, 1 });
+                } else {
+                    const rc = qsa.unified_graphs.graph_qsa_dense_sdpa_u_p2_chains_bf16.single;
+                    try enc_m.setTensorReadOnly(q, comptime qsa.prep.bufSlot(rc, "queries"));
+                    try enc_m.setTensorReadOnly(k, comptime qsa.prep.bufSlot(rc, "keys"));
+                    try enc_m.setTensorReadOnly(v, comptime qsa.prep.bufSlot(rc, "values"));
+                    try enc_m.setTensor(p2_partials.?, comptime qsa.prep.bufSlot(rc, "partials"));
+                    try enc_m.setTensor(sums, comptime qsa.prep.bufSlot(rc, "sums"));
+                    try enc_m.setTensor(maxs, comptime qsa.prep.bufSlot(rc, "maxs"));
+                    try enc_m.setValue(qsa.unified_graphs.DenseSdpaUnifiedChainsParams, &cp, comptime qsa.prep.paramsSlot(rc));
+                    try enc_m.launchThreadgroups(tk_m, .{ @intCast(hkv), 128, rows }, .{ 256, 1, 1 });
+                }
+                enc_m.memoryBarrierBuffers();
+                try enc_m.bindSpecializedPipeline(tk_m, pso_comb, &fc_c);
+                if (ci == 0) {
+                    const rm = qsa.unified_graphs.graph_qsa_dense_sdpa_u_p1_combine_bf16.single;
+                    try enc_m.setTensorReadOnly(maxs, comptime qsa.prep.bufSlot(rm, "maxs"));
+                    try enc_m.setTensorReadOnly(sums, comptime qsa.prep.bufSlot(rm, "sums"));
+                    try enc_m.setTensorReadOnly(p1_outs.?, comptime qsa.prep.bufSlot(rm, "outs"));
+                    try enc_m.setTensorReadOnly(gate_in, comptime qsa.prep.bufSlot(rm, "gate_in"));
+                    try enc_m.setTensor(out, comptime qsa.prep.bufSlot(rm, "out"));
+                    try enc_m.setValue(qsa.unified_graphs.DenseSdpaUnifiedCombineParams, &mp, comptime qsa.prep.paramsSlot(rm));
+                } else {
+                    const rm = qsa.unified_graphs.graph_qsa_dense_sdpa_u_p2_combine_bf16.single;
+                    try enc_m.setTensorReadOnly(p2_partials.?, comptime qsa.prep.bufSlot(rm, "partials"));
+                    try enc_m.setTensorReadOnly(sums, comptime qsa.prep.bufSlot(rm, "sums"));
+                    try enc_m.setTensorReadOnly(maxs, comptime qsa.prep.bufSlot(rm, "maxs"));
+                    try enc_m.setTensorReadOnly(gate_in, comptime qsa.prep.bufSlot(rm, "gate_in"));
+                    try enc_m.setTensor(out, comptime qsa.prep.bufSlot(rm, "out"));
+                    try enc_m.setValue(qsa.unified_graphs.DenseSdpaUnifiedCombineParams, &mp, comptime qsa.prep.paramsSlot(rm));
+                }
+                try enc_m.launchThreadgroups(tk_m, .{ 16, 4, rows }, .{ 256, 1, 1 });
+                enc_m.end();
+                _ = try cb_m.commitAndWait();
+                try expectRowAnyFinite(out.hostSlice(u16).?, (0 * hq + 8) * d, d, mut_label);
+            }
+
+            k_slice[k_nan_idx] = saved_k_nan;
+            k_slice[k_dom_idx] = saved_k_dom;
+            for (8..hq) |h| {
+                for (0..rows) |r| {
+                    q_slice[(h * rows + r) * d + 0] = saved_q_col0[(h - 8) * rows + r];
+                }
+            }
+        }
+
+        // Sub-case D (+Inf score via finite Q*K overflow): Q[h=9, row=1, col=2] * K[kvh=1, pos=5, col=2]
+        // overflows f32 to +Inf -> new_max=+Inf, exp(+Inf - +Inf)=NaN, CombineCore qs_simd_max_nan_f32
+        // keeps +Inf -> row (row=1, h=9) is exact NaN while sibling heads/rows stay finite.
+        {
+            const q_slice = q.hostSlice(u16).?;
+            const k_slice = k.hostSlice(u16).?;
+            var saved_q_col2: [16 * 4]u16 = undefined;
+            for (0..hq) |h| {
+                for (0..rows) |r| {
+                    const qi = (h * rows + r) * d + 2;
+                    saved_q_col2[h * rows + r] = q_slice[qi];
+                    q_slice[qi] = 0;
+                }
+            }
+            const k_inf_idx: usize = (1 * kv_seq + 5) * d + 2;
+            const saved_k_inf = k_slice[k_inf_idx];
+            q_slice[(9 * rows + 1) * d + 2] = BF16_HUGE_POS;
+            k_slice[k_inf_idx] = BF16_HUGE_POS;
+
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.qsa_unified.encodeDenseSdpaUnified(ctx.dev, &ctx.pipelines, &enc, spec);
+            enc.end();
+            _ = try cb.commitAndWait();
+            const got = out.hostSlice(u16).?;
+            try expectRowNaN(got, (1 * hq + 9) * d, d, tc.label);
+            for (got[(1 * hq + 8) * d .. (1 * hq + 9) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
+            for (got[(0 * hq + 9) * d .. (0 * hq + 10) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
+            for (got[(1 * hq + 0) * d .. (1 * hq + 1) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
+
+            k_slice[k_inf_idx] = saved_k_inf;
+            for (0..hq) |h| {
+                for (0..rows) |r| {
+                    q_slice[(h * rows + r) * d + 2] = saved_q_col2[h * rows + r];
+                }
+            }
+        }
+
+        // Sub-case B (F1-K): Q finite, K[kvh=1, all visible, col=3] = -Inf -> heads 8..15 NaN!
         {
             for (0..kv_seq) |pos| k.hostSlice(u16).?[(1 * kv_seq + pos) * d + 3] = BF16_NEG_INF;
             if (k_cand) |kc| for (0..rows) |u| {
@@ -1628,7 +1791,7 @@ test "gpu-attn-nonfinite: F1 (K=-Inf & Q=-Inf) on AttnDenseSdpaUnified (Plan 1 &
             const got = out.hostSlice(u16).?;
             for (0..rows) |r| {
                 for (0..8) |h| for (got[(r * hq + h) * d .. (r * hq + h + 1) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
-                for (8..hq) |h| try expectRowNonFinite(got, (r * hq + h) * d, d, tc.label);
+                for (8..hq) |h| try expectRowNaN(got, (r * hq + h) * d, d, tc.label);
             }
         }
 
@@ -1716,7 +1879,7 @@ test "gpu-attn-nonfinite: F1 (Q=-Inf & K=-Inf) and F2 (-3.2e38 sentinel) on QsaS
             enc.end();
             _ = try cb.commitAndWait();
         }
-        try expectRowNonFinite(out.hostSlice(u16).?, (2 * ql + 1) * d, d, "F1-Q QsaSmallSParts+SmallSMerge");
+        try expectRowNaN(out.hostSlice(u16).?, (2 * ql + 1) * d, d, "F1-Q QsaSmallSParts+SmallSMerge");
 
         // F2: score = -3.204e38f (< -3.0e38f sentinel) -> exact V = 2.0f
         @memset(q.hostSlice(u16).?, 0);
@@ -1792,7 +1955,7 @@ test "gpu-attn-nonfinite: F1 (Q=-Inf & K=-Inf) and F2 (-3.2e38 sentinel) on QsaS
             enc.end();
             _ = try cb.commitAndWait();
         }
-        try expectRowNonFinite(out.hostSlice(u16).?, (3 * ql + 0) * d, d, "F1-Q QsaTreeDecodeParts+SmallSMerge");
+        try expectRowNaN(out.hostSlice(u16).?, (3 * ql + 0) * d, d, "F1-Q QsaTreeDecodeParts+SmallSMerge");
 
         // F2: score = -3.204e38f -> exact V = 2.0f
         @memset(q.hostSlice(u16).?, 0);
@@ -1997,7 +2160,7 @@ test "gpu-attn-nonfinite: QsaTreeDecSoloMultiqCore (q_len=2..8) K=NaN/+Inf, part
                         const pidx = (h * ql + w) * ns + 0;
                         try std.testing.expectEqual(-std.math.inf(f32), pml_s[pidx * 2 + 0]);
                         try std.testing.expect(std.math.isNan(pml_s[pidx * 2 + 1]));
-                        try expectRowNonFinite(out.hostSlice(u16).?, (h * ql + w) * d, d, "TreeDecSolo K=NaN/+Inf");
+                        try expectRowNaN(out.hostSlice(u16).?, (h * ql + w) * d, d, "TreeDecSolo K=NaN/+Inf");
                     }
                 }
             }
@@ -2018,7 +2181,7 @@ test "gpu-attn-nonfinite: QsaTreeDecSoloMultiqCore (q_len=2..8) K=NaN/+Inf, part
                 const got = out.hostSlice(u16).?;
                 for (0..hq) |h| for (0..ql) |w| {
                     const off = (h * ql + w) * d;
-                    if (h == 1 and w == ql - 1) try expectRowNonFinite(got, off, d, "TreeDecSolo F1-Q") else try std.testing.expectEqualSlices(u16, base_out[off .. off + d], got[off .. off + d]);
+                    if (h == 1 and w == ql - 1) try expectRowNaN(got, off, d, "TreeDecSolo F1-Q") else try std.testing.expectEqualSlices(u16, base_out[off .. off + d], got[off .. off + d]);
                 };
             }
 
@@ -2036,7 +2199,7 @@ test "gpu-attn-nonfinite: QsaTreeDecSoloMultiqCore (q_len=2..8) K=NaN/+Inf, part
                 const got = out.hostSlice(u16).?;
                 for (0..hq) |h| for (0..ql) |w| {
                     const off = (h * ql + w) * d;
-                    if (h >= 8) try expectRowNonFinite(got, off, d, "TreeDecSolo F1-K") else try std.testing.expectEqualSlices(u16, base_out[off .. off + d], got[off .. off + d]);
+                    if (h >= 8) try expectRowNaN(got, off, d, "TreeDecSolo F1-K") else try std.testing.expectEqualSlices(u16, base_out[off .. off + d], got[off .. off + d]);
                 };
             }
         }
@@ -2097,7 +2260,7 @@ test "gpu-attn-nonfinite: QsaTreeDecSoloMultiqCore (q_len=2..8) K=NaN/+Inf, part
                 const pidx = (h * ql + w) * ns + 0;
                 try std.testing.expectEqual(-std.math.inf(f32), pml_s[pidx * 2 + 0]);
                 try std.testing.expect(std.math.isNan(pml_s[pidx * 2 + 1]));
-                try expectRowNonFinite(out.hostSlice(u16).?, (h * ql + w) * d, d, "TreeDecSolo partial-tile all-NaN");
+                try expectRowNaN(out.hostSlice(u16).?, (h * ql + w) * d, d, "TreeDecSolo partial-tile all-NaN");
             };
         }
 
@@ -2226,7 +2389,7 @@ test "gpu-attn-nonfinite: F4 MergeGate NS=65 underflowed tail w==0 with pacc=+In
     const got = out65.hostSlice(u16).?;
     for (0..hq) |h| {
         if (h == 3) {
-            try expectRowNonFinite(got, h * d, d, "F4 MergeGate NS=65 underflowed tail pacc=+Inf");
+            try expectRowNaN(got, h * d, d, "F4 MergeGate NS=65 underflowed tail pacc=+Inf");
         } else {
             try std.testing.expectEqualSlices(u16, out64.hostSlice(u16).?[h * d .. (h + 1) * d], got[h * d .. (h + 1) * d]);
         }
@@ -2340,7 +2503,7 @@ test "gpu-attn-nonfinite: F3 AttnLanePartial/Tail/Merge propagates full-chunk K=
     {
         const got = out.hostSlice(u16).?;
         for (0..8) |hh| for (0..w) |rr| try std.testing.expectEqualSlices(u16, base[(hh * w + rr) * d .. (hh * w + rr + 1) * d], got[(hh * w + rr) * d .. (hh * w + rr + 1) * d]);
-        for (8..h) |hh| for (0..w) |rr| try expectRowNonFinite(got, (hh * w + rr) * d, d, "F3 LanePartial full-chunk NaN");
+        for (8..h) |hh| for (0..w) |rr| try expectRowNaN(got, (hh * w + rr) * d, d, "F3 LanePartial full-chunk NaN");
     }
 
     // Revert mutant on LaneMerge: skipping `mc == -INFINITY` drops the canonical `(-Inf, NaN)` chunk and returns finite!
@@ -2385,7 +2548,7 @@ test "gpu-attn-nonfinite: F3 AttnLanePartial/Tail/Merge propagates full-chunk K=
     {
         const got = out.hostSlice(u16).?;
         for (0..8) |hh| for (0..w) |rr| try std.testing.expectEqualSlices(u16, base[(hh * w + rr) * d .. (hh * w + rr + 1) * d], got[(hh * w + rr) * d .. (hh * w + rr + 1) * d]);
-        for (8..h) |hh| for (0..w) |rr| try expectRowNonFinite(got, (hh * w + rr) * d, d, "F3 LaneTail full-chunk NaN");
+        for (8..h) |hh| for (0..w) |rr| try expectRowNaN(got, (hh * w + rr) * d, d, "F3 LaneTail full-chunk NaN");
     }
 }
 
@@ -2456,5 +2619,5 @@ test "gpu-attn-nonfinite: F1 (K=-Inf & Q=-Inf) on AttnDenseNaxCore (single-pass 
 
     const got = out.hostSlice(u16).?;
     for (0..2) |hh| for (got[hh * ql * dv .. (hh + 1) * ql * dv]) |b| try std.testing.expect(!isBf16NonFinite(b));
-    for (2..4) |hh| for (0..ql) |rr| try expectRowNonFinite(got, (hh * ql + rr) * dv, dv, "F1-K AttnDenseNax 2-pass");
+    for (2..4) |hh| for (0..ql) |rr| try expectRowNaN(got, (hh * ql + rr) * dv, dv, "F1-K AttnDenseNax 2-pass");
 }

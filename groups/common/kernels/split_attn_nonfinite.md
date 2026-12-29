@@ -8,6 +8,7 @@
    - Normal active split (`l > 0` finite and `m` finite): stores `(m, l)`.
    - Empty split (`l == 0` finite and `m` finite sentinel or `-INFINITY`): stores `(-INFINITY, 0.0f)`.
    - Any other state (non-finite `m` or `l`, `l < 0`, active split with non-finite `m`): stores `(-INFINITY, qNaN)`.
+   - Exception: `AttnDenseSdpaUnifiedChainsCore` (`groups/qsa/kernels/qsa_dense_sdpa_unified_core.qkh.hpp`) stores raw `(max, sum)` with a `-FLT_MAX` sentinel into private scratch consumed solely by `AttnDenseSdpaUnifiedCombineCore` (`fast::exp(NaN) = NaN` and `0 * NaN = NaN` preserve NaN through the combine, and `qs_simd_max_nan_f32` preserves `+Inf` max).
 2. **Producer update**: every visible score reaches `l` via `exp2(s - m)` (or `exp(s - m)`). Zero-weight guards test only the score (`y == -INFINITY`) or lane mask, never `m` or `fmax` output.
 3. **Merge (`QsSplitAttnRule::ml_bad`, `ml_ok`, `merge_denom`, `finish`, `finish_rcp`)**:
    - Producer-backed QSA decode merges (`QsaDecodeMergeCore`, `QsaDecodeMergeGateCore`, `SparseDecodeMergeCore`) accumulate `Z += w * l` unconditionally so producer-marked `(-INFINITY, qNaN)` propagates via `0 * qNaN = NaN` with zero per-split checks in the `sg == 0` barrier path, then finalize `Z` via `merge_denom(Z, true)`. `AttnDenseSdpaUnifiedCombineCore` (`sum_exp <= n_keys <= 16384`) finalizes via `finish(v, sum_exp)` directly (`0 / 0 = NaN`, `v / NaN = NaN`).
