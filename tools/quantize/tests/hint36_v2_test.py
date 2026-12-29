@@ -632,7 +632,8 @@ def test_round_tensor_and_hint_v2_e2e() -> None:
 
 def test_main_9dbc4e5b_round_tensor_parity() -> None:
     """Pin exact output SHA-256s of `round_tensor` against `main` (`9dbc4e5b`, linear scan) across 8 cases:
-    HINT4L + HINT4 v2, 3D bank + 2D linear, Hessian + RTN, including an all-zero block under full 2D Hessian."""
+    HINT4L + HINT4 v2, 3D bank + 2D linear, Hessian + RTN, including an all-zero block under full 2D Hessian.
+    Recorded on Apple M5 Max with MLX 0.33.0 (a different GPU or MLX version may shift f32 reductions)."""
     import hashlib
     import quantize_ple_ngram as qn
 

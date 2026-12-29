@@ -20,7 +20,6 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import hint_v2 as hv2  # noqa: E402
-from formats.formula_lut import HINT4V2_TABLE  # noqa: E402
 
 V2_M8_FORMAT = hv2.format_id(4)  # locked 8-bit selector (256 rows, 4.625 bpw)
 
