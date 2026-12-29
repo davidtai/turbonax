@@ -140,19 +140,22 @@ def decode():
         t = HINT_V2_TABLES[bits].table()
         ms_row = pack_mscales_g8_m5(sel2) if bits == 2 else sel2
         assert np.array_equal(hv2.decode_packed(packed[None], ms_row[None], t, bits, stacked=True)[0], want), f"HINT{bits} bank"
-        ms_bm = np.ascontiguousarray(ms_row.T)
-        assert np.array_equal(hv2.decode_packed(packed, ms_bm, t, bits, stacked=False), want), f"HINT{bits} trunk"
+        assert np.array_equal(hv2.decode_packed(packed, ms_row, t, bits, stacked=False), want), f"HINT{bits} trunk"
 
 
-def record(bits):
+def record(bits, scope="experts"):
+    if scope == "trunk":
+        lay = "L2G8M5-H256-B256F-RM-V2" if bits == 2 else f"L{bits}G16M8-H256-B256F-RM-V2"
+    else:
+        lay = "L2G8M5-H256-B256F-V2" if bits == 2 else f"L{bits}G16M8-H256-B256F-V2"
     return {
         "bits": bits,
         "format": "hint2v2-g8-m5" if bits == 2 else f"hint{bits}v2-g16-m8",
-        "layout": "L2G8M5-H256-B256F-V2" if bits == 2 else f"L{bits}G16M8-H256-B256F-V2",
+        "layout": lay,
         "packing": "b256-plane",
         "table": SPEC[bits][0],
         "levels": np.rint(spec_values(bits)).astype(int).tolist(),
-        "tensors": [BANK],
+        "tensors": [BANK] if scope == "experts" else [Q_PROJ, SHARED],
     }
 
 
@@ -199,6 +202,27 @@ def metadata():
             accepted.append(f"the hint4l_quant format {what}")
         assert not accepted, f"HINT{bits}: records accepted with {accepted}"
 
+        # Trunk layout must carry the row-major -RM-V2 ID; legacy block-major layout ID is refused by name.
+        t_good = record(bits, scope="trunk")
+        assert hv2.trunk_layout_id(bits) == t_good["layout"]
+        t_marker = {"trunk_format": t_good["format"], "trunk_layout": t_good["layout"]}
+        t_cfg = {"hint_v2": {"trunk": t_good}, "hint4l_quant": t_marker}
+        got_tb, _, _ = hv2.resolve_pack_specs(t_cfg, ("trunk",))["trunk"]
+        assert got_tb == bits
+        old_lay = hv2.layout_id(bits)
+        for label, bad_cfg in (
+            ("legacy block-major layout in hint_v2.trunk",
+             {"hint_v2": {"trunk": {**t_good, "layout": old_lay}}, "hint4l_quant": t_marker}),
+            ("legacy block-major trunk_layout in hint4l_quant",
+             {"hint_v2": {"trunk": t_good}, "hint4l_quant": {**t_marker, "trunk_layout": old_lay}}),
+        ):
+            try:
+                hv2.resolve_pack_specs(bad_cfg, ("trunk",))
+            except SystemExit as exc:
+                assert old_lay in str(exc) and t_good["layout"] in str(exc), str(exc)
+            else:
+                raise AssertionError(f"HINT{bits} trunk accepted {label}")
+
 
 BANK = "model.language_model.layers.0.mlp.experts.down_proj"
 Q_PROJ = "model.language_model.layers.0.self_attn.q_proj"  # K = 256: HINT8 scales are 1-D
@@ -219,7 +243,7 @@ def random_tensor(rng, b, bits):
     ms_packed = pack_mscales_g8_m5(sel) if bits == 2 else sel
     if b == BANK:
         return tuple(x.reshape(2, 4, -1) for x in (packed, ms_packed, sc, q))
-    return packed, np.ascontiguousarray(ms_packed.T), np.ascontiguousarray(sc.T), q
+    return packed, np.ascontiguousarray(ms_packed), np.ascontiguousarray(sc.T), q
 
 
 def packed_entries(b, tensor):
@@ -264,9 +288,17 @@ def base_pack(d, rng):
 
 def full_config(bits):
     """The config of a pack with every tensor of SHAPES at this width."""
-    r = record(bits)
-    return {"hint4l_quant": {"expert_format": r["format"], "trunk_format": r["format"]},
-            "hint_v2": {"experts": {**r, "tensors": [BANK]}, "trunk": {**r, "tensors": sorted((Q_PROJ, SHARED))}}}
+    re = record(bits, scope="experts")
+    rt = record(bits, scope="trunk")
+    return {
+        "hint4l_quant": {
+            "expert_format": re["format"],
+            "expert_layout": re["layout"],
+            "trunk_format": rt["format"],
+            "trunk_layout": rt["layout"],
+        },
+        "hint_v2": {"experts": {**re, "tensors": [BANK]}, "trunk": {**rt, "tensors": sorted((Q_PROJ, SHARED))}},
+    }
 
 
 def expand():
@@ -442,7 +474,9 @@ def mixed_width_roundtrip_and_guards():
 
         def fake_round(rot_name, _h, form):
             b_width = int(form.lut.shape[1]).bit_length() - 1
-            return fixed[(rot_name, b_width)]
+            c, m, sc, q = fixed[(rot_name, b_width)]
+            # Real round_tensor returns block-major mscales [n_ms, N] for stacked=False.
+            return c, (m if form.stacked else np.ascontiguousarray(m.T)), sc, q
 
         with mock.patch.multiple(
             hv2, bank_input=fake_bank, trunk_input=fake_trunk, h_error=lambda *_: 0.0, round_tensor=fake_round,
@@ -459,6 +493,7 @@ def mixed_width_roundtrip_and_guards():
             assert cfg53["hint4l_quant"]["expert_format"] == "hint3+down5v2-g16-m8"
             assert cfg53["hint4l_quant"]["expert_layout"] == "L3+D5G16M8-H256-B256F-V2"
             assert cfg53["hint4l_quant"]["trunk_format"] == "hint5v2-g16-m8"
+            assert cfg53["hint4l_quant"]["trunk_layout"] == "L5G16M8-H256-B256F-RM-V2"
             assert "hint4_v2" not in cfg53
             assert cfg53["hint_v2"]["experts"]["bits"] == 3
             assert cfg53["hint_v2"]["experts"]["down_proj"]["bits"] == 5
@@ -606,8 +641,8 @@ def mixed_width_roundtrip_and_guards():
                 "hint4l_quant": {"expert_format": "hint3+down5v2-g16-m8"},
             }),
             ("down_proj in trunk scope", {
-                "hint_v2": {"trunk": {**record(5), "tensors": [Q_PROJ], "down_proj": {**record(6), "tensors": [BANK]}}},
-                "hint4l_quant": {"trunk_format": "hint5v2-g16-m8"},
+                "hint_v2": {"trunk": {**record(5, scope="trunk"), "tensors": [Q_PROJ], "down_proj": {**record(6), "tensors": [BANK]}}},
+                "hint4l_quant": {"trunk_format": "hint5v2-g16-m8", "trunk_layout": hv2.trunk_layout_id(5)},
             }),
         ):
             try:
@@ -683,10 +718,11 @@ def build_input_and_check_completeness_guards() -> None:
             n_dim, k_dim = rot.shape
             c = rng.integers(0, 1 << bits, size=(n_dim, k_dim), dtype=np.uint8)
             m_raw = rng.integers(0, n_rows, size=(n_dim, k_dim // gs), dtype=np.uint8)
-            m = (hv2.pack_mscales_g8_m5(m_raw) if bits == 2 else m_raw).T.copy()
+            m_row = hv2.pack_mscales_g8_m5(m_raw) if bits == 2 else m_raw
+            m = m_row.T.copy()
             sc = np.full((k_dim // 256, n_dim), 0.05, dtype=np.float32)
             codes = pack_codes_b256_plane(c, bits)
-            q = hv2.decode_packed(codes, m, form.lut, bits, stacked=False)
+            q = hv2.decode_packed(codes, m_row, form.lut, bits, stacked=False)
             return codes, m, sc, q
 
         # 1. Source missing one trunk tensor (SHARED) -> named SystemExit, no dst or .partial.
@@ -887,7 +923,7 @@ def build_input_and_check_completeness_guards() -> None:
             n_bad = N_Q + 1
             ents_sh += [
                 (f"{Q_PROJ}.weight", "U8", [n_bad, (K_Q * 5) // 8], np.zeros((n_bad, (K_Q * 5) // 8), dtype=np.uint8).tobytes()),
-                (f"{Q_PROJ}.mscales", "U8", [16, n_bad], np.zeros((16, n_bad), dtype=np.uint8).tobytes()),
+                (f"{Q_PROJ}.mscales", "U8", [n_bad, 16], np.zeros((n_bad, 16), dtype=np.uint8).tobytes()),
                 (f"{Q_PROJ}.scales", "F32", [1, n_bad], np.ones((1, n_bad), dtype=np.float32).tobytes()),
             ]
             st.write_shard(bad_sh_pack / "a.safetensors", meta_ok, ents_sh)
@@ -919,6 +955,32 @@ def build_input_and_check_completeness_guards() -> None:
             ]
             st.write_shard(bad_sh_i8 / "a.safetensors", meta_i8, ents_i8)
             assert hv2.main(["check", "--base", str(base), "--pack", str(bad_sh_i8), "--bits", "5", "--scope", "trunk"]) == 1
+
+            # 11. End-to-end refusal of legacy block-major trunk layout ID (L5G16M8-H256-B256F-V2) in expand & check.
+            for label, mutate in (
+                ("hint_v2.trunk.layout", lambda c: c["hint_v2"]["trunk"].__setitem__("layout", hv2.layout_id(5))),
+                ("hint4l_quant.trunk_layout", lambda c: c["hint4l_quant"].__setitem__("trunk_layout", hv2.layout_id(5))),
+            ):
+                old_pack = root / f"old-trunk-lay-{label.replace('.', '_')}"
+                old_pack.mkdir()
+                for p in dst_ok.iterdir():
+                    if p.is_file():
+                        (old_pack / p.name).write_bytes(p.read_bytes())
+                c_old = config(old_pack)
+                mutate(c_old)
+                (old_pack / "config.json").write_text(json.dumps(c_old))
+                for cmd in (
+                    ["expand", "--pack", str(old_pack), "--dst", str(root / f"exp-{old_pack.name}"), "--scope", "trunk"],
+                    ["check", "--base", str(base), "--pack", str(old_pack), "--bits", "5", "--scope", "trunk"],
+                ):
+                    try:
+                        hv2.main(cmd)
+                    except SystemExit as exc:
+                        assert hv2.layout_id(5) in str(exc) and hv2.trunk_layout_id(5) in str(exc), str(exc)
+                    else:
+                        raise AssertionError(f"{cmd[0]} must refuse legacy block-major trunk layout ({label})")
+                assert not (root / f"exp-{old_pack.name}").exists()
+                assert not (root / f"exp-{old_pack.name}.partial").exists()
 
 
 if __name__ == "__main__":

@@ -454,10 +454,10 @@ def test_round_tensor_and_hint_v2_e2e() -> None:
             lut = HINT_V2_TABLES[bits].table()
             gs = hv2.group_size_for_bits(bits)
             ms_blk = hv2.mscales_block_bytes(bits)
-            # RTN 2D
+            # RTN 2D (round_tensor returns block-major mscales [ms_blk, N]; hint_v2 stores row-major [N, ms_blk]).
             c_r, m_r, s_r, q_r = round_tensor(rot_q, None, RoundForm(f"hint{bits}", group_size=gs, stacked=False, lut=lut))
             assert c_r.shape == (16, (256 * bits) // 8) and m_r.shape == (ms_blk, 16) and s_r.shape == (1, 16)
-            assert np.array_equal(hv2.decode_packed(c_r, m_r, lut, bits, stacked=False), q_r)
+            assert np.array_equal(hv2.decode_packed(c_r, np.ascontiguousarray(m_r.T), lut, bits, stacked=False), q_r)
             assert np.array_equal(unpack_lut_to_int8(c_r, m_r, s_r, group_size=gs, lut=lut)[0], q_r)
 
             # GPTQ + LDLQ + CD 3D
@@ -470,7 +470,7 @@ def test_round_tensor_and_hint_v2_e2e() -> None:
             # GPTQ + LDLQ + CD 2D (K=512 full H)
             c_s, m_s, s_s, q_s = round_tensor(rot_sh, h_sh, hv2.recipe_form(lut, bits=bits, stacked=False))
             assert c_s.shape == (12, (512 * bits) // 8) and m_s.shape == (2 * ms_blk, 12) and s_s.shape == (2, 12)
-            assert np.array_equal(hv2.decode_packed(c_s, m_s, lut, bits, stacked=False), q_s)
+            assert np.array_equal(hv2.decode_packed(c_s, np.ascontiguousarray(m_s.T), lut, bits, stacked=False), q_s)
             trunk_errs[bits] = hv2.h_error(rot_sh, q_s, s_s, h_sh)
 
         # Higher bit-width strictly reduces quantization error: 2 > 3 > 4 > 5 > 6.
@@ -480,7 +480,9 @@ def test_round_tensor_and_hint_v2_e2e() -> None:
         # 3. End-to-end hint_v2 build + expand + check for ALL 5 widths with --scope all.
         for bits in (2, 3, 4, 5, 6):
             want_fmt = hv2.format_id(bits)
-            want_lay = hv2.layout_id(bits)
+            want_exp_lay = hv2.layout_id(bits)
+            want_trunk_lay = hv2.trunk_layout_id(bits)
+            ms_blk = hv2.mscales_block_bytes(bits)
             pack = root / f"v2-w{bits}-all"
             exp_dir = root / f"v2-w{bits}-all-i8"
             assert hv2.main(["build", "--src", str(src), "--hessians", str(hess), "--base", str(base),
@@ -488,13 +490,19 @@ def test_round_tensor_and_hint_v2_e2e() -> None:
             # Untouched shard b must be hard-linked.
             assert os.path.samefile(base / "b.safetensors", pack / "b.safetensors")
 
+            P = st.Source(pack)
+            assert P.read(f"{b_q}.mscales")[:2] == ("U8", [16, ms_blk])
+            assert P.read(f"{b_sh}.mscales")[:2] == ("U8", [12, 2 * ms_blk])
+            assert P.read(f"{b_q}.scales")[:2] == ("F32", [1, 16])
+            assert P.read(f"{b_sh}.scales")[:2] == ("F32", [2, 12])
+
             cfg = json.loads((pack / "config.json").read_text())
             assert cfg["hint4l_quant"]["expert_format"] == want_fmt
-            assert cfg["hint4l_quant"]["expert_layout"] == want_lay
+            assert cfg["hint4l_quant"]["expert_layout"] == want_exp_lay
             assert cfg["hint4l_quant"]["trunk_format"] == want_fmt
-            assert cfg["hint4l_quant"]["trunk_layout"] == want_lay
+            assert cfg["hint4l_quant"]["trunk_layout"] == want_trunk_lay
             assert set(cfg["hint_v2"]) == {"experts", "trunk"}
-            for sc_name in ("experts", "trunk"):
+            for sc_name, want_lay in (("experts", want_exp_lay), ("trunk", want_trunk_lay)):
                 rec = cfg["hint_v2"][sc_name]
                 assert rec["bits"] == bits
                 assert rec["format"] == want_fmt

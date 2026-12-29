@@ -133,11 +133,13 @@ selectors):
 | Tensor | Expert bank `[E, N, K]` | Trunk linear `[N, K]` |
 |---|---|---|
 | `weight` | `U8 [E, N, K × B / 8]` | `U8 [N, K × B / 8]` |
-| `mscales` | `U8 [E, N, (K / 256) × M_B]` | `U8 [(K / 256) × M_B, N]` |
+| `mscales` | `U8 [E, N, (K / 256) × M_B]` | `U8 [N, (K / 256) × M_B]` |
 | `scales` | `F32 [E, N, K / 256]` | `F32 [K / 256, N]` |
 
-`K` is a multiple of 256. In a trunk linear the selectors and scales are stored block first, not row first, as the scales
-of a HINT8 trunk are.
+`K` is a multiple of 256. Every `mscales` tensor in the model — both 3-D routed experts and 2-D trunk/shared-expert
+linears — is stored **row-major per output row** (`[..., N, (K / 256) × M_B]`), eliminating load-time transposes and
+allowing one `UnpackG16` and `SharedDecoder` layout across all scopes. Trunk `scales` remain block-major
+`F32 [K / 256, N]`, matching `HINT8`.
 
 **SSD-streaming invariants (zero load-time transpose, exact page-multiple expert strides):**
 
@@ -162,8 +164,12 @@ of a HINT8 trunk are.
 - `hint_v2.<scope>`: `bits`, `format`, `layout`, `packing` (`b256-plane`), `emit_as_hint8`, `table`, `k_scale_hex`,
   `k_shift_hex`, `levels` (the `ns × nd` by `2^B` int8 levels), `tensors`, `tool_commit`, `rounding`, `hessians`,
   `relative_h_error`, and `kept`.
-- **Uniform scopes:** `hint4l_quant.expert_format` / `expert_layout` (or `trunk_format` / `trunk_layout`) match
-  `hint_v2.<scope>.format` and `layout`.
+- **Uniform scopes:** `hint4l_quant.expert_format` / `expert_layout` match `hint_v2.experts.format` and `layout`
+  (`L{B}G16M8-H256-B256F-V2` for `3..6`-bit, `L2G8M5-H256-B256F-V2` for `2`-bit). `hint4l_quant.trunk_format` /
+  `trunk_layout` match `hint_v2.trunk.format` and `layout` (**`L{B}G16M8-H256-B256F-RM-V2`** for `3..6`-bit,
+  **`L2G8M5-H256-B256F-RM-V2`** for `2`-bit, denoting row-major `[N, (K / 256) × M_B]` trunk `mscales`). Readers
+  refuse any 2-D trunk pack carrying the legacy block-major layout ID (`L{B}G16M8-H256-B256F-V2` /
+  `L2G8M5-H256-B256F-V2`) by name instead of reading selectors transposed.
 - **Mixed expert projections (`--down-bits != --bits`, `3..6`-bit `G16M8` widths only):** `hint_v2.experts` records the
   primary (`gate_up_proj`) width plus a `down_proj` sub-record (`bits`, `format`, `layout`, `packing`, `table`,
   `k_scale_hex`, `k_shift_hex`, `levels`, `tensors` matching all and only `*.down_proj` expert banks). Packed mixed

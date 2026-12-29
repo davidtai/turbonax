@@ -18,9 +18,9 @@ probe:  rounds routed expert banks and/or dense trunk linears with GPTQ on the c
 build:  rounds the targeted scope (experts, trunk, or all) with the standard recipe's settings using the canonical
         HINT{3,4,5,6} v2 table (16s x 16d, 8-bit U8 selectors, b256-plane single-tensor packing); every other tensor
         keeps the base pack's bytes (untouched shards are hard links). Mirrors `hint4_v2` on 4-bit expert packs.
-expand: decodes packed 3D routed experts ([E, N, K]) and/or 2D dense trunk/shared-expert linears ([N, K], transposing
-        mscales [K/16, N] and reshaping scales to 1-D [N] when K == 256) losslessly to HINT8 (I8-H256-B256F) for
-        offline parity/KLD checks against the reference HINT8 path.
+expand: decodes packed 3D routed experts ([E, N, K]) and/or 2D dense trunk/shared-expert linears ([N, K], row-major
+        mscales [N, (K/256)*M_B] and reshaping scales to 1-D [N] when K == 256) losslessly to HINT8 (I8-H256-B256F)
+        for offline parity/KLD checks against the reference HINT8 path.
 check:  verifies a v2 pack against its base (only targeted scope tensors differ; untouched tensors are byte-identical),
         and an expanded pack against its packed source.
 """
@@ -89,6 +89,13 @@ def layout_id(bits: int) -> str:
     if bits not in HINT_V2_TABLES:
         raise ValueError(f"unsupported bits={bits}; expected one of {VALID_BITS}")
     return "L2G8M5-H256-B256F-V2" if bits == 2 else f"L{bits}G16M8-H256-B256F-V2"
+
+
+def trunk_layout_id(bits: int) -> str:
+    """Layout ID for 2-D trunk linears with row-major mscales [N, (K/256)*M_B] and block-major scales [K/256, N]."""
+    if bits not in HINT_V2_TABLES:
+        raise ValueError(f"unsupported bits={bits}; expected one of {VALID_BITS}")
+    return "L2G8M5-H256-B256F-RM-V2" if bits == 2 else f"L{bits}G16M8-H256-B256F-RM-V2"
 
 
 def expert_format_id(bits: int, down_bits: Optional[int] = None) -> str:
@@ -448,10 +455,10 @@ def decode_packed(
     bits: int,
     stacked: bool,
 ) -> np.ndarray:
-    """Bit-exact decode of packed HINT3–HINT6 v2 (or legacy 16-row HINT4L) weights to `int8`.
+    """Bit-exact decode of packed HINT2–HINT6 v2 (or legacy 16-row HINT4L) weights to `int8`.
 
-    - `stacked=True`: `codes [E, N, (K*bits)//8]`, `ms [E, N, K//16]` (u8) or `[E, N, K//256]` (u64) -> `int8 [E, N, K]`
-    - `stacked=False`: `codes [N, (K*bits)//8]`, `ms [K//16, N]` (u8, block-major) or `[K//256, N]` (u64) -> `int8 [N, K]`
+    - `stacked=True`: `codes [E, N, (K*bits)//8]`, `ms [E, N, (K//256)*M_B]` (u8) or `[E, N, K//256]` (u64) -> `int8 [E, N, K]`
+    - `stacked=False`: `codes [N, (K*bits)//8]`, `ms [N, (K//256)*M_B]` (u8, row-major) or `[K//256, N]` (u64) -> `int8 [N, K]`
     """
     if bits not in VALID_BITS:
         raise ValueError(f"decode_packed: unsupported bits={bits}")
@@ -484,13 +491,13 @@ def decode_packed(
 
     N, _ = codes.shape
     if bits == 2 and lut.shape[0] == 32:
-        if ms.shape != (n_blk * 20, N) or ms.dtype != np.uint8:
-            raise ValueError(f"decode_packed(stacked=False, HINT2 g8-m5): expected mscales u8 [{n_blk * 20}, {N}], got {ms.dtype} {list(ms.shape)}")
-        sel = unpack_mscales_g8_m5(np.ascontiguousarray(ms.T)).astype(np.intp)
+        if ms.shape != (N, n_blk * 20) or ms.dtype != np.uint8:
+            raise ValueError(f"decode_packed(stacked=False, HINT2 g8-m5): expected row-major mscales u8 [{N}, {n_blk * 20}], got {ms.dtype} {list(ms.shape)}")
+        sel = unpack_mscales_g8_m5(ms).astype(np.intp)
     elif lut.shape[0] > 16:
-        if ms.shape != (n_grp, N) or ms.dtype != np.uint8:
-            raise ValueError(f"decode_packed(stacked=False, 256-row): expected mscales u8 [{n_grp}, {N}], got {ms.dtype} {list(ms.shape)}")
-        sel = np.ascontiguousarray(ms.T, dtype=np.intp)
+        if ms.shape != (N, n_grp) or ms.dtype != np.uint8:
+            raise ValueError(f"decode_packed(stacked=False, 256-row): expected row-major mscales u8 [{N}, {n_grp}], got {ms.dtype} {list(ms.shape)}")
+        sel = ms.astype(np.intp)
     else:
         sel = (
             (ms.T.astype(np.uint64)[..., None] >> (np.arange(16, dtype=np.uint64) * np.uint64(4))) & np.uint64(15)
@@ -502,6 +509,7 @@ def _table_record_validate(
     rec: Dict[str, Any],
     expect_bits: Optional[int] = None,
     strict_v2: bool = False,
+    scope: str = "experts",
 ) -> Tuple[int, HalfBitsShiftLut, np.ndarray]:
     """Fail-closed validation of a `config.json` v2 scope record."""
     name = rec.get("table")
@@ -518,13 +526,13 @@ def _table_record_validate(
     if expect_bits is not None and f.bits != expect_bits:
         raise SystemExit(f"config.json: pack scope is {f.bits}-bit ({name}), requested --bits {expect_bits}")
     want_fmt = format_id(f.bits)
-    want_lay = layout_id(f.bits)
+    want_lay = trunk_layout_id(f.bits) if scope == "trunk" else layout_id(f.bits)
     if strict_v2 or "format" in rec:
         if rec.get("format") != want_fmt:
             raise SystemExit(f"config.json: format is {rec.get('format')!r}, want {want_fmt!r}")
     if strict_v2 or "layout" in rec:
         if rec.get("layout") != want_lay:
-            raise SystemExit(f"config.json: layout is {rec.get('layout')!r}, want {want_lay!r}")
+            raise SystemExit(f"config.json: {scope} layout is {rec.get('layout')!r}, want {want_lay!r}")
     if strict_v2 or "packing" in rec:
         if rec.get("packing") != "b256-plane":
             raise SystemExit(f"config.json: packing is {rec.get('packing')!r}, want 'b256-plane'")
@@ -559,7 +567,7 @@ def resolve_pack_specs(
             if not isinstance(rec, dict):
                 raise SystemExit(f"config.json: hint_v2.{sc} must be an object")
             want_sc_bits = expect_trunk_bits if (sc == "trunk" and expect_trunk_bits is not None) else expect_bits
-            bits, f, t = _table_record_validate(rec, expect_bits=want_sc_bits, strict_v2=True)
+            bits, f, t = _table_record_validate(rec, expect_bits=want_sc_bits, strict_v2=True, scope=sc)
             is_i8 = bool(rec.get("emit_as_hint8"))
             fmt_key = "expert_format" if sc == "experts" else "trunk_format"
             down_bits_val: Optional[int] = None
@@ -593,6 +601,12 @@ def resolve_pack_specs(
                 raise SystemExit(
                     f"config.json: hint4l_quant.{fmt_key} is {h4q.get(fmt_key)!r}, want {want_marker!r} for scope={sc}"
                 )
+            if sc == "trunk":
+                want_lay = "I8-H256-B256F" if is_i8 else trunk_layout_id(bits)
+                if "trunk_layout" in h4q and h4q.get("trunk_layout") != want_lay:
+                    raise SystemExit(
+                        f"config.json: hint4l_quant.trunk_layout is {h4q.get('trunk_layout')!r}, want {want_lay!r}"
+                    )
             out[sc] = (bits, t, f)
 
     # Fall through to legacy hint4_v2 or HINT4L experts when hint_v2 did not provide an experts record.
@@ -841,7 +855,9 @@ def build(a: argparse.Namespace) -> int:
                 raise SystemExit(f"{b}: expected mscales dtype uint8, got {ms.dtype}")
             if not np.all(np.isfinite(sc)):
                 raise SystemExit(f"{b}: non-finite scale produced")
-            if not np.array_equal(decode_packed(codes, ms, t_lut, t_bits, stacked=stacked), q):
+            # 2-D trunk mscales are stored row-major [N, (K/256)*M_B] (matching 3-D experts' [E, N, ...]).
+            ms_store = np.ascontiguousarray(ms.T) if not stacked else ms
+            if not np.array_equal(decode_packed(codes, ms_store, t_lut, t_bits, stacked=stacked), q):
                 raise SystemExit(f"{b}: the packed codes do not decode to the rounder's int8 values")
             err_val = h_error(rot, q, sc, h)
             if not math.isfinite(err_val):
@@ -864,7 +880,7 @@ def build(a: argparse.Namespace) -> int:
             else:
                 entries = [
                     (f"{b}.weight", "U8", list(codes.shape), codes.tobytes()),
-                    (f"{b}.mscales", "U8", list(ms.shape), ms.tobytes()),
+                    (f"{b}.mscales", "U8", list(ms_store.shape), ms_store.tobytes()),
                     (f"{b}.scales", "F32", list(sc.shape), sc.tobytes()),
                 ]
             repl[b] = entries
@@ -879,7 +895,7 @@ def build(a: argparse.Namespace) -> int:
         marker["expert_layout"] = "I8-H256-B256F" if emit_i8 else expert_layout_id(expert_bits, down_bits)
     if "trunk" in scopes:
         marker["trunk_format"] = "hint8" if emit_i8 else format_id(trunk_bits)
-        marker["trunk_layout"] = "I8-H256-B256F" if emit_i8 else layout_id(trunk_bits)
+        marker["trunk_layout"] = "I8-H256-B256F" if emit_i8 else trunk_layout_id(trunk_bits)
 
     tool_commit = qh._tool_commit()
     hint_v2_update: Dict[str, Any] = {}
@@ -889,7 +905,7 @@ def build(a: argparse.Namespace) -> int:
         rec: Dict[str, Any] = {
             "bits": sc_bits,
             "format": format_id(sc_bits),
-            "layout": layout_id(sc_bits),
+            "layout": trunk_layout_id(sc_bits) if sc == "trunk" else layout_id(sc_bits),
             "packing": "b256-plane",
             "emit_as_hint8": emit_i8,
             "table": sc_f.name,
@@ -1011,7 +1027,7 @@ def expand(a: argparse.Namespace) -> int:
                 want_m = [w_sh[0], w_sh[1], (K // 256) * ms_blk] if lut.shape[0] > 16 else [w_sh[0], w_sh[1], K // 256]
                 want_s = [w_sh[0], w_sh[1], K // 256]
             else:
-                want_m = [(K // 256) * ms_blk, w_sh[0]] if lut.shape[0] > 16 else [K // 256, w_sh[0]]
+                want_m = [w_sh[0], (K // 256) * ms_blk] if lut.shape[0] > 16 else [K // 256, w_sh[0]]
                 want_s = [K // 256, w_sh[0]]
             if m_sh != want_m or s_sh != want_s:
                 raise SystemExit(f"{b}: bad shapes mscales={m_sh} (want {want_m}), scales={s_sh} (want {want_s})")
@@ -1248,7 +1264,7 @@ def check(a: argparse.Namespace) -> int:
             want_s = [E, N, K // 256]
         else:
             N = w_sh[0]
-            want_m = [(K // 256) * ms_blk, N] if lut.shape[0] > 16 else [K // 256, N]
+            want_m = [N, (K // 256) * ms_blk] if lut.shape[0] > 16 else [K // 256, N]
             want_s = [K // 256, N]
         if m_sh != want_m or s_sh != want_s:
             bad.append(f"{b}: bad shapes mscales={m_sh} (want {want_m}), scales={s_sh} (want {want_s})")
