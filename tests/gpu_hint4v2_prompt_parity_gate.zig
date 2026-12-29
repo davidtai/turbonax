@@ -2656,6 +2656,24 @@ test "hint4v2 prompt parity: regime borders 511/512, 2048/2049, 5120/5121, 7168/
     const oc = qs.op_contract;
     const fmt = hyb.Hint4PromptFormat.hint4v2_s16d16;
 
+    // 0. Single-owner prompt picker (`selectHint4PromptPath`) across all borders and out-of-domain bounds.
+    for ([_]hyb.Hint4PromptStage{ .stage1, .stage2 }) |st| {
+        try std.testing.expectError(error.InvalidShape, hyb.selectHint4PromptPath(st, 16));
+        try std.testing.expectEqual(hyb.Hint4PromptPath.hybrid, try hyb.selectHint4PromptPath(st, 17));
+        try std.testing.expectEqual(hyb.Hint4PromptPath.hybrid, try hyb.selectHint4PromptPath(st, 511));
+        try std.testing.expectEqual(hyb.Hint4PromptPath.unpack_direct, try hyb.selectHint4PromptPath(st, 16383));
+        try std.testing.expectEqual(hyb.Hint4PromptPath.unpack_direct, try hyb.selectHint4PromptPath(st, 65536));
+        try std.testing.expectError(error.InvalidShape, hyb.selectHint4PromptPath(st, 65537));
+    }
+    try std.testing.expectEqual(hyb.Hint4PromptPath.coop_s1_ko32_f2, try hyb.selectHint4PromptPath(.stage1, 512));
+    try std.testing.expectEqual(hyb.Hint4PromptPath.coop_s1_ko32_f2, try hyb.selectHint4PromptPath(.stage1, 2048));
+    try std.testing.expectEqual(hyb.Hint4PromptPath.coop_s1_ko64_f1, try hyb.selectHint4PromptPath(.stage1, 2049));
+    try std.testing.expectEqual(hyb.Hint4PromptPath.coop_s1_ko64_f1, try hyb.selectHint4PromptPath(.stage1, 5120));
+    try std.testing.expectEqual(hyb.Hint4PromptPath.unpack_direct, try hyb.selectHint4PromptPath(.stage1, 5121));
+    try std.testing.expectEqual(hyb.Hint4PromptPath.coop_s2, try hyb.selectHint4PromptPath(.stage2, 512));
+    try std.testing.expectEqual(hyb.Hint4PromptPath.coop_s2, try hyb.selectHint4PromptPath(.stage2, 7168));
+    try std.testing.expectEqual(hyb.Hint4PromptPath.unpack_direct, try hyb.selectHint4PromptPath(.stage2, 7169));
+
     // 1. Border 511 / 512: Hybrid Cold/Hot S1 & S2 accept 511 and fail-closed on 512.
     for ([_]usize{ 511, 512 }) |m| {
         const tp: usize = m * TOPK;
