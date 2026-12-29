@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Fail-closed `op_contract` dispatcher for HINT4v2 (16s x 16d) G16 -> INT8 Unpack
-//! (`M = 5121..18432` paired with `encodeMoeCoopStage1DirectB256` / `encodeMoeCoopStage2Det5B256`).
+//! Fail-closed `op_contract` dispatcher for HINTv2 (16s x 16d: HINT4/HINT5/HINT6) G16 -> INT8 Unpack
+//! (paired with `encodeMoeCoopStage1DirectB256` / `encodeMoeCoopStage2Det5B256`).
 //!
 //! Ported from `Hint4lUnpackG16U64Core` (`UNPACK_V4=3`) with `0 B` SMEM, `0` barriers,
 //! `0` private allocas, and optional `grid_blocks` persistent stride for co-scheduled overlap.
@@ -15,7 +15,7 @@ const dispatch = @import("dispatch.zig");
 const hint4l_moe_hybrid = @import("hint4l_moe_hybrid.zig");
 
 const op_contract = qs.op_contract;
-pub const Hint4PromptFormat = hint4l_moe_hybrid.Hint4PromptFormat;
+pub const HintPromptFormat = hint4l_moe_hybrid.HintPromptFormat;
 
 pub const UNPACK_TG_THREADS: u32 = 256;
 pub const UNPACK_CHUNKS16_PER_THREAD: u32 = 32;
@@ -27,21 +27,35 @@ pub const UNPACK_S16D16_BUNDLE: qs.KernelBundle = .{
     .math_mode = fusion_gen.nax_int8_hint4v2_s16d16_unpack_g16_i8_metal_math_mode,
 };
 
-pub fn hint4v2UnpackBundle(fmt: Hint4PromptFormat) op_contract.Error!qs.KernelBundle {
+pub const UNPACK_HINT5_S16D16_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint5v2_s16d16_unpack_g16_i8_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint5v2_s16d16_unpack_g16_i8_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint5v2_s16d16_unpack_g16_i8_metal_math_mode,
+};
+
+pub const UNPACK_HINT6_S16D16_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint6v2_s16d16_unpack_g16_i8_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint6v2_s16d16_unpack_g16_i8_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint6v2_s16d16_unpack_g16_i8_metal_math_mode,
+};
+
+pub fn hint4v2UnpackBundle(fmt: HintPromptFormat) op_contract.Error!qs.KernelBundle {
     return switch (fmt) {
         .hint4l => error.InvalidDType,
         .hint4v2_s16d16 => UNPACK_S16D16_BUNDLE,
+        .hint5v2_s16d16 => UNPACK_HINT5_S16D16_BUNDLE,
+        .hint6v2_s16d16 => UNPACK_HINT6_S16D16_BUNDLE,
     };
 }
 
-pub fn prewarmHint4v2Unpack(dev: qs.Device, cache: *qs.PipelineCache, fmt: Hint4PromptFormat) dispatch.DispatchError!void {
+pub fn prewarmHint4v2Unpack(dev: qs.Device, cache: *qs.PipelineCache, fmt: HintPromptFormat) dispatch.DispatchError!void {
     const bundle = try hint4v2UnpackBundle(fmt);
     _ = try cache.getOrCompileBundle(dev, bundle);
 }
 
 pub const Hint4v2UnpackArg = enum(u8) { w_pack, m_scales, q_out };
 pub const Hint4v2UnpackMeta = struct {
-    format: Hint4PromptFormat,
+    format: HintPromptFormat,
     total_rows: u32,
     k_dim: u32,
 };
@@ -96,7 +110,7 @@ fn validateHint4v2UnpackDims(
 
     const rows: u64 = meta.total_rows;
     const k: u64 = meta.k_dim;
-    const w_need = try op_contract.checkedMulU64(rows, k / 2);
+    const w_need = try op_contract.checkedMulU64(rows, meta.format.weightBytesPerRow(meta.k_dim));
     const m_need = try op_contract.checkedMulU64(rows, meta.format.msLastDim(meta.k_dim));
     const q_need = try op_contract.checkedMulU64(rows, k);
     const total_chunks16 = try op_contract.checkedMulU64(rows, k / 16);
@@ -120,12 +134,16 @@ pub const HINT4V2_UNPACK_CONTRACT: op_contract.OpContract(Hint4v2UnpackArg, disp
         .m_scales = roArg(op_contract.Rank.range(1, 3), DT_U8),
         .q_out = woArg(op_contract.Rank.range(1, 3), DT_I8),
     }),
-    .kernels = .init(.{ .metal = &.{UNPACK_S16D16_BUNDLE.fn_name_z} }),
+    .kernels = .init(.{ .metal = &.{
+        UNPACK_S16D16_BUNDLE.fn_name_z,
+        UNPACK_HINT5_S16D16_BUNDLE.fn_name_z,
+        UNPACK_HINT6_S16D16_BUNDLE.fn_name_z,
+    } }),
     .dims = validateHint4v2UnpackDims,
 };
 
 pub const Hint4v2UnpackSpec = struct {
-    format: Hint4PromptFormat,
+    format: HintPromptFormat,
     w_pack: qs.Tensor,
     m_scales: qs.Tensor,
     q_out: qs.Tensor,
@@ -179,6 +197,15 @@ pub fn encodeHint4v2UnpackWithPso(
     comptime {
         if (@sizeOf(graphs.Hint4v2UnpackParams) != 12)
             @compileError("Hint4v2UnpackParams must be 12 bytes");
+        for ([_]fusion_tree.Root{
+            graphs.graph_nax_int8_hint5v2_s16d16_unpack_g16_i8.single,
+            graphs.graph_nax_int8_hint6v2_s16d16_unpack_g16_i8.single,
+        }) |r| {
+            if (paramsSlot(r) != paramsSlot(root_s16)) @compileError("hint unpack params slot mismatch");
+            for ([_][]const u8{ "w_pack", "m_scales", "q_out" }) |nm| {
+                if (bufSlot(r, nm) != bufSlot(root_s16, nm)) @compileError("hint unpack buffer slot mismatch: " ++ nm);
+            }
+        }
     }
 
     const launch_blocks: u32 = if (spec.grid_blocks > 0)
@@ -201,8 +228,10 @@ pub fn encodeHint4v2UnpackWithPso(
     const grid: [3]u32 = .{ launch_blocks, 1, 1 };
     const tg: [3]u32 = .{ UNPACK_TG_THREADS, 1, 1 };
     try enc.launchThreadgroups(v.ticket(), grid, tg);
+    const raw_name: []const u8 = bundle.fn_name_z;
+    const graph_name = if (std.mem.startsWith(u8, raw_name, "qs_fus__")) raw_name[8..] else raw_name;
     return .{
-        .graph_name = "nax_int8_hint4v2_s16d16_unpack_g16_i8",
+        .graph_name = graph_name,
         .grid = grid,
         .tg = tg,
         .metrics = .{
@@ -286,4 +315,27 @@ test "hint4v2_unpack: s16d16 contract accepts valid shapes and refuses mismatche
     var bad_alias = f_s16;
     bad_alias.set(.q_out, fakeFacts(&.{ 256, 1024, k }, .int8, 1, 0));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &bad_alias, .{ .format = .hint4v2_s16d16, .total_rows = rows, .k_dim = k }));
+
+    // HINT5v2 (K*5/8) & HINT6v2 (K*6/8): accept exact width, refuse wrong width and 8B misalignment on w_pack & m_scales.
+    for ([_]HintPromptFormat{ .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
+        const w_cols: usize = fmt.weightBytesPerRow(k);
+        const f_ok = op_contract.Facts(Hint4v2UnpackArg).init(.{
+            .w_pack = fakeFacts(&.{ 256, 1024, w_cols }, .uint8, 1, 0),
+            .m_scales = fakeFacts(&.{ 256, 1024, k / 16 }, .uint8, 2, 0),
+            .q_out = fakeFacts(&.{ 256, 1024, k }, .int8, 3, 0),
+        });
+        const v_ok = try op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f_ok, .{ .format = fmt, .total_rows = rows, .k_dim = k });
+        try std.testing.expectEqual(@as(u32, 4096), v_ok.dims.total_blocks);
+
+        // Wrong w_pack byte width (4-bit K/2 passed for 5/6-bit) fails closed.
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f_s16, .{ .format = fmt, .total_rows = rows, .k_dim = k }));
+
+        var bad_w8 = f_ok;
+        bad_w8.set(.w_pack, fakeFacts(&.{ 256, 1024, w_cols }, .uint8, 1, 8));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &bad_w8, .{ .format = fmt, .total_rows = rows, .k_dim = k }));
+
+        var bad_m8 = f_ok;
+        bad_m8.set(.m_scales, fakeFacts(&.{ 256, 1024, k / 16 }, .uint8, 2, 8));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &bad_m8, .{ .format = fmt, .total_rows = rows, .k_dim = k }));
+    }
 }

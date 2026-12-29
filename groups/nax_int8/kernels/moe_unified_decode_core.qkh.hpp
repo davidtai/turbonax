@@ -518,6 +518,7 @@ struct MoeHint8Decoder {
 struct Hint4TableLevels {
     QS_STATIC_CONSTEXPR bool kUsesTable = true;
     QS_STATIC_CONSTEXPR bool kMs8Bit = false;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = 4u;
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     static QS_DEVICE QS_FORCEINLINE float dot16_s1(
         uint2 pw, ulong m64, uint sub, const threadgroup float* lut_tg,
@@ -539,6 +540,7 @@ struct Hint4TableLevels {
 struct Hint4HalfBitsS16D16Levels {
     QS_STATIC_CONSTEXPR bool kUsesTable = false;
     QS_STATIC_CONSTEXPR bool kMs8Bit = Hint4v2S16D16Params::kMs8Bit;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = 4u;
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     static QS_DEVICE QS_FORCEINLINE float dot16_s1(
         uint2 pw, uint sel, uint, const threadgroup float*,
@@ -564,8 +566,35 @@ struct Hint4HalfBitsS16D16Levels {
 #endif
 };
 
+/// `HintV2PlaneLevels<Bits>`: width-parameterized HINT v2 (`b256-plane`, `16s x 16d`) for `Bits` in `{3, 5, 6}`.
+/// Uses `+0.0`-canonical decode (`HalfBitsPlaneDecode<Bits>::decode16_canonical`) matching `#301` `decode_packed`.
+template <qs_u32 Bits>
+struct HintV2PlaneLevels {
+    typedef HalfBitsPlaneDecode<Bits> Plane;
+    QS_STATIC_CONSTEXPR bool kUsesTable = false;
+    QS_STATIC_CONSTEXPR bool kMs8Bit = true;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = Bits;
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    static QS_DEVICE QS_FORCEINLINE float dot16_s1(
+        typename Plane::Pack16 pw, uint sel, uint, const threadgroup float*,
+        metal::float4 x0, metal::float4 x1, metal::float4 x2, metal::float4 x3
+    ) {
+        metal::float4 w0, w1, w2, w3;
+        Plane::decode16_canonical(pw, sel, w0, w1, w2, w3);
+        return ::qs_moeu_detail::CommonMath::h4_s1_dot16_wregs_f32(w0, w1, w2, w3, x0, x1, x2, x3);
+    }
+    static QS_DEVICE QS_FORCEINLINE float dot16_s2(
+        const device bfloat* act_row, uint k0, typename Plane::Pack16 pw, uchar sel, uint, const threadgroup float*
+    ) {
+        metal::float4 w0, w1, w2, w3;
+        Plane::decode16_canonical(pw, uint(sel), w0, w1, w2, w3);
+        return ::qs_moeu_detail::CommonMath::h4_s2_dot16(act_row + k0, w0, w1, w2, w3);
+    }
+#endif
+};
+
 /// HINT4 G16 packed 4-bit routed expert decoder (`[E, N, K/2] u8`, `[E, N, NB] u64` or `[E, N, K/16] u8`, `[E, N, NB] f32`),
-/// one shared loop for all level sources.
+/// one shared loop for all level sources (parameterized on `LevelsT::kBits` for `b256-plane` widths `{3, 4, 5, 6}`).
 template <typename LevelsT>
 struct MoeHint4G16Decoder {
     using Levels = LevelsT;
@@ -594,6 +623,7 @@ struct MoeHint4G16Decoder {
         thread float& out_u,
         bool no_prefetch = false
     ) {
+        if constexpr (LevelsT::kBits == 4u) {
         typedef typename ::qs_moeu_detail::Hint4MsTypes<LevelsT::kMs8Bit>::s1_t MsS1T;
         const uint nb = k_dim >> 8u;
         const uint n_tot = inter << 1u;
@@ -713,6 +743,110 @@ struct MoeHint4G16Decoder {
             out_g = metal::simd_sum(acc_g);
             out_u = metal::simd_sum(acc_u);
         }
+        } else {
+            typedef typename LevelsT::Plane Plane;
+            typedef typename Plane::Pack32 Pack32;
+            const uint nb = k_dim >> 8u;
+            const uint n_tot = inter << 1u;
+            const size_t k_row_bytes = size_t(nb) * size_t(Plane::kBlockBytes);
+            const size_t row_g = size_t(exp_id) * size_t(n_tot) + size_t(col);
+            const size_t row_u = row_g + size_t(inter);
+            const device uchar* wg_row = reinterpret_cast<const device uchar*>(b.qs__op_w_q) + row_g * k_row_bytes;
+            const device uchar* wu_row = reinterpret_cast<const device uchar*>(b.qs__op_w_q) + row_u * k_row_bytes;
+            const size_t ms_stride = size_t(nb << 3u);
+            const device ushort* msg = reinterpret_cast<const device ushort*>(b.qs__op_w_ms) + row_g * ms_stride;
+            const device ushort* msu = reinterpret_cast<const device ushort*>(b.qs__op_w_ms) + row_u * ms_stride;
+            const device float* wsg = reinterpret_cast<const device float*>(b.qs__op_w_s) + row_g * size_t(nb);
+            const device float* wsu = reinterpret_cast<const device float*>(b.qs__op_w_s) + row_u * size_t(nb);
+
+            const uint blk4 = lane >> 3u;
+            const uint chunk32 = lane & 7u;
+            const uint x_lane_off = (blk4 << 8u) + (chunk32 << 5u);
+            const uint sub0 = chunk32 << 1u;
+            const uint sub1 = sub0 + 1u;
+
+            if (no_prefetch) {
+                float acc_g = 0.0f;
+                float acc_u = 0.0f;
+                for (uint g0 = 0u; g0 < nb; g0 += 4u) {
+                    const uint g = g0 + blk4;
+                    const uint ms_off = (g << 3u) + chunk32;
+                    const Pack32 pwg_cur = Plane::load32(wg_row, g, chunk32);
+                    const Pack32 pwu_cur = Plane::load32(wu_row, g, chunk32);
+                    const ushort msg_cur = msg[ms_off];
+                    const ushort msu_cur = msu[ms_off];
+                    const float wsg_cur = wsg[g];
+                    const float wsu_cur = wsu[g];
+
+                    const device bfloat* xp = x_row + (g0 << 8u) + x_lane_off;
+                    metal::float4 x0, x1, x2, x3;
+                    ::qs_moeu_detail::CommonMath::load_x16_bf16(xp, x0, x1, x2, x3);
+                    const float dg0 = LevelsT::dot16_s1(Plane::sub0_of(pwg_cur), uint(msg_cur & 0xFFu), sub0, lut_tg, x0, x1, x2, x3);
+                    const float du0 = LevelsT::dot16_s1(Plane::sub0_of(pwu_cur), uint(msu_cur & 0xFFu), sub0, lut_tg, x0, x1, x2, x3);
+
+                    ::qs_moeu_detail::CommonMath::load_x16_bf16(xp + 16u, x0, x1, x2, x3);
+                    const float dg1 = LevelsT::dot16_s1(Plane::sub1_of(pwg_cur), uint(msg_cur >> 8u), sub1, lut_tg, x0, x1, x2, x3);
+                    const float du1 = LevelsT::dot16_s1(Plane::sub1_of(pwu_cur), uint(msu_cur >> 8u), sub1, lut_tg, x0, x1, x2, x3);
+
+                    acc_g = metal::fma(dg0 + dg1, wsg_cur, acc_g);
+                    acc_u = metal::fma(du0 + du1, wsu_cur, acc_u);
+                }
+                out_g = metal::simd_sum(acc_g);
+                out_u = metal::simd_sum(acc_u);
+            } else {
+                Pack32 pwg_cur = Plane::load32(wg_row, blk4, chunk32);
+                Pack32 pwu_cur = Plane::load32(wu_row, blk4, chunk32);
+                const uint ms_init = (blk4 << 3u) + chunk32;
+                ushort msg_cur = msg[ms_init];
+                ushort msu_cur = msu[ms_init];
+                float wsg_cur = wsg[blk4];
+                float wsu_cur = wsu[blk4];
+
+                float acc_g = 0.0f;
+                float acc_u = 0.0f;
+                for (uint g0 = 0u; g0 < nb; g0 += 4u) {
+                    Pack32 pwg_nxt = Plane::zero32();
+                    Pack32 pwu_nxt = Plane::zero32();
+                    ushort msg_nxt = 0u;
+                    ushort msu_nxt = 0u;
+                    float wsg_nxt = 0.0f;
+                    float wsu_nxt = 0.0f;
+                    const uint g0_nxt = g0 + 4u;
+                    if (g0_nxt < nb) {
+                        const uint g_nxt = g0_nxt + blk4;
+                        const uint ms_nxt = (g_nxt << 3u) + chunk32;
+                        pwg_nxt = Plane::load32(wg_row, g_nxt, chunk32);
+                        pwu_nxt = Plane::load32(wu_row, g_nxt, chunk32);
+                        msg_nxt = msg[ms_nxt];
+                        msu_nxt = msu[ms_nxt];
+                        wsg_nxt = wsg[g_nxt];
+                        wsu_nxt = wsu[g_nxt];
+                    }
+
+                    const device bfloat* xp = x_row + (g0 << 8u) + x_lane_off;
+                    metal::float4 x0, x1, x2, x3;
+                    ::qs_moeu_detail::CommonMath::load_x16_bf16(xp, x0, x1, x2, x3);
+                    const float dg0 = LevelsT::dot16_s1(Plane::sub0_of(pwg_cur), uint(msg_cur & 0xFFu), sub0, lut_tg, x0, x1, x2, x3);
+                    const float du0 = LevelsT::dot16_s1(Plane::sub0_of(pwu_cur), uint(msu_cur & 0xFFu), sub0, lut_tg, x0, x1, x2, x3);
+
+                    ::qs_moeu_detail::CommonMath::load_x16_bf16(xp + 16u, x0, x1, x2, x3);
+                    const float dg1 = LevelsT::dot16_s1(Plane::sub1_of(pwg_cur), uint(msg_cur >> 8u), sub1, lut_tg, x0, x1, x2, x3);
+                    const float du1 = LevelsT::dot16_s1(Plane::sub1_of(pwu_cur), uint(msu_cur >> 8u), sub1, lut_tg, x0, x1, x2, x3);
+
+                    acc_g = metal::fma(dg0 + dg1, wsg_cur, acc_g);
+                    acc_u = metal::fma(du0 + du1, wsu_cur, acc_u);
+
+                    pwg_cur = pwg_nxt;
+                    pwu_cur = pwu_nxt;
+                    msg_cur = msg_nxt;
+                    msu_cur = msu_nxt;
+                    wsg_cur = wsg_nxt;
+                    wsu_cur = wsu_nxt;
+                }
+                out_g = metal::simd_sum(acc_g);
+                out_u = metal::simd_sum(acc_u);
+            }
+        }
     }
 
     template <typename Bindings>
@@ -727,6 +861,7 @@ struct MoeHint4G16Decoder {
         uint half_sg,
         uint sub
     ) {
+        if constexpr (LevelsT::kBits == 4u) {
         typedef typename ::qs_moeu_detail::Hint4MsTypes<LevelsT::kMs8Bit>::s2_t MsS2T;
         const uint nb = inter >> 8u;
         const size_t row = size_t(exp_id) * size_t(h_dim) + size_t(col);
@@ -756,6 +891,36 @@ struct MoeHint4G16Decoder {
             );
         }
         return expert_acc;
+        } else {
+            typedef typename LevelsT::Plane Plane;
+            const uint nb = inter >> 8u;
+            const size_t row = size_t(exp_id) * size_t(h_dim) + size_t(col);
+            const device uchar* w_row = reinterpret_cast<const device uchar*>(b.qs__op_w_q) + row * (size_t(nb) * size_t(Plane::kBlockBytes));
+            const device uchar* ms_row = reinterpret_cast<const device uchar*>(b.qs__op_w_ms) + row * size_t(nb << 4u);
+            const device float* ws_row = reinterpret_cast<const device float*>(b.qs__op_w_s) + row * size_t(nb);
+            if (nb == 2u) {
+                const uint k0 = (half_sg << 8u) + (sub << 4u);
+                const typename Plane::Pack16 pw = Plane::load16(w_row, half_sg, sub);
+                const uchar ms_val = ms_row[(half_sg << 4u) + sub];
+                return metal::fma(
+                    LevelsT::dot16_s2(act_row, k0, pw, ms_val, sub, lut_tg),
+                    ws_row[half_sg],
+                    0.0f
+                );
+            }
+            float expert_acc = 0.0f;
+            for (uint g = half_sg; g < nb; g += 2u) {
+                const uint k0 = (g << 8u) + (sub << 4u);
+                const typename Plane::Pack16 pw = Plane::load16(w_row, g, sub);
+                const uchar ms_val = ms_row[(g << 4u) + sub];
+                expert_acc = metal::fma(
+                    LevelsT::dot16_s2(act_row, k0, pw, ms_val, sub, lut_tg),
+                    ws_row[g],
+                    expert_acc
+                );
+            }
+            return expert_acc;
+        }
     }
 #endif
 };
@@ -775,6 +940,8 @@ struct NAME { \
 
 QS_DEFINE_HINT4_DECODER(MoeHint4lDecoder, Hint4TableLevels)
 QS_DEFINE_HINT4_DECODER(MoeHint4v2S16D16Decoder, Hint4HalfBitsS16D16Levels)
+QS_DEFINE_HINT4_DECODER(MoeHint5v2S16D16Decoder, HintV2PlaneLevels<5u>)
+QS_DEFINE_HINT4_DECODER(MoeHint6v2S16D16Decoder, HintV2PlaneLevels<6u>)
 
 /// oQ4e Affine Q4-G64 Routed Expert Decoder (`[E, N, K/8] u32`, `[E, N, K/64] bf16` scales & biases).
 struct MoeAffineQ4G64Decoder {

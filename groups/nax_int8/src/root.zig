@@ -52,10 +52,13 @@ pub const encodeMoeDetI32FinDet5F32 = moe_det5_finalize.encodeMoeDetI32FinDet5F3
 pub const Det5BuildTableSpec = moe_det5_finalize.Det5BuildTableSpec;
 pub const Det5FinSharedBf16Spec = moe_det5_finalize.Det5FinSharedBf16Spec;
 pub const Det5FinF32Spec = moe_det5_finalize.Det5FinF32Spec;
-pub const Hint4PromptFormat = hint4l_moe_hybrid.Hint4PromptFormat;
-pub const Hint4PromptStage = hint4l_moe_hybrid.Hint4PromptStage;
-pub const Hint4PromptPath = hint4l_moe_hybrid.Hint4PromptPath;
-pub const selectHint4PromptPath = hint4l_moe_hybrid.selectHint4PromptPath;
+pub const HintFormatFacts = hint4l_moe_hybrid.HintFormatFacts;
+pub const HintPromptFormat = hint4l_moe_hybrid.HintPromptFormat;
+pub const HintPromptStage = hint4l_moe_hybrid.HintPromptStage;
+pub const HintPromptPath = hint4l_moe_hybrid.HintPromptPath;
+pub const HintPromptSelectError = hint4l_moe_hybrid.HintPromptSelectError;
+pub const hintFormatFacts = hint4l_moe_hybrid.hintFormatFacts;
+pub const selectHintPromptPath = hint4l_moe_hybrid.selectHintPromptPath;
 pub const hybridPromptBundles = hint4l_moe_hybrid.hybridPromptBundles;
 pub const prewarmHybridPrompt = hint4l_moe_hybrid.prewarmHybridPrompt;
 pub const coopPromptBundles = moe_coop_b256.coopPromptBundles;
@@ -66,16 +69,16 @@ pub const encodeHint4v2Unpack = hint4v2_unpack.encodeHint4v2Unpack;
 pub const encodeHint4v2UnpackWithPso = hint4v2_unpack.encodeHint4v2UnpackWithPso;
 pub const Hint4v2UnpackSpec = hint4v2_unpack.Hint4v2UnpackSpec;
 
-/// All 8 served prompt expert PSO bundles (4 Hybrid M=17..511 + 4 Inline Coop B256 M=512..7168) for `fmt`.
-pub fn hint4PromptBundles(fmt: Hint4PromptFormat) [8]qs.KernelBundle {
+/// All 8 served prompt expert PSO bundles (4 Hybrid M=17..511 + 4 Inline Coop B256) for `fmt`.
+pub fn hintPromptBundles(fmt: HintPromptFormat) [8]qs.KernelBundle {
     const h = hybridPromptBundles(fmt);
     const c = coopPromptBundles(fmt);
     return .{ h[0], h[1], h[2], h[3], c[0], c[1], c[2], c[3] };
 }
 
 /// Prewarm all served prompt expert PSOs for `fmt` at model load (`rt_jit == 0`),
-/// including the large-prefill (`M = 5121..18432`) HINT4v2 -> INT8 unpack PSO.
-pub fn prewarmHint4Prompt(dev: qs.Device, cache: *qs.PipelineCache, fmt: Hint4PromptFormat) dispatch.DispatchError!void {
+/// including the large-prefill G16 -> INT8 unpack PSO for HINTv2 formats.
+pub fn prewarmHintPrompt(dev: qs.Device, cache: *qs.PipelineCache, fmt: HintPromptFormat) dispatch.DispatchError!void {
     try prewarmHybridPrompt(dev, cache, fmt);
     try prewarmCoopPrompt(dev, cache, fmt);
     if (fmt != .hint4l) try prewarmHint4v2Unpack(dev, cache, fmt);
@@ -216,90 +219,130 @@ test {
     _ = moe_unified;
 }
 
-test "nax_int8: HINT4v2 s16d16 exact spec hex literals, safe math mode, and picker parity" {
+test "nax_int8: HINTv2 s16d16 exact spec hex literals, safe math mode, format facts, and picker parity" {
     const std = @import("std");
-    const want_kscale = "constexpr float kScale = 0x1.0f06b0p+14f;";
-    const want_kshift = "constexpr float kShift = 0x1.4a1c1ep+0f;";
+    const Cases = [_]struct {
+        fmt: HintPromptFormat,
+        tag: []const u8,
+        kscale: []const u8,
+        kshift: []const u8,
+    }{
+        .{
+            .fmt = .hint4v2_s16d16,
+            .tag = "hint4v2_s16d16",
+            .kscale = "0x1.0f06b0p+14f",
+            .kshift = "0x1.4a1c1ep+0f",
+        },
+        .{
+            .fmt = .hint5v2_s16d16,
+            .tag = "hint5v2_s16d16",
+            .kscale = "0x1.7e9caap+13f",
+            .kshift = "0x1.cfb9c8p-1f",
+        },
+        .{
+            .fmt = .hint6v2_s16d16,
+            .tag = "hint6v2_s16d16",
+            .kscale = "0x1.7f7e50p+13f",
+            .kshift = "0x1.4099bap-1f",
+        },
+    };
 
-    // Every served HINT4v2 s16d16 prompt bundle (4 Hybrid + 4 Coop + 1 Unpack) embeds the exact
-    // spec hex literals, and every Hybrid BF16 bundle (caller of decode8_scale_shift) compiles
-    // without fast math.
-    const h_bundles = hybridPromptBundles(.hint4v2_s16d16);
-    for (h_bundles) |b| {
-        const src = b.msl_source orelse return error.TestUnexpectedResult;
-        try std.testing.expect(b.math_mode == .mlx_safe or b.math_mode == .precise);
-        try std.testing.expect(std.mem.indexOf(u8, src, want_kscale) != null);
-        try std.testing.expect(std.mem.indexOf(u8, src, want_kshift) != null);
-    }
-    const c_bundles = coopPromptBundles(.hint4v2_s16d16);
-    for (c_bundles) |b| {
-        const src = b.msl_source orelse return error.TestUnexpectedResult;
-        try std.testing.expect(std.mem.indexOf(u8, src, want_kscale) != null);
-        try std.testing.expect(std.mem.indexOf(u8, src, want_kshift) != null);
-    }
-    const u_bundle = try hint4v2UnpackBundle(.hint4v2_s16d16);
-    const u_src = u_bundle.msl_source orelse return error.TestUnexpectedResult;
-    try std.testing.expect(std.mem.indexOf(u8, u_src, want_kscale) != null);
-    try std.testing.expect(std.mem.indexOf(u8, u_src, want_kshift) != null);
-
-    // Every served unified s16d16 bundle (s1, s1_router, s2) embeds the exact spec hex literals.
-    var unified_s16_count: usize = 0;
-    for (moeUnifiedAllServedBundles()) |b| {
-        const fn_name: []const u8 = b.fn_name_z;
-        if (std.mem.indexOf(u8, fn_name, "hint4v2_s16d16") != null) {
-            unified_s16_count += 1;
+    for (Cases) |tc| {
+        const h_bundles = hybridPromptBundles(tc.fmt);
+        for (h_bundles) |b| {
             const src = b.msl_source orelse return error.TestUnexpectedResult;
-            try std.testing.expect(std.mem.indexOf(u8, src, want_kscale) != null);
-            try std.testing.expect(std.mem.indexOf(u8, src, want_kshift) != null);
+            try std.testing.expect(b.math_mode == .mlx_safe or b.math_mode == .precise);
+            try std.testing.expect(std.mem.indexOf(u8, src, tc.kscale) != null);
+            try std.testing.expect(std.mem.indexOf(u8, src, tc.kshift) != null);
         }
+        const c_bundles = coopPromptBundles(tc.fmt);
+        for (c_bundles) |b| {
+            const src = b.msl_source orelse return error.TestUnexpectedResult;
+            try std.testing.expect(std.mem.indexOf(u8, src, tc.kscale) != null);
+            try std.testing.expect(std.mem.indexOf(u8, src, tc.kshift) != null);
+        }
+        const u_bundle = try hint4v2UnpackBundle(tc.fmt);
+        const u_src = u_bundle.msl_source orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.indexOf(u8, u_src, tc.kscale) != null);
+        try std.testing.expect(std.mem.indexOf(u8, u_src, tc.kshift) != null);
+
+        var unified_count: usize = 0;
+        for (moeUnifiedAllServedBundles()) |b| {
+            const fn_name: []const u8 = b.fn_name_z;
+            if (std.mem.indexOf(u8, fn_name, tc.tag) != null) {
+                unified_count += 1;
+                const src = b.msl_source orelse return error.TestUnexpectedResult;
+                try std.testing.expect(b.math_mode == .mlx_safe or b.math_mode == .precise);
+                try std.testing.expect(std.mem.indexOf(u8, src, tc.kscale) != null);
+                try std.testing.expect(std.mem.indexOf(u8, src, tc.kshift) != null);
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 3), unified_count);
     }
-    try std.testing.expectEqual(@as(usize, 3), unified_s16_count);
+
+    // Single-owner format facts match docs/formats/hint-v2.md (#301).
+    try std.testing.expectEqual(@as(u16, 128), hintFormatFacts(.hint4v2_s16d16).block_bytes);
+    try std.testing.expectEqual(@as(u16, 160), hintFormatFacts(.hint5v2_s16d16).block_bytes);
+    try std.testing.expectEqual(@as(u16, 192), hintFormatFacts(.hint6v2_s16d16).block_bytes);
+    try std.testing.expectEqualStrings("hint5v2-g16-m8", hintFormatFacts(.hint5v2_s16d16).format_name);
+    try std.testing.expectEqualStrings("hint6v2-g16-m8", hintFormatFacts(.hint6v2_s16d16).format_name);
+    try std.testing.expect(!hintFormatFacts(.hint5v2_s16d16).served_expert_prompt);
+    try std.testing.expect(!hintFormatFacts(.hint6v2_s16d16).served_expert_prompt);
 
     // Single-owner picker agrees with EVERY encoder's domain and variant selector at EVERY border.
-    // 1. Hybrid domain (17..511) for both stages.
     const hdom = hint4l_moe_hybrid.HINT4L_HYBRID_DOMAIN;
-    try std.testing.expectError(error.InvalidShape, selectHint4PromptPath(.stage1, hdom.min_m - 1));
-    try std.testing.expectError(error.InvalidShape, selectHint4PromptPath(.stage2, hdom.min_m - 1));
-    for ([_]u32{ hdom.min_m, hdom.max_m }) |m| {
-        try std.testing.expectEqual(Hint4PromptPath.hybrid, try selectHint4PromptPath(.stage1, m));
-        try std.testing.expectEqual(Hint4PromptPath.hybrid, try selectHint4PromptPath(.stage2, m));
+    for ([_]HintPromptFormat{ .hint4l, .hint4v2_s16d16 }) |fmt| {
+        // 1. Hybrid domain (17..511) for both stages.
+        try std.testing.expectError(error.InvalidShape, selectHintPromptPath(fmt, .stage1, hdom.min_m - 1));
+        try std.testing.expectError(error.InvalidShape, selectHintPromptPath(fmt, .stage2, hdom.min_m - 1));
+        for ([_]u32{ hdom.min_m, hdom.max_m }) |m| {
+            try std.testing.expectEqual(HintPromptPath.hybrid, try selectHintPromptPath(fmt, .stage1, m));
+            try std.testing.expectEqual(HintPromptPath.hybrid, try selectHintPromptPath(fmt, .stage2, m));
+        }
+
+        // 2. Coop S1 domain (`STAGE1_HINT4L_DOMAIN`, 512..5120) and `selectStage1Hint4lVariant` (2048/2049).
+        try std.testing.expectEqual(hdom.max_m + 1, STAGE1_HINT4L_DOMAIN.min_m);
+        for ([_]u32{ STAGE1_HINT4L_DOMAIN.min_m, STAGE1_HINT4L_KO32_MAX_M, STAGE1_HINT4L_KO32_MAX_M + 1, STAGE1_HINT4L_DOMAIN.max_m }) |m| {
+            const path = try selectHintPromptPath(fmt, .stage1, m);
+            const variant = selectStage1Hint4lVariant(m);
+            try std.testing.expectEqual(
+                if (variant == .ko32_f2) HintPromptPath.coop_s1_ko32_f2 else HintPromptPath.coop_s1_ko64_f1,
+                path,
+            );
+        }
+        try std.testing.expectEqual(HintPromptPath.unpack_direct, try selectHintPromptPath(fmt, .stage1, STAGE1_HINT4L_DOMAIN.max_m + 1));
+
+        // 3. Coop S2 domains (`STAGE2_HINT4L_BM32_DOMAIN`/`BM64_DOMAIN`, 512..7168) and `selectStage2Hint4lVariant` (1004/1005).
+        try std.testing.expectEqual(hdom.max_m + 1, STAGE2_HINT4L_BM32_DOMAIN.min_m);
+        try std.testing.expectEqual(STAGE2_HINT4L_BM32_DOMAIN.min_m, STAGE2_HINT4L_BM64_DOMAIN.min_m);
+        try std.testing.expectEqual(STAGE2_HINT4L_BM32_DOMAIN.max_m, STAGE2_HINT4L_BM64_DOMAIN.max_m);
+        for ([_]u32{ STAGE2_HINT4L_BM32_DOMAIN.min_m, STAGE2_HINT4L_BM32_MAX_M, STAGE2_HINT4L_BM32_MAX_M + 1, STAGE2_HINT4L_BM64_DOMAIN.max_m }) |m| {
+            const path = try selectHintPromptPath(fmt, .stage2, m);
+            const variant = selectStage2Hint4lVariant(m);
+            try std.testing.expectEqual(
+                if (variant == .bm32) HintPromptPath.coop_s2_bm32 else HintPromptPath.coop_s2_bm64,
+                path,
+            );
+        }
+        try std.testing.expectEqual(HintPromptPath.unpack_direct, try selectHintPromptPath(fmt, .stage2, STAGE2_HINT4L_BM64_DOMAIN.max_m + 1));
+
+        // 4. Direct B256 tile cap (63488 accepted, 63489 refused) matches `STAGE1_DOMAIN` and `STAGE2_BM64_DOMAIN`.
+        const max_m = graphs.COOP_B256_MAX_M;
+        try std.testing.expectEqual(@as(u32, 63488), max_m);
+        try std.testing.expect(prefill_route_sort.b256MaxTiles(max_m * graphs.PREFILL_ROUTER_TOPK) <= moe_coop_b256.STAGE1_DOMAIN.max_max_tiles);
+        try std.testing.expect(prefill_route_sort.b256MaxTiles(max_m * graphs.PREFILL_ROUTER_TOPK) <= moe_coop_b256.STAGE2_BM64_DOMAIN.max_max_tiles);
+        try std.testing.expect(prefill_route_sort.b256MaxTiles((max_m + 1) * graphs.PREFILL_ROUTER_TOPK) > moe_coop_b256.STAGE1_DOMAIN.max_max_tiles);
+        try std.testing.expect(prefill_route_sort.b256MaxTiles((max_m + 1) * graphs.PREFILL_ROUTER_TOPK) > moe_coop_b256.STAGE2_BM64_DOMAIN.max_max_tiles);
+        for ([_]HintPromptStage{ .stage1, .stage2 }) |st| {
+            try std.testing.expectEqual(HintPromptPath.unpack_direct, try selectHintPromptPath(fmt, st, max_m));
+            try std.testing.expectError(error.InvalidShape, selectHintPromptPath(fmt, st, max_m + 1));
+        }
     }
 
-    // 2. Coop S1 domain (`STAGE1_HINT4L_DOMAIN`, 512..5120) and `selectStage1Hint4lVariant` (2048/2049).
-    try std.testing.expectEqual(hdom.max_m + 1, STAGE1_HINT4L_DOMAIN.min_m);
-    for ([_]u32{ STAGE1_HINT4L_DOMAIN.min_m, STAGE1_HINT4L_KO32_MAX_M, STAGE1_HINT4L_KO32_MAX_M + 1, STAGE1_HINT4L_DOMAIN.max_m }) |m| {
-        const path = try selectHint4PromptPath(.stage1, m);
-        const variant = selectStage1Hint4lVariant(m);
-        try std.testing.expectEqual(
-            if (variant == .ko32_f2) Hint4PromptPath.coop_s1_ko32_f2 else Hint4PromptPath.coop_s1_ko64_f1,
-            path,
-        );
-    }
-    try std.testing.expectEqual(Hint4PromptPath.unpack_direct, try selectHint4PromptPath(.stage1, STAGE1_HINT4L_DOMAIN.max_m + 1));
-
-    // 3. Coop S2 domains (`STAGE2_HINT4L_BM32_DOMAIN`/`BM64_DOMAIN`, 512..7168) and `selectStage2Hint4lVariant` (1004/1005).
-    try std.testing.expectEqual(hdom.max_m + 1, STAGE2_HINT4L_BM32_DOMAIN.min_m);
-    try std.testing.expectEqual(STAGE2_HINT4L_BM32_DOMAIN.min_m, STAGE2_HINT4L_BM64_DOMAIN.min_m);
-    try std.testing.expectEqual(STAGE2_HINT4L_BM32_DOMAIN.max_m, STAGE2_HINT4L_BM64_DOMAIN.max_m);
-    for ([_]u32{ STAGE2_HINT4L_BM32_DOMAIN.min_m, STAGE2_HINT4L_BM32_MAX_M, STAGE2_HINT4L_BM32_MAX_M + 1, STAGE2_HINT4L_BM64_DOMAIN.max_m }) |m| {
-        const path = try selectHint4PromptPath(.stage2, m);
-        const variant = selectStage2Hint4lVariant(m);
-        try std.testing.expectEqual(
-            if (variant == .bm32) Hint4PromptPath.coop_s2_bm32 else Hint4PromptPath.coop_s2_bm64,
-            path,
-        );
-    }
-    try std.testing.expectEqual(Hint4PromptPath.unpack_direct, try selectHint4PromptPath(.stage2, STAGE2_HINT4L_BM64_DOMAIN.max_m + 1));
-
-    // 4. Direct B256 tile cap (63488 accepted, 63489 refused) matches `STAGE1_DOMAIN` and `STAGE2_BM64_DOMAIN`.
-    const max_m = graphs.COOP_B256_MAX_M;
-    try std.testing.expectEqual(@as(u32, 63488), max_m);
-    try std.testing.expect(prefill_route_sort.b256MaxTiles(max_m * graphs.PREFILL_ROUTER_TOPK) <= moe_coop_b256.STAGE1_DOMAIN.max_max_tiles);
-    try std.testing.expect(prefill_route_sort.b256MaxTiles(max_m * graphs.PREFILL_ROUTER_TOPK) <= moe_coop_b256.STAGE2_BM64_DOMAIN.max_max_tiles);
-    try std.testing.expect(prefill_route_sort.b256MaxTiles((max_m + 1) * graphs.PREFILL_ROUTER_TOPK) > moe_coop_b256.STAGE1_DOMAIN.max_max_tiles);
-    try std.testing.expect(prefill_route_sort.b256MaxTiles((max_m + 1) * graphs.PREFILL_ROUTER_TOPK) > moe_coop_b256.STAGE2_BM64_DOMAIN.max_max_tiles);
-    for ([_]Hint4PromptStage{ .stage1, .stage2 }) |st| {
-        try std.testing.expectEqual(Hint4PromptPath.unpack_direct, try selectHint4PromptPath(st, max_m));
-        try std.testing.expectError(error.InvalidShape, selectHint4PromptPath(st, max_m + 1));
+    // Unmeasured prompt widths (HINT5/HINT6 prior to M5 Ultra crossover timing) fail closed with named refusal.
+    for ([_]HintPromptFormat{ .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
+        for ([_]HintPromptStage{ .stage1, .stage2 }) |st| {
+            try std.testing.expectError(error.UnservedPromptWidth, selectHintPromptPath(fmt, st, 512));
+        }
     }
 }
