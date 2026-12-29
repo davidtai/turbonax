@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Single-owner split-attention non-finite contract (`QsSplitAttnRule`).
 //
-// Shared across `groups/qsa`, `groups/dflash2`, and `groups/attn` so every split-KV
-// attention producer and merge enforces one canonical state encoding and one finish rule:
+// Shared across `groups/qsa` and `groups/attn` so every split-KV attention producer and
+// merge enforces one canonical state encoding and one finish rule:
 //   1. Producer store (`canonical_ml`):
 //        - Normal active split (finite `l > 0`, finite `m`): `(m, l)`.
 //        - Empty split (finite `l == 0`, `m` finite sentinel or `-INFINITY`): `(-INFINITY, 0.0f)`.
@@ -12,16 +12,18 @@
 //        - Producer-backed merges (`QsaDecodeMergeCore`, `QsaDecodeMergeGateCore`,
 //          `SparseDecodeMergeCore`) accumulate `Z += w * l` unconditionally over all splits so
 //          producer-marked `(-INFINITY, qNaN)` propagates naturally via `0 * qNaN = NaN` with
-//          zero per-split checks in the `sg == 0` barrier path; `Dflash2AttnMergeLoader`
-//          propagates non-finite `s_sp` via `s_bad += 0.0f * s_sp` in pass 1 while skipping
-//          `m_sp` loads on empty splits; `merge_denom(z, true)` turns non-finite `z` into `qNaN`.
+//          zero per-split checks in the `sg == 0` barrier path; `merge_denom(z, true)` turns
+//          non-finite `z` into `qNaN`.
 //        - Direct-merge unserved paths (`QsaSmallSMergeCore`, `AttnLaneMergeBf16Core`)
 //          additionally check `ml_ok(m, l)` using bitwise IEEE-754 ops (zero selects, safe
 //          under safe and fast math modes) to catch non-canonical `(l == 0, m == NaN)`,
 //          `(l > 0, m non-finite)`, and `l < 0` or non-finite.
 //   3. Merge finish (`finish`, `finish_rcp`):
-//        - `finish(num, denom)` returns `num / denom` with NO zero test: when all visible scores
-//          were `-Inf` (or all splits empty), `Z == 0` and `num == 0` give `0 / 0 = NaN` (F1).
+//        - An empty split is `(-INFINITY, 0.0f)` while a poisoned split is `(-INFINITY, qNaN)`.
+//          When any split is active (`l > 0`), the max split has `w = 1` so `Z > 0`; when any
+//          split is poisoned, `Z` is `NaN`; `Z == 0.0f` holds iff every split is empty.
+//        - `finish(num, denom)` returns `0.0f` on `denom == 0.0f` (v1 reference for an empty
+//          head) and `num / denom` otherwise (so `Z == qNaN` or non-finite `num` yields `NaN`).
 //        - A merge may skip `pacc` accumulation only when `l == 0.0f` (never on `w == 0.0f`, F4).
 
 #ifndef QS_COMMON_SPLIT_ATTN_NONFINITE_QKH_HPP
@@ -76,14 +78,17 @@ struct QsSplitAttnRule {
         return (all_ml_ok && !qs_is_nonfinite_f32(z)) ? z : qs_qnan_f32();
     }
 
-    /// Rule 3c: Finalize merged output `num / denom` with NO zero test (`0 / 0 = NaN`, closes F1).
+    /// Rule 3c: Finalize merged output (`denom == 0.0f` for an all-empty head returns `0.0f`
+    /// matching v1; poisoned `denom == qNaN` returns `NaN`; finite `denom > 0` returns `num / denom`).
     static QS_DEVICE QS_FORCEINLINE float finish(float num, float denom) {
-        return num / denom;
+        return (denom == 0.0f) ? 0.0f : (num / denom);
     }
 
-    /// Rule 3c (reciprocal form for tiled row-multiply cores): finite `denom > 0` -> `1 / denom`,
-    /// otherwise (`denom == 0`, `qNaN`, `<= 0`) -> `qNaN`.
+    /// Rule 3c (reciprocal form for tiled row-multiply cores): `denom == 0.0f` -> `0.0f`
+    /// (all-empty head matches v1), finite `denom > 0` -> `1 / denom`, otherwise (`qNaN`,
+    /// `+/-Inf`, `< 0`) -> `qNaN`.
     static QS_DEVICE QS_FORCEINLINE float finish_rcp(float denom) {
+        if (denom == 0.0f) return 0.0f;
         return (!qs_is_nonfinite_f32(denom) && denom > 0.0f) ? (1.0f / denom) : qs_qnan_f32();
     }
 };

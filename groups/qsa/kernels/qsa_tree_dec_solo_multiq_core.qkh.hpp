@@ -717,6 +717,14 @@ struct QsaTreeDecSoloMultiqCore {
                 device float* pa = pacc + pidx * 256 + (long)lane * 8;
                 *reinterpret_cast<device float4*>(pa) = st.a0;
                 *reinterpret_cast<device float4*>(pa + 4) = st.a1;
+                if (st.l == 0.0f) {
+                    const long q_base_w = q_base0 + (long)w * q_st2;
+                    const device bfloat* qp = qb + q_base_w + long(lane * 8u);
+                    bool q_nf = false;
+#pragma clang loop unroll(full)
+                    for (int qi = 0; qi < 8; ++qi) q_nf |= qs_is_nonfinite_f32(float(qp[qi]));
+                    if (simd_any(q_nf)) st.l = qs_qnan_f32();
+                }
                 if (lane == 0u) {
                     const ::qs_hooks::QsSplitAttnRule::MlPair ml =
                         ::qs_hooks::QsSplitAttnRule::canonical_ml(st.m, st.l);

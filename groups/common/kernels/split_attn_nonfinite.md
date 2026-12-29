@@ -11,10 +11,10 @@
    - Exception: `AttnDenseSdpaUnifiedChainsCore` (`groups/qsa/kernels/qsa_dense_sdpa_unified_core.qkh.hpp`) stores raw `(max, sum)` with a `-FLT_MAX` sentinel into private scratch consumed solely by `AttnDenseSdpaUnifiedCombineCore` (`fast::exp(NaN) = NaN` and `0 * NaN = NaN` preserve NaN through the combine, and `qs_simd_max_nan_f32` preserves `+Inf` max).
 2. **Producer update**: every visible score reaches `l` via `exp2(s - m)` (or `exp(s - m)`). Zero-weight guards test only the score (`y == -INFINITY`) or lane mask, never `m` or `fmax` output.
 3. **Merge (`QsSplitAttnRule::ml_bad`, `ml_ok`, `merge_denom`, `finish`, `finish_rcp`)**:
-   - Producer-backed QSA decode merges (`QsaDecodeMergeCore`, `QsaDecodeMergeGateCore`, `SparseDecodeMergeCore`) accumulate `Z += w * l` unconditionally so producer-marked `(-INFINITY, qNaN)` propagates via `0 * qNaN = NaN` with zero per-split checks in the `sg == 0` barrier path, then finalize `Z` via `merge_denom(Z, true)`. `AttnDenseSdpaUnifiedCombineCore` (`sum_exp <= n_keys <= 16384`) finalizes via `finish(v, sum_exp)` directly (`0 / 0 = NaN`, `v / NaN = NaN`).
+   - Producer-backed QSA decode merges (`QsaDecodeMergeCore`, `QsaDecodeMergeGateCore`, `SparseDecodeMergeCore`) accumulate `Z += w * l` unconditionally so producer-marked `(-INFINITY, qNaN)` propagates via `0 * qNaN = NaN` with zero per-split checks in the `sg == 0` barrier path, then finalize `Z` via `merge_denom(Z, true)`. `AttnDenseSdpaUnifiedCombineCore` (`sum_exp <= n_keys <= 16384`) finalizes via `finish(v, sum_exp)` directly (`0.0f` when `sum_exp == 0`, `v / NaN = NaN`).
    - Direct-merge unserved paths (`QsaSmallSMergeCore` and `AttnLaneMergeBf16Core`) validate each split with `ml_ok(m, l)`.
    - A merge may skip `pacc` accumulation only when `l == 0.0f`, never when `w == 0.0f`.
-   - `finish(num, denom)` divides `num / denom` with no zero test (`0 / 0 = NaN` when all visible scores were `-Inf` or all splits empty).
+   - `finish(num, denom)` returns `0.0f` when `denom == 0.0f` (all splits empty, matching v1) and `num / denom` otherwise (so poisoned `denom == qNaN` or non-finite `num` yields `NaN`). `finish_rcp(denom)` returns `0.0f` on `denom == 0.0f`, `1 / denom` on finite `denom > 0`, and `qNaN` otherwise.
 
 ## Included By
 

@@ -141,6 +141,15 @@ fn expectRowNaN(buf: []const u16, row_off: usize, d: usize, label: []const u8) !
     }
 }
 
+fn expectRowZero(buf: []const u16, row_off: usize, d: usize, label: []const u8) !void {
+    for (buf[row_off .. row_off + d], 0..) |bits, c| {
+        if ((bits & 0x7FFF) != 0) {
+            std.debug.print("[FAIL {s}] c={d} got bf16=0x{x:0>4} (expected 0.0)\n", .{ label, c, bits });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
 fn expectRowAnyFinite(buf: []const u16, row_off: usize, d: usize, label: []const u8) !void {
     for (buf[row_off .. row_off + d]) |bits| {
         if (!isBf16NonFinite(bits)) return;
@@ -800,7 +809,7 @@ test "gpu-attn-nonfinite: Dflash2AttnPartCore split-K + Merge propagates kb=NaN 
 // Extended Split-Attention Non-Finite Contract Suite (MAP.md Tests 1..7 + #259)
 // =============================================================================
 
-test "gpu-attn-nonfinite: QsaSmallSMergeCore NS<=128 empty-split stale NaN/Inf in pacc does not poison valid output and all-empty returns NaN" {
+test "gpu-attn-nonfinite: QsaSmallSMergeCore NS<=128 empty-split stale NaN/Inf in pacc does not poison valid output and all-empty returns 0" {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
@@ -845,7 +854,7 @@ test "gpu-attn-nonfinite: QsaSmallSMergeCore NS<=128 empty-split stale NaN/Inf i
                 }
             }
         }
-        // Make row 0 completely empty (`l == 0, m == -Inf` on every split) -> Rule 3: MUST return NaN (`0/0`), NOT 0!
+        // Make row 0 completely empty (`l == 0, m == -Inf` on every split) -> v1 contract: MUST return 0.0f!
         for (0..ns) |sp| {
             pml_s[sp * 2 + 0] = -std.math.inf(f32);
             pml_s[sp * 2 + 1] = 0.0;
@@ -860,7 +869,7 @@ test "gpu-attn-nonfinite: QsaSmallSMergeCore NS<=128 empty-split stale NaN/Inf i
             _ = try cb.commitAndWait();
         }
         const got = out.hostSlice(u16).?;
-        try expectRowNaN(got, 0, d, "QsaSmallSMerge all-empty -> NaN (Rule 3)");
+        try expectRowZero(got, 0, d, "QsaSmallSMerge all-empty -> 0.0 (v1)");
         for (1..(hq * ql)) |r| {
             try std.testing.expectEqualSlices(u16, base[r * d .. (r + 1) * d], got[r * d .. (r + 1) * d]);
         }
@@ -885,14 +894,12 @@ test "gpu-attn-nonfinite: Merge contract (L1) across QsaDecodeMerge, MergeGate, 
         .{ .label = "l=-Inf", .m = 0.25, .l = -std.math.inf(f32), .clear_row = false },
         .{ .label = "m=NaN,l=1", .m = std.math.nan(f32), .l = 1.0, .clear_row = false },
         .{ .label = "m=+Inf,l=1", .m = std.math.inf(f32), .l = 1.0, .clear_row = false },
-        .{ .label = "all-empty (F1/Rule3)", .m = -std.math.inf(f32), .l = 0.0, .clear_row = true },
     };
     const l1_cases = [_]L1Case{
         .{ .label = "m=NaN,l=0 (L1)", .m = std.math.nan(f32), .l = 0.0, .clear_row = false },
         .{ .label = "m=-Inf,l=1 (L1)", .m = -std.math.inf(f32), .l = 1.0, .clear_row = false },
         .{ .label = "l=-1 (L1)", .m = 0.25, .l = -1.0, .clear_row = false },
         .{ .label = "l=-Inf (L1)", .m = 0.25, .l = -std.math.inf(f32), .clear_row = false },
-        .{ .label = "all-empty (F1/Rule3)", .m = -std.math.inf(f32), .l = 0.0, .clear_row = true },
     };
 
     // 1) QsaDecodeMergeCore (NS=64) + unconditional-Z mutant
@@ -1127,7 +1134,329 @@ test "gpu-attn-nonfinite: Merge contract (L1) across QsaDecodeMerge, MergeGate, 
     }
 }
 
-test "gpu-attn-nonfinite: F1 (K=-Inf, Q finite) across all served split-attention pairs + revert mutants" {
+test "gpu-attn-nonfinite: All-empty head (0.0) vs poisoned head (NaN) at NS=64 & NS=65 across all merge kernels + no-zero-test mutants" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const hq: usize = 16;
+    const d: usize = 256;
+
+    // 1) QsaDecodeMergeCore at NS=64 (kv_len=2048) and NS=65 (kv_len=2049):
+    //    head 2 all-empty (-Inf, 0.0f) -> 0.0f; head 5 poisoned (-Inf, qNaN) -> NaN; others bit-exact.
+    for ([_]u32{ 2048, 2049 }) |kv_len| {
+        try arena.reset();
+        const plan = try qsa.decode.QsaDecodeSplitPlan.init(kv_len, 512, 4);
+        const ns: usize = plan.n_splits;
+        const pacc = try arena.allocTensor(&.{ @intCast(hq), @intCast(ns), @intCast(d) }, .float32);
+        const pml = try arena.allocTensor(&.{ @intCast(hq), @intCast(ns), 2 }, .float32);
+        const out = try arena.allocTensor(&.{ 1, @intCast(hq), 1, @intCast(d) }, .bfloat16);
+        fillPaccPml(pacc.hostSlice(f32).?, pml.hostSlice(f32).?, hq, ns, d, 0xE0_1000 + ns);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.decode.encodeDecodeMerge(ctx.dev, &ctx.pipelines, &enc, .{ .pacc = pacc, .pml = pml, .out = out, .plan = plan });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const base = try allocator.dupe(u16, out.hostSlice(u16).?);
+        defer allocator.free(base);
+
+        // Mixed row: head 2 all-empty (with stale NaN/+Inf in pacc), head 5 poisoned (-Inf, qNaN).
+        const ps = pml.hostSlice(f32).?;
+        const pa = pacc.hostSlice(f32).?;
+        for (0..ns) |s| {
+            ps[(2 * ns + s) * 2 + 0] = -std.math.inf(f32);
+            ps[(2 * ns + s) * 2 + 1] = 0.0;
+            const stale: f32 = if (s % 2 == 0) std.math.nan(f32) else std.math.inf(f32);
+            @memset(pa[(2 * ns + s) * d .. (2 * ns + s + 1) * d], stale);
+        }
+        ps[(5 * ns + ns - 1) * 2 + 0] = -std.math.inf(f32);
+        ps[(5 * ns + ns - 1) * 2 + 1] = std.math.nan(f32);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.decode.encodeDecodeMerge(ctx.dev, &ctx.pipelines, &enc, .{ .pacc = pacc, .pml = pml, .out = out, .plan = plan });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const got = out.hostSlice(u16).?;
+        for (0..hq) |h| {
+            if (h == 2) {
+                try expectRowZero(got, h * d, d, "QsaDecodeMerge mixed all-empty -> 0");
+            } else if (h == 5) {
+                try expectRowNaN(got, h * d, d, "QsaDecodeMerge mixed poisoned -> NaN");
+            } else {
+                try std.testing.expectEqualSlices(u16, base[h * d .. (h + 1) * d], got[h * d .. (h + 1) * d]);
+            }
+        }
+
+        // Negative mutant: removing the `denom == 0.0f` check from `QsSplitAttnRule::finish` turns all-empty head 2 into NaN!
+        const mut_pso = try compilePatchedBundleFc(
+            allocator,
+            &ctx,
+            try plan.mergeBundle(),
+            &.none,
+            if (ns == 64) "empty_zero_decode_merge_ns64_no_zero_test" else "empty_zero_decode_merge_ns65_no_zero_test",
+            "return (denom == 0.0f) ? 0.0f : (num / denom);",
+            "return num / denom;",
+        );
+        const mp: qsa.graphs.DecodeMergeParams = .{ .hq = @intCast(hq) };
+        var cb_m = try ctx.beginCommandBuffer(false);
+        var enc_m = try cb_m.beginCompute();
+        try dispatchRawPso(&enc_m, mut_pso, &.{ pacc, pml }, &.{out}, qsa.graphs.DecodeMergeParams, &mp, .{ @intCast(hq), 1, 1 }, .{ 256, 1, 1 });
+        enc_m.end();
+        _ = try cb_m.commitAndWait();
+        try expectRowNaN(out.hostSlice(u16).?, 2 * d, d, "no-zero-test mutant turns all-empty into NaN");
+    }
+
+    // 2) QsaDecodeMergeGateCore at NS=64 & NS=65, both .bf16 & .fwht256_rot epilogues + no-zero-test mutant.
+    for ([_]usize{ 64, 65 }) |ns| {
+        for ([_]qsa.qsa_unified.OutEpilogueKind{ .bf16, .fwht256_rot }) |epi| {
+            try arena.reset();
+            const m_rows: usize = 2;
+            const pacc = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(hq), @intCast(ns), @intCast(d) }, .float32);
+            const pml = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(hq), @intCast(ns), 2 }, .float32);
+            const gate_in = try arena.allocTensor(&.{ @intCast(m_rows), 4096 }, .bfloat16);
+            const out = try arena.allocTensor(&.{ @intCast(m_rows), 4096 }, .bfloat16);
+            fillPaccPml(pacc.hostSlice(f32).?, pml.hostSlice(f32).?, m_rows * hq, ns, d, @as(u64, 0xE0_2000) + ns * 4 + @backingInt(epi));
+            @memset(gate_in.hostSlice(u16).?, BF16_POS_ONE);
+            const spec: qsa.qsa_unified.DecodeMergeGateSpec = .{
+                .pacc = pacc,
+                .pml = pml,
+                .gate_in = gate_in,
+                .out = if (epi == .bf16) out else null,
+                .x_rot = if (epi == .fwht256_rot) out else null,
+                .epilogue = epi,
+                .gate_mode = .pre_sigmoid_bf16,
+            };
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try qsa.qsa_unified.encodeDecodeMergeGate(ctx.dev, &ctx.pipelines, &enc, spec);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            const base = try allocator.dupe(u16, out.hostSlice(u16).?);
+            defer allocator.free(base);
+
+            const empty_slot: usize = 1 * hq + 3;
+            const poison_slot: usize = 1 * hq + 7;
+            const ps = pml.hostSlice(f32).?;
+            for (0..ns) |s| {
+                ps[(empty_slot * ns + s) * 2 + 0] = -std.math.inf(f32);
+                ps[(empty_slot * ns + s) * 2 + 1] = 0.0;
+            }
+            ps[(poison_slot * ns + ns - 1) * 2 + 0] = -std.math.inf(f32);
+            ps[(poison_slot * ns + ns - 1) * 2 + 1] = std.math.nan(f32);
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try qsa.qsa_unified.encodeDecodeMergeGate(ctx.dev, &ctx.pipelines, &enc, spec);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            const got = out.hostSlice(u16).?;
+            for (0..(m_rows * hq)) |slot| {
+                if (slot == empty_slot) {
+                    try expectRowZero(got, slot * d, d, "MergeGate mixed all-empty -> 0");
+                } else if (slot == poison_slot) {
+                    try expectRowNaN(got, slot * d, d, "MergeGate mixed poisoned -> NaN");
+                } else {
+                    try std.testing.expectEqualSlices(u16, base[slot * d .. (slot + 1) * d], got[slot * d .. (slot + 1) * d]);
+                }
+            }
+
+            if (epi == .fwht256_rot) {
+                const fc_mg = try qsa.qsa_unified.makeDecodeMergeGateFnConstants(4096, .pre_sigmoid_bf16, @intCast(ns));
+                const mut_mg = try compilePatchedBundleFc(
+                    allocator,
+                    &ctx,
+                    qsa.qsa_unified.MERGE_GATE_BUNDLES[@backingInt(epi)],
+                    &fc_mg,
+                    if (ns == 64) "empty_zero_merge_gate_rot_ns64_no_zero_test" else "empty_zero_merge_gate_rot_ns65_no_zero_test",
+                    "return (denom == 0.0f) ? 0.0f : (num / denom);",
+                    "return num / denom;",
+                );
+                var cb_m = try ctx.beginCommandBuffer(false);
+                var enc_m = try cb_m.beginCompute();
+                _ = try qsa.qsa_unified.encodeDecodeMergeGateWithPso(&enc_m, mut_mg, spec);
+                enc_m.end();
+                _ = try cb_m.commitAndWait();
+                try expectRowNaN(out.hostSlice(u16).?, empty_slot * d, d, "MergeGate rot no-zero-test mutant turns all-empty into NaN");
+            }
+        }
+    }
+
+    // 3) SparseDecodeMergeCore (NS=65): mixed all-empty head 3 -> 0, poisoned head 9 -> NaN.
+    {
+        try arena.reset();
+        const ns: usize = qsa.bf16.QSA_DECODE_MERGE_NS;
+        const pacc = try arena.allocTensor(&.{ @intCast(hq), @intCast(ns), @intCast(d) }, .float32);
+        const pml = try arena.allocTensor(&.{ @intCast(hq), @intCast(ns), 2 }, .float32);
+        const out = try arena.allocTensor(&.{ 1, @intCast(hq), 1, @intCast(d) }, .bfloat16);
+        fillPaccPml(pacc.hostSlice(f32).?, pml.hostSlice(f32).?, hq, ns, d, 0xE0_3000);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.bf16.encodeQsaGatherDecodeMerge(ctx.dev, &ctx.pipelines, &enc, .{ .pacc = pacc, .pml = pml, .out = out });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const base = try allocator.dupe(u16, out.hostSlice(u16).?);
+        defer allocator.free(base);
+
+        const ps = pml.hostSlice(f32).?;
+        for (0..ns) |s| {
+            ps[(3 * ns + s) * 2 + 0] = -std.math.inf(f32);
+            ps[(3 * ns + s) * 2 + 1] = 0.0;
+        }
+        ps[(9 * ns + ns - 1) * 2 + 0] = -std.math.inf(f32);
+        ps[(9 * ns + ns - 1) * 2 + 1] = std.math.nan(f32);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.bf16.encodeQsaGatherDecodeMerge(ctx.dev, &ctx.pipelines, &enc, .{ .pacc = pacc, .pml = pml, .out = out });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const got = out.hostSlice(u16).?;
+        for (0..hq) |h| {
+            if (h == 3) {
+                try expectRowZero(got, h * d, d, "SparseDecodeMerge mixed all-empty -> 0");
+            } else if (h == 9) {
+                try expectRowNaN(got, h * d, d, "SparseDecodeMerge mixed poisoned -> NaN");
+            } else {
+                try std.testing.expectEqualSlices(u16, base[h * d .. (h + 1) * d], got[h * d .. (h + 1) * d]);
+            }
+        }
+    }
+
+    // 4) QsaSmallSMergeCore at NS=64, NS=65 (fast path) and NS=136 (general path): mixed empty + poisoned.
+    {
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, qsa.verify_tree_sdpa.SMALL_S_MERGE_BUNDLE);
+        const ql: usize = 2;
+        for ([_]usize{ 64, 65, 136 }) |ns| {
+            try arena.reset();
+            const pacc = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), @intCast(d) }, .float32);
+            const pml = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), 2 }, .float32);
+            const out = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
+            fillPaccPml(pacc.hostSlice(f32).?, pml.hostSlice(f32).?, hq * ql, ns, d, 0xE0_4000 + ns);
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try qsa.verify_tree_sdpa.encodeSmallSMergeWithPso(&enc, pso, .{ .pacc = pacc, .pml = pml, .out = out });
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            const base = try allocator.dupe(u16, out.hostSlice(u16).?);
+            defer allocator.free(base);
+
+            const empty_r: usize = 2 * ql + 0;
+            const poison_r: usize = 2 * ql + 1;
+            const ps = pml.hostSlice(f32).?;
+            for (0..ns) |s| {
+                ps[(empty_r * ns + s) * 2 + 0] = -std.math.inf(f32);
+                ps[(empty_r * ns + s) * 2 + 1] = 0.0;
+            }
+            ps[(poison_r * ns + ns - 1) * 2 + 0] = -std.math.inf(f32);
+            ps[(poison_r * ns + ns - 1) * 2 + 1] = std.math.nan(f32);
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try qsa.verify_tree_sdpa.encodeSmallSMergeWithPso(&enc, pso, .{ .pacc = pacc, .pml = pml, .out = out });
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            const got = out.hostSlice(u16).?;
+            for (0..(hq * ql)) |r| {
+                if (r == empty_r) {
+                    try expectRowZero(got, r * d, d, "SmallSMerge mixed all-empty -> 0");
+                } else if (r == poison_r) {
+                    try expectRowNaN(got, r * d, d, "SmallSMerge mixed poisoned -> NaN");
+                } else {
+                    try std.testing.expectEqualSlices(u16, base[r * d .. (r + 1) * d], got[r * d .. (r + 1) * d]);
+                }
+            }
+        }
+    }
+
+    // 5) AttnLaneMergeBf16Core: mixed all-empty head (hk=0, g=1, node=0 -> 0.0) + poisoned head (hk=1, g=2, node=0 -> NaN).
+    {
+        try arena.reset();
+        const w: u32 = 4;
+        const plan = try attn.lane_attn.LanePlan.init(16, 2, w, 1028, 3);
+        const pa_rows: usize = @as(usize, plan.hkv) * @as(usize, plan.ca) * @as(usize, plan.rp);
+        const pb_rows: usize = @as(usize, plan.hkv) * @as(usize, plan.ncb) * @as(usize, w) * 16;
+        const poa = try arena.allocTensor(&.{@intCast(pa_rows * d)}, .float32);
+        const pma = try arena.allocTensor(&.{@intCast(pa_rows)}, .float32);
+        const pla = try arena.allocTensor(&.{@intCast(pa_rows)}, .float32);
+        const pob = try arena.allocTensor(&.{@intCast(pb_rows * d)}, .float32);
+        const pmb = try arena.allocTensor(&.{@intCast(pb_rows)}, .float32);
+        const plb = try arena.allocTensor(&.{@intCast(pb_rows)}, .float32);
+        const out = try arena.allocTensor(&.{ 1, 16, @intCast(w), @intCast(d) }, .bfloat16);
+        @memset(poa.hostSlice(f32).?, 0.5);
+        @memset(pma.hostSlice(f32).?, 0.25);
+        @memset(pla.hostSlice(f32).?, 1.5);
+        @memset(pob.hostSlice(f32).?, 0.25);
+        @memset(pmb.hostSlice(f32).?, 0.125);
+        @memset(plb.hostSlice(f32).?, 1.0);
+
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try attn.lane_attn.encodeLaneMerge(ctx.dev, &ctx.pipelines, &enc, .{ .poa = poa, .pma = pma, .pla = pla, .pob = pob, .pmb = pmb, .plb = plb, .out = out }, plan);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const base = try allocator.dupe(u16, out.hostSlice(u16).?);
+        defer allocator.free(base);
+
+        // Set (hk=0, g=1, node=0) -> all splits empty (-Inf, 0.0f) across both poa and pob.
+        for (0..plan.ca) |c| {
+            const ra = (0 * @as(usize, plan.ca) + c) * @as(usize, plan.rp) + 1 * @as(usize, w) + 0;
+            pma.hostSlice(f32).?[ra] = -std.math.inf(f32);
+            pla.hostSlice(f32).?[ra] = 0.0;
+        }
+        for (0..plan.ncb) |c| {
+            const rb = ((0 * @as(usize, plan.ncb) + c) * @as(usize, w) + 0) * 16 + 1;
+            pmb.hostSlice(f32).?[rb] = -std.math.inf(f32);
+            plb.hostSlice(f32).?[rb] = 0.0;
+        }
+        // Set (hk=1, g=2, node=0) -> one chunk poisoned (-Inf, qNaN) in poa.
+        const ra_p = (1 * @as(usize, plan.ca) + 0) * @as(usize, plan.rp) + 2 * @as(usize, w) + 0;
+        pma.hostSlice(f32).?[ra_p] = -std.math.inf(f32);
+        pla.hostSlice(f32).?[ra_p] = std.math.nan(f32);
+
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try attn.lane_attn.encodeLaneMerge(ctx.dev, &ctx.pipelines, &enc, .{ .poa = poa, .pma = pma, .pla = pla, .pob = pob, .pmb = pmb, .plb = plb, .out = out }, plan);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const got = out.hostSlice(u16).?;
+        const empty_h: usize = 0 * @as(usize, plan.gqa) + 1;
+        const poison_h: usize = 1 * @as(usize, plan.gqa) + 2;
+        for (0..16) |hh| {
+            for (0..w) |nn| {
+                const off = (hh * @as(usize, w) + nn) * d;
+                if (hh == empty_h and nn == 0) {
+                    try expectRowZero(got, off, d, "AttnLaneMerge mixed all-empty -> 0");
+                } else if (hh == poison_h and nn == 0) {
+                    try expectRowNaN(got, off, d, "AttnLaneMerge mixed poisoned -> NaN");
+                } else {
+                    try std.testing.expectEqualSlices(u16, base[off .. off + d], got[off .. off + d]);
+                }
+            }
+        }
+    }
+}
+
+test "gpu-attn-nonfinite: K=-Inf (Q finite) matches v1 0.0 across served split-attention pairs (indistinguishable from all-empty) + no-zero-test mutants" {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
@@ -1169,17 +1498,17 @@ test "gpu-attn-nonfinite: F1 (K=-Inf, Q finite) across all served split-attentio
         _ = try cb.commitAndWait();
         const got = out.hostSlice(u16).?;
         for (0..8) |h| for (got[h * d .. (h + 1) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
-        for (8..hq) |h| try expectRowNaN(got, h * d, d, "F1-K QsaDecodeParts+Merge");
+        for (8..hq) |h| try expectRowZero(got, h * d, d, "K=-Inf QsaDecodeParts+Merge -> 0 (v1)");
 
-        // Revert mutant: restoring `(denom == 0.0f) ? 0.0f : ...` in QsaDecodeMergeCore returns finite 0!
+        // No-zero-test mutant: removing `denom == 0.0f` in `QsSplitAttnRule::finish` turns v1 0.0 into NaN!
         const mut_pso = try compilePatchedBundleFc(
             allocator,
             &ctx,
             try plan.mergeBundle(),
             &.none,
-            "f1_decode_merge_zero_revert",
-            "const float out_val = ::qs_hooks::QsSplitAttnRule::finish((a0 + a1) + (a2 + a3), denom);",
-            "const float out_val = (denom == 0.0f) ? 0.0f : (((a0 + a1) + (a2 + a3)) / denom);",
+            "k_ninf_decode_merge_no_zero_test",
+            "return (denom == 0.0f) ? 0.0f : (num / denom);",
+            "return num / denom;",
         );
         const mp: qsa.graphs.DecodeMergeParams = .{ .hq = @intCast(hq) };
         var cb_m = try ctx.beginCommandBuffer(false);
@@ -1187,10 +1516,10 @@ test "gpu-attn-nonfinite: F1 (K=-Inf, Q finite) across all served split-attentio
         try dispatchRawPso(&enc_m, mut_pso, &.{ pacc, pml }, &.{out}, qsa.graphs.DecodeMergeParams, &mp, .{ 16, 1, 1 }, .{ 256, 1, 1 });
         enc_m.end();
         _ = try cb_m.commitAndWait();
-        try expectRowAnyFinite(out.hostSlice(u16).?, 8 * d, d, "f1_decode_merge_zero_revert");
+        try expectRowNaN(out.hostSlice(u16).?, 8 * d, d, "k_ninf_decode_merge_no_zero_test");
     }
 
-    // 2) QsaDecodeParts (batched, M=3) -> QsaDecodeMergeGate (.bf16 & .fwht256_rot) + revert mutant
+    // 2) QsaDecodeParts (batched, M=3) -> QsaDecodeMergeGate (.bf16 & .fwht256_rot) + no-zero-test mutant
     {
         try arena.reset();
         const m_rows: u32 = 3;
@@ -1235,20 +1564,20 @@ test "gpu-attn-nonfinite: F1 (K=-Inf, Q finite) across all served split-attentio
             const got = out.hostSlice(u16).?;
             for (0..m_rows) |r| {
                 for (0..8) |h| for (got[(r * hq + h) * d .. (r * hq + h + 1) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
-                for (8..hq) |h| try expectRowNaN(got, (r * hq + h) * d, d, "F1-K DecodePartsBatched+MergeGate");
+                for (8..hq) |h| try expectRowZero(got, (r * hq + h) * d, d, "K=-Inf DecodePartsBatched+MergeGate -> 0 (v1)");
             }
         }
 
-        // Revert mutant on MergeGate (.bf16)
+        // No-zero-test mutant on MergeGate (.bf16)
         const fc_mg = try qsa.qsa_unified.makeDecodeMergeGateFnConstants(4096, .pre_sigmoid_bf16, plan.n_splits);
         const mut_mg = try compilePatchedBundleFc(
             allocator,
             &ctx,
             qsa.qsa_unified.MERGE_GATE_BUNDLES[0],
             &fc_mg,
-            "f1_merge_gate_zero_revert",
-            "const float out_f32 = ::qs_hooks::QsSplitAttnRule::finish((a0 + a1) + (a2 + a3), denom);",
-            "const float out_f32 = (denom == 0.0f) ? 0.0f : (((a0 + a1) + (a2 + a3)) / denom);",
+            "k_ninf_merge_gate_no_zero_test",
+            "return (denom == 0.0f) ? 0.0f : (num / denom);",
+            "return num / denom;",
         );
         var cb_m = try ctx.beginCommandBuffer(false);
         var enc_m = try cb_m.beginCompute();
@@ -1262,7 +1591,7 @@ test "gpu-attn-nonfinite: F1 (K=-Inf, Q finite) across all served split-attentio
         });
         enc_m.end();
         _ = try cb_m.commitAndWait();
-        try expectRowAnyFinite(out.hostSlice(u16).?, 8 * d, d, "f1_merge_gate_zero_revert");
+        try expectRowNaN(out.hostSlice(u16).?, 8 * d, d, "k_ninf_merge_gate_no_zero_test");
     }
 
     // 3) QsaDecodeParts (tree, M=4, branching tree) -> QsaDecodeMergeGate (.bf16 & .fwht256_rot)
@@ -1316,12 +1645,12 @@ test "gpu-attn-nonfinite: F1 (K=-Inf, Q finite) across all served split-attentio
             const got = out.hostSlice(u16).?;
             for (0..m_rows) |r| {
                 for (0..8) |h| for (got[(r * hq + h) * d .. (r * hq + h + 1) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
-                for (8..hq) |h| try expectRowNaN(got, (r * hq + h) * d, d, "F1-K DecodePartsTree+MergeGate");
+                for (8..hq) |h| try expectRowZero(got, (r * hq + h) * d, d, "K=-Inf DecodePartsTree+MergeGate -> 0 (v1)");
             }
         }
     }
 
-    // 4) SparseDecodeParts -> SparseDecodeMerge (NS=65, F1 K=-Inf) + revert mutant
+    // 4) SparseDecodeParts -> SparseDecodeMerge (NS=65, K=-Inf -> 0 matching v1) + no-zero-test mutant
     {
         try arena.reset();
         const k_len: u32 = 2048;
@@ -1350,18 +1679,18 @@ test "gpu-attn-nonfinite: F1 (K=-Inf, Q finite) across all served split-attentio
         _ = try cb.commitAndWait();
         const got = out.hostSlice(u16).?;
         for (0..8) |h| for (got[h * d .. (h + 1) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
-        for (8..hq) |h| try expectRowNaN(got, h * d, d, "F1-K SparseDecodeParts+Merge");
+        for (8..hq) |h| try expectRowZero(got, h * d, d, "K=-Inf SparseDecodeParts+Merge -> 0 (v1)");
 
-        // Revert mutant on SparseDecodeMergeCore: restoring `(denom == 0.0f) ? 0.0f : ...` returns finite 0!
+        // No-zero-test mutant on SparseDecodeMergeCore: removing `denom == 0.0f` turns 0.0 into NaN!
         const sparse_merge_bundle = qsa.bf16.kernelBundle(.qsa_gather_decode_merge_bf16);
         const mut_sp = try compilePatchedBundleFc(
             allocator,
             &ctx,
             sparse_merge_bundle,
             &.none,
-            "f1_sparse_decode_merge_zero_revert",
-            "const float val = ::qs_hooks::QsSplitAttnRule::finish((a[0] + a[1]) + (a[2] + a[3]), denom);",
-            "const float val = (denom == 0.0f) ? 0.0f : (((a[0] + a[1]) + (a[2] + a[3])) / denom);",
+            "k_ninf_sparse_decode_merge_no_zero_test",
+            "return (denom == 0.0f) ? 0.0f : (num / denom);",
+            "return num / denom;",
         );
         @memset(out.hostSlice(u16).?, BF16_POS_ONE);
         var cb_m = try ctx.beginCommandBuffer(false);
@@ -1375,7 +1704,7 @@ test "gpu-attn-nonfinite: F1 (K=-Inf, Q finite) across all served split-attentio
         try enc_m.launchThreadgroups(ticket_m, .{ 16, 1, 1 }, .{ 256, 1, 1 });
         enc_m.end();
         _ = try cb_m.commitAndWait();
-        try expectRowAnyFinite(out.hostSlice(u16).?, 8 * d, d, "f1_sparse_decode_merge_zero_revert");
+        try expectRowNaN(out.hostSlice(u16).?, 8 * d, d, "k_ninf_sparse_decode_merge_no_zero_test");
     }
 }
 
@@ -1460,7 +1789,7 @@ test "gpu-attn-nonfinite: F1 (K=-Inf & Q=-Inf), K=NaN, and Q*K=+Inf on AttnDense
             .scratch = .{ .maxs = maxs, .sums = sums, .p1_outs = p1_outs, .p2_partials = p2_partials },
         };
 
-        // Sub-case A (F1-Q): Q[h=1, row=2, col=3] = -Inf with K[..., col=3] > 0 -> NaN!
+        // Sub-case A (all-scores -Inf via Q=-Inf): matches v1 0.0 (sum_exp == 0)!
         {
             const q_idx: usize = (1 * rows + 2) * d + 3;
             const saved = q.hostSlice(u16).?[q_idx];
@@ -1472,7 +1801,7 @@ test "gpu-attn-nonfinite: F1 (K=-Inf & Q=-Inf), K=NaN, and Q*K=+Inf on AttnDense
             _ = try cb.commitAndWait();
             q.hostSlice(u16).?[q_idx] = saved;
             const got = out.hostSlice(u16).?;
-            try expectRowNaN(got, (2 * hq + 1) * d, d, tc.label);
+            try expectRowZero(got, (2 * hq + 1) * d, d, tc.label);
             for (got[(2 * hq + 0) * d .. (2 * hq + 1) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
         }
 
@@ -1635,7 +1964,7 @@ test "gpu-attn-nonfinite: F1 (K=-Inf & Q=-Inf), K=NaN, and Q*K=+Inf on AttnDense
             }
         }
 
-        // Sub-case B (F1-K): Q finite, K[kvh=1, all visible, col=3] = -Inf -> heads 8..15 NaN!
+        // Sub-case B (K=-Inf, Q finite -> sum_exp == 0): heads 8..15 match v1 0.0!
         {
             for (0..kv_seq) |pos| k.hostSlice(u16).?[(1 * kv_seq + pos) * d + 3] = BF16_NEG_INF;
             if (k_cand) |kc| for (0..rows) |u| {
@@ -1649,14 +1978,12 @@ test "gpu-attn-nonfinite: F1 (K=-Inf & Q=-Inf), K=NaN, and Q*K=+Inf on AttnDense
             const got = out.hostSlice(u16).?;
             for (0..rows) |r| {
                 for (0..8) |h| for (got[(r * hq + h) * d .. (r * hq + h + 1) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
-                for (8..hq) |h| try expectRowNaN(got, (r * hq + h) * d, d, tc.label);
+                for (8..hq) |h| try expectRowZero(got, (r * hq + h) * d, d, tc.label);
             }
         }
 
-        // Revert mutant on Plan 1 linear bf16 combine: restoring `(denom == 0.0f) ? v : ...` turns F1-K finite!
+        // No-zero-test mutant on Plan 1 linear bf16 combine: removing `denom == 0.0f` turns all-empty into NaN!
         if (ci == 0) {
-            // Re-run with chains writing maxs/sums/p1_outs with all-empty sums (from F1-K above),
-            // but replace combine_p1_smem with the old zero-test guard AND raw -FLT_MAX sentinel.
             @memset(maxs.hostSlice(f32).?, -std.math.floatMax(f32));
             @memset(sums.hostSlice(f32).?, 0.0);
             @memset(p1_outs.?.hostSlice(f32).?, 0.0);
@@ -1666,9 +1993,9 @@ test "gpu-attn-nonfinite: F1 (K=-Inf & Q=-Inf), K=NaN, and Q*K=+Inf on AttnDense
                 &ctx,
                 qsa.qsa_unified.DENSE_SDPA_COMBINE_BUNDLES[0],
                 &fc_c,
-                "f1_dense_sdpa_combine_zero_revert",
-                "const float v = metal::simd_sum(smem[d_local * 32u + p1_swz_bank(d_local, simd_lid)] * factor);\n        return ::qs_hooks::QsSplitAttnRule::finish(v, denom);",
-                "const float v = metal::simd_sum(smem[d_local * 32u + p1_swz_bank(d_local, simd_lid)] * factor);\n        return (denom == 0.0f) ? v : (v / denom);",
+                "empty_zero_dense_sdpa_combine_no_zero_test",
+                "return (denom == 0.0f) ? 0.0f : (num / denom);",
+                "return num / denom;",
             );
             const mp: qsa.unified_graphs.DenseSdpaUnifiedCombineParams = .{ .h_total = @intCast(hq), .out_row_off = 0, .out_total_rows = rows };
             const root_p1c = qsa.unified_graphs.graph_qsa_dense_sdpa_u_p1_combine_bf16.single;
@@ -1685,7 +2012,7 @@ test "gpu-attn-nonfinite: F1 (K=-Inf & Q=-Inf), K=NaN, and Q*K=+Inf on AttnDense
             try enc_m.launchThreadgroups(tk_m, .{ 16, 4, rows }, .{ 256, 1, 1 });
             enc_m.end();
             _ = try cb_m.commitAndWait();
-            try expectRowAnyFinite(out.hostSlice(u16).?, 0, d, "f1_dense_sdpa_combine_zero_revert");
+            try expectRowNaN(out.hostSlice(u16).?, 0, d, "empty_zero_dense_sdpa_combine_no_zero_test");
         }
     }
 }
@@ -2043,7 +2370,7 @@ test "gpu-attn-nonfinite: QsaTreeDecSoloMultiqCore (q_len=2..8) K=NaN/+Inf, part
                 };
             }
 
-            // F1-K: K[kvh=1, all visible, col=3] = -Inf, Q finite
+            // K=-Inf, Q finite -> all scores -Inf -> matches v1 0.0 (while F1-Q above stays NaN via q_nf)
             {
                 for (0..p0) |pos| hk.hostSlice(u16).?[(1 * p0 + pos) * d + 3] = BF16_NEG_INF;
                 for (0..ql) |u| nk.hostSlice(u16).?[(1 * ql + u) * d + 3] = BF16_NEG_INF;
@@ -2057,7 +2384,7 @@ test "gpu-attn-nonfinite: QsaTreeDecSoloMultiqCore (q_len=2..8) K=NaN/+Inf, part
                 const got = out.hostSlice(u16).?;
                 for (0..hq) |h| for (0..ql) |w| {
                     const off = (h * ql + w) * d;
-                    if (h >= 8) try expectRowNaN(got, off, d, "TreeDecSolo F1-K") else try std.testing.expectEqualSlices(u16, base_out[off .. off + d], got[off .. off + d]);
+                    if (h >= 8) try expectRowZero(got, off, d, "TreeDecSolo K=-Inf -> 0 (v1)") else try std.testing.expectEqualSlices(u16, base_out[off .. off + d], got[off .. off + d]);
                 };
             }
         }
@@ -2457,7 +2784,7 @@ test "gpu-attn-nonfinite: F3 AttnLanePartial/Tail/Merge propagates full-chunk K=
     }
 }
 
-test "gpu-attn-nonfinite: F1 (K=-Inf & Q=-Inf) on AttnDenseNaxCore (single-pass & 2-pass)" {
+test "gpu-attn-nonfinite: AttnDenseNaxCore (2-pass) K=NaN -> NaN and K=-Inf (sum=0) -> 0.0 (v1)" {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
@@ -2485,7 +2812,6 @@ test "gpu-attn-nonfinite: F1 (K=-Inf & Q=-Inf) on AttnDenseNaxCore (single-pass 
     @memset(state_a.hostSlice(f32).?, 0.0);
     @memset(state_b.hostSlice(f32).?, 0.0);
     for (0..(h * ql)) |r| q.hostSlice(u16).?[r * dk + 3] = BF16_POS_QUARTER;
-    for (0..kl) |pos| k.hostSlice(u16).?[(1 * kl + pos) * dk + 3] = BF16_NEG_INF;
 
     const meta1: attn.nax_attention.DenseNaxMeta = .{
         .B = 1,
@@ -2514,15 +2840,33 @@ test "gpu-attn-nonfinite: F1 (K=-Inf & Q=-Inf) on AttnDenseNaxCore (single-pass 
     meta2.kb_begin = 1;
     meta2.kb_end = 2;
 
-    var cb = try ctx.beginCommandBuffer(false);
-    var enc = try cb.beginCompute();
-    _ = try attn.nax_attention.encodeDenseNax(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .sinks = sinks, .state_in = state_a, .out = out, .state_out = state_b }, meta1);
-    enc.memoryBarrierBuffers();
-    _ = try attn.nax_attention.encodeDenseNax(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .sinks = sinks, .state_in = state_b, .out = out, .state_out = state_a }, meta2);
-    enc.end();
-    _ = try cb.commitAndWait();
+    // 1) K=-Inf across kvh=1 -> sum_score == 0 -> finish_rcp(0.0f) == 0.0f (matches v1).
+    for (0..kl) |pos| k.hostSlice(u16).?[(1 * kl + pos) * dk + 3] = BF16_NEG_INF;
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try attn.nax_attention.encodeDenseNax(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .sinks = sinks, .state_in = state_a, .out = out, .state_out = state_b }, meta1);
+        enc.memoryBarrierBuffers();
+        _ = try attn.nax_attention.encodeDenseNax(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .sinks = sinks, .state_in = state_b, .out = out, .state_out = state_a }, meta2);
+        enc.end();
+        _ = try cb.commitAndWait();
+        const got = out.hostSlice(u16).?;
+        for (0..2) |hh| for (got[hh * ql * dv .. (hh + 1) * ql * dv]) |b| try std.testing.expect(!isBf16NonFinite(b));
+        for (2..4) |hh| for (0..ql) |rr| try expectRowZero(got, (hh * ql + rr) * dv, dv, "K=-Inf AttnDenseNax 2-pass -> 0 (v1)");
+    }
 
-    const got = out.hostSlice(u16).?;
-    for (0..2) |hh| for (got[hh * ql * dv .. (hh + 1) * ql * dv]) |b| try std.testing.expect(!isBf16NonFinite(b));
-    for (2..4) |hh| for (0..ql) |rr| try expectRowNaN(got, (hh * ql + rr) * dv, dv, "F1-K AttnDenseNax 2-pass");
+    // 2) K=NaN in kvh=1 -> poisoned (-Inf, qNaN) across pass 1 -> finish_rcp(qNaN) -> NaN.
+    for (0..kl) |pos| k.hostSlice(u16).?[(1 * kl + pos) * dk + 3] = BF16_QNAN;
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try attn.nax_attention.encodeDenseNax(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .sinks = sinks, .state_in = state_a, .out = out, .state_out = state_b }, meta1);
+        enc.memoryBarrierBuffers();
+        _ = try attn.nax_attention.encodeDenseNax(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .sinks = sinks, .state_in = state_b, .out = out, .state_out = state_a }, meta2);
+        enc.end();
+        _ = try cb.commitAndWait();
+        const got = out.hostSlice(u16).?;
+        for (0..2) |hh| for (got[hh * ql * dv .. (hh + 1) * ql * dv]) |b| try std.testing.expect(!isBf16NonFinite(b));
+        for (2..4) |hh| for (0..ql) |rr| try expectRowNaN(got, (hh * ql + rr) * dv, dv, "K=NaN AttnDenseNax 2-pass -> NaN");
+    }
 }

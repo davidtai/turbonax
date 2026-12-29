@@ -1023,6 +1023,15 @@ struct QsaDecodePartsCore {
             }
         }
 
+        const bool q_nf =
+            qs_is_nonfinite_f32(qf_lo.x) | qs_is_nonfinite_f32(qf_lo.y) |
+            qs_is_nonfinite_f32(qf_lo.z) | qs_is_nonfinite_f32(qf_lo.w) |
+            qs_is_nonfinite_f32(qf_hi.x) | qs_is_nonfinite_f32(qf_hi.y) |
+            qs_is_nonfinite_f32(qf_hi.z) | qs_is_nonfinite_f32(qf_hi.w);
+        if (metal::simd_any(q_nf)) {
+            m_acc = qs_qnan_f32();
+            l_acc = qs_qnan_f32();
+        }
         const long row_out = Loader::out_row_idx(p, row, head, NS, split);
         Store::store_partial(b, row_out, lane, acc_lo, acc_hi, m_acc, l_acc);
 #else

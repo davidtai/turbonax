@@ -428,6 +428,14 @@ struct QsaSmallSPartsCore {
         }
 
         if (row_ok) {
+            uint q_nf = 0u;
+            #define QSA_S9_Q_NF(id) q_nf |= uint(qs_is_nonfinite_f32(qf_##id.x)) | uint(qs_is_nonfinite_f32(qf_##id.y));
+            QSA_S9_FOR32(QSA_S9_Q_NF)
+            #undef QSA_S9_Q_NF
+            q_nf |= metal::simd_shuffle_xor(q_nf, ushort(1));
+            q_nf |= metal::simd_shuffle_xor(q_nf, ushort(8));
+            if (q_nf != 0u) sum_score = qs_qnan_f32();
+
             const int hq = hk * gqa + row;
             const long pidx = ((long)hq * (long)qL + (long)s) * (long)NSPLIT + (long)jsp;
             #define QSA_S9_STORE_O(id) StoreT::store_pacc2(b, pidx, int(sn), (id), of_##id);

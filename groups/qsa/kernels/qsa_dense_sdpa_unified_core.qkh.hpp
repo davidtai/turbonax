@@ -624,7 +624,7 @@ struct AttnDenseSdpaUnifiedCombineCore {
                 const float sum_lane = sums[c0 + simd_lid];
                 const float new_max = qs_simd_max_nan_f32(max_score);
                 const float factor = metal::fast::exp(max_score - new_max);
-                // `sum_exp` is bounded by `n_keys <= 16384` (never overflows); `NaN` and `0/0` propagate via `finish`.
+                // `sum_exp` is bounded by `n_keys <= 16384` (never overflows); `0` returns `0` and `NaN` propagates via `finish`.
                 const float sum_exp = metal::simd_sum(sum_lane * factor);
 
                 const uint dl0 = d4 * 4u;
@@ -751,7 +751,7 @@ struct AttnDenseSdpaUnifiedCombineCore {
                 const float sum_lane = sums[c0 + simd_lid];
                 const float new_max = qs_simd_max_nan_f32(max_score);
                 const float factor = metal::fast::exp(max_score - new_max);
-                // `sum_exp` is bounded by `n_keys <= 16384` (never overflows); `NaN` and `0/0` propagate via `finish`.
+                // `sum_exp` is bounded by `n_keys <= 16384` (never overflows); `0` returns `0` and `NaN` propagates via `finish`.
                 const float sum_exp = metal::simd_sum(sum_lane * factor);
 
                 const uint lane_hi = simd_lid >> 4;

@@ -424,6 +424,15 @@ struct QsaTreeDecodePartsCore {
                     acc_hi = metal::fma(float4(pi), vf.hi, acc_hi);
                 }
             }
+            const bool q_nf =
+                qs_is_nonfinite_f32(qf.lo.x) | qs_is_nonfinite_f32(qf.lo.y) |
+                qs_is_nonfinite_f32(qf.lo.z) | qs_is_nonfinite_f32(qf.lo.w) |
+                qs_is_nonfinite_f32(qf.hi.x) | qs_is_nonfinite_f32(qf.hi.y) |
+                qs_is_nonfinite_f32(qf.hi.z) | qs_is_nonfinite_f32(qf.hi.w);
+            if (metal::simd_any(q_nf)) {
+                m_acc = qs_qnan_f32();
+                l_acc = qs_qnan_f32();
+            }
         }
 
         const long pidx = ((long)head * (long)qL + (long)s) * (long)NS + (long)split;
