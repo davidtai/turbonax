@@ -1,6 +1,6 @@
 # HINT4 v2: table-free 4-bit formula weight format
 
-[Documentation](../README.md) · [HINT8](hint8.md) · [HINT4](hint4.md) · [Expert kernels](../kernels/hint4-moe.md) · [Quantizer](../../tools/quantize/README.md)
+[Documentation](../README.md) · [HINT8](hint8.md) · [HINT4](hint4.md) · [HINT v2 family](hint-v2.md) · [Expert kernels](../kernels/hint4-moe.md) · [Quantizer](../../tools/quantize/README.md)
 
 Date: 2026-12-28. Status: **Locked (`#268`)** — single unified **`16s × 16d`** (`halfbits-s384-o192-ns16-nd16-b13-d18-abs`, `4.625` bits/weight) format for both routed experts and PLE n-gram tables.
 

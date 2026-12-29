@@ -290,6 +290,9 @@ Run every test on a box with the quantizer venv, never on a laptop.
 | `tests/gpu_rounding_test.py`, `tests/hint8_gptq_gpu_test.py` | The GPU factor, act-order ties, padding, refusal; HINT4 and HINT8 GPTQ on planted Hessians against the reference |
 | `tests/gpu_rounding_parity.py` | The GPU rounders against the float64 reference on real tensors and real Hessians (codes, proxy, SQNR); needs data, see its header |
 | `tests/hessian_guards_test.py` | The Hessian guards: factor refusals, missing Hessians, records, act-order and the sweep-only switch |
+| `tests/hint4_v2_test.py` | HINT4 v2 without a GPU: the level table against f32 arithmetic, and `expand` and `check` with planted faults |
+| `tests/hint36_format_test.py` | The [HINT v2 family](../../docs/formats/hint-v2.md) without a GPU: names, constants, levels, bit positions and the refusal of wrong pack records, at 3 to 6 bits |
+| `tests/hint36_v2_test.py` | The family on the GPU: rounding at each width, packing against the CPU, and `hint_v2.py` end to end |
 | `quantize_hint4l.py --oracle` | Synthetic checkpoints end to end: round trips, GPTQ gains, splices and GPU parity |
 | `quantize_ple_ngram.py selftest` | The n-gram row formats' round trips, and GPTQ against RTN on its objective |
 | `tests/v1_check.py <pack>` | A pack against the HINT8/HINT4L standard; it needs a pack (the oracle runs it on a synthetic one) |
@@ -302,7 +305,9 @@ Run every test on a box with the quantizer venv, never on a laptop.
 | `collect_h1.py` | Collects the GPTQ Hessians (H1) from oMLX's BF16 forward; `compare` diffs two H1 directories |
 | `quantize_ple_ngram.py` | The PLE n-gram table: `assemble` puts a table next to a pack; `convert` and `table` rebuild one |
 | `hint_spec.py` | The HINT rules on the quantizer side: the rotation, the HINT8 and HINT4XL blocks and layouts, the HINT4XL table hash and the source guard |
-| `formats/block_lut.py` | The HINT4 tables, GPTQ's float64 factor (`_ldlq_factor`), pack and unpack |
+| `hint_v2.py`, `hint4_v2.py` | Rounds, packs, expands and checks the HINT v2 family at 3 to 6 bits, for experts and trunk linears; `hint4_v2.py` is its command line for HINT4 v2 experts only |
+| `formats/formula_lut.py` | The formula tables of the HINT v2 family, their constants and their names |
+| `formats/block_lut.py` | The HINT4 tables, GPTQ's float64 factor (`_ldlq_factor`), pack and unpack, and the `b256-plane` packing |
 | `formats/block_lm16.py` | A 16-level Lloyd-Max codebook whose scale constant the HINT4 rounders use |
 | `formats/common.py` | The H256 rotation in float64, baseline 4-bit formats and the error metrics |
 | `formats/trellis.py` | Trellis-coded 4-bit prototypes that the package exports; the quantizer does not write them |
