@@ -13,7 +13,7 @@ const config: gate_audit.Config = .{
     },
 };
 
-test "gate audit: every test binary in build.zig has a named test runner" {
+test "gate audit: every test binary in build.zig comes from addStrictTest" {
     try gate_audit.expectStrictRunners(std.testing.allocator, std.testing.io, config);
 }
 
