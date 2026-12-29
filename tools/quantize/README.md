@@ -295,7 +295,6 @@ which lists each tensor's format, size, SQNR and rounding, and the Hessian that 
 | `hint4l-g16-m8` | HINT4XL | `L4G16M8-H256-B256F`; needs `--lut-npy` with the `g16-m8-v1` table | 4.625 | Yes |
 | `hint4l-g8` | Not a standard format | `L4G8-H256-B256F` | 4.625 | No |
 | `hint4l-g16b` | Not a standard format | `L4G16` with a 2-bit bias per 16 weights | 4.500 | No |
-| `hint4l-g16-m6` | Not a standard format | `L4G16` with a table from `--lut-npy` | 4.500 | No |
 
 The bits per weight come from `target_bpw`. The tool checks the `--lut-npy` table of `hint4l-g16-m8` against the
 sha256 in `hint_spec.py` (`LUT_TABLE_SHA256`) and refuses any other table (`load_m8_lut`).
