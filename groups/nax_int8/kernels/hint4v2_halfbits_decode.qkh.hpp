@@ -200,6 +200,81 @@ template <qs_u32 Bits>
 struct HalfBitsPlaneDecode;
 
 template <>
+struct HalfBitsPlaneDecode<4u> {
+    typedef HintV2Params<4u> Params;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = 4u;
+    QS_STATIC_CONSTEXPR qs_u32 kBlockBytes = Params::kBlockBytes; // 128
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    struct Pack16 {
+        uint2 lo;
+    };
+    struct Pack32 {
+        uint4 lo;
+    };
+
+    static QS_DEVICE QS_FORCEINLINE Pack16 zero16() { return { uint2(0u) }; }
+    static QS_DEVICE QS_FORCEINLINE Pack32 zero32() { return { uint4(0u) }; }
+
+    static QS_DEVICE QS_FORCEINLINE Pack16 load16_at_blk(const device uchar* blk_ptr, uint sub) {
+        Pack16 p;
+        p.lo = reinterpret_cast<const device uint2*>(blk_ptr)[sub];
+        return p;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE Pack16 load16(const device uchar* w_row, uint blk, uint sub) {
+        return load16_at_blk(w_row + size_t(blk) * size_t(kBlockBytes), sub);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE Pack32 load32(const device uchar* w_row, uint blk, uint chunk32) {
+        const device uchar* blk_ptr = w_row + size_t(blk) * size_t(kBlockBytes);
+        Pack32 p;
+        p.lo = reinterpret_cast<const device uint4*>(blk_ptr)[chunk32];
+        return p;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE Pack16 sub0_of(Pack32 p) { return { p.lo.xy }; }
+    static QS_DEVICE QS_FORCEINLINE Pack16 sub1_of(Pack32 p) { return { p.lo.zw }; }
+
+    static QS_DEVICE QS_FORCEINLINE void decode16_raw(
+        Pack16 p, float s, float d,
+        thread metal::float4& w0, thread metal::float4& w1,
+        thread metal::float4& w2, thread metal::float4& w3
+    ) {
+        HalfBitsDecode::decode8_scale_shift_raw(p.lo.x, s, d, w0, w1);
+        HalfBitsDecode::decode8_scale_shift_raw(p.lo.y, s, d, w2, w3);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void decode16_canonical(
+        Pack16 p, uint sel,
+        thread metal::float4& w0, thread metal::float4& w1,
+        thread metal::float4& w2, thread metal::float4& w3
+    ) {
+        float s, d;
+        Params::decode_sd(sel, s, d);
+        HalfBitsDecode::decode16_scale_shift(p.lo, s, d, w0, w1, w2, w3);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void decode32_bf16_u4(
+        Pack32 p, uint sel0, uint sel1, threadgroup uint4* wdst
+    ) {
+        metal::float4 w0, w1, w2, w3;
+        decode16_canonical(sub0_of(p), sel0, w0, w1, w2, w3);
+        wdst[0] = uint4(as_type<uint2>(metal::vec<bfloat, 4>(w0)), as_type<uint2>(metal::vec<bfloat, 4>(w1)));
+        wdst[1] = uint4(as_type<uint2>(metal::vec<bfloat, 4>(w2)), as_type<uint2>(metal::vec<bfloat, 4>(w3)));
+        decode16_canonical(sub1_of(p), sel1, w0, w1, w2, w3);
+        wdst[2] = uint4(as_type<uint2>(metal::vec<bfloat, 4>(w0)), as_type<uint2>(metal::vec<bfloat, 4>(w1)));
+        wdst[3] = uint4(as_type<uint2>(metal::vec<bfloat, 4>(w2)), as_type<uint2>(metal::vec<bfloat, 4>(w3)));
+    }
+
+    static QS_DEVICE QS_FORCEINLINE uint4 unpack16_i8(Pack16 p, uint sel) {
+        float s, d;
+        Params::decode_sd(sel, s, d);
+        return HalfBitsDecode::unpack_chunk16_scale_shift_i8(p.lo, s, d);
+    }
+#endif
+};
+
+template <>
 struct HalfBitsPlaneDecode<5u> {
     typedef HintV2Params<5u> Params;
     QS_STATIC_CONSTEXPR qs_u32 kBits = 5u;

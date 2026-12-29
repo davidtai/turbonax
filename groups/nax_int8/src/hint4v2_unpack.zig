@@ -113,8 +113,29 @@ fn validateHint4v2UnpackDimsImpl(
 
     const rows: u64 = meta.total_rows;
     const k: u64 = meta.k_dim;
-    const w_need = try op_contract.checkedMulU64(rows, meta.format.weightBytesPerRow(meta.k_dim));
-    const m_need = try op_contract.checkedMulU64(rows, meta.format.msLastDim(meta.k_dim));
+    const w_cols: u32 = meta.format.weightBytesPerRow(meta.k_dim);
+    const ms_cols: u32 = meta.format.msLastDim(meta.k_dim);
+    // Reject transposed rank-2 `[K/16, N]` or rank-3 `[E, K/16, N]` layouts instead of matching by element count alone.
+    const checkUnpackShape = struct {
+        fn check(f: op_contract.ArgFacts, total_rows: u32, last_dim: u32) op_contract.Error!void {
+            if (f.ndim == 2) {
+                if (f.shape[0] != @as(i32, @intCast(total_rows)) or f.shape[1] != @as(i32, @intCast(last_dim))) {
+                    return error.InvalidShape;
+                }
+            } else if (f.ndim == 3) {
+                if (f.shape[2] != @as(i32, @intCast(last_dim))) return error.InvalidShape;
+                const d0 = try op_contract.checkedPosDimU32(f.shape[0]);
+                const d1 = try op_contract.checkedPosDimU32(f.shape[1]);
+                if (try op_contract.checkedMulU64(d0, d1) != total_rows) return error.InvalidShape;
+            }
+        }
+    }.check;
+    try checkUnpackShape(wf, meta.total_rows, w_cols);
+    try checkUnpackShape(mf, meta.total_rows, ms_cols);
+    try checkUnpackShape(qf, meta.total_rows, meta.k_dim);
+
+    const w_need = try op_contract.checkedMulU64(rows, w_cols);
+    const m_need = try op_contract.checkedMulU64(rows, ms_cols);
     const q_need = try op_contract.checkedMulU64(rows, k);
     const total_chunks16 = try op_contract.checkedMulU64(rows, k / 16);
     const total_blocks = std.math.cast(u32, (total_chunks16 + UNPACK_CHUNKS16_PER_TG - 1) / UNPACK_CHUNKS16_PER_TG) orelse
@@ -349,5 +370,44 @@ test "hint4v2_unpack: s16d16 contract accepts valid shapes and refuses mismatche
         var bad_m8 = f_ok;
         bad_m8.set(.m_scales, fakeFacts(&.{ 256, 1024, k / 16 }, .uint8, 2, 8));
         try std.testing.expectError(error.InvalidShape, validateHint4v2UnpackDimsImpl(&bad_m8, .{ .format = fmt, .total_rows = rows, .k_dim = k }, false));
+    }
+
+    // Rank-2 2D trunk layout: require row-major `m_scales = [N, K/16]` and refuse transposed `[K/16, N]` (`N != K/16`).
+    const trunk_n: usize = 2048;
+    const trunk_k: usize = 2048; // msLastDim = 128 != trunk_n
+    const f2d_h4 = op_contract.Facts(Hint4v2UnpackArg).init(.{
+        .w_pack = fakeFacts(&.{ trunk_n, HintPromptFormat.hint4v2_s16d16.weightBytesPerRow(trunk_k) }, .uint8, 1, 0),
+        .m_scales = fakeFacts(&.{ trunk_n, trunk_k / 16 }, .uint8, 2, 0),
+        .q_out = fakeFacts(&.{ trunk_n, trunk_k }, .int8, 3, 0),
+    });
+    _ = try op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f2d_h4, .{
+        .format = .hint4v2_s16d16,
+        .total_rows = trunk_n,
+        .k_dim = trunk_k,
+    });
+    var f2d_h4_transposed = f2d_h4;
+    f2d_h4_transposed.set(.m_scales, fakeFacts(&.{ trunk_k / 16, trunk_n }, .uint8, 2, 0));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f2d_h4_transposed, .{
+        .format = .hint4v2_s16d16,
+        .total_rows = trunk_n,
+        .k_dim = trunk_k,
+    }));
+    var f3d_h4_transposed = f_s16;
+    f3d_h4_transposed.set(.m_scales, fakeFacts(&.{ 256, k / 16, 1024 }, .uint8, 2, 0));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f3d_h4_transposed, .{
+        .format = .hint4v2_s16d16,
+        .total_rows = rows,
+        .k_dim = k,
+    }));
+    for ([_]HintPromptFormat{ .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
+        const f2d_ok = op_contract.Facts(Hint4v2UnpackArg).init(.{
+            .w_pack = fakeFacts(&.{ trunk_n, fmt.weightBytesPerRow(trunk_k) }, .uint8, 1, 0),
+            .m_scales = fakeFacts(&.{ trunk_n, fmt.msLastDim(trunk_k) }, .uint8, 2, 0),
+            .q_out = fakeFacts(&.{ trunk_n, trunk_k }, .int8, 3, 0),
+        });
+        _ = try validateHint4v2UnpackDimsImpl(&f2d_ok, .{ .format = fmt, .total_rows = trunk_n, .k_dim = trunk_k }, false);
+        var f2d_bad_ms = f2d_ok;
+        f2d_bad_ms.set(.m_scales, fakeFacts(&.{ fmt.msLastDim(trunk_k), trunk_n }, .uint8, 2, 0));
+        try std.testing.expectError(error.InvalidShape, validateHint4v2UnpackDimsImpl(&f2d_bad_ms, .{ .format = fmt, .total_rows = trunk_n, .k_dim = trunk_k }, false));
     }
 }
