@@ -71,6 +71,17 @@ struct HintV2PlaneUnpackLoader {
 #endif
 };
 
+struct Hint2v2G8M5UnpackLoader {
+    typedef HalfBitsPlaneDecode<2u> Plane;
+    QS_STATIC_CONSTEXPR bool kMs8Bit = true;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = 2u;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_u8 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_w_pack[ctx.col_idx];
+    }
+};
+
 struct Hint5v2S16D16UnpackLoader {
     typedef HintV2PlaneUnpackLoader<5u> Impl;
     typedef Impl::Plane Plane;
@@ -176,6 +187,32 @@ struct Hint4v2UnpackG16Core {
                         pw_cur = pw_nxt;
                         ms_cur = ms_nxt;
                     }
+                } else if constexpr (Loader::kBits == 2u) {
+                    typedef typename Loader::Plane Plane;
+                    typedef typename Plane::Pack16 Pack16;
+                    typedef typename Plane::Sel16 Sel16;
+                    const uint sub = lane & 15u;
+                    const size_t blk0 = base16 >> 4;
+                    const device uchar* w_blk_base = b.qs__op_w_pack + blk0 * size_t(Plane::kBlockBytes);
+                    const device uchar* ms_blk_base = b.qs__op_m_scales + blk0 * size_t(Plane::kMsBlockBytes);
+                    constexpr uint W_STEP_BYTES = 16u * Plane::kBlockBytes;
+                    constexpr uint MS_STEP_BYTES = 16u * Plane::kMsBlockBytes;
+                    device uint4* out_base = reinterpret_cast<device uint4*>(b.qs__op_q_out) + base16;
+                    Pack16 pw_cur = Plane::load16_at_blk(w_blk_base, sub);
+                    Sel16 sel_cur = Plane::load_sel16_at_blk(ms_blk_base, sub);
+#pragma clang loop unroll_count(4)
+                    for (uint u = 0u; u < CHUNKS16_PER_THREAD; ++u) {
+                        const uint off = u * 256u;
+                        Pack16 pw_nxt = Plane::zero16();
+                        Sel16 sel_nxt = { 0u, 0u };
+                        if (u + 1u < CHUNKS16_PER_THREAD) {
+                            pw_nxt = Plane::load16_at_blk(w_blk_base + size_t(u + 1u) * size_t(W_STEP_BYTES), sub);
+                            sel_nxt = Plane::load_sel16_at_blk(ms_blk_base + size_t(u + 1u) * size_t(MS_STEP_BYTES), sub);
+                        }
+                        out_base[off] = Plane::unpack16_i8(pw_cur, sel_cur);
+                        pw_cur = pw_nxt;
+                        sel_cur = sel_nxt;
+                    }
                 } else {
                     typedef typename Loader::Plane Plane;
                     typedef typename Plane::Pack16 Pack16;
@@ -217,6 +254,17 @@ struct Hint4v2UnpackG16Core {
                             const uint2 pw = Loader::loadPack16(b, idx16);
                             const uint sel = uint(Loader::loadMScaleU8(b, idx16));
                             Store::storeI8x16(b, idx16, Loader::unpack16(pw, sel));
+                        } else if constexpr (Loader::kBits == 2u) {
+                            typedef typename Loader::Plane Plane;
+                            const size_t b_idx = idx16 >> 4;
+                            const uint sub = uint(idx16 & 15u);
+                            const typename Plane::Pack16 pw = Plane::load16_at_blk(
+                                b.qs__op_w_pack + b_idx * size_t(Plane::kBlockBytes), sub
+                            );
+                            const typename Plane::Sel16 sel = Plane::load_sel16_at_blk(
+                                b.qs__op_m_scales + b_idx * size_t(Plane::kMsBlockBytes), sub
+                            );
+                            Store::storeI8x16(b, idx16, Plane::unpack16_i8(pw, sel));
                         } else {
                             typedef typename Loader::Plane Plane;
                             const typename Plane::Pack16 pw = Plane::load16_at_blk(

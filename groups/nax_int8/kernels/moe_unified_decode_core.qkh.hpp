@@ -593,8 +593,34 @@ struct HintV2PlaneLevels {
 #endif
 };
 
+/// `HintV2G8M5Levels`: HINT2 v2 (`b256-plane` 2-bit pair-interleaved + split-plane `20 B` G8 4s x 8d).
+/// Zero `-0.0` pairs across all 128 `(sel, code)` entries (`formula_lut.py:111-149`), so raw FMA+rint matches `#301` `decode_packed` bit-for-bit.
+struct HintV2G8M5Levels {
+    typedef HalfBitsPlaneDecode<2u> Plane;
+    QS_STATIC_CONSTEXPR bool kUsesTable = false;
+    QS_STATIC_CONSTEXPR bool kMs8Bit = true;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = 2u;
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    static QS_DEVICE QS_FORCEINLINE float dot16_s1(
+        Plane::Pack16 pw, Plane::Sel16 sel, uint, const threadgroup float*,
+        metal::float4 x0, metal::float4 x1, metal::float4 x2, metal::float4 x3
+    ) {
+        metal::float4 w0, w1, w2, w3;
+        Plane::decode16_raw(pw, sel, w0, w1, w2, w3);
+        return ::qs_moeu_detail::CommonMath::h4_s1_dot16_wregs_f32(w0, w1, w2, w3, x0, x1, x2, x3);
+    }
+    static QS_DEVICE QS_FORCEINLINE float dot16_s2(
+        const device bfloat* act_row, uint k0, Plane::Pack16 pw, Plane::Sel16 sel, uint, const threadgroup float*
+    ) {
+        metal::float4 w0, w1, w2, w3;
+        Plane::decode16_raw(pw, sel, w0, w1, w2, w3);
+        return ::qs_moeu_detail::CommonMath::h4_s2_dot16(act_row + k0, w0, w1, w2, w3);
+    }
+#endif
+};
+
 /// HINT4 G16 packed 4-bit routed expert decoder (`[E, N, K/2] u8`, `[E, N, NB] u64` or `[E, N, K/16] u8`, `[E, N, NB] f32`),
-/// one shared loop for all level sources (parameterized on `LevelsT::kBits` for `b256-plane` widths `{3, 4, 5, 6}`).
+/// one shared loop for all level sources (parameterized on `LevelsT::kBits` for `b256-plane` widths `{2, 3, 4, 5, 6}`).
 template <typename LevelsT>
 struct MoeHint4G16Decoder {
     using Levels = LevelsT;
@@ -743,6 +769,107 @@ struct MoeHint4G16Decoder {
             out_g = metal::simd_sum(acc_g);
             out_u = metal::simd_sum(acc_u);
         }
+        } else if constexpr (LevelsT::kBits == 2u) {
+            typedef typename LevelsT::Plane Plane;
+            typedef typename Plane::Pack32 Pack32;
+            typedef typename Plane::Sel32 Sel32;
+            const uint nb = k_dim >> 8u;
+            const uint n_tot = inter << 1u;
+            const size_t k_row_bytes = size_t(nb) * size_t(Plane::kBlockBytes);
+            const size_t ms_row_bytes = size_t(nb) * size_t(Plane::kMsBlockBytes);
+            const size_t row_g = size_t(exp_id) * size_t(n_tot) + size_t(col);
+            const size_t row_u = row_g + size_t(inter);
+            const device uchar* wg_row = reinterpret_cast<const device uchar*>(b.qs__op_w_q) + row_g * k_row_bytes;
+            const device uchar* wu_row = reinterpret_cast<const device uchar*>(b.qs__op_w_q) + row_u * k_row_bytes;
+            const device uchar* msg_row = reinterpret_cast<const device uchar*>(b.qs__op_w_ms) + row_g * ms_row_bytes;
+            const device uchar* msu_row = reinterpret_cast<const device uchar*>(b.qs__op_w_ms) + row_u * ms_row_bytes;
+            const device float* wsg = reinterpret_cast<const device float*>(b.qs__op_w_s) + row_g * size_t(nb);
+            const device float* wsu = reinterpret_cast<const device float*>(b.qs__op_w_s) + row_u * size_t(nb);
+
+            const uint blk4 = lane >> 3u;
+            const uint chunk32 = lane & 7u;
+            const uint x_lane_off = (blk4 << 8u) + (chunk32 << 5u);
+            const uint sub0 = chunk32 << 1u;
+            const uint sub1 = sub0 + 1u;
+
+            if (no_prefetch) {
+                float acc_g = 0.0f;
+                float acc_u = 0.0f;
+                for (uint g0 = 0u; g0 < nb; g0 += 4u) {
+                    const uint g = g0 + blk4;
+                    const Pack32 pwg_cur = Plane::load32(wg_row, g, chunk32);
+                    const Pack32 pwu_cur = Plane::load32(wu_row, g, chunk32);
+                    const Sel32 msg_cur = Plane::load_sel32(msg_row, g, chunk32);
+                    const Sel32 msu_cur = Plane::load_sel32(msu_row, g, chunk32);
+                    const float wsg_cur = wsg[g];
+                    const float wsu_cur = wsu[g];
+
+                    const device bfloat* xp = x_row + (g0 << 8u) + x_lane_off;
+                    metal::float4 x0, x1, x2, x3;
+                    ::qs_moeu_detail::CommonMath::load_x16_bf16(xp, x0, x1, x2, x3);
+                    const float dg0 = LevelsT::dot16_s1(Plane::sub0_of(pwg_cur), Plane::sel0_of(msg_cur), sub0, lut_tg, x0, x1, x2, x3);
+                    const float du0 = LevelsT::dot16_s1(Plane::sub0_of(pwu_cur), Plane::sel0_of(msu_cur), sub0, lut_tg, x0, x1, x2, x3);
+
+                    ::qs_moeu_detail::CommonMath::load_x16_bf16(xp + 16u, x0, x1, x2, x3);
+                    const float dg1 = LevelsT::dot16_s1(Plane::sub1_of(pwg_cur), Plane::sel1_of(msg_cur), sub1, lut_tg, x0, x1, x2, x3);
+                    const float du1 = LevelsT::dot16_s1(Plane::sub1_of(pwu_cur), Plane::sel1_of(msu_cur), sub1, lut_tg, x0, x1, x2, x3);
+
+                    acc_g = metal::fma(dg0 + dg1, wsg_cur, acc_g);
+                    acc_u = metal::fma(du0 + du1, wsu_cur, acc_u);
+                }
+                out_g = metal::simd_sum(acc_g);
+                out_u = metal::simd_sum(acc_u);
+            } else {
+                Pack32 pwg_cur = Plane::load32(wg_row, blk4, chunk32);
+                Pack32 pwu_cur = Plane::load32(wu_row, blk4, chunk32);
+                Sel32 msg_cur = Plane::load_sel32(msg_row, blk4, chunk32);
+                Sel32 msu_cur = Plane::load_sel32(msu_row, blk4, chunk32);
+                float wsg_cur = wsg[blk4];
+                float wsu_cur = wsu[blk4];
+
+                float acc_g = 0.0f;
+                float acc_u = 0.0f;
+                for (uint g0 = 0u; g0 < nb; g0 += 4u) {
+                    Pack32 pwg_nxt = Plane::zero32();
+                    Pack32 pwu_nxt = Plane::zero32();
+                    Sel32 msg_nxt = Plane::zero_sel32();
+                    Sel32 msu_nxt = Plane::zero_sel32();
+                    float wsg_nxt = 0.0f;
+                    float wsu_nxt = 0.0f;
+                    const uint g0_nxt = g0 + 4u;
+                    if (g0_nxt < nb) {
+                        const uint g_nxt = g0_nxt + blk4;
+                        pwg_nxt = Plane::load32(wg_row, g_nxt, chunk32);
+                        pwu_nxt = Plane::load32(wu_row, g_nxt, chunk32);
+                        msg_nxt = Plane::load_sel32(msg_row, g_nxt, chunk32);
+                        msu_nxt = Plane::load_sel32(msu_row, g_nxt, chunk32);
+                        wsg_nxt = wsg[g_nxt];
+                        wsu_nxt = wsu[g_nxt];
+                    }
+
+                    const device bfloat* xp = x_row + (g0 << 8u) + x_lane_off;
+                    metal::float4 x0, x1, x2, x3;
+                    ::qs_moeu_detail::CommonMath::load_x16_bf16(xp, x0, x1, x2, x3);
+                    const float dg0 = LevelsT::dot16_s1(Plane::sub0_of(pwg_cur), Plane::sel0_of(msg_cur), sub0, lut_tg, x0, x1, x2, x3);
+                    const float du0 = LevelsT::dot16_s1(Plane::sub0_of(pwu_cur), Plane::sel0_of(msu_cur), sub0, lut_tg, x0, x1, x2, x3);
+
+                    ::qs_moeu_detail::CommonMath::load_x16_bf16(xp + 16u, x0, x1, x2, x3);
+                    const float dg1 = LevelsT::dot16_s1(Plane::sub1_of(pwg_cur), Plane::sel1_of(msg_cur), sub1, lut_tg, x0, x1, x2, x3);
+                    const float du1 = LevelsT::dot16_s1(Plane::sub1_of(pwu_cur), Plane::sel1_of(msu_cur), sub1, lut_tg, x0, x1, x2, x3);
+
+                    acc_g = metal::fma(dg0 + dg1, wsg_cur, acc_g);
+                    acc_u = metal::fma(du0 + du1, wsu_cur, acc_u);
+
+                    pwg_cur = pwg_nxt;
+                    pwu_cur = pwu_nxt;
+                    msg_cur = msg_nxt;
+                    msu_cur = msu_nxt;
+                    wsg_cur = wsg_nxt;
+                    wsu_cur = wsu_nxt;
+                }
+                out_g = metal::simd_sum(acc_g);
+                out_u = metal::simd_sum(acc_u);
+            }
         } else {
             typedef typename LevelsT::Plane Plane;
             typedef typename Plane::Pack32 Pack32;
@@ -891,6 +1018,35 @@ struct MoeHint4G16Decoder {
             );
         }
         return expert_acc;
+        } else if constexpr (LevelsT::kBits == 2u) {
+            typedef typename LevelsT::Plane Plane;
+            const uint nb = inter >> 8u;
+            const size_t row = size_t(exp_id) * size_t(h_dim) + size_t(col);
+            const device uchar* w_row = reinterpret_cast<const device uchar*>(b.qs__op_w_q) + row * (size_t(nb) * size_t(Plane::kBlockBytes));
+            const device uchar* ms_row = reinterpret_cast<const device uchar*>(b.qs__op_w_ms) + row * (size_t(nb) * size_t(Plane::kMsBlockBytes));
+            const device float* ws_row = reinterpret_cast<const device float*>(b.qs__op_w_s) + row * size_t(nb);
+            if (nb == 2u) {
+                const uint k0 = (half_sg << 8u) + (sub << 4u);
+                const typename Plane::Pack16 pw = Plane::load16(w_row, half_sg, sub);
+                const typename Plane::Sel16 sel = Plane::load_sel16(ms_row, half_sg, sub);
+                return metal::fma(
+                    LevelsT::dot16_s2(act_row, k0, pw, sel, sub, lut_tg),
+                    ws_row[half_sg],
+                    0.0f
+                );
+            }
+            float expert_acc = 0.0f;
+            for (uint g = half_sg; g < nb; g += 2u) {
+                const uint k0 = (g << 8u) + (sub << 4u);
+                const typename Plane::Pack16 pw = Plane::load16(w_row, g, sub);
+                const typename Plane::Sel16 sel = Plane::load_sel16(ms_row, g, sub);
+                expert_acc = metal::fma(
+                    LevelsT::dot16_s2(act_row, k0, pw, sel, sub, lut_tg),
+                    ws_row[g],
+                    expert_acc
+                );
+            }
+            return expert_acc;
         } else {
             typedef typename LevelsT::Plane Plane;
             const uint nb = inter >> 8u;
@@ -939,6 +1095,7 @@ struct NAME { \
 };
 
 QS_DEFINE_HINT4_DECODER(MoeHint4lDecoder, Hint4TableLevels)
+QS_DEFINE_HINT4_DECODER(MoeHint2v2G8M5Decoder, HintV2G8M5Levels)
 QS_DEFINE_HINT4_DECODER(MoeHint4v2S16D16Decoder, Hint4HalfBitsS16D16Levels)
 QS_DEFINE_HINT4_DECODER(MoeHint5v2S16D16Decoder, HintV2PlaneLevels<5u>)
 QS_DEFINE_HINT4_DECODER(MoeHint6v2S16D16Decoder, HintV2PlaneLevels<6u>)

@@ -239,6 +239,59 @@ struct Stage2HintV2PlaneWeightHook {
 #endif
 };
 
+struct Stage2Hint2v2G8M5WeightHook {
+    typedef HalfBitsPlaneDecode<2u> Plane;
+    QS_STATIC_CONSTEXPR bool uses_tgp_b = true;
+    QS_STATIC_CONSTEXPR int kBK = 128;
+    QS_STATIC_CONSTEXPR bool kMs8Bit = true;
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void unpack_tile(
+        QS_CONST_REF(Bindings) b,
+        threadgroup int8_t* wb,
+        size_t row0,
+        size_t row1,
+        size_t row2,
+        size_t row3,
+        ulong,
+        ulong,
+        ulong,
+        ulong,
+        uint r_local,
+        uint c_in_row,
+        int g,
+        int hk,
+        int k_in
+    ) {
+        const size_t nb = size_t(k_in >> 8);
+        const size_t k_row_bytes = nb * size_t(Plane::kBlockBytes);
+        const size_t ms_row_bytes = nb * size_t(Plane::kMsBlockBytes);
+        const uint sub = uint(hk * 8) + c_in_row;
+        const device uchar* w_base = b.qs__op_w_dn_pack;
+        const device uchar* ms_base = reinterpret_cast<const device uchar*>(b.qs__op_ms_dn);
+
+        const Plane::Pack16 pw0 = Plane::load16(w_base + row0 * k_row_bytes, uint(g), sub);
+        const Plane::Pack16 pw1 = Plane::load16(w_base + row1 * k_row_bytes, uint(g), sub);
+        const Plane::Pack16 pw2 = Plane::load16(w_base + row2 * k_row_bytes, uint(g), sub);
+        const Plane::Pack16 pw3 = Plane::load16(w_base + row3 * k_row_bytes, uint(g), sub);
+
+        const Plane::Sel16 sel0 = Plane::load_sel16(ms_base + row0 * ms_row_bytes, uint(g), sub);
+        const Plane::Sel16 sel1 = Plane::load_sel16(ms_base + row1 * ms_row_bytes, uint(g), sub);
+        const Plane::Sel16 sel2 = Plane::load_sel16(ms_base + row2 * ms_row_bytes, uint(g), sub);
+        const Plane::Sel16 sel3 = Plane::load_sel16(ms_base + row3 * ms_row_bytes, uint(g), sub);
+
+        *reinterpret_cast<threadgroup uint4*>(wb + size_t(r_local) * size_t(kBK) + size_t(c_in_row) * 16u) =
+            Plane::unpack16_i8(pw0, sel0);
+        *reinterpret_cast<threadgroup uint4*>(wb + size_t(r_local + 32u) * size_t(kBK) + size_t(c_in_row) * 16u) =
+            Plane::unpack16_i8(pw1, sel1);
+        *reinterpret_cast<threadgroup uint4*>(wb + size_t(r_local + 64u) * size_t(kBK) + size_t(c_in_row) * 16u) =
+            Plane::unpack16_i8(pw2, sel2);
+        *reinterpret_cast<threadgroup uint4*>(wb + size_t(r_local + 96u) * size_t(kBK) + size_t(c_in_row) * 16u) =
+            Plane::unpack16_i8(pw3, sel3);
+    }
+#endif
+};
+
 struct Stage2Hint5v2S16D16WeightHook {
     typedef Stage2HintV2PlaneWeightHook<5u> Impl;
     QS_STATIC_CONSTEXPR bool uses_tgp_b = Impl::uses_tgp_b;
@@ -314,6 +367,20 @@ struct Stage2Bm64Hint4v2S16D16PolicyHook {
     QS_STATIC_CONSTEXPR int kBMIn = TNX_COOP_S2_BM_IN;
     QS_STATIC_CONSTEXPR int kSubN = kBMIn / kBM;
     typedef Stage2Hint4v2S16D16WeightHook weight_t;
+};
+
+struct Stage2Bm32Hint2v2G8M5PolicyHook {
+    QS_STATIC_CONSTEXPR int kBM = 32;
+    QS_STATIC_CONSTEXPR int kBMIn = TNX_COOP_S2_BM_IN;
+    QS_STATIC_CONSTEXPR int kSubN = kBMIn / kBM;
+    typedef Stage2Hint2v2G8M5WeightHook weight_t;
+};
+
+struct Stage2Bm64Hint2v2G8M5PolicyHook {
+    QS_STATIC_CONSTEXPR int kBM = 64;
+    QS_STATIC_CONSTEXPR int kBMIn = TNX_COOP_S2_BM_IN;
+    QS_STATIC_CONSTEXPR int kSubN = kBMIn / kBM;
+    typedef Stage2Hint2v2G8M5WeightHook weight_t;
 };
 
 struct Stage2Bm32Hint5v2S16D16PolicyHook {

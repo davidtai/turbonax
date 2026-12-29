@@ -723,6 +723,7 @@ pub const COOP_STAGE1_HINT4L_KO32_CONTRACT: op_contract.OpContract(CoopStage1Hin
     }),
     .kernels = .init(.{ .metal = &.{
         fusion_gen.nax_int8_moe_coop_stage1_hint4l_ko32_f2_b256_bf16_metal_fn,
+        fusion_gen.nax_int8_moe_coop_stage1_hint2v2_g8m5_ko32_f2_b256_bf16_metal_fn,
         fusion_gen.nax_int8_moe_coop_stage1_hint4v2_s16d16_ko32_f2_b256_bf16_metal_fn,
         fusion_gen.nax_int8_moe_coop_stage1_hint5v2_s16d16_ko32_f2_b256_bf16_metal_fn,
         fusion_gen.nax_int8_moe_coop_stage1_hint6v2_s16d16_ko32_f2_b256_bf16_metal_fn,
@@ -734,6 +735,7 @@ pub const COOP_STAGE1_HINT4L_KO64_CONTRACT: op_contract.OpContract(CoopStage1Hin
     .args = COOP_STAGE1_HINT4L_KO32_CONTRACT.args,
     .kernels = .init(.{ .metal = &.{
         fusion_gen.nax_int8_moe_coop_stage1_hint4l_ko64_f1_b256_bf16_metal_fn,
+        fusion_gen.nax_int8_moe_coop_stage1_hint2v2_g8m5_ko64_f1_b256_bf16_metal_fn,
         fusion_gen.nax_int8_moe_coop_stage1_hint4v2_s16d16_ko64_f1_b256_bf16_metal_fn,
         fusion_gen.nax_int8_moe_coop_stage1_hint5v2_s16d16_ko64_f1_b256_bf16_metal_fn,
         fusion_gen.nax_int8_moe_coop_stage1_hint6v2_s16d16_ko64_f1_b256_bf16_metal_fn,
@@ -765,6 +767,18 @@ pub const COOP_STAGE1_HINT4V2_S16D16_KO64_BUNDLE: qs.KernelBundle = .{
     .fn_name_z = fusion_gen.nax_int8_moe_coop_stage1_hint4v2_s16d16_ko64_f1_b256_bf16_metal_fn,
     .msl_source = fusion_gen.nax_int8_moe_coop_stage1_hint4v2_s16d16_ko64_f1_b256_bf16_metal_msl,
     .math_mode = fusion_gen.nax_int8_moe_coop_stage1_hint4v2_s16d16_ko64_f1_b256_bf16_metal_math_mode,
+};
+
+pub const COOP_STAGE1_HINT2V2_G8M5_KO32_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_moe_coop_stage1_hint2v2_g8m5_ko32_f2_b256_bf16_metal_fn,
+    .msl_source = fusion_gen.nax_int8_moe_coop_stage1_hint2v2_g8m5_ko32_f2_b256_bf16_metal_msl,
+    .math_mode = fusion_gen.nax_int8_moe_coop_stage1_hint2v2_g8m5_ko32_f2_b256_bf16_metal_math_mode,
+};
+
+pub const COOP_STAGE1_HINT2V2_G8M5_KO64_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_moe_coop_stage1_hint2v2_g8m5_ko64_f1_b256_bf16_metal_fn,
+    .msl_source = fusion_gen.nax_int8_moe_coop_stage1_hint2v2_g8m5_ko64_f1_b256_bf16_metal_msl,
+    .math_mode = fusion_gen.nax_int8_moe_coop_stage1_hint2v2_g8m5_ko64_f1_b256_bf16_metal_math_mode,
 };
 
 pub const COOP_STAGE1_HINT5V2_S16D16_KO32_BUNDLE: qs.KernelBundle = .{
@@ -800,6 +814,10 @@ pub fn stage1Hint4Bundle(fmt: HintPromptFormat, variant: Stage1Hint4lVariant) qs
         .hint4v2_s16d16 => switch (variant) {
             .ko32_f2 => COOP_STAGE1_HINT4V2_S16D16_KO32_BUNDLE,
             .ko64_f1 => COOP_STAGE1_HINT4V2_S16D16_KO64_BUNDLE,
+        },
+        .hint2v2_g8m5 => switch (variant) {
+            .ko32_f2 => COOP_STAGE1_HINT2V2_G8M5_KO32_BUNDLE,
+            .ko64_f1 => COOP_STAGE1_HINT2V2_G8M5_KO64_BUNDLE,
         },
         .hint5v2_s16d16 => switch (variant) {
             .ko32_f2 => COOP_STAGE1_HINT5V2_S16D16_KO32_BUNDLE,
@@ -859,6 +877,8 @@ pub fn encodeMoeCoopStage1Hint4lB256VariantWithPso(
             graphs.graph_nax_int8_moe_coop_stage1_hint4l_ko64_f1_b256_bf16.single,
             graphs.graph_nax_int8_moe_coop_stage1_hint4v2_s16d16_ko32_f2_b256_bf16.single,
             graphs.graph_nax_int8_moe_coop_stage1_hint4v2_s16d16_ko64_f1_b256_bf16.single,
+            graphs.graph_nax_int8_moe_coop_stage1_hint2v2_g8m5_ko32_f2_b256_bf16.single,
+            graphs.graph_nax_int8_moe_coop_stage1_hint2v2_g8m5_ko64_f1_b256_bf16.single,
             graphs.graph_nax_int8_moe_coop_stage1_hint5v2_s16d16_ko32_f2_b256_bf16.single,
             graphs.graph_nax_int8_moe_coop_stage1_hint5v2_s16d16_ko64_f1_b256_bf16.single,
             graphs.graph_nax_int8_moe_coop_stage1_hint6v2_s16d16_ko32_f2_b256_bf16.single,
@@ -1366,6 +1386,8 @@ pub const COOP_STAGE2_DET5_HINT4L_CONTRACT: op_contract.OpContract(CoopStage2Det
         fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64_metal_fn,
         fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm32_metal_fn,
         fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm64_metal_fn,
+        fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint2v2_g8m5_bm32_metal_fn,
+        fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint2v2_g8m5_bm64_metal_fn,
         fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint5v2_s16d16_bm32_metal_fn,
         fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint5v2_s16d16_bm64_metal_fn,
         fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint6v2_s16d16_bm32_metal_fn,
@@ -1396,6 +1418,18 @@ pub const COOP_STAGE2_HINT4V2_S16D16_BM64_BUNDLE: qs.KernelBundle = .{
     .fn_name_z = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm64_metal_fn,
     .msl_source = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm64_metal_msl,
     .math_mode = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm64_metal_math_mode,
+};
+
+pub const COOP_STAGE2_HINT2V2_G8M5_BM32_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint2v2_g8m5_bm32_metal_fn,
+    .msl_source = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint2v2_g8m5_bm32_metal_msl,
+    .math_mode = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint2v2_g8m5_bm32_metal_math_mode,
+};
+
+pub const COOP_STAGE2_HINT2V2_G8M5_BM64_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint2v2_g8m5_bm64_metal_fn,
+    .msl_source = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint2v2_g8m5_bm64_metal_msl,
+    .math_mode = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint2v2_g8m5_bm64_metal_math_mode,
 };
 
 pub const COOP_STAGE2_HINT5V2_S16D16_BM32_BUNDLE: qs.KernelBundle = .{
@@ -1431,6 +1465,10 @@ pub fn stage2Hint4Bundle(fmt: HintPromptFormat, variant: Stage2BmVariant) qs.Ker
         .hint4v2_s16d16 => switch (variant) {
             .bm32 => COOP_STAGE2_HINT4V2_S16D16_BM32_BUNDLE,
             .bm64 => COOP_STAGE2_HINT4V2_S16D16_BM64_BUNDLE,
+        },
+        .hint2v2_g8m5 => switch (variant) {
+            .bm32 => COOP_STAGE2_HINT2V2_G8M5_BM32_BUNDLE,
+            .bm64 => COOP_STAGE2_HINT2V2_G8M5_BM64_BUNDLE,
         },
         .hint5v2_s16d16 => switch (variant) {
             .bm32 => COOP_STAGE2_HINT5V2_S16D16_BM32_BUNDLE,
@@ -1497,6 +1535,8 @@ pub fn encodeMoeCoopStage2Det5Hint4lB256WithPso(
             graphs.graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32.single,
             graphs.graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm32.single,
             graphs.graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm64.single,
+            graphs.graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint2v2_g8m5_bm32.single,
+            graphs.graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint2v2_g8m5_bm64.single,
             graphs.graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint5v2_s16d16_bm32.single,
             graphs.graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint5v2_s16d16_bm64.single,
             graphs.graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint6v2_s16d16_bm32.single,
@@ -1962,14 +2002,18 @@ test "host: Coop Stage-1 HINT4L inline contract accepts min/max bounds and refus
         bad_s16_ws.set(.ws_gu, makeFacts(&.{ 2, 2 * INTER_DIM, S1_KG }, .float32, 5, 2));
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE1_HINT4L_CONTRACT, .metal, &bad_s16_ws, .hint4v2_s16d16));
 
-        // Unserved prompt widths (HINT5v2 & HINT6v2 prior to M5 Ultra border sweep) fail closed on
+        // Unserved prompt widths (HINT2v2, HINT5v2 & HINT6v2 prior to M5 Ultra border sweep) fail closed on
         // public dispatch (`UnservedPromptWidth`) and `op_contract` backstop (`InvalidDType`), while
-        // test-only `enforce_served = false` keeps their exact `K*B/8` width & 16 B alignment checks pinned.
-        for ([_]HintPromptFormat{ .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
+        // test-only `enforce_served = false` keeps their exact `K*B/8` width & byte-alignment checks pinned
+        // (including HINT2's 4 B `ms_gu` accept / 2 B `ms_gu` refuse).
+        for ([_]HintPromptFormat{ .hint2v2_g8m5, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
             try std.testing.expectError(error.UnservedPromptWidth, hint4l_moe_hybrid.requireServedPromptFormatDispatch(fmt));
             const wb: usize = fmt.weightBytesPerRow(K_DIM);
+            const mb: usize = fmt.msLastDim(K_DIM);
+            const bad_ms_al: usize = fmt.facts().ms_align_bytes / 2;
             var ok_w = ok_s16_al;
             ok_w.set(.w_gu_pack, makeFacts(&.{ 2, 2 * INTER_DIM, wb }, .uint8, 2, 0));
+            ok_w.set(.ms_gu, makeFacts(&.{ 2, 2 * INTER_DIM, mb }, .uint8, 3, 0));
             try std.testing.expectError(error.InvalidDType, op_contract.validate(&COOP_STAGE1_HINT4L_KO32_CONTRACT, .metal, &ok_w, fmt));
             try std.testing.expectError(error.InvalidDType, op_contract.validate(&COOP_STAGE1_HINT4L_KO64_CONTRACT, .metal, &ok_w, fmt));
             _ = try validateCoopStage1Hint4lDimsImpl(&ok_w, fmt, false);
@@ -1977,9 +2021,14 @@ test "host: Coop Stage-1 HINT4L inline contract accepts min/max bounds and refus
             var bad_w8 = ok_w;
             bad_w8.set(.w_gu_pack, makeFacts(&.{ 2, 2 * INTER_DIM, wb }, .uint8, 2, 8));
             try std.testing.expectError(error.InvalidShape, validateCoopStage1Hint4lDimsImpl(&bad_w8, fmt, false));
-            var bad_m8 = ok_w;
-            bad_m8.set(.ms_gu, makeFacts(&.{ 2, 2 * INTER_DIM, K_DIM / 16 }, .uint8, 3, 8));
-            try std.testing.expectError(error.InvalidShape, validateCoopStage1Hint4lDimsImpl(&bad_m8, fmt, false));
+            var bad_m = ok_w;
+            bad_m.set(.ms_gu, makeFacts(&.{ 2, 2 * INTER_DIM, mb }, .uint8, 3, bad_ms_al));
+            try std.testing.expectError(error.InvalidShape, validateCoopStage1Hint4lDimsImpl(&bad_m, fmt, false));
+            if (fmt == .hint2v2_g8m5) {
+                var ok_m4 = ok_w;
+                ok_m4.set(.ms_gu, makeFacts(&.{ 2, 2 * INTER_DIM, mb }, .uint8, 3, 4));
+                _ = try validateCoopStage1Hint4lDimsImpl(&ok_m4, fmt, false);
+            }
         }
     }
 
@@ -2135,23 +2184,32 @@ test "host: Coop Stage-2 DET5 HINT4L inline contract accepts min/max bounds for 
             bad_s16_ms.set(.ms_dn, makeFacts(&.{ 2, K_DIM, INTER_DIM / 16 }, .uint8, 3, 8));
             try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE2_DET5_HINT4L_CONTRACT, .metal, &bad_s16_ms, m_s16));
 
-            // Unserved prompt widths (HINT5v2 & HINT6v2 prior to M5 Ultra border sweep) fail closed on
+            // Unserved prompt widths (HINT2v2, HINT5v2 & HINT6v2 prior to M5 Ultra border sweep) fail closed on
             // public dispatch (`UnservedPromptWidth`) and `op_contract` backstop (`InvalidDType`), while
-            // test-only `enforce_served = false` keeps their exact `K*B/8` width & 16 B alignment checks pinned.
-            for ([_]HintPromptFormat{ .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
+            // test-only `enforce_served = false` keeps their exact `K*B/8` width & byte-alignment checks pinned
+            // (including HINT2's 4 B `ms_dn` accept / 2 B `ms_dn` refuse).
+            for ([_]HintPromptFormat{ .hint2v2_g8m5, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
                 const m_fmt: Stage2Hint4Meta = .{ .variant = variant, .format = fmt };
                 const wb: usize = fmt.weightBytesPerRow(INTER_DIM);
+                const mb: usize = fmt.msLastDim(INTER_DIM);
+                const bad_ms_al: usize = fmt.facts().ms_align_bytes / 2;
                 var ok_w = ok_s16_al;
                 ok_w.set(.w_dn_pack, makeFacts(&.{ 2, K_DIM, wb }, .uint8, 2, 0));
+                ok_w.set(.ms_dn, makeFacts(&.{ 2, K_DIM, mb }, .uint8, 3, 0));
                 try std.testing.expectError(error.InvalidDType, op_contract.validate(&COOP_STAGE2_DET5_HINT4L_CONTRACT, .metal, &ok_w, m_fmt));
                 _ = try validateCoopStage2Hint4lDimsImpl(&ok_w, m_fmt, false);
                 try std.testing.expectError(error.InvalidShape, validateCoopStage2Hint4lDimsImpl(&ok_s16_al, m_fmt, false));
                 var bad_w8 = ok_w;
                 bad_w8.set(.w_dn_pack, makeFacts(&.{ 2, K_DIM, wb }, .uint8, 2, 8));
                 try std.testing.expectError(error.InvalidShape, validateCoopStage2Hint4lDimsImpl(&bad_w8, m_fmt, false));
-                var bad_m8 = ok_w;
-                bad_m8.set(.ms_dn, makeFacts(&.{ 2, K_DIM, INTER_DIM / 16 }, .uint8, 3, 8));
-                try std.testing.expectError(error.InvalidShape, validateCoopStage2Hint4lDimsImpl(&bad_m8, m_fmt, false));
+                var bad_m = ok_w;
+                bad_m.set(.ms_dn, makeFacts(&.{ 2, K_DIM, mb }, .uint8, 3, bad_ms_al));
+                try std.testing.expectError(error.InvalidShape, validateCoopStage2Hint4lDimsImpl(&bad_m, m_fmt, false));
+                if (fmt == .hint2v2_g8m5) {
+                    var ok_m4 = ok_w;
+                    ok_m4.set(.ms_dn, makeFacts(&.{ 2, K_DIM, mb }, .uint8, 3, 4));
+                    _ = try validateCoopStage2Hint4lDimsImpl(&ok_m4, m_fmt, false);
+                }
             }
         }
 

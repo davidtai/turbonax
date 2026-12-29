@@ -230,6 +230,14 @@ test "nax_int8: HINTv2 s16d16 exact spec hex literals, safe math mode, format fa
         kshift: []const u8,
     }{
         .{
+            .fmt = .hint2v2_g8m5,
+            .tag = "hint2v2_g8m5",
+            .hook_tag = "Hint2v2",
+            .param_spec = "struct HintV2Params<2u> {",
+            .kscale = "0x1.77b426p+15f",
+            .kshift = "0x1.623c24p+2f",
+        },
+        .{
             .fmt = .hint4v2_s16d16,
             .tag = "hint4v2_s16d16",
             .hook_tag = "Hint4v2",
@@ -286,6 +294,18 @@ test "nax_int8: HINTv2 s16d16 exact spec hex literals, safe math mode, format fa
     }
 
     // Single-owner format facts match docs/formats/hint-v2.md (#301) and moe_unified Pack mapping.
+    try std.testing.expectEqual(@as(u16, 64), hintFormatFacts(.hint2v2_g8m5).block_bytes);
+    try std.testing.expectEqual(@as(u16, 20), hintFormatFacts(.hint2v2_g8m5).m_bytes_per_256);
+    try std.testing.expectEqual(@as(usize, 16), hintFormatFacts(.hint2v2_g8m5).w_align_bytes);
+    try std.testing.expectEqual(@as(usize, 16), hintFormatFacts(.hint2v2_g8m5).s2_w_align_bytes);
+    try std.testing.expectEqual(@as(usize, 4), hintFormatFacts(.hint2v2_g8m5).ms_align_bytes);
+    try std.testing.expectEqual(@as(u32, 160), HintPromptFormat.hint2v2_g8m5.msLastDim(2048));
+    try std.testing.expectEqual(@as(u32, 40), HintPromptFormat.hint2v2_g8m5.msLastDim(512));
+    try std.testing.expect(hintFormatFacts(.hint2v2_g8m5).served_expert_decode);
+    try std.testing.expect(!hintFormatFacts(.hint2v2_g8m5).served_expert_prompt);
+    try std.testing.expectEqualStrings("hint2v2-g8-m5", hintFormatFacts(.hint2v2_g8m5).format_name);
+    try std.testing.expectEqualStrings("L2G8M5-H256-B256F-V2", hintFormatFacts(.hint2v2_g8m5).layout_name);
+    try std.testing.expectEqual(HintPromptFormat.hint2v2_g8m5, moe_unified.packHintFormat(.hint2v2_g8m5).?);
     try std.testing.expectEqual(@as(u16, 128), hintFormatFacts(.hint4v2_s16d16).block_bytes);
     try std.testing.expectEqual(@as(u16, 160), hintFormatFacts(.hint5v2_s16d16).block_bytes);
     try std.testing.expectEqual(@as(u16, 192), hintFormatFacts(.hint6v2_s16d16).block_bytes);
@@ -357,7 +377,7 @@ test "nax_int8: HINTv2 s16d16 exact spec hex literals, safe math mode, format fa
     }
 
     // Unmeasured prompt widths (HINT5/HINT6 prior to M5 Ultra crossover timing) fail closed with named refusal.
-    for ([_]HintPromptFormat{ .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
+    for ([_]HintPromptFormat{ .hint2v2_g8m5, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
         for ([_]HintPromptStage{ .stage1, .stage2 }) |st| {
             try std.testing.expectError(error.UnservedPromptWidth, selectHintPromptPath(fmt, st, 512));
         }

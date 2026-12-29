@@ -299,6 +299,61 @@ struct Stage1HintV2PlaneKOuterWeightHook {
 #endif
 };
 
+struct Stage1Hint2v2G8M5KOuterWeightHook {
+    typedef HalfBitsPlaneDecode<2u> Plane;
+    QS_STATIC_CONSTEXPR bool is_split_w = false;
+    QS_STATIC_CONSTEXPR bool uses_tgp_b = true;
+    QS_STATIC_CONSTEXPR bool kMs8Bit = true;
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void unpack_dual_bn32(
+        QS_CONST_REF(Bindings) b,
+        threadgroup int8_t* wb_g,
+        threadgroup int8_t* wb_u,
+        size_t gate_row0,
+        size_t up_row0,
+        size_t gate_row1,
+        size_t up_row1,
+        ulong,
+        ulong,
+        ulong,
+        ulong,
+        uint r_w,
+        uint c_in_row,
+        int b_i,
+        int hk,
+        int k_dim,
+        int bk
+    ) {
+        const size_t nb = size_t(k_dim >> 8);
+        const size_t k_row_bytes = nb * size_t(Plane::kBlockBytes);
+        const size_t ms_row_bytes = nb * size_t(Plane::kMsBlockBytes);
+        const uint sub = uint(hk * 8) + c_in_row;
+        const device uchar* w_base = b.qs__op_w_gu_pack;
+        const device uchar* ms_base = reinterpret_cast<const device uchar*>(b.qs__op_ms_gu);
+
+        const Plane::Pack16 pw_g0 = Plane::load16(w_base + gate_row0 * k_row_bytes, uint(b_i), sub);
+        const Plane::Pack16 pw_u0 = Plane::load16(w_base + up_row0 * k_row_bytes, uint(b_i), sub);
+        const Plane::Pack16 pw_g1 = Plane::load16(w_base + gate_row1 * k_row_bytes, uint(b_i), sub);
+        const Plane::Pack16 pw_u1 = Plane::load16(w_base + up_row1 * k_row_bytes, uint(b_i), sub);
+
+        const Plane::Sel16 sel_g0 = Plane::load_sel16(ms_base + gate_row0 * ms_row_bytes, uint(b_i), sub);
+        const Plane::Sel16 sel_u0 = Plane::load_sel16(ms_base + up_row0 * ms_row_bytes, uint(b_i), sub);
+        const Plane::Sel16 sel_g1 = Plane::load_sel16(ms_base + gate_row1 * ms_row_bytes, uint(b_i), sub);
+        const Plane::Sel16 sel_u1 = Plane::load_sel16(ms_base + up_row1 * ms_row_bytes, uint(b_i), sub);
+
+        *reinterpret_cast<threadgroup uint4*>(wb_g + size_t(r_w) * size_t(bk) + size_t(c_in_row) * 16u) =
+            Plane::unpack16_i8(pw_g0, sel_g0);
+        *reinterpret_cast<threadgroup uint4*>(wb_u + size_t(r_w) * size_t(bk) + size_t(c_in_row) * 16u) =
+            Plane::unpack16_i8(pw_u0, sel_u0);
+        *reinterpret_cast<threadgroup uint4*>(wb_g + size_t(r_w + 16u) * size_t(bk) + size_t(c_in_row) * 16u) =
+            Plane::unpack16_i8(pw_g1, sel_g1);
+        *reinterpret_cast<threadgroup uint4*>(wb_u + size_t(r_w + 16u) * size_t(bk) + size_t(c_in_row) * 16u) =
+            Plane::unpack16_i8(pw_u1, sel_u1);
+    }
+#endif
+};
+
 struct Stage1Hint5v2S16D16KOuterWeightHook {
     typedef Stage1HintV2PlaneKOuterWeightHook<5u> Impl;
     QS_STATIC_CONSTEXPR bool is_split_w = Impl::is_split_w;
