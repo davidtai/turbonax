@@ -1,6 +1,6 @@
 # nax_bf16_moe_gather_reduce_core
 
-`NaxBf16MoeGatherReduceCore` combines the per-assignment outputs of the compact MoE down projection into one output row per token. For each token row and each group of 4 hidden columns, it reads the `topk` sorted rows `down_out[inv_order[row * topk + e]]`, multiplies each by `scores[row * topk + e]`, and sums them in BF16 in the order `e = 0 .. topk - 1`. The shared-expert variant then adds `sigtab[gate_logit[row]] * shared_down[row, col]`. On the compact prefill path this one launch replaces the `DET_I32=2` atomic scatter, its finalize, and the separate shared-expert sigmoid, multiply and add.
+`NaxBf16MoeGatherReduceCore` combines the per-assignment outputs of the compact MoE down projection into one output row per token. For each token row and each group of 8 hidden columns (`uint4`, 16-byte loads/stores), it reads the `topk` sorted rows `down_out[inv_order[row * topk + e]]`, multiplies each by `scores[row * topk + e]`, and sums them in BF16 in the order `e = 0 .. topk - 1`. The shared-expert variant then adds `sigtab[gate_logit[row]] * shared_down[row, col]`. On the compact prefill path this one launch replaces the `DET_I32=2` atomic scatter, its finalize, and the separate shared-expert sigmoid, multiply and add.
 
 ## Graph
 
@@ -20,35 +20,35 @@ flowchart LR
 
 `nax_bf16_moe_gather_reduce_plain_bf16` uses `NaxBf16MoeGatherReducePlainLoader` with only `down_out`, `inv_order` and `scores`, and the same store.
 
-The loaders hold `Impl = NaxBf16MoeGatherReduceLoader<WithShared>`, which supplies `loadInv`, `loadScore`, `loadDown4` and `addShared4` (`addShared4` returns the sum unchanged when `WithShared` is false). `NaxBf16MoeGatherReduceStore` supplies `storeOut4`. The per-element `apply` and `store` members are not called by the core.
+The loaders hold `Impl = NaxBf16MoeGatherReduceLoader<WithShared, 128u>`, which supplies `loadInv`, `loadScore`, `downVec8Base`, `loadDown8`, `loadGateVal`, `loadShared8` and `applyShared8` (`applyShared8` packs `(lo, hi)` unchanged when `WithShared` is false). `NaxBf16MoeGatherReduceStore` supplies `storeOut8`. The per-element `apply` and `store` members are not called by the core.
 
 ## Inputs and outputs
 
 | Buffer | Type | Shape | Notes |
 |---|---|---|---|
-| `down_out` | BF16 | `[TA, H]` | Sorted rows from the compact down GEMM, 8-byte aligned |
+| `down_out` | BF16 | `[TA, H]` | Sorted rows from the compact down GEMM, 16-byte aligned |
 | `inv_order` | U32 | at least `[TA]` | From the route pack |
 | `scores` | BF16 | at least `[TA]` | Router weight per assignment, token-major |
-| `shared_down` (shared) | BF16 | `[M, H]` | Shared-expert output, 8-byte aligned |
+| `shared_down` (shared) | BF16 | `[M, H]` | Shared-expert output, 16-byte aligned |
 | `gate_logit` (shared) | BF16 | `[M]` or `[M, 1]` | Shared-expert gate logit |
 | `sigtab` (shared) | BF16 | `[65536]` | MLX `Sigmoid<bfloat>` table |
-| `y_out` | BF16 | `[M, H]` | 8-byte aligned |
+| `y_out` | BF16 | `[M, H]` | 16-byte aligned |
 
-Params: `MoeGatherReduceParams { m_tokens, h_dim, topk }`. The tile is `m = 1, n = 4, k = 4` (`TILES_REDUCE`). Shared graph slots: `y_out = 6`, params 7.
+Params: `MoeGatherReduceParams { m_tokens, h_dim, topk }`. The tile is `m = 1, n = 8, k = 8` (`TILES_REDUCE`). Shared graph slots: `y_out = 6`, params 7.
 
 ## Parts that can be swapped
 
 | Slot | What a part must provide | Owner of the list |
 |---|---|---|
-| `in` | Member alias `Impl` with `loadInv`, `loadScore`, `loadDown4`, `addShared4` | `makeGatherReduceGraph` (`loader_sym`) in `groups/nax_bf16/src/moe_prefill_graphs.zig` |
-| `store` | Member alias `Impl` with `storeOut4(b, row, h_dim, col4, vec<bfloat, 4>)`; a `QsChain` is unwrapped to its last hook | Same function |
+| `in` | Member alias `Impl` with `kTgThreads`, `loadInv`, `loadScore`, `downVec8Base`, `loadDown8`, `loadGateVal`, `loadShared8`, `applyShared8` | `makeGatherReduceGraph` (`loader_sym`) in `groups/nax_bf16/src/moe_prefill_graphs.zig` |
+| `store` | Member alias `Impl` with `storeOut8(b, row, h_vec8, col_vec8, uint4)`; a `QsChain` is unwrapped to its last hook | Same function |
 
 Slot contracts: `makeMapSlots(&TILES_REDUCE, VT_BF16, VT_F32, VT_BF16)`.
 
 ## Dispatch
 
-- Grid `(ceil(M * (H / 4) / 256), 1, 1)`, threadgroup `(256, 1, 1)`, 0 bytes SMEM. One thread handles 4 adjacent columns of one row.
-- Zig dispatcher: `encodeMoeGatherReduce` in `groups/nax_bf16/src/moe_prefill_dispatch.zig`. It selects the shared graph when `spec.shared` is not null. `reduceDims` validates shapes against the `MoePrefillRoutePlan`. `compileAndCheckPso` requires a NAX device, 256 threads, 8 simdgroups and static SMEM at most 16384 bytes.
+- Grid `(ceil(H / 8 / 128), M, 1)`, threadgroup `(128, 1, 1)`, 0 bytes SMEM. One thread handles 8 adjacent columns (`uint4`, 16 B) of one row (`row = blockIdx.y`, uniform across the threadgroup; zero `udiv`/`urem`).
+- Zig dispatcher: `encodeMoeGatherReduce` in `groups/nax_bf16/src/moe_prefill_dispatch.zig`. It selects the shared graph when `spec.shared` is not null. `reduceDims` validates shapes against the `MoePrefillRoutePlan`. `compileAndCheckPso` requires a NAX device, 128 threads, 4 simdgroups and static SMEM at most 16384 bytes.
 - Ordering: the caller places a barrier after the compact down GEMM.
 - Chips: Metal 4.0; the core's `run` exists only when `__METAL_VERSION__ >= 400`.
 
@@ -73,12 +73,12 @@ Zig dispatcher: `encodeMoeGatherReduce` (`groups/nax_bf16/src/moe_prefill_dispat
 ## Tests
 
 - `gpu-nax-bf16-moe-prefill-parity: route pack, 0-ULP parity, determinism, and mutants` in `tests/gpu_nax_bf16_moe_prefill_gate.zig`: plain and shared `y_out` against `cpuGatherReduceExact` for `M` in {1, 17, 64, 65, 130} with guard words at every `M`, 3 repeated runs at `M = 65` (shared `y_out` only), and a `gate_logit` input mutant. The A/B tolerance check above runs in this test and in `gpu-nax-bf16-moe-prefill-speed: Qwen4 M-sweep standard speed gate`.
-- `moe_prefill_dispatch: negative contract tests fail closed` (refuses `H % 4 != 0`, a plan mismatch, misaligned `down_out`) in `groups/nax_bf16/src/moe_prefill_dispatch.zig`.
+- `moe_prefill_dispatch: negative contract tests fail closed` (refuses `H % 8 != 0`, a plan mismatch, misaligned 16B `down_out`/`shared_down`/`y_out`) in `groups/nax_bf16/src/moe_prefill_dispatch.zig`.
 - `TURBONAX_AIR_PROOFS` entry `nax_bf16_moe_gather_reduce_shared_bf16` in `tools/turbonax_air_check.zig` (generated against direct kernel, plus a mutant in the shared add). Stack alloca budget 0.
 
 ## Limits
 
-- `H % 4 == 0`; `down_out` rows equal `plan.total_assignments`; `y_out` is `[plan.num_tokens, H]`.
+- `H % 8 == 0`; `down_out` rows equal `plan.total_assignments`; `y_out` is `[plan.num_tokens, H]`.
 - Shared: `shared_down` is `[M, H]`, `gate_logit` has `M` entries, `sigtab` exactly 65536.
 - Plain: `shared_down`, `gate_logit` and `sigtab` must be absent.
 - `inv_order` values must be below `TA`; the kernel does not check them. An assignment whose expert id was at or above `E` has no `inv_order` entry written by the route pack (see `nax_bf16_moe_prefill_route_core.md`).

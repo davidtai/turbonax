@@ -27,8 +27,8 @@ pub const COMPACT_BK: u32 = 64;
 pub const COMPACT_BKP: u32 = 72; // 64 + 16 / sizeof(bf16)
 pub const COMPACT_TG_THREADS: u32 = 128;
 pub const COMPACT_SMEM_BYTES: u32 = COMPACT_BN * COMPACT_BKP * 2; // 9,216 B <= 16 KiB
-pub const GATHER_REDUCE_TG_THREADS: u32 = 256;
-pub const GATHER_REDUCE_VEC_W: u32 = 4;
+pub const GATHER_REDUCE_TG_THREADS: u32 = 128;
+pub const GATHER_REDUCE_VEC_W: u32 = 8;
 pub const SIGTAB_ELEMS: u32 = 65536;
 
 pub const GraphEntry = struct {

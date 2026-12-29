@@ -796,6 +796,7 @@ const ReduceDims = struct {
     h_dim: u32,
     topk: u32,
     grid_x: u32,
+    grid_y: u32,
 };
 
 fn reduceDims(
@@ -809,7 +810,7 @@ fn reduceDims(
     const sc_f = facts.get(.scores) orelse return error.InvalidShape;
     const yf = facts.get(.y_out) orelse return error.InvalidShape;
 
-    if (!op_contract.isByteOffsetAligned(df, 8) or !op_contract.isByteOffsetAligned(yf, 8)) {
+    if (!op_contract.isByteOffsetAligned(df, 16) or !op_contract.isByteOffsetAligned(yf, 16)) {
         return error.InvalidShape;
     }
 
@@ -831,7 +832,7 @@ fn reduceDims(
         const sdf = facts.get(.shared_down) orelse return error.InvalidShape;
         const glf = facts.get(.gate_logit) orelse return error.InvalidShape;
         const stf = facts.get(.sigtab) orelse return error.InvalidShape;
-        if (!op_contract.isByteOffsetAligned(sdf, 8)) return error.InvalidShape;
+        if (!op_contract.isByteOffsetAligned(sdf, 16)) return error.InvalidShape;
         if (try op_contract.checkedPosDimU32(sdf.shape[0]) != m_tokens or
             try op_contract.checkedPosDimU32(sdf.shape[1]) != h_dim)
         {
@@ -850,16 +851,17 @@ fn reduceDims(
         }
     }
 
-    const total_vec4 = try op_contract.checkedMulU64(@as(u64, m_tokens), @as(u64, h_dim / mg.GATHER_REDUCE_VEC_W));
-    const gx64 = (total_vec4 + mg.GATHER_REDUCE_TG_THREADS - 1) / mg.GATHER_REDUCE_TG_THREADS;
-    if (gx64 == 0 or gx64 > std.math.maxInt(u32)) return error.InvalidShape;
+    const h_vec8: u32 = h_dim / mg.GATHER_REDUCE_VEC_W;
+    const gx: u32 = (h_vec8 + mg.GATHER_REDUCE_TG_THREADS - 1) / mg.GATHER_REDUCE_TG_THREADS;
+    if (gx == 0 or m_tokens == 0) return error.InvalidShape;
 
     return .{
         .dims = .{
             .m_tokens = m_tokens,
             .h_dim = h_dim,
             .topk = plan.topk,
-            .grid_x = @intCast(gx64),
+            .grid_x = gx,
+            .grid_y = m_tokens,
         },
         .elems = .init(.{
             .down_out = try op_contract.checkedMulU64(@as(u64, ta), @as(u64, h_dim)),
@@ -1006,7 +1008,7 @@ pub fn encodeMoeGatherReduce(
         try enc.setTensorReadOnly(sh.sigtab, comptime bufSlot(root, "sigtab"));
         try enc.setTensor(spec.y_out, comptime bufSlot(root, "y_out"));
         try enc.setValue(mg.MoeGatherReduceParams, &p, comptime paramsSlot(root));
-        try enc.launchThreadgroups(ticket, .{ v.dims.grid_x, 1, 1 }, .{ mg.GATHER_REDUCE_TG_THREADS, 1, 1 });
+        try enc.launchThreadgroups(ticket, .{ v.dims.grid_x, v.dims.grid_y, 1 }, .{ mg.GATHER_REDUCE_TG_THREADS, 1, 1 });
     } else {
         const pso = try compileAndCheckPso(dev, cache, .{
             .fn_name_z = gen.nax_bf16_moe_gather_reduce_plain_bf16_metal_fn,
@@ -1020,7 +1022,7 @@ pub fn encodeMoeGatherReduce(
         try enc.setTensorReadOnly(spec.scores, comptime bufSlot(root, "scores"));
         try enc.setTensor(spec.y_out, comptime bufSlot(root, "y_out"));
         try enc.setValue(mg.MoeGatherReduceParams, &p, comptime paramsSlot(root));
-        try enc.launchThreadgroups(ticket, .{ v.dims.grid_x, 1, 1 }, .{ mg.GATHER_REDUCE_TG_THREADS, 1, 1 });
+        try enc.launchThreadgroups(ticket, .{ v.dims.grid_x, v.dims.grid_y, 1 }, .{ mg.GATHER_REDUCE_TG_THREADS, 1, 1 });
     }
 }
 
@@ -1198,7 +1200,7 @@ test "moe_prefill_dispatch: negative contract tests fail closed" {
     short_act_dn.set(.y, try fakeFacts(.bfloat16, &.{ 64, 128 }, 46));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&COMPACT_DOWN_CONTRACT, .metal, &short_act_dn, .{ .plan = good_plan, .pair_swiglu = false }));
 
-    // 3. GatherReduce refuses H % 4 != 0, plan mismatch, and misaligned byte offsets.
+    // 3. GatherReduce refuses H % 8 != 0, plan mismatch, and misaligned 16B byte offsets.
     const good_red: op_contract.Facts(ReduceArg) = .init(.{
         .down_out = try fakeFacts(.bfloat16, &.{ 128, 64 }, 20),
         .inv_order = try fakeFacts(.uint32, &.{128}, 21),
@@ -1212,11 +1214,20 @@ test "moe_prefill_dispatch: negative contract tests fail closed" {
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&REDUCE_SHARED_CONTRACT, .metal, &good_red, .{ .plan = bad_plan, .with_shared = true }));
 
     var bad_h_red = good_red;
-    bad_h_red.set(.down_out, try fakeFacts(.bfloat16, &.{ 128, 62 }, 20));
-    bad_h_red.set(.y_out, try fakeFacts(.bfloat16, &.{ 16, 62 }, 26));
+    bad_h_red.set(.down_out, try fakeFacts(.bfloat16, &.{ 128, 68 }, 20));
+    bad_h_red.set(.shared_down, try fakeFacts(.bfloat16, &.{ 16, 68 }, 23));
+    bad_h_red.set(.y_out, try fakeFacts(.bfloat16, &.{ 16, 68 }, 26));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&REDUCE_SHARED_CONTRACT, .metal, &bad_h_red, .{ .plan = good_plan, .with_shared = true }));
 
     var unaligned_red = good_red;
-    unaligned_red.set(.down_out, try fakeFactsOffset(.bfloat16, &.{ 128, 64 }, 20, 2));
+    unaligned_red.set(.down_out, try fakeFactsOffset(.bfloat16, &.{ 128, 64 }, 20, 8));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&REDUCE_SHARED_CONTRACT, .metal, &unaligned_red, .{ .plan = good_plan, .with_shared = true }));
+
+    var unaligned_sd = good_red;
+    unaligned_sd.set(.shared_down, try fakeFactsOffset(.bfloat16, &.{ 16, 64 }, 23, 8));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&REDUCE_SHARED_CONTRACT, .metal, &unaligned_sd, .{ .plan = good_plan, .with_shared = true }));
+
+    var unaligned_y = good_red;
+    unaligned_y.set(.y_out, try fakeFactsOffset(.bfloat16, &.{ 16, 64 }, 26, 8));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&REDUCE_SHARED_CONTRACT, .metal, &unaligned_y, .{ .plan = good_plan, .with_shared = true }));
 }
