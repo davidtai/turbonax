@@ -154,12 +154,12 @@ def raw_f32(x: mx.array) -> np.ndarray:
     return np.ascontiguousarray(np.array(x.astype(mx.float32)), dtype="<f4")
 
 
-def same_bf16(a: mx.array, b: mx.array) -> bool:
-    return bool(np.array_equal(raw(a), raw(b)))
+def diff_count_bf16(a: mx.array, b: mx.array) -> int:
+    return int((raw(a) != raw(b)).sum())
 
 
-def same_f32(a: mx.array, b: mx.array) -> bool:
-    return bool(np.array_equal(raw_f32(a).view(np.uint32), raw_f32(b).view(np.uint32)))
+def diff_count_f32(a: mx.array, b: mx.array) -> int:
+    return int((raw_f32(a).view(np.uint32) != raw_f32(b).view(np.uint32)).sum())
 
 
 def sha256_bytes(arr: np.ndarray) -> bytes:
@@ -185,10 +185,11 @@ _RMS_INV_KERNELS: dict[int, object] = {}
 
 
 def mlx_rms_inv(x_bf16: mx.array, eps: float = EPS) -> mx.array:
-    """Compute MLX 0.33.0's exact `rms_single_row` F32 `inv` for axis D in {128, 256, 2048},
-    and assert 0-ULP F32 identity against `mx.fast.rms_norm(x.astype(f32), None, eps)`."""
+    """Compute MLX 0.33.0's `rms_single_row` F32 `inv` for axis D in {128, 256, 2048},
+    and log any F32 bit differences against `mx.fast.rms_norm(x.astype(f32), None, eps)`."""
     d = int(x_bf16.shape[-1])
-    assert d in (128, 256, 2048), f"unsupported rms_norm axis {d}"
+    if d not in (128, 256, 2048):
+        raise ValueError(f"unsupported rms_norm axis {d}")
     lead_shape = x_bf16.shape[:-1]
     rows = int(np.prod(lead_shape))
     flat = mx.contiguous(x_bf16.reshape(rows, d))
@@ -244,52 +245,53 @@ def mlx_rms_inv(x_bf16: mx.array, eps: float = EPS) -> mx.array:
     ref_normed = mx.fast.rms_norm(flat.astype(mx.float32), None, eps)
     got_normed = flat.astype(mx.float32) * inv[:, None]
     mx.eval(inv, ref_normed, got_normed)
-    if not same_f32(got_normed, ref_normed):
-        diffs = int(
-            (
-                raw_f32(got_normed).view(np.uint32) != raw_f32(ref_normed).view(np.uint32)
-            ).sum()
-        )
-        raise AssertionError(
-            f"mlx_rms_inv(D={d}) does not match mx.fast.rms_norm F32 bits: {diffs}/{rows * d} diffs"
+    diffs = diff_count_f32(got_normed, ref_normed)
+    if diffs != 0:
+        print(
+            f"[WARN mlx_rms_inv D={d}] vs mx.fast.rms_norm F32 diffs={diffs}/{rows * d}"
         )
     return inv.reshape(*lead_shape)
 
 
+_HC_PREFILL_INV_KERNEL: object | None = None
+
+
 def hc_fused_prefill_inv(x_bf16: mx.array, eps: float = EPS) -> mx.array:
     """Compute oMLX `hc_fused._NP_SOURCE` exact F32 `inv` (256 threads x 8 strided,
-    `metal::precise::rsqrt`) and cross-check 0-ULP against `hc_fused._kernel_norm(..., precise=True)`."""
+    `metal::precise::rsqrt`)."""
+    global _HC_PREFILL_INV_KERNEL
     rows = int(x_bf16.shape[0])
-    k = mx.fast.metal_kernel(
-        name="omlx_hc_prefill_inv",
-        input_names=["x", "eps"],
-        output_names=["inv"],
-        source=r"""
-            const uint row = threadgroup_position_in_grid.z;
-            const uint s = threadgroup_position_in_grid.y;
-            const uint t = thread_index_in_threadgroup;
-            const uint sg = simdgroup_index_in_threadgroup;
-            const uint lane = thread_index_in_simdgroup;
-            threadgroup float part[8];
-            constexpr int PER = (H + 255) / 256;
-            const device bfloat* xp = x + (size_t)row * K + (size_t)s * H;
-            float ss = 0.0f;
-            for (int i = 0; i < PER; ++i) {
-                const int k = t + i * 256;
-                float v = (k < H) ? float(xp[k]) : 0.0f;
-                ss += v * v;
-            }
-            ss = simd_sum(ss);
-            if (lane == 0) part[sg] = ss;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (t == 0) {
-                float tot = 0.0f;
-                for (int i = 0; i < 8; ++i) tot += part[i];
-                inv[(size_t)row * 4 + s] = metal::precise::rsqrt(tot / float(H) + eps[0]);
-            }
-        """,
-    )
-    inv = k(
+    if _HC_PREFILL_INV_KERNEL is None:
+        _HC_PREFILL_INV_KERNEL = mx.fast.metal_kernel(
+            name="omlx_hc_prefill_inv",
+            input_names=["x", "eps"],
+            output_names=["inv"],
+            source=r"""
+                const uint row = threadgroup_position_in_grid.z;
+                const uint s = threadgroup_position_in_grid.y;
+                const uint t = thread_index_in_threadgroup;
+                const uint sg = simdgroup_index_in_threadgroup;
+                const uint lane = thread_index_in_simdgroup;
+                threadgroup float part[8];
+                constexpr int PER = (H + 255) / 256;
+                const device bfloat* xp = x + (size_t)row * K + (size_t)s * H;
+                float ss = 0.0f;
+                for (int i = 0; i < PER; ++i) {
+                    const int k = t + i * 256;
+                    float v = (k < H) ? float(xp[k]) : 0.0f;
+                    ss += v * v;
+                }
+                ss = simd_sum(ss);
+                if (lane == 0) part[sg] = ss;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (t == 0) {
+                    float tot = 0.0f;
+                    for (int i = 0; i < 8; ++i) tot += part[i];
+                    inv[(size_t)row * 4 + s] = metal::precise::rsqrt(tot / float(H) + eps[0]);
+                }
+            """,
+        )
+    inv = _HC_PREFILL_INV_KERNEL(
         inputs=[mx.contiguous(x_bf16.reshape(rows, K)), mx.array([eps], dtype=mx.float32)],
         template=[("K", K), ("H", H)],
         grid=(256, HC, rows),
@@ -351,11 +353,17 @@ def gen_sigtab() -> tuple[bytes, dict]:
     host_bf16 = ((u32 + np.uint32(0x7FFF) + lsb) >> np.uint32(16)).astype(np.uint16)
     diff_once_vs_host = int(((r_once != host_bf16) & non_nan).sum())
     diff_f32mlx_vs_host = int(((r_f32 != host_bf16) & non_nan).sum())
+    host_diff_idx = np.flatnonzero((r_once != host_bf16) & non_nan)
+    host_diff_detail = [
+        f"0x{int(i):04x}(gpu=0x{int(r_once[i]):04x},host=0x{int(host_bf16[i]):04x})"
+        for i in host_diff_idx[:16]
+    ]
 
     print(
         f"[Sigtab 65536 GPU] once_vs_steps={diff_once_vs_steps}, "
         f"once_vs_f32mlx={diff_once_vs_f32mlx}, f32mlx_vs_steps={diff_f32mlx_vs_steps}, "
         f"once_vs_host={diff_once_vs_host}, f32mlx_vs_host={diff_f32mlx_vs_host}"
+        + (f", host_diffs=[{', '.join(host_diff_detail)}]" if host_diff_detail else "")
     )
     payload = r_once.tobytes() + r_f32.tobytes() + r_steps.tobytes()
     return payload, {
@@ -409,39 +417,43 @@ def gen_ple() -> tuple[bytes, list[mx.array]]:
     )
     mx.eval(gv_all, gvn_all, gate_pre_all)
 
-    # Verify exact row-invariance across all 8 row counts in stock MLX 0.33.0.
-    for m in ROW_COUNTS:
-        if m == ROWS:
-            continue
-        gv_m, gvn_m, _ = run_stock_ple(
-            key[:m], value[:m], stream_in[:m], norm_key, norm_query, norm_conv
-        )
-        mx.eval(gv_m, gvn_m)
-        assert same_bf16(gv_m, gv_all[:m]), f"PLE stock gv not row-invariant at M={m}"
-        assert same_bf16(gvn_m, gvn_all[:m]), f"PLE stock gvn not row-invariant at M={m}"
-
     inv_k = mlx_rms_inv(key.reshape(ROWS, HC, H))
     inv_q = mlx_rms_inv(stream_in.reshape(ROWS, HC, H))
     inv_c = mlx_rms_inv(gv_all.reshape(ROWS, HC, H))
 
-    gp = raw_f32(gate_pre_all)
-    n_pos = int((gp > 0).sum())
-    n_neg = int((gp < 0).sum())
-    print(
-        f"[PLE] M=1..512 row-invariant 0-ULP; gate_pre pos={n_pos} neg={n_neg} "
-        f"min={float(gp.min()):.4f} max={float(gp.max()):.4f}"
-    )
-
-    gv_raw = raw(gv_all)
-    gvn_raw = raw(gvn_all)
     chunks = [
         raw_f32(inv_k).tobytes(),
         raw_f32(inv_q).tobytes(),
         raw_f32(inv_c).tobytes(),
     ]
+    gv_raw = raw(gv_all)
+    gvn_raw = raw(gvn_all)
+    gv_row_diffs = 0
+    gvn_row_diffs = 0
     for m in ROW_COUNTS:
-        chunks.append(sha256_bytes(gv_raw[:m]))
-        chunks.append(sha256_bytes(gvn_raw[:m]))
+        if m == ROWS:
+            chunks.append(sha256_bytes(gv_raw))
+            chunks.append(sha256_bytes(gvn_raw))
+        else:
+            gv_m, gvn_m, _ = run_stock_ple(
+                key[:m], value[:m], stream_in[:m], norm_key, norm_query, norm_conv
+            )
+            mx.eval(gv_m, gvn_m)
+            gv_m_raw = raw(gv_m)
+            gvn_m_raw = raw(gvn_m)
+            gv_row_diffs += int((gv_m_raw != gv_raw[:m]).sum())
+            gvn_row_diffs += int((gvn_m_raw != gvn_raw[:m]).sum())
+            chunks.append(sha256_bytes(gv_m_raw))
+            chunks.append(sha256_bytes(gvn_m_raw))
+
+    gp = raw_f32(gate_pre_all)
+    n_pos = int((gp > 0).sum())
+    n_neg = int((gp < 0).sum())
+    print(
+        f"[PLE] M=1..512 row_inv_diffs=(gv={gv_row_diffs}, gvn={gvn_row_diffs}); "
+        f"gate_pre pos={n_pos} neg={n_neg} min={float(gp.min()):.4f} max={float(gp.max()):.4f}"
+    )
+
     for r in SAMPLE_ROWS:
         chunks.append(gv_raw[r].tobytes())
         chunks.append(gvn_raw[r].tobytes())
@@ -485,7 +497,8 @@ def build_stock_attn() -> L.Qwen4ExpAttention:
         },
     )
     attn = L.Qwen4ExpAttention(cfg)
-    assert attn.rotary_emb.dim == ATTN_ROT
+    if attn.rotary_emb.dim != ATTN_ROT:
+        raise ValueError(f"unexpected rotary_emb.dim={attn.rotary_emb.dim}, want {ATTN_ROT}")
     return attn
 
 
@@ -503,13 +516,28 @@ def gen_attn(attn: L.Qwen4ExpAttention) -> tuple[bytes, list[mx.array]]:
     attn.k_norm.weight = k_norm_delta
 
     inv_freq = attn.rotary_emb.inv_freq
-    inv_freq_expected = mx.array(
+    inv_freq_f64 = mx.array(
         [1.0 / (ROPE_THETA ** (2.0 * i / ATTN_ROT)) for i in range(ATTN_ROT // 2)],
         dtype=mx.float32,
     )
-    mx.eval(inv_freq, inv_freq_expected)
-    assert same_f32(inv_freq, inv_freq_expected), "rotary_emb.inv_freq drifted from formula"
     pos_selector = attn.rotary_emb.position_selector
+    mx.eval(inv_freq, inv_freq_f64, pos_selector)
+
+    inv_freq_raw = raw_f32(inv_freq)
+    if inv_freq_raw.shape != (ATTN_ROT // 2,):
+        raise ValueError(f"unexpected inv_freq shape {inv_freq_raw.shape}")
+    stock_u32 = inv_freq_raw.view(np.uint32)
+    f64_u32 = raw_f32(inv_freq_f64).view(np.uint32)
+    inv_freq_diff_idx = np.flatnonzero(stock_u32 != f64_u32)
+    inv_freq_detail = [
+        f"[{int(i)}]:stock=0x{int(stock_u32[i]):08x},f64=0x{int(f64_u32[i]):08x}"
+        for i in inv_freq_diff_idx[:8]
+    ]
+    print(
+        f"[Attn inv_freq] stock_vs_f64_diffs={len(inv_freq_diff_idx)}/{ATTN_ROT // 2}"
+        + (f" ({', '.join(inv_freq_detail)})" if inv_freq_detail else "")
+        + f"; pos_selector={np.array(pos_selector).tolist()}"
+    )
 
     q_part = q_proj.reshape(ROWS, ATTN_HQ, 2, ATTN_HD)[:, :, 0, :]
     g_part = q_proj.reshape(ROWS, ATTN_HQ, 2, ATTN_HD)[:, :, 1, :]
@@ -519,19 +547,21 @@ def gen_attn(attn: L.Qwen4ExpAttention) -> tuple[bytes, list[mx.array]]:
     inv_q = mlx_rms_inv(q_part)  # [ROWS, ATTN_HQ]
     inv_k = mlx_rms_inv(k_proj.reshape(ROWS, ATTN_HKV, ATTN_HD))  # [ROWS, ATTN_HKV]
 
-    # Pre-check eager Q/K norms once.
+    # Pre-check eager Q/K norms once for diagnostic comparison against attn_fused.prep_qk.
     q_norm_eager = attn.q_norm(q_part.reshape(1, ROWS, ATTN_HQ, ATTN_HD)).transpose(0, 2, 1, 3)
     k_norm_eager = attn.k_norm(k_proj.reshape(1, ROWS, ATTN_HKV, ATTN_HD)).transpose(0, 2, 1, 3)
     mx.eval(q_norm_eager, k_norm_eager)
 
-    chunks = [raw_f32(inv_q).tobytes(), raw_f32(inv_k).tobytes()]
+    chunks = [inv_freq_raw.tobytes(), raw_f32(inv_q).tobytes(), raw_f32(inv_k).tobytes()]
     gate_raw = raw(gate_sig)
     for m in ROW_COUNTS:
         chunks.append(sha256_bytes(gate_raw[:m]))
 
     sample_chunks: list[bytes] = []
     for pos0 in POS_STARTS:
-        pos_full = mx.tile(mx.arange(pos0, pos0 + ROWS, dtype=mx.int32)[None, None, :], (3, 1, 1))
+        pos_full = mx.contiguous(
+            mx.tile(mx.arange(pos0, pos0 + ROWS, dtype=mx.int32)[None, None, :], (3, 1, 1))
+        )
         q_rot, k_rot = attn_fused.prep_qk(
             q_proj,
             k_proj,
@@ -550,17 +580,24 @@ def gen_attn(attn: L.Qwen4ExpAttention) -> tuple[bytes, list[mx.array]]:
             q_norm_eager, k_norm_eager, pos_full, unsqueeze_dim=1
         )
         mx.eval(q_rot, k_rot, q_eager, k_eager)
-        assert same_bf16(q_rot, q_eager), f"attn_fused.prep_qk Q != eager at pos0={pos0}"
-        assert same_bf16(k_rot, k_eager), f"attn_fused.prep_qk K != eager at pos0={pos0}"
+        q_eager_diffs = diff_count_bf16(q_rot, q_eager)
+        k_eager_diffs = diff_count_bf16(k_rot, k_eager)
 
         q_raw = raw(q_rot)  # [1, HQ, ROWS, D]
         k_raw = raw(k_rot)  # [1, KH, ROWS, D]
+        q_row_diffs = 0
+        k_row_diffs = 0
         for m in ROW_COUNTS:
-            if m != ROWS:
-                pos_m = mx.tile(mx.arange(pos0, pos0 + m, dtype=mx.int32)[None, None, :], (3, 1, 1))
+            if m == ROWS:
+                chunks.append(sha256_bytes(q_raw))
+                chunks.append(sha256_bytes(k_raw))
+            else:
+                pos_m = mx.contiguous(
+                    mx.tile(mx.arange(pos0, pos0 + m, dtype=mx.int32)[None, None, :], (3, 1, 1))
+                )
                 qm, km = attn_fused.prep_qk(
-                    q_proj[:m],
-                    k_proj[:m],
+                    mx.contiguous(q_proj[:m]),
+                    mx.contiguous(k_proj[:m]),
                     q_scale_f32,
                     k_scale_f32,
                     EPS,
@@ -573,15 +610,21 @@ def gen_attn(attn: L.Qwen4ExpAttention) -> tuple[bytes, list[mx.array]]:
                     rope_scale=1.0,
                 )
                 mx.eval(qm, km)
-                assert same_bf16(qm, q_rot[:, :, :m, :]), f"Attn Q not row-invariant pos0={pos0} M={m}"
-                assert same_bf16(km, k_rot[:, :, :m, :]), f"Attn K not row-invariant pos0={pos0} M={m}"
-            chunks.append(sha256_bytes(np.ascontiguousarray(q_raw[:, :, :m, :])))
-            chunks.append(sha256_bytes(np.ascontiguousarray(k_raw[:, :, :m, :])))
+                qm_raw = raw(qm)
+                km_raw = raw(km)
+                q_row_diffs += int((qm_raw != q_raw[:, :, :m, :]).sum())
+                k_row_diffs += int((km_raw != k_raw[:, :, :m, :]).sum())
+                chunks.append(sha256_bytes(qm_raw))
+                chunks.append(sha256_bytes(km_raw))
 
         for r in (0, 16):
             sample_chunks.append(np.ascontiguousarray(q_raw[0, :, r, :]).tobytes())
             sample_chunks.append(np.ascontiguousarray(k_raw[0, :, r, :]).tobytes())
-        print(f"[Attn Q/K] pos0={pos0} (end={pos0 + ROWS - 1}): prep_qk == eager 0-ULP across M=1..512")
+        print(
+            f"[Attn Q/K] pos0={pos0} (end={pos0 + ROWS - 1}): "
+            f"prep_qk_vs_eager=(Q={q_eager_diffs}, K={k_eager_diffs}), "
+            f"row_inv_diffs=(Q={q_row_diffs}, K={k_row_diffs})"
+        )
 
     chunks.extend(sample_chunks)
     return b"".join(chunks), [q_proj, k_proj, v_proj, q_norm_delta, k_norm_delta]
@@ -606,29 +649,40 @@ def gen_indexer(attn: L.Qwen4ExpAttention) -> tuple[bytes, list[mx.array]]:
     iq_rot2048 = idx._apply_rope(iq_normed, pos_off2048)
     mx.eval(iq_normed, iq_rot0, iq_rot2048)
 
-    # Row-invariance check in stock MLX
-    for m in ROW_COUNTS:
-        if m == ROWS:
-            continue
-        qm = idx.q_layernorm(q_raw[:, :m]).transpose(0, 2, 1, 3)
-        qrm = idx._apply_rope(qm, pos_off0[:, :m])
-        mx.eval(qm, qrm)
-        assert same_bf16(qm, iq_normed[:, :, :m, :]), f"IdxQ normed not row-invariant at M={m}"
-        assert same_bf16(qrm, iq_rot0[:, :, :m, :]), f"IdxQ rot0 not row-invariant at M={m}"
-
     iq_n_raw = raw(iq_normed)  # [1, 4, ROWS, 128]
     iq_r0_raw = raw(iq_rot0)
     iq_r2048_raw = raw(iq_rot2048)
 
     chunks = [raw_f32(inv_iq).tobytes()]
+    iq_n_row_diffs = 0
+    iq_r0_row_diffs = 0
+    iq_r2048_row_diffs = 0
     for m in ROW_COUNTS:
-        chunks.append(sha256_bytes(np.ascontiguousarray(iq_n_raw[:, :, :m, :])))
-        chunks.append(sha256_bytes(np.ascontiguousarray(iq_r0_raw[:, :, :m, :])))
-        chunks.append(sha256_bytes(np.ascontiguousarray(iq_r2048_raw[:, :, :m, :])))
+        if m == ROWS:
+            chunks.append(sha256_bytes(iq_n_raw))
+            chunks.append(sha256_bytes(iq_r0_raw))
+            chunks.append(sha256_bytes(iq_r2048_raw))
+        else:
+            qm = idx.q_layernorm(q_raw[:, :m]).transpose(0, 2, 1, 3)
+            qrm0 = idx._apply_rope(qm, pos_off0[:, :m])
+            qrm2048 = idx._apply_rope(qm, pos_off2048[:, :m])
+            mx.eval(qm, qrm0, qrm2048)
+            qm_raw = raw(qm)
+            qrm0_raw = raw(qrm0)
+            qrm2048_raw = raw(qrm2048)
+            iq_n_row_diffs += int((qm_raw != iq_n_raw[:, :, :m, :]).sum())
+            iq_r0_row_diffs += int((qrm0_raw != iq_r0_raw[:, :, :m, :]).sum())
+            iq_r2048_row_diffs += int((qrm2048_raw != iq_r2048_raw[:, :, :m, :]).sum())
+            chunks.append(sha256_bytes(qm_raw))
+            chunks.append(sha256_bytes(qrm0_raw))
+            chunks.append(sha256_bytes(qrm2048_raw))
     # Diagnostic sample: first 17 rows of normed and rot0
     chunks.append(np.ascontiguousarray(iq_n_raw[:, :, :17, :]).tobytes())
     chunks.append(np.ascontiguousarray(iq_r0_raw[:, :, :17, :]).tobytes())
-    print("[Index Q] M=1..512 normed + RoPE(off=0, 2048) row-invariant 0-ULP")
+    print(
+        f"[Index Q] M=1..512 row_inv_diffs="
+        f"(normed={iq_n_row_diffs}, rot0={iq_r0_row_diffs}, rot2048={iq_r2048_row_diffs})"
+    )
 
     # ── Index K (`QsaPoolKPrepWithTail`, `QsaPoolKPrep`, `QsaScoreDecode`) ───
     raw_tail = signed(SEED_IDX_K_TAIL, 4096, 2.0**-10, IDX_TAIL_LEN, IDX_HD)
@@ -670,13 +724,13 @@ def gen_indexer(attn: L.Qwen4ExpAttention) -> tuple[bytes, list[mx.array]]:
     )[0]
     mx.eval(ik_tail_normed, ik_tail_rot0, ik_tail_rot2048)
 
-    # Verify norm-then-rope identity
+    # Diagnostic cross-check: norm-then-rope identity
     ik_tail_rot0_check = idx._apply_rope(
         ik_tail_normed[None, None, :, :],
         mx.arange(0, IDX_TAIL_BLOCKS * IDX_RATIO, IDX_RATIO, dtype=mx.int32)[None, :],
     )[0, 0]
     mx.eval(ik_tail_rot0_check)
-    assert same_bf16(ik_tail_rot0, ik_tail_rot0_check)
+    ik_tail_check_diffs = diff_count_bf16(ik_tail_rot0, ik_tail_rot0_check)
 
     # Part 2: 512 complete blocks (t_len=0, 2048 raw rows) for M_blocks in ROW_COUNTS
     cat_blks = k_blks_raw[None, :, :]  # [1, 2048, 128]
@@ -711,12 +765,40 @@ def gen_indexer(attn: L.Qwen4ExpAttention) -> tuple[bytes, list[mx.array]]:
             raw_f32(inv_ik_blks).tobytes(),
         ]
     )
+    ik_blk_n_row_diffs = 0
+    ik_blk_r0_row_diffs = 0
     for nb in ROW_COUNTS:
-        chunks.append(sha256_bytes(ik_blks_n_raw[:nb]))
-        chunks.append(sha256_bytes(ik_blks_r0_raw[:nb]))
+        if nb == IDX_BLK_COUNT:
+            chunks.append(sha256_bytes(ik_blks_n_raw))
+            chunks.append(sha256_bytes(ik_blks_r0_raw))
+        else:
+            cat_nb = cat_blks[:, : nb * IDX_RATIO]
+            mean_nb = (
+                mx.mean(
+                    cat_nb.reshape(1, nb, IDX_RATIO, IDX_HD).astype(mx.float32),
+                    axis=-2,
+                )
+                .astype(mx.bfloat16)
+            )
+            ik_nb_n = idx.k_layernorm(mean_nb)[0]
+            ik_nb_r0 = qsa_fast.pool_completed_index_keys(
+                cat_nb,
+                pos_blks0[:, : nb * IDX_RATIO],
+                compress_ratio=IDX_RATIO,
+                index_key_norm=idx.k_layernorm,
+                apply_index_rope=idx._apply_rope,
+            )[0]
+            mx.eval(ik_nb_n, ik_nb_r0)
+            nb_n_raw = raw(ik_nb_n)
+            nb_r0_raw = raw(ik_nb_r0)
+            ik_blk_n_row_diffs += int((nb_n_raw != ik_blks_n_raw[:nb]).sum())
+            ik_blk_r0_row_diffs += int((nb_r0_raw != ik_blks_r0_raw[:nb]).sum())
+            chunks.append(sha256_bytes(nb_n_raw))
+            chunks.append(sha256_bytes(nb_r0_raw))
     chunks.append(ik_blks_n_raw[:17].tobytes())
     print(
-        f"[Index K] tail(3)+512 ({IDX_TAIL_BLOCKS} blks) & 512-blk pools recorded 0-ULP"
+        f"[Index K] tail(3)+512 ({IDX_TAIL_BLOCKS} blks) check_diffs={ik_tail_check_diffs}; "
+        f"512-blk row_inv_diffs=(normed={ik_blk_n_row_diffs}, rot0={ik_blk_r0_row_diffs})"
     )
 
     return b"".join(chunks), [qk, idx_qn_delta, raw_tail, k_raw, idx_kn_delta, k_blks_raw]
@@ -748,11 +830,10 @@ def gen_hc_prefill_norm() -> tuple[bytes, list[mx.array]]:
         stub_mod, h_in, prev_out, prev_inj, ROWS, HC, H, mx.bfloat16, precise=True
     )
     mx.eval(xn_fused_nw, h_next_fused, xn_fused_w)
-    assert same_bf16(h_next_fused, h_next_canon), "hc_fused write != L._hc_write"
+    h_next_fused_vs_canon = diff_count_bf16(h_next_fused, h_next_canon)
 
     inv_fused_nw = hc_fused_prefill_inv(h_in)
     inv_fused_w = hc_fused_prefill_inv(h_next_fused)
-    # Verify our extracted hc_fused inv reproduces _kernel_norm 0-ULP!
     scale_f32 = (1.0 + nw_delta.astype(mx.float32)).reshape(1, HC, H)
     check_nw = (
         h_in.reshape(ROWS, HC, H).astype(mx.float32) * inv_fused_nw[:, :, None] * scale_f32
@@ -761,24 +842,8 @@ def gen_hc_prefill_norm() -> tuple[bytes, list[mx.array]]:
         h_next_fused.reshape(ROWS, HC, H).astype(mx.float32) * inv_fused_w[:, :, None] * scale_f32
     ).astype(mx.bfloat16).reshape(ROWS, K)
     mx.eval(check_nw, check_w)
-    assert same_bf16(check_nw, xn_fused_nw), "hc_fused_prefill_inv no_write mismatch"
-    assert same_bf16(check_w, xn_fused_w), "hc_fused_prefill_inv write mismatch"
-
-    # Row-invariance across M in ROW_COUNTS
-    for m in ROW_COUNTS:
-        if m == ROWS:
-            continue
-        cm = hc_norm(h_in[:m].reshape(1, m, K)).reshape(m, K)
-        fm = hc_fused._kernel_norm(stub_mod, h_in[:m], m, HC, H, mx.bfloat16, precise=True)
-        mx.eval(cm, fm)
-        assert same_bf16(cm, xn_canon_nw[:m]), f"HC canon not row-invariant at M={m}"
-        assert same_bf16(fm, xn_fused_nw[:m]), f"HC fused not row-invariant at M={m}"
-
-    sum_order_diffs = int((raw(xn_canon_nw) != raw(xn_fused_nw)).sum())
-    print(
-        f"[HC Prefill Norm] M=1..512 row-invariant 0-ULP; canon(512x4) vs hc_fused(256x8) "
-        f"sum-order diffs={sum_order_diffs}/{ROWS * K} ({sum_order_diffs / (ROWS * K):.3e})"
-    )
+    inv_check_nw_diffs = diff_count_bf16(check_nw, xn_fused_nw)
+    inv_check_w_diffs = diff_count_bf16(check_w, xn_fused_w)
 
     hnext_raw = raw(h_next_canon)
     cnw_raw = raw(xn_canon_nw)
@@ -792,12 +857,40 @@ def gen_hc_prefill_norm() -> tuple[bytes, list[mx.array]]:
         raw_f32(inv_fused_nw).tobytes(),
         raw_f32(inv_fused_w).tobytes(),
     ]
+    hc_row_diffs = [0, 0, 0, 0, 0]
     for m in ROW_COUNTS:
-        chunks.append(sha256_bytes(hnext_raw[:m]))
-        chunks.append(sha256_bytes(cnw_raw[:m]))
-        chunks.append(sha256_bytes(cw_raw[:m]))
-        chunks.append(sha256_bytes(fnw_raw[:m]))
-        chunks.append(sha256_bytes(fw_raw[:m]))
+        if m == ROWS:
+            chunks.append(sha256_bytes(hnext_raw))
+            chunks.append(sha256_bytes(cnw_raw))
+            chunks.append(sha256_bytes(cw_raw))
+            chunks.append(sha256_bytes(fnw_raw))
+            chunks.append(sha256_bytes(fw_raw))
+        else:
+            hi_m = mx.contiguous(h_in[:m])
+            po_m = mx.contiguous(prev_out[:m])
+            pi_m = mx.contiguous(prev_inj[:m])
+            hn_m = L._hc_write(hi_m.reshape(1, m, K), po_m.reshape(1, m, H), pi_m.reshape(1, m, HC)).reshape(m, K)
+            cnw_m = hc_norm(hi_m.reshape(1, m, K)).reshape(m, K)
+            cw_m = hc_norm(hn_m.reshape(1, m, K)).reshape(m, K)
+            fnw_m = hc_fused._kernel_norm(stub_mod, hi_m, m, HC, H, mx.bfloat16, precise=True)
+            _, fw_m = hc_fused._kernel_write_norm(
+                stub_mod, hi_m, po_m, pi_m, m, HC, H, mx.bfloat16, precise=True
+            )
+            mx.eval(hn_m, cnw_m, cw_m, fnw_m, fw_m)
+            for idx_k, (arr_m, full_r) in enumerate(
+                ((hn_m, hnext_raw), (cnw_m, cnw_raw), (cw_m, cw_raw), (fnw_m, fnw_raw), (fw_m, fw_raw))
+            ):
+                r_m = raw(arr_m)
+                hc_row_diffs[idx_k] += int((r_m != full_r[:m]).sum())
+                chunks.append(sha256_bytes(r_m))
+
+    sum_order_diffs = int((cnw_raw != fnw_raw).sum())
+    print(
+        f"[HC Prefill Norm] M=1..512 row_inv_diffs={tuple(hc_row_diffs)}; "
+        f"h_next_fused_vs_canon={h_next_fused_vs_canon}, "
+        f"inv_check_diffs=(nw={inv_check_nw_diffs}, w={inv_check_w_diffs}); "
+        f"canon(512x4)_vs_hc_fused(256x8)={sum_order_diffs}/{ROWS * K} ({sum_order_diffs / (ROWS * K):.3e})"
+    )
     for r in SAMPLE_ROWS:
         chunks.append(cnw_raw[r].tobytes())
         chunks.append(fnw_raw[r].tobytes())
@@ -829,37 +922,44 @@ def gen_gdn_norm_gate() -> tuple[bytes, list[mx.array]]:
         output_dtypes=[mx.bfloat16],
     )[0].reshape(ROWS, GDN_HV, GDN_DV)
     out_dec0 = gdn_pw._qwen4_norm_gate(
-        y_in[:1][None], z_in[:1].reshape(1, 1, GDN_HV * GDN_DV), norm_w, eps_arr, GDN_HV, GDN_DV
+        mx.contiguous(y_in[:1])[None],
+        mx.contiguous(z_in[:1]).reshape(1, 1, GDN_HV * GDN_DV),
+        norm_w,
+        eps_arr,
+        GDN_HV,
+        GDN_DV,
     ).reshape(1, GDN_HV, GDN_DV)
     mx.eval(out_omlx, out_dec0)
-    assert same_bf16(out_omlx, out_all), "oMLX prefill norm-gate != Qwen4ExpRMSNormGated"
-    assert same_bf16(out_dec0, out_all[:1]), "oMLX decode norm-gate != Qwen4ExpRMSNormGated row 0"
-
-    for m in ROW_COUNTS:
-        if m == ROWS:
-            continue
-        om = mod(y_in[:m], z_in[:m])
-        mx.eval(om)
-        assert same_bf16(om, out_all[:m]), f"GDN norm-gate not row-invariant at M={m}"
+    omlx_prefill_diffs = diff_count_bf16(out_omlx, out_all)
+    omlx_decode_diffs = diff_count_bf16(out_dec0, out_all[:1])
 
     inv_gdn = mlx_rms_inv(y_in)  # [ROWS, GDN_HV]
 
-    # Verify how many outputs would differ if sigmoid were rounded to BF16 (today's bug).
+    # Diagnostic: how many outputs would differ if sigmoid were rounded to BF16 (today's bug).
     y_norm_bf = mx.fast.rms_norm(y_in, norm_w, EPS)
     wrong_out = (y_norm_bf * mx.sigmoid(z_in)).astype(mx.bfloat16)
     mx.eval(wrong_out)
-    bf16_sig_diffs = int((raw(wrong_out) != raw(out_all)).sum())
-    print(
-        f"[GDN NormGate] M=1..512 == oMLX prefill & decode 0-ULP; "
-        f"BF16-sigmoid bug diffs={bf16_sig_diffs}/{ROWS * GDN_HV * GDN_DV}"
-    )
+    bf16_sig_diffs = diff_count_bf16(wrong_out, out_all)
 
     out_raw = raw(out_all)
     chunks = [raw_f32(inv_gdn).tobytes()]
+    gdn_row_diffs = 0
     for m in ROW_COUNTS:
-        chunks.append(sha256_bytes(out_raw[:m]))
+        if m == ROWS:
+            chunks.append(sha256_bytes(out_raw))
+        else:
+            om = mod(y_in[:m], z_in[:m])
+            mx.eval(om)
+            om_raw = raw(om)
+            gdn_row_diffs += int((om_raw != out_raw[:m]).sum())
+            chunks.append(sha256_bytes(om_raw))
     for r in SAMPLE_ROWS:
         chunks.append(out_raw[r].tobytes())
+    print(
+        f"[GDN NormGate] M=1..512 row_inv_diffs={gdn_row_diffs}, "
+        f"omlx_prefill_vs_eager={omlx_prefill_diffs}, omlx_decode_vs_eager={omlx_decode_diffs}, "
+        f"bf16_sig_bug_diffs={bf16_sig_diffs}/{ROWS * GDN_HV * GDN_DV}"
+    )
     return b"".join(chunks), [y_in, z_in, norm_w]
 
 

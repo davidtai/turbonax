@@ -58,14 +58,17 @@ const PLE_SAMPLE_OFF: usize = PLE_HASH_OFF + ROW_COUNTS.len * 64;
 const PLE_BYTES: usize = 3 * PLE_INV_ELEMS * 4 + ROW_COUNTS.len * 64 + SAMPLE_ROWS.len * 2 * K * 2;
 
 const ATTN_OFF: usize = PLE_OFF + PLE_BYTES;
+const ATTN_INVFREQ_ELEMS: usize = ATTN_ROT / 2;
 const ATTN_INVQ_ELEMS: usize = ROWS * ATTN_HQ;
 const ATTN_INVK_ELEMS: usize = ROWS * ATTN_HKV;
-const ATTN_GATE_HASH_OFF: usize = ATTN_OFF + (ATTN_INVQ_ELEMS + ATTN_INVK_ELEMS) * 4;
+const ATTN_INVQ_OFF: usize = ATTN_OFF + ATTN_INVFREQ_ELEMS * 4;
+const ATTN_INVK_OFF: usize = ATTN_INVQ_OFF + ATTN_INVQ_ELEMS * 4;
+const ATTN_GATE_HASH_OFF: usize = ATTN_INVK_OFF + ATTN_INVK_ELEMS * 4;
 const ATTN_QK_HASH_OFF: usize = ATTN_GATE_HASH_OFF + ROW_COUNTS.len * 32;
 const ATTN_SAMPLE_OFF: usize = ATTN_QK_HASH_OFF + POS_STARTS.len * ROW_COUNTS.len * 64;
 const ATTN_SAMPLE_STRIDE: usize = (ATTN_HQ + ATTN_HKV) * ATTN_HD * 2;
 const ATTN_BYTES: usize =
-    (ATTN_INVQ_ELEMS + ATTN_INVK_ELEMS) * 4 +
+    (ATTN_INVFREQ_ELEMS + ATTN_INVQ_ELEMS + ATTN_INVK_ELEMS) * 4 +
     ROW_COUNTS.len * 32 +
     POS_STARTS.len * ROW_COUNTS.len * 64 +
     POS_STARTS.len * 2 * ATTN_SAMPLE_STRIDE;
@@ -179,15 +182,14 @@ pub const attn = struct {
         kNormDelta(&delta);
         for (delta, 0..) |v, i| out[i] = 1.0 + toF32(v);
     }
+    /// Stock `attn.rotary_emb.inv_freq` recorded directly from MLX 0.33.0 / oMLX `5c302a1f`.
+    pub const inv_freq: *const [ATTN_INVFREQ_ELEMS]f32 = sliceF32(ATTN_OFF, ATTN_INVFREQ_ELEMS);
     pub fn invFreq(out: *[ATTN_ROT / 2]f32) void {
-        for (out, 0..) |*v, i| {
-            const exp_val: f64 = @as(f64, @floatFromInt(2 * i)) / @as(f64, ATTN_ROT);
-            v.* = @floatCast(1.0 / std.math.pow(f64, @as(f64, ROPE_THETA), exp_val));
-        }
+        @memcpy(out, inv_freq);
     }
 
-    pub const inv_q: *const [ATTN_INVQ_ELEMS]f32 = sliceF32(ATTN_OFF, ATTN_INVQ_ELEMS);
-    pub const inv_k: *const [ATTN_INVK_ELEMS]f32 = sliceF32(ATTN_OFF + ATTN_INVQ_ELEMS * 4, ATTN_INVK_ELEMS);
+    pub const inv_q: *const [ATTN_INVQ_ELEMS]f32 = sliceF32(ATTN_INVQ_OFF, ATTN_INVQ_ELEMS);
+    pub const inv_k: *const [ATTN_INVK_ELEMS]f32 = sliceF32(ATTN_INVK_OFF, ATTN_INVK_ELEMS);
 
     pub fn gateSigSha256(row_idx: usize) *const [32]u8 {
         return data[ATTN_GATE_HASH_OFF + row_idx * 32 ..][0..32];
