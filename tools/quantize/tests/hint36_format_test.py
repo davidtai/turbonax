@@ -376,10 +376,13 @@ def rebuild_experts():
     ) as m, mock.patch.object(hv2.qh, "hessian_source", lambda *_: {}):
         root = Path(td)
         base_pack(root / "base", rng)
+        write_pack(root / "src", [
+            (f"{BANK}.weight", "BF16", [2, 4, 512], np.zeros((2, 4, 512), dtype=np.uint16).tobytes()),
+        ], {})
         for bits in SPEC:
             m["round_tensor"].return_value = random_tensor(rng, BANK, bits)
             dst = root / f"w{bits}"
-            assert hv2.main(["build", "--src", str(root / "base"), "--hessians", td, "--base", str(root / "base"),
+            assert hv2.main(["build", "--src", str(root / "src"), "--hessians", td, "--base", str(root / "base"),
                              "--dst", str(dst), "--bits", str(bits)]) == 0
             cfg = config(dst)
             want_fmt = "hint2v2-g8-m5" if bits == 2 else f"hint{bits}v2-g16-m8"
@@ -627,6 +630,187 @@ def mixed_width_roundtrip_and_guards():
         assert hv2.main(["check", "--base", str(base), "--pack", str(swapped), "--scope", "all"]) == 1
 
 
+def build_input_and_check_completeness_guards() -> None:
+    """Upfront build validation (missing src tensor, shape mismatch, NaN/Inf) and check completeness."""
+    rng = np.random.default_rng(1231)
+
+    def _write_src(dst: Path, tensors: list[tuple[str, str, list[int], bytes]]) -> None:
+        dst.mkdir(parents=True)
+        st.write_shard(dst / "a.safetensors", None, tensors)
+        (dst / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {k: "a.safetensors" for k, _, _, _ in tensors}})
+        )
+        (dst / "config.json").write_text(json.dumps({"model_type": "test"}))
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        base = root / "base"
+        base_pack(base, rng)
+        # Also place an auxiliary subdirectory in base to verify finish() preserves subdirs.
+        aux_dir = base / "tokenizer-compat"
+        aux_dir.mkdir()
+        (aux_dir / "marker.txt").write_text("keep-me\n")
+
+        E, N, K = 2, 4, 512
+        N_Q, K_Q = SHAPES[Q_PROJ]
+        N_SH, K_SH = SHAPES[SHARED]
+        w_exp = rng.standard_normal((E, N, K), dtype=np.float32)
+        w_q = rng.standard_normal((N_Q, K_Q), dtype=np.float32)
+        w_sh = rng.standard_normal((N_SH, K_SH), dtype=np.float32)
+
+        def _fake_round(rot, h, form):
+            bits = int(form.lut.shape[1]).bit_length() - 1
+            gs = hv2.group_size_for_bits(bits)
+            n_rows = form.lut.shape[0]
+            if form.stacked:
+                e_dim, n_dim, k_dim = rot.shape
+                c = rng.integers(0, 1 << bits, size=(e_dim, n_dim, k_dim), dtype=np.uint8)
+                m_raw = rng.integers(0, n_rows, size=(e_dim, n_dim, k_dim // gs), dtype=np.uint8)
+                m = hv2.pack_mscales_g8_m5(m_raw) if bits == 2 else m_raw
+                sc = np.full((e_dim, n_dim, k_dim // 256), 0.05, dtype=np.float32)
+                codes = pack_codes_b256_plane(c, bits)
+                q = hv2.decode_packed(codes, m, form.lut, bits, stacked=True)
+                return codes, m, sc, q
+            n_dim, k_dim = rot.shape
+            c = rng.integers(0, 1 << bits, size=(n_dim, k_dim), dtype=np.uint8)
+            m_raw = rng.integers(0, n_rows, size=(n_dim, k_dim // gs), dtype=np.uint8)
+            m = (hv2.pack_mscales_g8_m5(m_raw) if bits == 2 else m_raw).T.copy()
+            sc = np.full((k_dim // 256, n_dim), 0.05, dtype=np.float32)
+            codes = pack_codes_b256_plane(c, bits)
+            q = hv2.decode_packed(codes, m, form.lut, bits, stacked=False)
+            return codes, m, sc, q
+
+        # 1. Source missing one trunk tensor (SHARED) -> named SystemExit, no dst or .partial.
+        src_miss = root / "src-miss"
+        _write_src(src_miss, [
+            (BANK, "F32", [E, N, K], w_exp.tobytes()),
+            (f"{Q_PROJ}.weight", "F32", [N_Q, K_Q], w_q.tobytes()),
+        ])
+        with (
+            mock.patch.object(hv2, "round_tensor", side_effect=_fake_round),
+            mock.patch.object(hv2, "h_error", return_value=0.01),
+            mock.patch.object(hv2.qh, "hessian_source", return_value={"tool_commit": "t"}),
+            mock.patch.object(hv2.qh, "_tool_commit", return_value="t"),
+            mock.patch.object(hv2, "bank_input", return_value=(w_exp, np.ones((E, K // 256, 256, 256), np.float32), {})),
+            mock.patch.object(hv2, "trunk_input", side_effect=lambda s, h, b: (w_q if b == Q_PROJ else w_sh, np.eye(K_Q if b == Q_PROJ else K_SH, dtype=np.float32), {})),
+        ):
+            dst_miss = root / "out-miss"
+            try:
+                hv2.main([
+                    "build", "--src", str(src_miss), "--hessians", td, "--base", str(base),
+                    "--dst", str(dst_miss), "--bits", "5", "--scope", "trunk",
+                ])
+            except SystemExit as exc:
+                assert SHARED in str(exc), f"expected {SHARED} named in refusal, got {exc}"
+            else:
+                raise AssertionError("build must refuse when a base trunk target is missing from src")
+            assert not dst_miss.exists() and not dst_miss.with_name(dst_miss.name + ".partial").exists()
+
+            # 2. Source with N off by one on Q_PROJ -> named SystemExit, no dst or .partial.
+            src_badn = root / "src-badn"
+            w_q_bad = rng.standard_normal((N_Q + 1, K_Q), dtype=np.float32)
+            _write_src(src_badn, [
+                (BANK, "F32", [E, N, K], w_exp.tobytes()),
+                (f"{Q_PROJ}.weight", "F32", [N_Q + 1, K_Q], w_q_bad.tobytes()),
+                (f"{SHARED}.weight", "F32", [N_SH, K_SH], w_sh.tobytes()),
+            ])
+            dst_badn = root / "out-badn"
+            try:
+                hv2.main([
+                    "build", "--src", str(src_badn), "--hessians", td, "--base", str(base),
+                    "--dst", str(dst_badn), "--bits", "5", "--scope", "trunk",
+                ])
+            except SystemExit as exc:
+                assert Q_PROJ in str(exc) and "shape" in str(exc), f"got {exc}"
+            else:
+                raise AssertionError("build must refuse when src N differs from base")
+            assert not dst_badn.exists() and not dst_badn.with_name(dst_badn.name + ".partial").exists()
+
+            # 3. Source with a single NaN (F32) and +Inf (BF16) -> named SystemExit, no dst or .partial.
+            src_nan = root / "src-nan"
+            w_sh_nan = w_sh.copy()
+            w_sh_nan[1, 17] = np.float32("nan")
+            bf16_q = np.zeros((N_Q, K_Q), dtype="<u2")
+            bf16_q[0, 3] = np.uint16(0x7F80)  # BF16 +Inf
+            _write_src(src_nan, [
+                (BANK, "F32", [E, N, K], w_exp.tobytes()),
+                (f"{Q_PROJ}.weight", "BF16", [N_Q, K_Q], bf16_q.tobytes()),
+                (f"{SHARED}.weight", "F32", [N_SH, K_SH], w_sh_nan.tobytes()),
+            ])
+            dst_nan = root / "out-nan"
+            try:
+                hv2.main([
+                    "build", "--src", str(src_nan), "--hessians", td, "--base", str(base),
+                    "--dst", str(dst_nan), "--bits", "5", "--scope", "trunk",
+                ])
+            except SystemExit as exc:
+                msg = str(exc)
+                assert Q_PROJ in msg and SHARED in msg and "non-finite" in msg, f"got {msg}"
+            else:
+                raise AssertionError("build must refuse non-finite weights in src")
+            assert not dst_nan.exists() and not dst_nan.with_name(dst_nan.name + ".partial").exists()
+
+            # 4. Good build succeeds and preserves auxiliary subdirectory from base.
+            src_ok = root / "src-ok"
+            _write_src(src_ok, [
+                (BANK, "F32", [E, N, K], w_exp.tobytes()),
+                (f"{Q_PROJ}.weight", "F32", [N_Q, K_Q], w_q.tobytes()),
+                (f"{SHARED}.weight", "F32", [N_SH, K_SH], w_sh.tobytes()),
+            ])
+            dst_ok = root / "out-ok"
+            assert hv2.main([
+                "build", "--src", str(src_ok), "--hessians", td, "--base", str(base),
+                "--dst", str(dst_ok), "--bits", "5", "--scope", "trunk",
+            ]) == 0
+            assert (dst_ok / "tokenizer-compat" / "marker.txt").read_text() == "keep-me\n"
+            assert hv2.main(["check", "--base", str(base), "--pack", str(dst_ok), "--bits", "5", "--scope", "trunk"]) == 0
+
+            # 5. check() rejects a pack whose recorded hint_v2.trunk.tensors omits a base target (even if kept as HINT8).
+            skipped = root / "skipped-trunk"
+            skipped.mkdir()
+            for p in dst_ok.iterdir():
+                if p.is_file():
+                    (skipped / p.name).write_bytes(p.read_bytes())
+            # Revert SHARED back to base HINT8 and remove it from hint_v2.trunk.tensors (the exact silent-skip bug).
+            wm_s = json.loads((skipped / "model.safetensors.index.json").read_text())
+            wm_s["weight_map"].pop(f"{SHARED}.mscales", None)
+            (skipped / "model.safetensors.index.json").write_text(json.dumps(wm_s))
+            hdr_b, off_b = hv2.qh.read_safetensors_header(base / "a.safetensors")
+            hdr_p, off_p = hv2.qh.read_safetensors_header(dst_ok / "a.safetensors")
+            meta_p = hdr_p.pop("__metadata__", None)
+            ents = []
+            for k in sorted(hdr_p):
+                if k.startswith(f"{SHARED}."):
+                    continue
+                o0, o1 = hdr_p[k]["data_offsets"]
+                ents.append((k, hdr_p[k]["dtype"], hdr_p[k]["shape"], hv2.read_range(dst_ok / "a.safetensors", off_p + o0, o1 - o0)))
+            for suf in ("weight", "scales"):
+                k = f"{SHARED}.{suf}"
+                o0, o1 = hdr_b[k]["data_offsets"]
+                ents.append((k, hdr_b[k]["dtype"], hdr_b[k]["shape"], hv2.read_range(base / "a.safetensors", off_b + o0, o1 - o0)))
+            st.write_shard(skipped / "a.safetensors", meta_p, ents)
+            cfg_s = config(skipped)
+            cfg_s["hint_v2"]["trunk"]["tensors"] = [Q_PROJ]
+            (skipped / "config.json").write_text(json.dumps(cfg_s))
+            assert hv2.main(["check", "--base", str(base), "--pack", str(skipped), "--bits", "5", "--scope", "trunk"]) == 1
+
+            # 6. check() rejects non-strict JSON NaN in config.json.
+            nan_cfg_pack = root / "nan-cfg"
+            nan_cfg_pack.mkdir()
+            for p in dst_ok.iterdir():
+                if p.is_file():
+                    (nan_cfg_pack / p.name).write_bytes(p.read_bytes())
+            cfg_n = config(nan_cfg_pack)
+            cfg_n["hint_v2"]["trunk"]["relative_h_error"][Q_PROJ] = float("nan")
+            (nan_cfg_pack / "config.json").write_text(json.dumps(cfg_n, allow_nan=True))
+            try:
+                hv2.main(["check", "--base", str(base), "--pack", str(nan_cfg_pack), "--bits", "5", "--scope", "trunk"])
+            except SystemExit as exc:
+                assert "NaN" in str(exc), f"got {exc}"
+            else:
+                raise AssertionError("check must refuse non-strict JSON NaN in config.json")
+
+
 if __name__ == "__main__":
     packing()
     decode()
@@ -639,4 +823,5 @@ if __name__ == "__main__":
     emitted_pack()
     rebuild_experts()
     mixed_width_roundtrip_and_guards()
+    build_input_and_check_completeness_guards()
     print("ok")

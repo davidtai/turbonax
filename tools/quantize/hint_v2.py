@@ -29,7 +29,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+import re
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -177,9 +180,10 @@ def pack_scope_targets(
 
     For `experts`: routed expert banks (`st.donor_bases`, excluding `mtp.*`).
     For `trunk`: 2D quantized linears (`b.weight` + `b.scales`, excluding `mtp.*`, and requiring `b.mscales` when
-    `require_mscales=True` e.g. during expand). If `src` is provided, also verifies `classify_tensor == 'trunk_2d'` and
-    `K % 256 == 0` against the 16-bit source.
+    `require_mscales=True` e.g. during expand). Targets are always taken from the pack itself (never silently filtered
+    by `src`).
     """
+    _ = src
     wm = json.loads((pack_dir / "model.safetensors.index.json").read_text())["weight_map"]
     cfg = json.loads((pack_dir / "config.json").read_text())
     shards = sorted(set(wm.values()))
@@ -209,15 +213,136 @@ def pack_scope_targets(
                 meta = hdr[k]
                 if len(meta["shape"]) != 2 or meta["dtype"] not in ("I8", "U8"):
                     continue
-                if src is not None:
-                    if k not in src.wm:
-                        continue
-                    sh = _src_shape(src, k)
-                    if qh.classify_tensor(k, sh) != "trunk_2d" or sh[-1] % 256 != 0:
-                        continue
                 by_shard[s].append((b, "trunk"))
 
     return wm, cfg, by_shard
+
+
+def _is_finite_raw(dt: str, raw: bytes) -> bool:
+    """Fast raw-buffer finiteness check (rejects NaN and +/-Inf) without float64 expansion."""
+    if dt == "BF16":
+        u16 = np.frombuffer(raw, dtype="<u2")
+        return bool(np.all((u16 & np.uint16(0x7F80)) != np.uint16(0x7F80)))
+    if dt == "F16":
+        u16 = np.frombuffer(raw, dtype="<u2")
+        return bool(np.all((u16 & np.uint16(0x7C00)) != np.uint16(0x7C00)))
+    if dt == "F32":
+        return bool(np.all(np.isfinite(np.frombuffer(raw, dtype="<f4"))))
+    if dt == "F64":
+        return bool(np.all(np.isfinite(np.frombuffer(raw, dtype="<f8"))))
+    raise SystemExit(f"unsupported source tensor dtype {dt!r}")
+
+
+_FMT_MIX_RE = re.compile(r"^hint([2-6])\+down([2-6])v2-")
+_FMT_UNI_RE = re.compile(r"^hint([2-6])v2-")
+
+
+def _base_target_bits(base_cfg: Dict[str, Any], b: str, kind: str) -> Optional[int]:
+    """Decode packed bit-width for a U8 target in a base pack from its config.json."""
+    v2_all = base_cfg.get("hint_v2")
+    if isinstance(v2_all, dict) and isinstance(v2_all.get(kind), dict):
+        rec = v2_all[kind]
+        if kind == "experts" and isinstance(rec.get("down_proj"), dict):
+            d_rec = rec["down_proj"]
+            d_tens = d_rec.get("tensors")
+            if (isinstance(d_tens, list) and b in d_tens) or is_down_expert_bank(b):
+                if isinstance(d_rec.get("bits"), int) and d_rec["bits"] in VALID_BITS:
+                    return int(d_rec["bits"])
+        if isinstance(rec.get("bits"), int) and rec["bits"] in VALID_BITS:
+            return int(rec["bits"])
+    h4q = base_cfg.get("hint4l_quant") if isinstance(base_cfg.get("hint4l_quant"), dict) else {}
+    fmt = h4q.get("expert_format" if kind == "experts" else "trunk_format")
+    if fmt == "hint4l-g16":
+        return 4
+    if isinstance(fmt, str):
+        m = _FMT_MIX_RE.match(fmt)
+        if m:
+            return int(m.group(2) if is_down_expert_bank(b) else m.group(1))
+        m = _FMT_UNI_RE.match(fmt)
+        if m:
+            return int(m.group(1))
+    if kind == "experts" and "hint4_v2" in base_cfg:
+        return 4
+    return None
+
+
+def _base_logical_shape(
+    hdr: Dict[str, Any], b: str, kind: str, base_cfg: Dict[str, Any]
+) -> Tuple[Optional[List[int]], Optional[str]]:
+    """Decode the logical weight shape (`[E, N, K]` or `[N, K]`) of a base pack target."""
+    w_key, s_key = f"{b}.weight", f"{b}.scales"
+    if w_key not in hdr or s_key not in hdr:
+        return None, f"{b}: missing {w_key} or {s_key} in base pack header"
+    w_dt = hdr[w_key]["dtype"]
+    w_sh = list(hdr[w_key]["shape"])
+    s_sh = list(hdr[s_key]["shape"])
+    stacked = kind == "experts"
+    want_rank = 3 if stacked else 2
+    if len(w_sh) != want_rank:
+        return None, f"{b}: base weight rank {len(w_sh)} != {want_rank} ({w_sh})"
+    if w_dt == "I8":
+        K = w_sh[-1]
+        if K <= 0 or K % 256 != 0:
+            return None, f"{b}: base I8 K={K} not a positive multiple of 256"
+        want_s = [w_sh[0], w_sh[1], K // 256] if stacked else ([w_sh[0]] if K == 256 else [K // 256, w_sh[0]])
+        if s_sh != want_s:
+            return None, f"{b}: base scales shape {s_sh} != expected {want_s} for I8 {w_sh}"
+        return w_sh, None
+    if w_dt == "U8":
+        b_bits = _base_target_bits(base_cfg, b, kind)
+        if b_bits is None:
+            return None, f"{b}: cannot determine packed bit-width for U8 base tensor from base config.json"
+        if (w_sh[-1] * 8) % b_bits != 0:
+            return None, f"{b}: base packed U8 width {w_sh[-1]} not divisible by {b_bits}/8"
+        K = (w_sh[-1] * 8) // b_bits
+        if K <= 0 or K % 256 != 0:
+            return None, f"{b}: decoded base K={K} not a positive multiple of 256"
+        want_s = [w_sh[0], w_sh[1], K // 256] if stacked else [K // 256, w_sh[0]]
+        if s_sh != want_s:
+            return None, f"{b}: base scales shape {s_sh} != expected {want_s} for {b_bits}-bit packed {w_sh}"
+        return w_sh[:-1] + [K], None
+    return None, f"{b}: unsupported base weight dtype {w_dt!r}"
+
+
+def _validate_build_targets(
+    base_dir: Path,
+    base_cfg: Dict[str, Any],
+    by_shard: Dict[str, List[Tuple[str, str]]],
+    src: st.Source,
+) -> None:
+    """Fail-closed upfront check before begin(): every base target in scope exists in src, has the base's logical
+    shape (with trunk_2d and K % 256 == 0), and has finite (no NaN/Inf) weights. Refuses naming every bad tensor."""
+    problems: List[str] = []
+    for shard, items in by_shard.items():
+        if not items:
+            continue
+        base_hdr, _ = qh.read_safetensors_header(base_dir / shard)
+        for b, kind in items:
+            stacked = kind == "experts"
+            base_sh, base_err = _base_logical_shape(base_hdr, b, kind, base_cfg)
+            if base_err is not None:
+                problems.append(base_err)
+                continue
+            src_key = (b if b in src.wm else f"{b}.weight") if stacked else f"{b}.weight"
+            if src_key not in src.wm:
+                problems.append(f"{b}: missing from 16-bit source (looked for {src_key})")
+                continue
+            src_sh = _src_shape(src, src_key)
+            if not stacked and qh.classify_tensor(src_key, src_sh) != "trunk_2d":
+                problems.append(f"{b}: source tensor {src_key} shape {src_sh} is not a K%256 trunk_2d linear")
+                continue
+            if src_sh[-1] % 256 != 0:
+                problems.append(f"{b}: source tensor {src_key} K={src_sh[-1]} is not divisible by 256")
+                continue
+            if src_sh != base_sh:
+                problems.append(f"{b}: source shape {src_sh} != base logical shape {base_sh}")
+                continue
+            dt, _, raw = src.read(src_key)
+            if not _is_finite_raw(dt, raw):
+                problems.append(f"{b}: non-finite (NaN/Inf) weight in source tensor {src_key}")
+    if problems:
+        summary = "\n  ".join(problems)
+        raise SystemExit(f"build: refused before writing ({len(problems)} invalid target(s)):\n  {summary}")
 
 
 def bank_input(src: st.Source, hess: Path, b: str):
@@ -571,9 +696,15 @@ def finish(
         cfg.pop("hint4_v2", None)
     elif mirror_hint4_v2 is not None:
         cfg["hint4_v2"] = mirror_hint4_v2
-    (part / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
+    (part / "config.json").write_text(json.dumps(cfg, indent=2, allow_nan=False) + "\n")
     for p in sorted(base.iterdir()):
-        if p.is_file() and p.suffix != ".safetensors" and p.name not in ("config.json", "model.safetensors.index.json"):
+        if p.name in ("config.json", "model.safetensors.index.json") or p.suffix == ".safetensors":
+            continue
+        if p.is_symlink():
+            os.symlink(os.readlink(p), part / p.name)
+        elif p.is_dir():
+            shutil.copytree(p, part / p.name)
+        elif p.is_file():
             (part / p.name).write_bytes(p.read_bytes())
     part.rename(dst)
     print(f"wrote {dst}", flush=True)
@@ -630,7 +761,7 @@ def probe(a: argparse.Namespace) -> int:
         "experts": a.experts,
         "relative_error": rel,
         "geomean_vs_hint4l": ratio,
-    }, indent=1) + "\n")
+    }, indent=1, allow_nan=False) + "\n")
     for k in sorted(ratio, key=ratio.get):
         print(f"PROBE {k:46s} {ratio[k]:.4f}")
     return 0
@@ -680,6 +811,7 @@ def build(a: argparse.Namespace) -> int:
         if not (has_down and has_other):
             raise SystemExit("build: --down-bits requires both *.down_proj and non-down_proj routed expert banks")
     hess_src = qh.hessian_source(a.hessians)
+    _validate_build_targets(a.base, base_cfg, by_shard, src)
 
     emit_i8 = bool(getattr(a, "emit_as_hint8", False))
     part = begin(a.dst)
@@ -696,9 +828,14 @@ def build(a: argparse.Namespace) -> int:
             codes, ms, sc, q = round_tensor(rot, h, recipe_form(t_lut, bits=t_bits, stacked=stacked))
             if ms.dtype != np.uint8:
                 raise SystemExit(f"{b}: expected mscales dtype uint8, got {ms.dtype}")
+            if not np.all(np.isfinite(sc)):
+                raise SystemExit(f"{b}: non-finite scale produced")
             if not np.array_equal(decode_packed(codes, ms, t_lut, t_bits, stacked=stacked), q):
                 raise SystemExit(f"{b}: the packed codes do not decode to the rounder's int8 values")
-            errs[kind][b] = h_error(rot, q, sc, h)
+            err_val = h_error(rot, q, sc, h)
+            if not math.isfinite(err_val):
+                raise SystemExit(f"{b}: non-finite relative_h_error ({err_val})")
+            errs[kind][b] = err_val
             built_tensors[kind].append(b)
             if emit_i8:
                 sc_out = sc
@@ -959,7 +1096,11 @@ def check(a: argparse.Namespace) -> int:
         raise SystemExit("check: --down-bits requires --scope experts or --scope all")
     wb = json.loads((a.base / "model.safetensors.index.json").read_text())["weight_map"]
     wp = json.loads((a.pack / "model.safetensors.index.json").read_text())["weight_map"]
-    cfg_p = json.loads((a.pack / "config.json").read_text())
+
+    def _reject_nonfinite_json(tok: str) -> Any:
+        raise SystemExit(f"{a.pack}/config.json: non-strict JSON constant {tok!r}")
+
+    cfg_p = json.loads((a.pack / "config.json").read_text(), parse_constant=_reject_nonfinite_json)
     specs = resolve_pack_specs(
         cfg_p,
         req_scopes,
@@ -981,7 +1122,13 @@ def check(a: argparse.Namespace) -> int:
     if is_emitted_i8 and a.expanded:
         raise SystemExit("check: --expanded cannot be passed when --pack was built with --emit-as-hint8")
 
-    _, _, by_p = pack_scope_targets(a.pack, active_scopes, src=None, require_mscales=not is_emitted_i8)
+    _, cfg_b, by_b = pack_scope_targets(a.base, active_scopes, require_mscales=False)
+    base_by_scope: Dict[str, set[str]] = {sc: set() for sc in active_scopes}
+    for items in by_b.values():
+        for b, kind in items:
+            base_by_scope[kind].add(b)
+
+    _, _, by_p = pack_scope_targets(a.pack, active_scopes, require_mscales=not is_emitted_i8)
     targets: Dict[str, str] = {b: kind for items in by_p.values() for b, kind in items}
     found_by_scope: Dict[str, set[str]] = {sc: set() for sc in active_scopes}
     for b, kind in targets.items():
@@ -990,6 +1137,9 @@ def check(a: argparse.Namespace) -> int:
         rec = v2_cfg.get(sc) if isinstance(v2_cfg.get(sc), dict) else None
         if rec and "tensors" in rec:
             want = set(rec["tensors"])
+            skipped_from_base = sorted(base_by_scope[sc] - want)
+            if skipped_from_base:
+                bad.append(f"scope={sc}: base targets missing from recorded tensors: {skipped_from_base[:5]}")
             if is_emitted_i8:
                 missing = sorted(want - found_by_scope[sc])
                 if missing:
@@ -1002,6 +1152,10 @@ def check(a: argparse.Namespace) -> int:
                 bad.append(
                     f"scope={sc}: pack tensors {sorted(found_by_scope[sc])[:5]} != recorded {sorted(want)[:5]}"
                 )
+        elif found_by_scope[sc] != base_by_scope[sc]:
+            bad.append(
+                f"scope={sc}: pack tensors {sorted(found_by_scope[sc])[:5]} != base targets {sorted(base_by_scope[sc])[:5]}"
+            )
     if not targets:
         bad.append(f"no targets found in {a.pack} for scopes {list(active_scopes)}")
 
@@ -1029,9 +1183,18 @@ def check(a: argparse.Namespace) -> int:
                 bad.append(f"{k}: differs from the base")
 
     # Verify target dtypes & shapes in pack (and in emit-as-hint8 mode, verify listed targets were actually rewritten).
+    base_hdrs: Dict[str, Dict[str, Any]] = {}
     for b, kind in sorted(targets.items()):
         stacked = kind == "experts"
         bits, lut, _ = _spec_for_target(specs, down_spec, kind, b)
+        b_shard = wb.get(f"{b}.weight")
+        base_logical: Optional[List[int]] = None
+        if b_shard is not None:
+            if b_shard not in base_hdrs:
+                base_hdrs[b_shard] = qh.read_safetensors_header(a.base / b_shard)[0]
+            base_logical, b_err = _base_logical_shape(base_hdrs[b_shard], b, kind, cfg_b)
+            if b_err is not None:
+                bad.append(b_err)
         w_dt, w_sh, w_raw = P.read(f"{b}.weight")
         s_dt, s_sh, _ = P.read(f"{b}.scales")
         if is_emitted_i8:
@@ -1042,6 +1205,8 @@ def check(a: argparse.Namespace) -> int:
             if K % 256 != 0:
                 bad.append(f"{b}.weight: I8 width {K} not divisible by 256")
                 continue
+            if base_logical is not None and list(w_sh) != base_logical:
+                bad.append(f"{b}.weight: shape {list(w_sh)} != base logical shape {base_logical}")
             if stacked:
                 want_s = [w_sh[0], w_sh[1], K // 256]
             else:
@@ -1063,6 +1228,8 @@ def check(a: argparse.Namespace) -> int:
             bad.append(f"{b}.weight: packed width {w_sh[-1]} not divisible by {blk_bytes}")
             continue
         K = (w_sh[-1] // blk_bytes) * 256
+        if base_logical is not None and (list(w_sh[:-1]) + [K]) != base_logical:
+            bad.append(f"{b}.weight: logical shape {list(w_sh[:-1]) + [K]} != base logical shape {base_logical}")
         ms_blk = mscales_block_bytes(bits)
         if stacked:
             E, N = w_sh[0], w_sh[1]

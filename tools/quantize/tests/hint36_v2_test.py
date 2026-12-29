@@ -479,7 +479,8 @@ def test_round_tensor_and_hint_v2_e2e() -> None:
 
         # 3. End-to-end hint_v2 build + expand + check for ALL 5 widths with --scope all.
         for bits in (2, 3, 4, 5, 6):
-            sp = hv2.SPEC[bits]
+            want_fmt = hv2.format_id(bits)
+            want_lay = hv2.layout_id(bits)
             pack = root / f"v2-w{bits}-all"
             exp_dir = root / f"v2-w{bits}-all-i8"
             assert hv2.main(["build", "--src", str(src), "--hessians", str(hess), "--base", str(base),
@@ -488,16 +489,16 @@ def test_round_tensor_and_hint_v2_e2e() -> None:
             assert os.path.samefile(base / "b.safetensors", pack / "b.safetensors")
 
             cfg = json.loads((pack / "config.json").read_text())
-            assert cfg["hint4l_quant"]["expert_format"] == sp["format"]
-            assert cfg["hint4l_quant"]["expert_layout"] == sp["layout"]
-            assert cfg["hint4l_quant"]["trunk_format"] == sp["format"]
-            assert cfg["hint4l_quant"]["trunk_layout"] == sp["layout"]
+            assert cfg["hint4l_quant"]["expert_format"] == want_fmt
+            assert cfg["hint4l_quant"]["expert_layout"] == want_lay
+            assert cfg["hint4l_quant"]["trunk_format"] == want_fmt
+            assert cfg["hint4l_quant"]["trunk_layout"] == want_lay
             assert set(cfg["hint_v2"]) == {"experts", "trunk"}
             for sc_name in ("experts", "trunk"):
                 rec = cfg["hint_v2"][sc_name]
                 assert rec["bits"] == bits
-                assert rec["format"] == sp["format"]
-                assert rec["layout"] == sp["layout"]
+                assert rec["format"] == want_fmt
+                assert rec["layout"] == want_lay
                 assert rec["packing"] == "b256-plane"
                 assert rec["table"] == HINT_V2_TABLES[bits].name
             assert ("hint4_v2" in cfg) == (bits == 4)
@@ -618,26 +619,32 @@ def test_round_tensor_and_hint_v2_e2e() -> None:
 
         # 5f. One-pass mixed-width GPU e2e: --scope all --bits 3 --trunk-bits 5 --down-bits 5 (packed + expand + emit-as-hint8).
         # Build a two-bank expert + 2D trunk synthetic fixture (gate_up_proj + down_proj).
-        b_gu = "model.layers.0.mlp.experts.gate_up_proj"
+        rng2 = np.random.default_rng(77)
+        E, N_exp, K_exp = rot_exp.shape
+        N_q, K_q = rot_q.shape
+        N_sh, K_sh = rot_sh.shape
+        b_gu = "model.language_model.layers.0.mlp.experts.gate_up_proj"
         src2 = root / "src2"
         base2 = root / "base2"
         hess2 = root / "hess2"
         src2.mkdir()
         base2.mkdir()
         hess2.mkdir()
-        w_gu = (rng.standard_normal((E, N_exp, K_exp)) * 0.2).astype(np.float32)
+        w_gu = (rng2.standard_normal((E, N_exp, K_exp)) * 0.2).astype(np.float32)
         h_gu = np.tile(np.eye(256, dtype=np.float32), (E, K_exp // 256, 1, 1))
         for p in hess.iterdir():
             (hess2 / p.name).write_bytes(p.read_bytes())
-        np.save(hess2 / f"{b_gu}.npy", h_gu)
-        np.save(hess2 / f"{b_gu}.bank.npy", h_gu[0])
-        np.save(hess2 / f"{b_gu}.tokens.npy", np.full((E,), 1024, dtype=np.int64))
+        np.save(hess2 / "layers.0.mlp.experts.gate_up_proj.npy", h_gu)
+        np.save(hess2 / "layers.0.mlp.experts.gate_up_proj.bank.npy", h_gu[0])
+        np.save(hess2 / "layers.0.mlp.experts.gate_up_proj.tokens.npy", np.full((E,), 1024, dtype=np.int64))
+        S_orig = st.Source(src)
+        _, norm_sh, norm_raw = S_orig.read("model.norm.weight")
         src2_ents = [
             (f"{b_gu}.weight", "F32", [E, N_exp, K_exp], w_gu.tobytes()),
-            (f"{b_exp}.weight", "F32", [E, N_exp, K_exp], w_exp.tobytes()),
-            (f"{b_q}.weight", "F32", [N_q, K_q], w_q.tobytes()),
-            (f"{b_sh}.weight", "F32", [N_sh, K_sh], w_sh.tobytes()),
-            ("model.norm.weight", "F32", [16], w_norm.tobytes()),
+            (f"{b_exp}.weight", "F32", [E, N_exp, K_exp], S_orig.read(b_exp)[2]),
+            (f"{b_q}.weight", "F32", [N_q, K_q], S_orig.read(f"{b_q}.weight")[2]),
+            (f"{b_sh}.weight", "F32", [N_sh, K_sh], S_orig.read(f"{b_sh}.weight")[2]),
+            ("model.norm.weight", "F32", list(norm_sh), norm_raw),
         ]
         st.write_shard(src2 / "a.safetensors", None, src2_ents)
         (src2 / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {e[0]: "a.safetensors" for e in src2_ents}}))
@@ -653,7 +660,7 @@ def test_round_tensor_and_hint_v2_e2e() -> None:
             (f"{b_q}.scales", "F32", [N_q], np.ones((N_q,), dtype=np.float32).tobytes()),
             (f"{b_sh}.weight", "I8", [N_sh, K_sh], np.zeros((N_sh, K_sh), dtype=np.int8).tobytes()),
             (f"{b_sh}.scales", "F32", [K_sh // 256, N_sh], np.ones((K_sh // 256, N_sh), dtype=np.float32).tobytes()),
-            ("model.norm.weight", "F32", [16], w_norm.tobytes()),
+            ("model.norm.weight", "F32", list(norm_sh), norm_raw),
         ]
         st.write_shard(base2 / "a.safetensors", None, base2_ents)
         (base2 / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {e[0]: "a.safetensors" for e in base2_ents}}))
@@ -805,4 +812,4 @@ if __name__ == "__main__":
     test_sorted_bsearch_vs_linear_gpu()
     test_main_9dbc4e5b_round_tensor_parity()
     test_round_tensor_and_hint_v2_e2e()
-    print("ALL HINT3-6 V2 TESTS PASSED")
+    print("ALL HINT2-6 V2 TESTS PASSED")
