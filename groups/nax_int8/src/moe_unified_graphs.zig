@@ -74,6 +74,7 @@ pub const FC_S1_INTER: u32 = 1;
 pub const FC_S1_NS: u32 = 2;
 pub const FC_S1_E: u32 = 3;
 pub const FC_S1_M: u32 = 4;
+pub const FC_S1_H4_COLS: u32 = 5;
 
 pub const FC_S2_H: u32 = 10;
 pub const FC_S2_INTER: u32 = 11;

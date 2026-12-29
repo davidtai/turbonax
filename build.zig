@@ -2242,10 +2242,10 @@ pub fn build(b: *std.Build) void {
         .root_module = hint4v2_prompt_parity_mod,
         .filters = &.{"hint4v2 prompt parity:"},
     });
-    const gpu_hint4v2_prompt_compile_step = b.step("gpu-hint4v2-prompt-compile", "Compile HINT4v2 scale+shift prompt expert (M=17..4096) 0-ULP parity gate without touching GPU");
+    const gpu_hint4v2_prompt_compile_step = b.step("gpu-hint4v2-prompt-compile", "Compile HINT4v2 scale+shift prompt expert (M=17..18432+) 0-ULP parity gate without touching GPU");
     gpu_hint4v2_prompt_compile_step.dependOn(&b.addInstallArtifact(hint4v2_prompt_parity_test, .{}).step);
 
-    const gpu_hint4v2_prompt_parity_step = b.step("gpu-hint4v2-prompt-parity", "Run HINT4v2 scale+shift prompt expert (M=17..4096) 0-ULP parity, level-pin, order, and mutant gate");
+    const gpu_hint4v2_prompt_parity_step = b.step("gpu-hint4v2-prompt-parity", "Run HINT4v2 scale+shift prompt expert (M=17..18432+) 0-ULP parity, level-pin, order, and mutant gate");
     const run_hint4v2_prompt_parity = b.addRunArtifact(hint4v2_prompt_parity_test);
     run_hint4v2_prompt_parity.has_side_effects = true;
     gpu_hint4v2_prompt_parity_step.dependOn(&run_hint4v2_prompt_parity.step);

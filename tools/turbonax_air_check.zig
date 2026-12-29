@@ -3542,6 +3542,11 @@ fn lintWorkerCaptured(ctx: *ParallelLintCtx) void {
             ctx.outcomes[idx] = outcome;
             continue;
         };
+        checkDecodeScaleShiftSafeMathFile(ctx.allocator, ctx.io, src_path, spec.math_mode, ir_stdout) catch |err| {
+            outcome.err = err;
+            ctx.outcomes[idx] = outcome;
+            continue;
+        };
         fn_const_check.checkShader(ctx.allocator, ctx.io, src_path, ir_stdout) catch |err| {
             outcome.err = err;
         };
@@ -3666,6 +3671,14 @@ fn runAllShaderAirLint(
                 error.FastMathLeakInPreciseShader => std.debug.print(
                     "[turbonax-air-check] FAIL ({s}, {s}): fast-math op leaked into precise/safe shader (fp_fast={d}, first: {s})\n",
                     .{ spec.id, spec.math_mode.name(), outcome.diag.metrics.fp_fast, outcome.diag.detail() },
+                ),
+                error.DecodeScaleShiftRequiresSafeMath => std.debug.print(
+                    "[turbonax-air-check] FAIL ({s}, {s}): shader calling decode8_scale_shift/decode16_scale_shift/decode8_scale_shift_bf16_u4 must compile without fast math (.mlx_safe or .precise)\n",
+                    .{ spec.id, spec.math_mode.name() },
+                ),
+                error.DecodeScaleShiftZeroAddEliminated => std.debug.print(
+                    "[turbonax-air-check] FAIL ({s}, {s}): active Hint4v2 decode8_scale_shift shader lost its +0.0f canonicalization (fadd <4 x float> ..., zeroinitializer) in LLVM AIR\n",
+                    .{ spec.id, spec.math_mode.name() },
                 ),
                 error.FastMathMissingInFastShader => std.debug.print(
                     "[turbonax-air-check] FAIL ({s}, {s}): .fast shader emitted fp_fast=0 with fp_nonfast={d}\n",
@@ -4710,4 +4723,116 @@ test "turbonax-air-check: NONFINITE_ALLOWLIST is sorted, unique, and enforces re
         error.StaleNonfiniteAllowlist,
         runNonFiniteSourceLint(a, io, cwd, tmp_path, &stale_missing, true, true),
     );
+}
+
+const DECODE_SCALE_SHIFT_HDR_BEGIN = "#ifndef TNX_HINT4V2_HALFBITS_DECODE_QKH_HPP";
+const DECODE_SCALE_SHIFT_HDR_END = "#endif // TNX_HINT4V2_HALFBITS_DECODE_QKH_HPP";
+const DECODE_SCALE_SHIFT_CALLS = [_][]const u8{
+    "decode8_scale_shift(",
+    "decode16_scale_shift(",
+    "decode8_scale_shift_bf16_u4(",
+};
+
+fn sliceContainsAny(haystack: []const u8, needles: []const []const u8) bool {
+    for (needles) |needle| {
+        if (std.mem.indexOf(u8, haystack, needle) != null) return true;
+    }
+    return false;
+}
+
+/// True when `msl` calls `decode8_scale_shift` (or its `decode16_scale_shift` /
+/// `decode8_scale_shift_bf16_u4` wrappers) outside the `hint4v2_halfbits_decode.qkh.hpp`
+/// header definition block.
+fn mslCallsDecodeScaleShift(msl: []const u8) bool {
+    if (std.mem.indexOf(u8, msl, DECODE_SCALE_SHIFT_HDR_BEGIN)) |hdr_start| {
+        if (std.mem.indexOfPos(u8, msl, hdr_start, DECODE_SCALE_SHIFT_HDR_END)) |hdr_end| {
+            const after = hdr_end + DECODE_SCALE_SHIFT_HDR_END.len;
+            return sliceContainsAny(msl[0..hdr_start], &DECODE_SCALE_SHIFT_CALLS) or
+                sliceContainsAny(msl[after..], &DECODE_SCALE_SHIFT_CALLS);
+        }
+    }
+    return sliceContainsAny(msl, &DECODE_SCALE_SHIFT_CALLS);
+}
+
+/// True when the generated `namespace qs_gen__` binding block instantiates a `Hint4v2` hook.
+fn mslInstantiatesHint4v2(msl: []const u8) bool {
+    const gen_idx = std.mem.indexOf(u8, msl, "namespace qs_gen__") orelse return false;
+    return std.mem.indexOf(u8, msl[gen_idx..], "Hint4v2") != null;
+}
+
+fn irHasZeroCanonicalFadd(ir: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, ir, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, "fadd <4 x float> ") != null and
+            std.mem.indexOf(u8, line, ", zeroinitializer") != null)
+            return true;
+    }
+    return false;
+}
+
+/// Enforces that every shader referencing `decode8_scale_shift` (which relies on
+/// `(-0.0f) + (+0.0f) == +0.0f`) compiles without fast math (`.mlx_safe` or `.precise`),
+/// and that every active `Hint4v2` caller preserves `fadd <4 x float> ..., zeroinitializer` in AIR.
+fn checkDecodeScaleShiftSafeMath(msl: []const u8, math_mode: MathMode, ir: []const u8) !void {
+    if (!mslCallsDecodeScaleShift(msl)) return;
+    if (math_mode != .mlx_safe and math_mode != .precise) {
+        return error.DecodeScaleShiftRequiresSafeMath;
+    }
+    if (mslInstantiatesHint4v2(msl) and !irHasZeroCanonicalFadd(ir)) {
+        return error.DecodeScaleShiftZeroAddEliminated;
+    }
+}
+
+fn checkDecodeScaleShiftSafeMathFile(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    src_path: []const u8,
+    math_mode: MathMode,
+    ir: []const u8,
+) !void {
+    const msl = try std.Io.Dir.cwd().readFileAlloc(io, src_path, allocator, .limited(MAX_SRC_BYTES));
+    defer allocator.free(msl);
+    try checkDecodeScaleShiftSafeMath(msl, math_mode, ir);
+}
+
+test "turbonax-air-check: decode8_scale_shift requires safe math mode and preserves +0.0f fadd" {
+    const hdr_only_msl =
+        \\#ifndef TNX_HINT4V2_HALFBITS_DECODE_QKH_HPP
+        \\static void decode8_scale_shift(uint w, float s, float d, float4& wa, float4& wb) { wa += 0.0f; }
+        \\#endif // TNX_HINT4V2_HALFBITS_DECODE_QKH_HPP
+        \\void other_kernel() { decode8_scale_shift_raw(w, s, d, wa, wb); }
+        \\namespace qs_gen__demo { using L = Hint4v2UnpackG16Core; }
+    ;
+    // Header definition alone + _raw caller is allowed in any math mode without fadd zeroinitializer.
+    try checkDecodeScaleShiftSafeMath(hdr_only_msl, .fast, "define void @k() { ret void }");
+
+    const active_msl =
+        \\#ifndef TNX_HINT4V2_HALFBITS_DECODE_QKH_HPP
+        \\static void decode8_scale_shift(uint w, float s, float d, float4& wa, float4& wb) { wa += 0.0f; }
+        \\#endif // TNX_HINT4V2_HALFBITS_DECODE_QKH_HPP
+        \\void loader() { HalfBitsDecode::decode16_scale_shift(pw, s, d, w0, w1, w2, w3); }
+        \\namespace qs_gen__demo { using L = Hint4v2ColdS1Loader; }
+    ;
+    const good_ir = "  %12 = fadd <4 x float> %11, zeroinitializer\n";
+    const bad_ir = "  %12 = fmul <4 x float> %11, %10\n";
+
+    // Safe math mode + preserved fadd passes.
+    try checkDecodeScaleShiftSafeMath(active_msl, .mlx_safe, good_ir);
+    try checkDecodeScaleShiftSafeMath(active_msl, .precise, good_ir);
+
+    // Fast/relaxed math modes fail closed even if IR contains fadd.
+    try std.testing.expectError(error.DecodeScaleShiftRequiresSafeMath, checkDecodeScaleShiftSafeMath(active_msl, .fast, good_ir));
+    try std.testing.expectError(error.DecodeScaleShiftRequiresSafeMath, checkDecodeScaleShiftSafeMath(active_msl, .relaxed, good_ir));
+
+    // Eliminated +0.0f fadd in active Hint4v2 caller fails closed.
+    try std.testing.expectError(error.DecodeScaleShiftZeroAddEliminated, checkDecodeScaleShiftSafeMath(active_msl, .mlx_safe, bad_ir));
+
+    // Sibling non-Hint4v2 graph that includes the same header still requires safe math mode,
+    // without requiring a dead +0.0f fadd in its AIR.
+    const sibling_msl =
+        \\void loader() { HalfBitsDecode::decode8_scale_shift_bf16_u4(w, s, d); }
+        \\namespace qs_gen__demo { using L = Hint4lHotS1Loader; }
+    ;
+    try checkDecodeScaleShiftSafeMath(sibling_msl, .mlx_safe, bad_ir);
+    try std.testing.expectError(error.DecodeScaleShiftRequiresSafeMath, checkDecodeScaleShiftSafeMath(sibling_msl, .fast, bad_ir));
 }

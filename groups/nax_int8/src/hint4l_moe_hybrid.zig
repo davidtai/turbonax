@@ -64,11 +64,47 @@ pub const Hint4lHybridDomain = struct {
     max_e: u32 = graphs.SUPPORTED_EXPERTS, // 256
     x_align_bytes: usize = 16,
     w_align_bytes: usize = 16,
-    ms_align_bytes: usize = 8,
     hot_tiles_align_bytes: usize = 16,
 };
 
 pub const HINT4L_HYBRID_DOMAIN: Hint4lHybridDomain = .{};
+
+/// Prompt MoE stage for single-owner regime selection (`selectHint4PromptPath`).
+pub const Hint4PromptStage = enum(u8) {
+    stage1,
+    stage2,
+};
+
+/// Single-owner HINT4 prompt expert execution path across Hybrid (`17..511`),
+/// Inline Coop B256 (`S1: 512..5120`, `S2: 512..7168`), and Large-Prefill Unpack+Direct
+/// (`S1: 5121..65536`, `S2: 7169..65536`).
+pub const Hint4PromptPath = enum(u8) {
+    hybrid,
+    coop_s1_ko32_f2,
+    coop_s1_ko64_f1,
+    coop_s2,
+    unpack_direct,
+};
+
+/// Single-owner prompt regime picker across Hybrid, Inline Coop B256, and Unpack+Direct.
+/// Returns `error.InvalidShape` for `m_rows < 17` (`1..16` belongs to `moe_unified`)
+/// or `m_rows > graphs.DET5_MAX_M` (`65536`).
+pub fn selectHint4PromptPath(stage: Hint4PromptStage, m_rows: u32) op_contract.Error!Hint4PromptPath {
+    if (m_rows < HYBRID_MIN_M or m_rows > graphs.DET5_MAX_M) return error.InvalidShape;
+    if (m_rows <= HYBRID_MAX_M) return .hybrid;
+    return switch (stage) {
+        .stage1 => if (m_rows <= graphs.STAGE1_HINT4L_KO32_MAX_M)
+            .coop_s1_ko32_f2
+        else if (m_rows <= graphs.STAGE1_HINT4L_MAX_M)
+            .coop_s1_ko64_f1
+        else
+            .unpack_direct,
+        .stage2 => if (m_rows <= graphs.STAGE2_HINT4L_MAX_M)
+            .coop_s2
+        else
+            .unpack_direct,
+    };
+}
 
 /// Single-owner HINT4 prompt expert weight format shared across Hybrid (`M = 17..511`)
 /// and Inline Coop B256 (`M = 512..7168`) prompt expert kernels.
@@ -1282,4 +1318,36 @@ test "nax_int8/hint4l_moe_hybrid: Cold/Hot S1 & S2 contracts, boundaries, alignm
         .y = fakeFacts(&.{ 62 * 8, S2_N }, .bfloat16, 1, 0),
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &bad_alias, .hint4l));
+}
+
+test "nax_int8/hint4l_moe_hybrid: selectHint4PromptPath covers every border fail-closed" {
+    // Out-of-domain borders fail closed.
+    for ([_]Hint4PromptStage{ .stage1, .stage2 }) |st| {
+        try std.testing.expectError(error.InvalidShape, selectHint4PromptPath(st, 0));
+        try std.testing.expectError(error.InvalidShape, selectHint4PromptPath(st, 1));
+        try std.testing.expectError(error.InvalidShape, selectHint4PromptPath(st, 16));
+        try std.testing.expectError(error.InvalidShape, selectHint4PromptPath(st, graphs.DET5_MAX_M + 1));
+    }
+
+    // Hybrid borders: 17..511 -> .hybrid for both stages.
+    for ([_]Hint4PromptStage{ .stage1, .stage2 }) |st| {
+        try std.testing.expectEqual(Hint4PromptPath.hybrid, try selectHint4PromptPath(st, 17));
+        try std.testing.expectEqual(Hint4PromptPath.hybrid, try selectHint4PromptPath(st, 511));
+    }
+
+    // Stage 1 borders: 512/2048 -> ko32_f2, 2049/5120 -> ko64_f1, 5121/18432/65536 -> unpack_direct.
+    try std.testing.expectEqual(Hint4PromptPath.coop_s1_ko32_f2, try selectHint4PromptPath(.stage1, 512));
+    try std.testing.expectEqual(Hint4PromptPath.coop_s1_ko32_f2, try selectHint4PromptPath(.stage1, 2048));
+    try std.testing.expectEqual(Hint4PromptPath.coop_s1_ko64_f1, try selectHint4PromptPath(.stage1, 2049));
+    try std.testing.expectEqual(Hint4PromptPath.coop_s1_ko64_f1, try selectHint4PromptPath(.stage1, 5120));
+    try std.testing.expectEqual(Hint4PromptPath.unpack_direct, try selectHint4PromptPath(.stage1, 5121));
+    try std.testing.expectEqual(Hint4PromptPath.unpack_direct, try selectHint4PromptPath(.stage1, 18432));
+    try std.testing.expectEqual(Hint4PromptPath.unpack_direct, try selectHint4PromptPath(.stage1, graphs.DET5_MAX_M));
+
+    // Stage 2 borders: 512/7168 -> coop_s2, 7169/18432/65536 -> unpack_direct.
+    try std.testing.expectEqual(Hint4PromptPath.coop_s2, try selectHint4PromptPath(.stage2, 512));
+    try std.testing.expectEqual(Hint4PromptPath.coop_s2, try selectHint4PromptPath(.stage2, 7168));
+    try std.testing.expectEqual(Hint4PromptPath.unpack_direct, try selectHint4PromptPath(.stage2, 7169));
+    try std.testing.expectEqual(Hint4PromptPath.unpack_direct, try selectHint4PromptPath(.stage2, 18432));
+    try std.testing.expectEqual(Hint4PromptPath.unpack_direct, try selectHint4PromptPath(.stage2, graphs.DET5_MAX_M));
 }

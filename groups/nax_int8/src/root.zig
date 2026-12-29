@@ -53,6 +53,9 @@ pub const Det5BuildTableSpec = moe_det5_finalize.Det5BuildTableSpec;
 pub const Det5FinSharedBf16Spec = moe_det5_finalize.Det5FinSharedBf16Spec;
 pub const Det5FinF32Spec = moe_det5_finalize.Det5FinF32Spec;
 pub const Hint4PromptFormat = hint4l_moe_hybrid.Hint4PromptFormat;
+pub const Hint4PromptStage = hint4l_moe_hybrid.Hint4PromptStage;
+pub const Hint4PromptPath = hint4l_moe_hybrid.Hint4PromptPath;
+pub const selectHint4PromptPath = hint4l_moe_hybrid.selectHint4PromptPath;
 pub const hybridPromptBundles = hint4l_moe_hybrid.hybridPromptBundles;
 pub const prewarmHybridPrompt = hint4l_moe_hybrid.prewarmHybridPrompt;
 pub const coopPromptBundles = moe_coop_b256.coopPromptBundles;
@@ -63,7 +66,7 @@ pub const encodeHint4v2Unpack = hint4v2_unpack.encodeHint4v2Unpack;
 pub const encodeHint4v2UnpackWithPso = hint4v2_unpack.encodeHint4v2UnpackWithPso;
 pub const Hint4v2UnpackSpec = hint4v2_unpack.Hint4v2UnpackSpec;
 
-/// All 8 served prompt expert PSO bundles (4 Hybrid M=17..511 + 4 Inline Coop B256 M=512..4096+) for `fmt`.
+/// All 8 served prompt expert PSO bundles (4 Hybrid M=17..511 + 4 Inline Coop B256 M=512..7168) for `fmt`.
 pub fn hint4PromptBundles(fmt: Hint4PromptFormat) [8]qs.KernelBundle {
     const h = hybridPromptBundles(fmt);
     const c = coopPromptBundles(fmt);
@@ -208,4 +211,54 @@ test {
     _ = f5b_dispatch;
     _ = moe_unified_graphs;
     _ = moe_unified;
+}
+
+test "nax_int8: HINT4v2 s16d16 exact spec hex literals, safe math mode, and picker parity" {
+    const std = @import("std");
+    const want_kscale = "constexpr float kScale = 0x1.0f06b0p+14f;";
+    const want_kshift = "constexpr float kShift = 0x1.4a1c1ep+0f;";
+
+    // Every served HINT4v2 s16d16 prompt bundle (4 Hybrid + 4 Coop + 1 Unpack) embeds the exact
+    // spec hex literals, and every Hybrid BF16 bundle (caller of decode8_scale_shift) compiles
+    // without fast math.
+    const h_bundles = hybridPromptBundles(.hint4v2_s16d16);
+    for (h_bundles) |b| {
+        const src = b.msl_source orelse return error.TestUnexpectedResult;
+        try std.testing.expect(b.math_mode == .mlx_safe or b.math_mode == .precise);
+        try std.testing.expect(std.mem.indexOf(u8, src, want_kscale) != null);
+        try std.testing.expect(std.mem.indexOf(u8, src, want_kshift) != null);
+    }
+    const c_bundles = coopPromptBundles(.hint4v2_s16d16);
+    for (c_bundles) |b| {
+        const src = b.msl_source orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.indexOf(u8, src, want_kscale) != null);
+        try std.testing.expect(std.mem.indexOf(u8, src, want_kshift) != null);
+    }
+    const u_bundle = try hint4v2UnpackBundle(.hint4v2_s16d16);
+    const u_src = u_bundle.msl_source orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, u_src, want_kscale) != null);
+    try std.testing.expect(std.mem.indexOf(u8, u_src, want_kshift) != null);
+
+    // Every served unified s16d16 bundle (s1, s1_router, s2) embeds the exact spec hex literals.
+    var unified_s16_count: usize = 0;
+    for (moeUnifiedAllServedBundles()) |b| {
+        const fn_name: []const u8 = b.fn_name_z;
+        if (std.mem.indexOf(u8, fn_name, "hint4v2_s16d16") != null) {
+            unified_s16_count += 1;
+            const src = b.msl_source orelse return error.TestUnexpectedResult;
+            try std.testing.expect(std.mem.indexOf(u8, src, want_kscale) != null);
+            try std.testing.expect(std.mem.indexOf(u8, src, want_kshift) != null);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), unified_s16_count);
+
+    // Single-owner picker agrees with Coop S1 variant selector across the entire Coop S1 range.
+    for ([_]u32{ 512, 2048, 2049, 5120 }) |m| {
+        const path = try selectHint4PromptPath(.stage1, m);
+        const variant = selectStage1Hint4lVariant(m);
+        try std.testing.expectEqual(
+            if (variant == .ko32_f2) Hint4PromptPath.coop_s1_ko32_f2 else Hint4PromptPath.coop_s1_ko64_f1,
+            path,
+        );
+    }
 }

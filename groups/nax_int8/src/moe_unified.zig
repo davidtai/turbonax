@@ -125,14 +125,12 @@ fn makeResult(id: []const u8, grid: [3]u32, tg: [3]u32, pso: qs.Pipeline, smem: 
 // =============================================================================
 
 const S1FcKey = struct {
+    pack: Pack,
     k_dim: u32,
     inter: u32,
     ns: u32,
     e_dim: u32,
     m_rows: u32 = 1,
-    /// Bind `FC_S1_M` (`tnx_fc_moeu_s1_m`): true for HINT8/HINT4L Form 2 (`M = 1..16`);
-    /// false ONLY for oQ4e `M = 1` decode (which does not read `FC_S1_M`).
-    bind_m: bool = true,
 };
 
 const S2FcKey = struct {
@@ -151,14 +149,26 @@ const MidFwhtFcKey = struct {
     ns: u32,
 };
 
+/// Single-owner Stage-1 columns-per-threadgroup width for `hint4v2_s16d16` (`2` at `M = 1`,
+/// `4` at `M = 2..16`), shared by `s1Geometry` (grid & TG threads) and `buildS1FnConstants` (`FC_S1_H4_COLS`).
+fn s1Hint4Cols(pack: Pack, m_rows: u32) ?u32 {
+    return switch (pack) {
+        .hint4v2_s16d16 => if (m_rows >= VERIFY_MIN_M) g.S1_HINT4V2_S16D16_VERIFY_N_TILE else g.S1_HINT4L_N_TILE,
+        else => null,
+    };
+}
+
 fn buildS1FnConstants(key: S1FcKey) qs.Error!qs.FnConstants {
     var fc: qs.FnConstants = .none;
     try fc.putUint32(g.FC_S1_K, key.k_dim);
     try fc.putUint32(g.FC_S1_INTER, key.inter);
     try fc.putUint32(g.FC_S1_NS, key.ns);
     try fc.putUint32(g.FC_S1_E, key.e_dim);
-    if (key.bind_m or key.m_rows >= VERIFY_MIN_M) {
+    if (key.pack != .oq4e or key.m_rows >= VERIFY_MIN_M) {
         try fc.putUint32(g.FC_S1_M, key.m_rows);
+    }
+    if (s1Hint4Cols(key.pack, key.m_rows)) |cols| {
+        try fc.putUint32(g.FC_S1_H4_COLS, cols);
     }
     return fc;
 }
@@ -361,24 +371,24 @@ fn prewarmEntry(
         .decode_s1 => {
             const pk = entry.pack.?;
             const fc = try buildS1FnConstants(.{
+                .pack = pk,
                 .k_dim = spec.k_dim,
                 .inter = spec.inter,
                 .ns = spec.ns,
                 .e_dim = spec.e_dim,
                 .m_rows = entry.m_rows,
-                .bind_m = (pk != .oq4e),
             });
             _ = try fc_pipeline.compileStaticFc(dev, cache, DECODE_S1_BUNDLES[@backingInt(pk)], &fc);
         },
         .decode_s1_router => {
             const pk = entry.pack.?;
             const fc = try buildS1FnConstants(.{
+                .pack = pk,
                 .k_dim = spec.k_dim,
                 .inter = spec.inter,
                 .ns = spec.ns,
                 .e_dim = spec.e_dim,
                 .m_rows = entry.m_rows,
-                .bind_m = (pk != .oq4e),
             });
             _ = try fc_pipeline.compileStaticFc(dev, cache, DECODE_S1_ROUTER_BUNDLES[@backingInt(pk)], &fc);
         },
@@ -920,13 +930,13 @@ fn s1Geometry(pack: Pack, dims: MoeUnifiedS1Dims) struct {
     const max_n = @max(dims.inter, dims.ns);
     const n_tile: u32 = switch (pack) {
         .hint4l => g.S1_HINT4L_N_TILE,
-        .hint4v2_s16d16 => if (dims.m_rows >= VERIFY_MIN_M) g.S1_HINT4V2_S16D16_VERIFY_N_TILE else g.S1_HINT4L_N_TILE,
+        .hint4v2_s16d16 => s1Hint4Cols(pack, dims.m_rows).?,
         .hint8 => g.S1_HINT8_N_TILE,
         .oq4e => g.S1_OQ4E_N_TILE,
     };
     const tg_threads: u32 = switch (pack) {
         .hint4l => g.S1_HINT4L_TG,
-        .hint4v2_s16d16 => if (dims.m_rows >= VERIFY_MIN_M) g.S1_HINT4V2_S16D16_VERIFY_TG else g.S1_HINT4L_TG,
+        .hint4v2_s16d16 => s1Hint4Cols(pack, dims.m_rows).? * 32,
         .hint8 => g.S1_HINT8_TG,
         .oq4e => g.S1_OQ4E_TG,
     };
@@ -1033,12 +1043,12 @@ pub fn encodeMoeUnifiedDecodeS1(dev: qs.Device, cache: *qs.PipelineCache, enc: *
     };
     const v = try op_contract.validate(&MOE_UNIFIED_S1_CONTRACT, .metal, &facts, cfg);
     const s1_fc = try buildS1FnConstants(.{
+        .pack = spec.pack,
         .k_dim = v.dims.k_dim,
         .inter = v.dims.inter,
         .ns = v.dims.ns,
         .e_dim = v.dims.e_dim,
         .m_rows = 1,
-        .bind_m = (spec.pack != .oq4e),
     });
     const geom = s1Geometry(spec.pack, v.dims);
     const s1_bundle = DECODE_S1_BUNDLES[@backingInt(spec.pack)];
@@ -1521,12 +1531,12 @@ pub fn encodeMoeUnifiedDecodeS1FusedRouter(
     };
     const v = try op_contract.validate(&MOE_UNIFIED_S1_ROUTER_CONTRACT, .metal, &facts, cfg);
     const s1_fc = try buildS1FnConstants(.{
+        .pack = spec.pack,
         .k_dim = v.dims.k_dim,
         .inter = v.dims.inter,
         .ns = v.dims.ns,
         .e_dim = v.dims.e_dim,
         .m_rows = 1,
-        .bind_m = (spec.pack != .oq4e),
     });
     const geom = s1Geometry(spec.pack, v.dims);
     const s1_bundle = DECODE_S1_ROUTER_BUNDLES[@backingInt(spec.pack)];
@@ -2228,12 +2238,12 @@ fn encodeHintForm2Verify(
             .e_dim = spec.e_dim,
         });
         const s1_fc = try buildS1FnConstants(.{
+            .pack = spec.pack,
             .k_dim = s1_v.dims.k_dim,
             .inter = s1_v.dims.inter,
             .ns = s1_v.dims.ns,
             .e_dim = s1_v.dims.e_dim,
             .m_rows = spec.m_rows,
-            .bind_m = true,
         });
         // Compile & occupancy-check ALL 3 pipelines BEFORE launching S1 (strict N4).
         const s1_geom = s1Geometry(spec.pack, s1_v.dims);
@@ -2274,12 +2284,12 @@ fn encodeHintForm2Verify(
         .e_dim = spec.e_dim,
     });
     const s1_fc = try buildS1FnConstants(.{
+        .pack = spec.pack,
         .k_dim = s1_v.dims.k_dim,
         .inter = s1_v.dims.inter,
         .ns = s1_v.dims.ns,
         .e_dim = s1_v.dims.e_dim,
         .m_rows = spec.m_rows,
-        .bind_m = true,
     });
 
     // Compile & occupancy-check ALL 3 pipelines BEFORE launching S1 (strict N4).
@@ -2454,19 +2464,22 @@ pub fn encodeMoeUnifiedVerify(
 // Host Unit & Fail-Closed Negative Contract Tests
 // =============================================================================
 
-test "nax_int8/moe_unified: comptime ABI slots across all 10 unified graphs and allServedBundles" {
+test "nax_int8/moe_unified: comptime ABI slots across all unified graphs and allServedBundles" {
     comptime {
         assertZeroParams(g.graph_decode_s1_hint8.single);
         assertZeroParams(g.graph_decode_s1_hint4l.single);
+        assertZeroParams(g.graph_decode_s1_hint4v2_s16d16.single);
         assertZeroParams(g.graph_decode_s1_oq4e.single);
         assertZeroParams(g.graph_decode_s1_router_hint8.single);
         assertZeroParams(g.graph_decode_s1_router_hint4l.single);
+        assertZeroParams(g.graph_decode_s1_router_hint4v2_s16d16.single);
         assertZeroParams(g.graph_decode_s1_router_oq4e.single);
         assertZeroParams(g.graph_decode_s2_hint8.single);
         assertZeroParams(g.graph_decode_s2_hint4l.single);
+        assertZeroParams(g.graph_decode_s2_hint4v2_s16d16.single);
         assertZeroParams(g.graph_decode_s2_oq4e.single);
         if (@sizeOf(g.MoeUnifiedMidFwhtParams) != 4) @compileError("MoeUnifiedMidFwhtParams must be 4 bytes");
-        if (g.GRAPHS.len != 16) @compileError("moe_unified_graphs must expose exactly 16 graphs");
+        if (g.GRAPHS.len != ALL_SERVED_BUNDLES.len) @compileError("moe_unified_graphs.GRAPHS and ALL_SERVED_BUNDLES count mismatch");
     }
     try std.testing.expectEqual(@as(usize, g.GRAPHS.len), allServedBundles().len);
     try std.testing.expectEqual(@as(u32, 0), comptime bufSlot(g.graph_mid_fwht256.single, "sw_in"));
@@ -2476,6 +2489,7 @@ test "nax_int8/moe_unified: comptime ABI slots across all 10 unified graphs and 
     inline for (.{
         g.graph_decode_s1_router_hint8.single,
         g.graph_decode_s1_router_hint4l.single,
+        g.graph_decode_s1_router_hint4v2_s16d16.single,
         g.graph_decode_s1_router_oq4e.single,
     }) |root| {
         const abi = comptime fusion_params.deriveRootAbiLayout(root, .metal);
@@ -2645,14 +2659,17 @@ test "nax_int8/moe_unified: SMEM < 16 KiB, Form-2 TG geometry (M=1..16), and FC 
         const h8_s2 = s2Geometry(.hint8, .{ .pack = .hint8, .mode = .form2_m1_16, .m_rows = m, .h_dim = h_dim, .inter = inter, .ns = ns, .e_dim = 256 });
         try std.testing.expectEqual([3]u32{ m, 256, 1 }, h8_s2.grid);
 
-        const fc_s1 = try buildS1FnConstants(.{ .k_dim = 2048, .inter = inter, .ns = ns, .e_dim = 256, .m_rows = m, .bind_m = true });
+        const fc_s1_h4 = try buildS1FnConstants(.{ .pack = .hint4l, .k_dim = 2048, .inter = inter, .ns = ns, .e_dim = 256, .m_rows = m });
+        const fc_s1_s16 = try buildS1FnConstants(.{ .pack = .hint4v2_s16d16, .k_dim = 2048, .inter = inter, .ns = ns, .e_dim = 256, .m_rows = m });
         const fc_s2 = try buildS2FnConstants(.{ .h_dim = h_dim, .inter = inter, .ns = ns, .e_dim = 256, .m_rows = m, .bind_m = true });
-        try std.testing.expectEqual(@as(usize, 5), fc_s1.len);
+        try std.testing.expectEqual(@as(usize, 5), fc_s1_h4.len);
+        try std.testing.expectEqual(@as(usize, 6), fc_s1_s16.len);
+        try std.testing.expectEqual(@as(u32, if (m == 1) 2 else 4), s1Hint4Cols(.hint4v2_s16d16, m).?);
         try std.testing.expectEqual(@as(usize, 5), fc_s2.len);
     }
 
     // oQ4e M=1 decode binds 4 FCs (does not read FC_S1_M / FC_S2_M).
-    const fc_oq_s1 = try buildS1FnConstants(.{ .k_dim = 2048, .inter = inter, .ns = ns, .e_dim = 256, .bind_m = false });
+    const fc_oq_s1 = try buildS1FnConstants(.{ .pack = .oq4e, .k_dim = 2048, .inter = inter, .ns = ns, .e_dim = 256 });
     const fc_oq_s2 = try buildS2FnConstants(.{ .h_dim = h_dim, .inter = inter, .ns = ns, .e_dim = 256, .bind_m = false });
     try std.testing.expectEqual(@as(usize, 4), fc_oq_s1.len);
     try std.testing.expectEqual(@as(usize, 4), fc_oq_s2.len);

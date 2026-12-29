@@ -51,12 +51,13 @@
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 // Model-fixed shape function constants (bound via `@import("fc_pipeline")`).
-// Disjoint index ranges for Stage-1 (0..4), Stage-2 (10..14), and Mid-FWHT256 (20..21).
-constant uint tnx_fc_moeu_s1_k     [[function_constant(0)]];
-constant uint tnx_fc_moeu_s1_inter [[function_constant(1)]];
-constant uint tnx_fc_moeu_s1_ns    [[function_constant(2)]];
-constant uint tnx_fc_moeu_s1_e     [[function_constant(3)]];
-constant uint tnx_fc_moeu_s1_m     [[function_constant(4)]];
+// Disjoint index ranges for Stage-1 (0..5), Stage-2 (10..14), and Mid-FWHT256 (20..21).
+constant uint tnx_fc_moeu_s1_k       [[function_constant(0)]];
+constant uint tnx_fc_moeu_s1_inter   [[function_constant(1)]];
+constant uint tnx_fc_moeu_s1_ns      [[function_constant(2)]];
+constant uint tnx_fc_moeu_s1_e       [[function_constant(3)]];
+constant uint tnx_fc_moeu_s1_m       [[function_constant(4)]];
+constant uint tnx_fc_moeu_s1_h4_cols [[function_constant(5)]];
 
 constant uint tnx_fc_moeu_s2_h     [[function_constant(10)]];
 constant uint tnx_fc_moeu_s2_inter [[function_constant(11)]];
@@ -1463,9 +1464,9 @@ struct MoeUnifiedDecodeS1Core {
                     }
                 }
             } else {
-                // HINT4L / HINT4v2 s16d16 M=1: TG = (32, 2, 1), 2 cols/TG.
-                // HINT4v2 s16d16 M=2..16: TG = (32, 4, 1), 4 cols/TG without prefetch (tuned per M5 Ultra paired gate).
-                const bool is_s16_c4 = (RoutedDecoder::Levels::kMs8Bit && (m_rows >= 2u));
+                // HINT4L / HINT4v2 s16d16 c2: TG = (32, 2, 1), 2 cols/TG.
+                // HINT4v2 s16d16 c4: TG = (32, 4, 1), 4 cols/TG without prefetch (width owned by `s1Hint4Cols` via FC_S1_H4_COLS).
+                const bool is_s16_c4 = (RoutedDecoder::Levels::kMs8Bit && (tnx_fc_moeu_s1_h4_cols == 4u));
                 const uint col = is_s16_c4 ? ((tile_x << 2u) + sgid) : ((tile_x << 1u) + sgid);
 
                 if (is_shared) {
