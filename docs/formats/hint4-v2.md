@@ -42,6 +42,8 @@ h    = float(half_from_bits(uint16(bits)))
 
 Reinterpreting `t * 384 + 192` as an IEEE-754 `half` exploits the transition from subnormal (`t = 0..4`) to normal (`t = 5..7`) exponents to produce eight uneven magnitudes dense near zero:
 
+![HINT4 v2 IEEE-754 half-float bit trick vs. true Gaussian](assets/hint4-v2-halfbits-gaussian.png)
+
 | `t` | `t * 384 + 192` | `u = h(t) / h(7)` (exact fraction) | `u` (decimal) |
 |---:|---:|---:|---:|
 | `0` | `192` (`0x00C0`) | `3 / 58` | `0.05172` |
