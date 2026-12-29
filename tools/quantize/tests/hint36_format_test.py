@@ -127,7 +127,7 @@ def decode():
 def record(bits):
     return {
         "bits": bits, "format": f"hint{bits}v2-g16-m8", "layout": f"L{bits}G16M8-H256-B256F-V2", "packing": "b256-plane",
-        "table": SPEC[bits][0], "levels": np.rint(spec_values(bits)).astype(int).tolist(),
+        "table": SPEC[bits][0], "levels": np.rint(spec_values(bits)).astype(int).tolist(), "tensors": [BANK],
     }
 
 
@@ -213,12 +213,19 @@ def config(d):
     return json.loads((d / "config.json").read_text())
 
 
+def hint8_tensor(rng, b):
+    """A HINT8 trunk linear in random_tensor's form: any int8 level, not only those of a table."""
+    n, k = SHAPES[b]
+    q = rng.integers(-127, 128, (n, k), dtype=np.int8)
+    return None, None, rng.random((k // 256, n), dtype=np.float32), q
+
+
 def base_pack(d, rng):
     """HINT4 v2 experts beside a HINT8 trunk, as hint4_v2.py writes it."""
     r = record(4)
     entries = packed_entries(BANK, random_tensor(rng, BANK, 4))
     for b in (Q_PROJ, SHARED):
-        entries += hint8_entries(b, random_tensor(rng, b, 4))
+        entries += hint8_entries(b, hint8_tensor(rng, b))
     write_pack(d, entries, {"hint4l_quant": {"expert_format": r["format"], "trunk_format": "hint8"},
                             "hint4_v2": {"table": r["table"], "levels": r["levels"]}})
 
@@ -265,6 +272,30 @@ def unconverted_tensor():
             assert hv2.main(["check", "--base", str(root / "base"), "--pack", str(pack)]) == 1, f"HINT{bits}: check passed"
 
 
+def emitted_pack():
+    """In a pack decoded to HINT8, check must find a listed tensor, or one group, that is not made of the table's levels."""
+    rng = np.random.default_rng(296)
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        base_pack(root / "base", rng)
+        base = st.Source(root / "base")
+        for bits in SPEC:
+            cfg = full_config(bits)
+            cfg["hint4l_quant"] = {"expert_format": "hint8", "trunk_format": "hint8"}
+            for sc in ("experts", "trunk"):
+                cfg["hint_v2"][sc]["emit_as_hint8"] = True
+            good = {b: hint8_entries(b, random_tensor(rng, b, bits)) for b in SHAPES}
+            kept = {**good, SHARED: [(f"{SHARED}.{x}", *base.read(f"{SHARED}.{x}")) for x in ("weight", "scales")]}
+            q = np.frombuffer(good[BANK][0][3], np.int8).copy()
+            q[-16:] = rng.integers(-127, 128, 16)
+            one_group = {**good, BANK: [(*good[BANK][0][:3], q.tobytes()), good[BANK][1]]}
+            for what, tensors, want in (("good", good, 0), ("kept", kept, 1), ("one-group", one_group, 1)):
+                pack = root / f"w{bits}-{what}"
+                write_pack(pack, [e for entries in tensors.values() for e in entries], cfg)
+                got = hv2.main(["check", "--base", str(root / "base"), "--pack", str(pack)])
+                assert got == want, f"HINT{bits}: check of the emitted pack '{what}' returned {got}"
+
+
 def rebuild_experts():
     """Experts rebuilt at another width must not keep the base's hint4_v2 record. Only the rounding is replaced."""
     rng = np.random.default_rng(294)
@@ -291,5 +322,6 @@ if __name__ == "__main__":
     levels()
     expand()
     unconverted_tensor()
+    emitted_pack()
     rebuild_experts()
     print("ok")

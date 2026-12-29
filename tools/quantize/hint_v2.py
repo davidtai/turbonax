@@ -174,7 +174,7 @@ def pack_scope_targets(
                     if k not in src.wm:
                         continue
                     sh = _src_shape(src, k)
-                    if qh.classify_tensor(k, sh) != "trunk_2d":
+                    if qh.classify_tensor(k, sh) != "trunk_2d" or sh[-1] % 256 != 0:
                         continue
                 by_shard[s].append((b, "trunk"))
 
@@ -195,8 +195,8 @@ def bank_input(src: st.Source, hess: Path, b: str):
 def trunk_input(src: st.Source, hess: Path, b: str):
     name = f"{b}.weight"
     dt, sh, raw = src.read(name)
-    if qh.classify_tensor(name, list(sh)) != "trunk_2d":
-        raise SystemExit(f"{name}: shape {sh} is not a valid H256 trunk_2d linear")
+    if qh.classify_tensor(name, list(sh)) != "trunk_2d" or sh[-1] % 256 != 0:
+        raise SystemExit(f"{name}: shape {sh} is not a valid K%256==0 H256 trunk_2d linear")
     h, rec = qh.tensor_hessian(
         hess, None, name, "trunk_2d", list(sh),
         shared_bank_hessian=False, min_expert_tokens=None, expert_h_shrink=False,
@@ -352,6 +352,10 @@ def _table_record_validate(
     if strict_v2 or "packing" in rec:
         if rec.get("packing") != "b256-plane":
             raise SystemExit(f"config.json: packing is {rec.get('packing')!r}, want 'b256-plane'")
+    if strict_v2:
+        tensors = rec.get("tensors")
+        if not isinstance(tensors, list) or not tensors or not all(isinstance(x, str) and x for x in tensors):
+            raise SystemExit(f"config.json: hint_v2 scope record missing non-empty 'tensors' list")
     t = f.table()
     if "levels" not in rec or t.tolist() != rec["levels"]:
         raise SystemExit(f"config.json: recorded levels do not match canonical table {name!r}")
@@ -365,30 +369,36 @@ def resolve_pack_specs(
 ) -> Dict[str, Tuple[int, np.ndarray, Optional[HalfBitsShiftLut]]]:
     """Resolve `{scope: (bits, lut, formula_or_None)}` from `config.json`, failing closed on mismatches."""
     out: Dict[str, Tuple[int, np.ndarray, Optional[HalfBitsShiftLut]]] = {}
-    h4q = cfg.get("hint4l_quant") if isinstance(cfg.get("hint4l_quant"), dict) else {}
+    h4q = cfg.get("hint4l_quant")
+    if not isinstance(h4q, dict):
+        raise SystemExit("config.json: missing 'hint4l_quant' metadata object")
     v2_all = cfg.get("hint_v2")
-    if isinstance(v2_all, dict) and any(k in v2_all for k in ("experts", "trunk")):
+    if isinstance(v2_all, dict):
         for sc in req_scopes:
             rec = v2_all.get(sc)
             if rec is None:
                 continue
+            if not isinstance(rec, dict):
+                raise SystemExit(f"config.json: hint_v2.{sc} must be an object")
             bits, f, t = _table_record_validate(rec, expect_bits=expect_bits, strict_v2=True)
             is_i8 = bool(rec.get("emit_as_hint8"))
             fmt_key = "expert_format" if sc == "experts" else "trunk_format"
             want_marker = "hint8" if is_i8 else format_id(bits)
-            if fmt_key in h4q and h4q[fmt_key] != want_marker:
+            if h4q.get(fmt_key) != want_marker:
                 raise SystemExit(
-                    f"config.json: hint4l_quant.{fmt_key} is {h4q[fmt_key]!r}, want {want_marker!r} for scope={sc}"
+                    f"config.json: hint4l_quant.{fmt_key} is {h4q.get(fmt_key)!r}, want {want_marker!r} for scope={sc}"
                 )
             out[sc] = (bits, t, f)
-        if not out:
-            raise SystemExit(f"config.json: hint_v2 has none of requested scopes {list(req_scopes)} (has {sorted(v2_all)})")
-        return out
 
-    # Backwards compatibility: legacy hint4_v2 or HINT4L packs (experts only).
-    if "experts" in req_scopes:
+    # Fall through to legacy hint4_v2 or HINT4L experts when hint_v2 did not provide an experts record.
+    if "experts" in req_scopes and "experts" not in out:
         if "hint4_v2" in cfg:
             bits, f, t = _table_record_validate(cfg["hint4_v2"], expect_bits=expect_bits, strict_v2=False)
+            want_ef = "hint8" if cfg["hint4_v2"].get("emit_as_hint8") or cfg["hint4_v2"].get("expanded_from") else format_id(bits)
+            if h4q.get("expert_format") != want_ef:
+                raise SystemExit(
+                    f"config.json: hint4l_quant.expert_format is {h4q.get('expert_format')!r}, want {want_ef!r}"
+                )
             out["experts"] = (bits, t, f)
         elif h4q.get("expert_format") == "hint4l-g16":
             if expect_bits is not None and expect_bits != 4:
@@ -433,7 +443,7 @@ def finish(
     part: Path,
     dst: Path,
     marker: Dict[str, Any],
-    hint_v2_update: Dict[str, Any],
+    hint_v2_update: Optional[Dict[str, Any]],
     wm: Dict[str, str],
     mirror_hint4_v2: Optional[Dict[str, Any]] = None,
     drop_hint4_v2: bool = False,
@@ -442,10 +452,13 @@ def finish(
     idx["weight_map"] = dict(sorted(wm.items()))
     (part / "model.safetensors.index.json").write_text(json.dumps(idx, indent=2) + "\n")
     cfg = json.loads((base / "config.json").read_text())
-    cfg.setdefault("hint4l_quant", {}).update(marker)
-    cur_v2 = dict(cfg.get("hint_v2") or {})
-    cur_v2.update(hint_v2_update)
-    cfg["hint_v2"] = cur_v2
+    if not isinstance(cfg.get("hint4l_quant"), dict):
+        raise SystemExit(f"{base}/config.json: missing 'hint4l_quant' metadata object")
+    cfg["hint4l_quant"].update(marker)
+    if hint_v2_update:
+        cur_v2 = dict(cfg.get("hint_v2") or {})
+        cur_v2.update(hint_v2_update)
+        cfg["hint_v2"] = cur_v2
     if drop_hint4_v2:
         cfg.pop("hint4_v2", None)
     elif mirror_hint4_v2 is not None:
@@ -522,7 +535,15 @@ def build(a: argparse.Namespace) -> int:
     lut = f.table()
     ks_hex, kd_hex = HINT_V2_CONSTANTS_HEX[bits]
     src = st.Source(a.src)
-    wm, _cfg, by_shard = pack_scope_targets(a.base, scopes, src=src, require_mscales=False)
+    wm, base_cfg, by_shard = pack_scope_targets(a.base, scopes, src=src, require_mscales=False)
+    h4q_base = base_cfg.get("hint4l_quant")
+    if not isinstance(h4q_base, dict):
+        raise SystemExit(f"{a.base}/config.json: missing 'hint4l_quant' metadata object")
+    valid_base_fmts = {"hint4l-g16", "hint8", *(format_id(b) for b in VALID_BITS)}
+    if "experts" in scopes and h4q_base.get("expert_format") not in valid_base_fmts:
+        raise SystemExit(f"{a.base}/config.json: unsupported base expert_format {h4q_base.get('expert_format')!r}")
+    if "trunk" in scopes and "trunk_format" in h4q_base and h4q_base.get("trunk_format") not in valid_base_fmts:
+        raise SystemExit(f"{a.base}/config.json: unsupported base trunk_format {h4q_base.get('trunk_format')!r}")
     total_targets = sum(len(v) for v in by_shard.values())
     if total_targets == 0:
         raise SystemExit(f"build: no targets found in {a.base} for scope={a.scope!r}")
@@ -626,21 +647,61 @@ def expand(a: argparse.Namespace) -> int:
     active_scopes = tuple(sc for sc in req_scopes if sc in specs)
     wm, cfg, by_shard = pack_scope_targets(a.pack, active_scopes, src=None, require_mscales=True)
 
-    # If config explicitly recorded tensor lists for a scope, verify no tensor is silently missing.
+    # If config explicitly recorded tensor lists for a scope, verify no tensor is silently missing,
+    # and refuse expanding any scope already marked emit_as_hint8 BEFORE creating .partial.
     v2_cfg = cfg.get("hint_v2") if isinstance(cfg.get("hint_v2"), dict) else {}
+    for sc in active_scopes:
+        rec = v2_cfg.get(sc) if isinstance(v2_cfg.get(sc), dict) else None
+        if rec and rec.get("emit_as_hint8"):
+            raise SystemExit(f"expand: scope={sc} is already expanded / emit_as_hint8")
     found_by_scope: Dict[str, set[str]] = {sc: set() for sc in active_scopes}
     for items in by_shard.values():
         for b, kind in items:
             found_by_scope[kind].add(b)
     for sc in active_scopes:
         rec = v2_cfg.get(sc) if isinstance(v2_cfg.get(sc), dict) else None
-        if rec and "tensors" in rec:
+        if rec is not None:
             want = set(rec["tensors"])
             if found_by_scope[sc] != want:
                 raise SystemExit(
                     f"expand: scope={sc} tensors mismatch: pack has {sorted(found_by_scope[sc])}, "
                     f"config.json records {sorted(want)}"
                 )
+        elif not found_by_scope[sc]:
+            raise SystemExit(f"expand: no packed targets found in {a.pack} for scope={sc}")
+
+    # Fail-closed header validation of every target tensor BEFORE begin() so a refused pack leaves no .partial.
+    for shard, items in by_shard.items():
+        if not items:
+            continue
+        hdr, _ = qh.read_safetensors_header(a.pack / shard)
+        for b, kind in items:
+            stacked = kind == "experts"
+            bits, lut, _ = specs[kind]
+            want_ms_str = "U8" if lut.shape[0] > 16 else "U64"
+            for suf in ("weight", "mscales", "scales"):
+                if f"{b}.{suf}" not in hdr:
+                    raise SystemExit(f"expand: {b}.{suf} missing from shard {shard}")
+            w_meta, m_meta, s_meta = hdr[f"{b}.weight"], hdr[f"{b}.mscales"], hdr[f"{b}.scales"]
+            if w_meta["dtype"] != "U8":
+                raise SystemExit(f"{b}.weight: expected U8, got {w_meta['dtype']}")
+            if m_meta["dtype"] != want_ms_str:
+                raise SystemExit(f"{b}.mscales: expected {want_ms_str}, got {m_meta['dtype']}")
+            if s_meta["dtype"] != "F32":
+                raise SystemExit(f"{b}.scales: expected F32, got {s_meta['dtype']}")
+            w_sh, m_sh, s_sh = list(w_meta["shape"]), list(m_meta["shape"]), list(s_meta["shape"])
+            blk_bytes = b256_plane_block_bytes(bits)
+            if (stacked and len(w_sh) != 3) or (not stacked and len(w_sh) != 2) or w_sh[-1] % blk_bytes != 0:
+                raise SystemExit(f"{b}.weight: invalid packed shape {w_sh} for bits={bits}")
+            K = (w_sh[-1] // blk_bytes) * 256
+            if stacked:
+                want_m = [w_sh[0], w_sh[1], K // 16] if lut.shape[0] > 16 else [w_sh[0], w_sh[1], K // 256]
+                want_s = [w_sh[0], w_sh[1], K // 256]
+            else:
+                want_m = [K // 16, w_sh[0]] if lut.shape[0] > 16 else [K // 256, w_sh[0]]
+                want_s = [K // 256, w_sh[0]]
+            if m_sh != want_m or s_sh != want_s:
+                raise SystemExit(f"{b}: bad shapes mscales={m_sh} (want {want_m}), scales={s_sh} (want {want_s})")
 
     src = st.Source(a.pack)
     part = begin(a.dst)
@@ -702,6 +763,24 @@ def expand(a: argparse.Namespace) -> int:
 
     finish(a.pack, part, a.dst, marker, v2_update, wm, mirror_hint4_v2=mirror_h4)
     return 0
+
+
+def groups_off_table(q: np.ndarray, lut: np.ndarray) -> int:
+    """How many 16-weight groups of int8 `q` hold a set of levels that no single row of `lut` has."""
+    n_rows = int(lut.shape[0])
+    n_words = (n_rows + 63) // 64
+    rows = np.zeros((256, n_words), dtype=np.uint64)  # level (as u8) -> bitmask of rows that have it
+    for r in range(n_rows):
+        rows[lut[r].view(np.uint8), r // 64] |= np.uint64(1 << (r % 64))
+    groups = q.view(np.uint8).reshape(-1, 16)
+    off = 0
+    for i in range(0, len(groups), 1 << 18):
+        g = groups[i : i + (1 << 18)]
+        hit = rows[g[:, 0]].copy()
+        for j in range(1, 16):
+            hit &= rows[g[:, j]]
+        off += int(np.sum(~hit.any(axis=1)))
+    return off
 
 
 def check(a: argparse.Namespace) -> int:
@@ -771,11 +850,11 @@ def check(a: argparse.Namespace) -> int:
             if B.read(k) != P.read(k):
                 bad.append(f"{k}: differs from the base")
 
-    # Verify target dtypes & shapes in pack.
+    # Verify target dtypes & shapes in pack (and in emit-as-hint8 mode, verify listed targets were actually rewritten).
     for b, kind in sorted(targets.items()):
         stacked = kind == "experts"
         bits, lut, _ = specs[kind]
-        w_dt, w_sh, _ = P.read(f"{b}.weight")
+        w_dt, w_sh, w_raw = P.read(f"{b}.weight")
         s_dt, s_sh, _ = P.read(f"{b}.scales")
         if is_emitted_i8:
             if w_dt != "I8" or s_dt != "F32":
@@ -791,6 +870,9 @@ def check(a: argparse.Namespace) -> int:
                 want_s = [w_sh[0]] if K == 256 else [K // 256, w_sh[0]]
             if s_sh != want_s:
                 bad.append(f"{b}: bad emit-as-hint8 scales shape {s_sh} (want {want_s})")
+            off = groups_off_table(np.frombuffer(w_raw, np.int8), lut)
+            if off:
+                bad.append(f"{b}.weight: {off} of {len(w_raw) // 16} groups are not levels of the {bits}-bit table")
             continue
         m_dt, m_sh, _ = P.read(f"{b}.mscales")
         want_m_dt = "U8" if lut.shape[0] > 16 else "U64"

@@ -1483,7 +1483,7 @@ def gpu_gptq_factors(
     H: np.ndarray, group_size: int, outer_blk: int, damp: float, actorder: bool, n_blk: int, where: str = "a Hessian",
 ) -> Dict[str, object]:
     """GPTQ's Hessian step on the GPU for one tensor or bank, K = n_blk x outer_blk:
-      - 256-block form ("blocks"): H [n_blk, b, b] (shared) or [E, n_blk, b, b] (per expert), b = outer_blk;
+      - 256-block form ("blocks"): H [n_blk, b, b] (shared), [E, n_blk, b, b] (per expert), or [b, b] when n_blk == 1;
       - full form ("full", n_blk > 1): H [K, K] (shared) or [E, K, K] (per expert).
     The rows of a call are expert-major: rows / e_cnt rows per expert. Processing order: the blocks in order, act-order
     inside each block ("blocks"), or act-order over all K ("full")."""
@@ -1500,8 +1500,9 @@ def gpu_gptq_factors(
         form, n = "blocks", outer_blk
     else:
         raise ValueError(
-            f"{where}: Hessian shape {list(sh)} is neither 256-block ([{n_blk}, {outer_blk}, {outer_blk}] or "
-            f"[E, {n_blk}, {outer_blk}, {outer_blk}]) nor full K x K ([{K}, {K}] or [E, {K}, {K}]) for K={K}")
+            f"{where}: Hessian shape {list(sh)} is neither 256-block ([{n_blk}, {outer_blk}, {outer_blk}], "
+            f"[E, {n_blk}, {outer_blk}, {outer_blk}], or [{outer_blk}, {outer_blk}] for n_blk=1) "
+            f"nor full K x K ([{K}, {K}] or [E, {K}, {K}]) for K={K}")
     H_mx = mx.array(np.ascontiguousarray(H, dtype=np.float32)).reshape(-1, n, n)
     p = gpu_gptq_prepare(H_mx, damp, actorder, group_size, where)
     del H_mx

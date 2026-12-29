@@ -248,9 +248,22 @@ def test_sorted_bsearch_vs_linear_gpu() -> None:
     )
 
     rng = np.random.default_rng(99)
-    # Exact integers, exact half-integer ties, out-of-range, and random floats.
+    # Exact integers, exact half-integer ties, out-of-range, random floats, and float32 edge cases
+    # (NaN, +/-Inf, -0.0, +/-2^22 boundary, +/-1e16) that kill any mutant removing the 2^22 fallback.
+    edge_xs = np.array(
+        [
+            np.nan, np.inf, -np.inf, -0.0, 0.0,
+            4194303.5, 4194304.0, -4194303.5, -4194304.0,
+            1e16, -1e16, 1e30, -1e30,
+        ],
+        dtype=np.float32,
+    )
+    halfs = np.arange(-129.5, 130.0, 1.0, dtype=np.float32)
     xs_np = np.concatenate([
+        edge_xs,
         np.arange(-130.0, 130.5, 0.5, dtype=np.float32),
+        np.nextafter(halfs, np.float32(-np.inf)),
+        np.nextafter(halfs, np.float32(np.inf)),
         rng.normal(0.0, 65.0, size=512).astype(np.float32),
     ])
     xs_mx = mx.array(xs_np)
@@ -258,7 +271,7 @@ def test_sorted_bsearch_vs_linear_gpu() -> None:
 
     for bits in (3, 4, 5, 6):
         n_lvl = 1 << bits
-        # 1. Real 256-row formula table.
+        # 1. Real 256-row formula table (+ real 16-row HINT4_LUT_G16 at bits=4).
         # 2. Synthetic duplicate-level LUT: narrow range [-3, 3], all-equal row, and reversed-order duplicates.
         dup_lut = rng.integers(-3, 4, size=(32, n_lvl), dtype=np.int8)
         dup_lut[0, :] = 11  # all identical
@@ -266,7 +279,11 @@ def test_sorted_bsearch_vs_linear_gpu() -> None:
         dup_lut[1, n_lvl // 2 :] = -5  # negative codes > positive codes; exact tie at 0.0 must pick code 0 (+5)!
         dup_lut[2, :] = np.array([10 if j in (2, n_lvl - 1) else -10 for j in range(n_lvl)], dtype=np.int8)
 
-        for label, lut in ((f"HINT{bits}V2", HINT_V2_TABLES[bits].table()), (f"dup-w{bits}", dup_lut)):
+        cases = [(f"HINT{bits}V2", HINT_V2_TABLES[bits].table()), (f"dup-w{bits}", dup_lut)]
+        if bits == 4:
+            cases.append(("HINT4_LUT_G16", HINT4_LUT_G16))
+
+        for label, lut in cases:
             nr = lut.shape[0]
             lut_f_mx = mx.array(np.ascontiguousarray(lut, dtype=np.float32))
             lut_s_mx = mx.array(build_sorted_lut_u16(lut))
@@ -530,6 +547,61 @@ def test_round_tensor_and_hint_v2_e2e() -> None:
         assert cfg_d["hint_v2"]["experts"]["emit_as_hint8"] is True
         assert cfg_d["hint_v2"]["trunk"]["emit_as_hint8"] is True
 
+        # 5c (B4 negative): an emit-as-hint8 pack whose listed target kept base's I8 weight bytes must fail check().
+        stale_i8 = root / "v2-w5-stale-i8"
+        stale_i8.mkdir()
+        for p in direct_i8.iterdir():
+            (stale_i8 / p.name).write_bytes(p.read_bytes())
+        # Replace b_q.weight bytes in stale_i8/a.safetensors with base's I8 bytes for b_q.weight.
+        b_q_base_raw = st.Source(base).read(f"{b_q}.weight")[2]
+        b_q_dir_raw = st.Source(direct_i8).read(f"{b_q}.weight")[2]
+        assert b_q_base_raw != b_q_dir_raw
+        s_raw = bytearray((stale_i8 / "a.safetensors").read_bytes())
+        pos = bytes(s_raw).index(b_q_dir_raw)
+        s_raw[pos : pos + len(b_q_dir_raw)] = b_q_base_raw
+        (stale_i8 / "a.safetensors").write_bytes(s_raw)
+        assert hv2.main(["check", "--base", str(base), "--pack", str(stale_i8), "--bits", "5", "--scope", "all"]) == 1
+
+        # 5d (B2): HINT4 v2 experts base + 5-bit trunk build -> expand --scope all expands BOTH 5-bit trunk and 4-bit experts!
+        mix_t5_e4 = root / "v2-mix-t5-e4"
+        mix_t5_e4_i8 = root / "v2-mix-t5-e4-i8"
+        assert hv2.main(["build", "--src", str(src), "--hessians", str(hess), "--base", str(p_e4),
+                         "--dst", str(mix_t5_e4), "--bits", "5", "--scope", "trunk"]) == 0
+        # Drop hint_v2.experts to simulate a pure legacy hint4_v2 experts base + new hint_v2.trunk record.
+        mcfg = json.loads((mix_t5_e4 / "config.json").read_text())
+        mcfg["hint_v2"].pop("experts", None)
+        (mix_t5_e4 / "config.json").write_text(json.dumps(mcfg))
+        assert hv2.main(["expand", "--pack", str(mix_t5_e4), "--dst", str(mix_t5_e4_i8), "--scope", "all"]) == 0
+        MX = st.Source(mix_t5_e4_i8)
+        assert MX.read(f"{b_exp}.weight")[:2] == ("I8", [3, 8, 512])
+        assert MX.read(f"{b_q}.weight")[:2] == ("I8", [16, 256])
+        assert f"{b_exp}.mscales" not in MX.wm and f"{b_q}.mscales" not in MX.wm
+
+        # 5e (B3): expand refuses bad mscales dtype BEFORE begin(), leaving zero .partial directory.
+        bad_ms_pack = root / "v2-bad-ms"
+        bad_ms_pack.mkdir()
+        for p in p_e4.iterdir():
+            (bad_ms_pack / p.name).write_bytes(p.read_bytes())
+        bad_hdr, bad_off = qh.read_safetensors_header(bad_ms_pack / "a.safetensors")
+        bad_meta = bad_hdr.pop("__metadata__", None)
+        bad_ents = []
+        for k in sorted(bad_hdr, key=lambda kk: bad_hdr[kk]["data_offsets"][0]):
+            o0, o1 = bad_hdr[k]["data_offsets"]
+            raw_k = hv2.read_range(bad_ms_pack / "a.safetensors", bad_off + o0, o1 - o0)
+            if k == f"{b_exp}.mscales":
+                bad_ents.append((k, "U64", [3, 8, 2], np.zeros((3, 8, 2), dtype=np.uint64).tobytes()))
+            else:
+                bad_ents.append((k, bad_hdr[k]["dtype"], bad_hdr[k]["shape"], raw_k))
+        st.write_shard(bad_ms_pack / "a.safetensors", bad_meta, bad_ents)
+        bad_ms_dst = root / "v2-bad-ms-i8"
+        try:
+            hv2.main(["expand", "--pack", str(bad_ms_pack), "--dst", str(bad_ms_dst), "--scope", "experts"])
+        except SystemExit as exc:
+            assert "mscales" in str(exc) and "U8" in str(exc), str(exc)
+            assert not bad_ms_dst.exists() and not bad_ms_dst.with_name(bad_ms_dst.name + ".partial").exists()
+        else:
+            raise AssertionError("expand must fail closed on wrong mscales dtype before begin()")
+
         # 6. Probe across scope=all at bits=3 and bits=5.
         probe_out = root / "probe.json"
         assert hv2.main(["probe", "--src", str(src), "--hessians", str(hess), "--out", str(probe_out),
@@ -558,9 +630,73 @@ def test_round_tensor_and_hint_v2_e2e() -> None:
     print("PASS test_round_tensor_and_hint_v2_e2e")
 
 
+def test_main_9dbc4e5b_round_tensor_parity() -> None:
+    """Pin exact output SHA-256s of `round_tensor` against `main` (`9dbc4e5b`, linear scan) across 8 cases:
+    HINT4L + HINT4 v2, 3D bank + 2D linear, Hessian + RTN, including an all-zero block under full 2D Hessian."""
+    import hashlib
+    import quantize_ple_ngram as qn
+
+    expected = {
+        "hint4l_3d_hess": "d198ef42f367ebf2f53b22f7a02214220c7394229fc253a5dc6977f83a8c5a69",
+        "hint4l_3d_rtn": "959a5b4c2523625519b122232a1d9044eeb03891f71caca0147847e4e1e5eec5",
+        "hint4l_2d_hess": "c8772b9fdb27c7eb24caeb5ec1d7b51483d3f559021d797eb6f908df9c53a7f3",
+        "hint4l_2d_rtn": "6a555c19426a506174f43695ba49f39bf944629f251c21deba7b5c03d9682c30",
+        "hint4v2_3d_hess": "bcb72946d24dfe246e411477a827e485a33675794ac8fc7944437dcbf70f070b",
+        "hint4v2_3d_rtn": "e7ab112a3e7428161f3936d10a1da472cdbf6af877fd156f69b5ee7fee71b432",
+        "hint4v2_2d_hess": "d6000b0bfcd78df463cff0574123960c4a5592cdecec1b34444ff7d8eb216f09",
+        "hint4v2_2d_rtn": "fb0a9100a81d07fe40f7128ff7de491e63a340780093494a0a704558be8905be",
+    }
+    rng = np.random.default_rng(20261229)
+
+    def spd(k: int) -> np.ndarray:
+        a = rng.standard_normal((k, k)).astype(np.float32) * 0.1
+        return (a @ a.T) / k + np.eye(k, dtype=np.float32)
+
+    w3 = rng.standard_normal((2, 8, 512)).astype(np.float32) * 0.05
+    w3[0, 0, :256] = 0.0
+    h3 = np.stack([np.stack([spd(256), spd(256)]) for _ in range(2)])
+    w2 = rng.standard_normal((12, 512)).astype(np.float32) * 0.05
+    w2[0, :256] = 0.0
+    h2 = spd(512)
+
+    cases = {
+        "hint4l_3d_hess": (w3, h3, True, False),
+        "hint4l_3d_rtn": (w3, None, True, False),
+        "hint4l_2d_hess": (w2, h2, False, False),
+        "hint4l_2d_rtn": (w2, None, False, False),
+        "hint4v2_3d_hess": (w3, h3, True, True),
+        "hint4v2_3d_rtn": (w3, None, True, True),
+        "hint4v2_2d_hess": (w2, h2, False, True),
+        "hint4v2_2d_rtn": (w2, None, False, True),
+    }
+    for name, (w, h, stacked, is_v2) in cases.items():
+        lut = HINT4V2_TABLE.table() if is_v2 else HINT4_LUT_G16
+        alphas = qn.M8_ALPHAS if is_v2 else (0.90, 0.95, 1.00)
+        form = RoundForm(
+            "hint4", stacked=stacked, group_size=16, lut=lut,
+            passes=2, alphas=alphas, bf16_outer=False, damp=0.01, cd_iters=2,
+        )
+        c, m, s, q = round_tensor(w, h, form)
+        got = hashlib.sha256(c.tobytes() + m.tobytes() + s.tobytes() + q.tobytes()).hexdigest()
+        assert got == expected[name], f"{name}: got {got}, expected {expected[name]} (main 9dbc4e5b)"
+
+    # Nit 3: verify gpu_gptq_factors accepts [256, 256] at n_blk=1 (K=256) and refuses mismatched shape.
+    from formats.gpu_lut import gpu_gptq_factors
+    fac = gpu_gptq_factors(spd(256), group_size=16, outer_blk=256, damp=0.01, actorder=True, n_blk=1)
+    assert fac["form"] == "blocks" and fac["K"] == 256 and fac["e_cnt"] == 1
+    try:
+        gpu_gptq_factors(spd(128), group_size=16, outer_blk=256, damp=0.01, actorder=True, n_blk=1)
+    except ValueError as exc:
+        assert "n_blk=1" in str(exc), str(exc)
+    else:
+        raise AssertionError("gpu_gptq_factors must refuse wrong Hessian shape at n_blk=1")
+    print("PASS test_main_9dbc4e5b_round_tensor_parity")
+
+
 if __name__ == "__main__":
     test_formula_tables()
     test_b256_plane_packing()
     test_sorted_bsearch_vs_linear_gpu()
+    test_main_9dbc4e5b_round_tensor_parity()
     test_round_tensor_and_hint_v2_e2e()
     print("ALL HINT3-6 V2 TESTS PASSED")
