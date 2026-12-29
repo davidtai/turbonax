@@ -3,11 +3,11 @@
 // (`NaxBf16MoePrefillRouteHistCore`, `NaxBf16MoePrefillRouteScanTilesCore`,
 // `NaxBf16MoePrefillRouteScatterCore`) and stateless KGDAG hooks.
 //
-// Deterministic 3-launch GPU counting sort + active-tile builder (BM=64, 1 <= E <= 256, any TA >= 1):
+// Deterministic 3-launch GPU counting sort + active-tile builder (BM=64 or BM=128, 1 <= E <= 256, any TA >= 1):
 //   1. `HistCore`:      per-256-assignment histogram `counts[nb, E]` (TG=256, SMEM=1024 B)
-//   2. `ScanTilesCore`: exclusive prefix sums `offsets[nb, E]` + compact active tile list
+//   2. `ScanTilesCore`: exclusive prefix sums `offsets[nb, E]` + single dense active tile list
 //                       `tiles[tile_count]` (`uint4(row_start, expert, tile_rows, 0)`) + `tile_count[1]`
-//                       in ONE 256-thread TG (SMEM=2048 B)
+//                       in ONE 256-thread TG (SMEM=2048 B), parameterized by `Loader::kBm` (64 or 128).
 //   3. `ScatterCore`:   deterministic in-block rank scatter -> `row_map[pos] = i / topk` and
 //                       `inv_order[i] = pos` (TG=256, SMEM=1024 B) — zero token-row copy!
 //
@@ -58,10 +58,13 @@ struct NaxBf16MoeRouteHistStore {
 #endif
 };
 
-struct NaxBf16MoeRouteScanTilesLoader {
-    typedef NaxBf16MoeRouteScanTilesLoader Impl;
+template <uint32_t Bm>
+struct NaxBf16MoeRouteScanTilesLoaderT {
+    static_assert(Bm == 64u || Bm == 128u, "NaxBf16MoeRouteScanTilesLoaderT Bm must be 64 or 128");
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = true;
+    QS_STATIC_CONSTEXPR uint32_t kBm = Bm;
+    QS_STATIC_CONSTEXPR uint32_t kBmShift = (Bm == 128u) ? 7u : 6u;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_u32 apply(QS_CONST_REF(CtxT) ctx) {
@@ -74,6 +77,15 @@ struct NaxBf16MoeRouteScanTilesLoader {
         return reinterpret_cast<const device uint32_t*>(b.qs__op_counts)[idx];
     }
 #endif
+};
+
+struct NaxBf16MoeRouteScanTilesLoader {
+    typedef NaxBf16MoeRouteScanTilesLoaderT<64u> Impl;
+    template <typename C> static QS_DEVICE QS_FORCEINLINE qs_u32 apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); }
+};
+struct NaxBf16MoeRouteScanTilesBm128Loader {
+    typedef NaxBf16MoeRouteScanTilesLoaderT<128u> Impl;
+    template <typename C> static QS_DEVICE QS_FORCEINLINE qs_u32 apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); }
 };
 
 struct NaxBf16MoeRouteScanTilesStore {
@@ -222,6 +234,10 @@ struct NaxBf16MoePrefillRouteScanTilesCore {
         typedef typename Binding::in_t::Impl Loader;
         typedef typename qs_nax_bf16_route_unwrap_store<typename Binding::store_t>::type::Impl Store;
 
+        constexpr uint32_t kCompactBm = Loader::kBm;
+        constexpr uint32_t kCompactBmShift = Loader::kBmShift;
+        static_assert((1u << kCompactBmShift) == kCompactBm, "kCompactBm must equal 1 << kCompactBmShift");
+
         const uint lane = QS_THREAD_IDX_FLAT();
         const uint nb = params.qs__op_num_blocks;
         const uint E = params.qs__op_num_experts;
@@ -232,7 +248,7 @@ struct NaxBf16MoePrefillRouteScanTilesCore {
                 my_total += Loader::loadCount(b, blk * E + lane);
             }
             totals[lane] = my_total;
-            ntiles[lane] = (my_total + 63u) >> 6u;
+            ntiles[lane] = (my_total + (kCompactBm - 1u)) >> kCompactBmShift;
         }
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
@@ -251,9 +267,9 @@ struct NaxBf16MoePrefillRouteScanTilesCore {
             }
             const uint32_t nt = ntiles[lane];
             for (uint32_t t = 0u; t < nt; ++t) {
-                const uint32_t off = t * 64u;
+                const uint32_t off = t * kCompactBm;
                 const uint32_t rem = my_total - off;
-                const uint32_t tr = rem < 64u ? rem : 64u;
+                const uint32_t tr = rem < kCompactBm ? rem : kCompactBm;
                 Store::storeTile(b, tile_base + t, row_base + off, lane, tr);
             }
         }

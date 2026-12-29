@@ -55,6 +55,7 @@ pub const STAGE1_HINT4L_MIN_M: u32 = 512;
 pub const STAGE1_HINT4L_KO32_MAX_M: u32 = 2048;
 pub const STAGE1_HINT4L_MAX_M: u32 = 5120;
 pub const STAGE2_HINT4L_MIN_M: u32 = 512;
+pub const STAGE2_HINT4L_BM32_MAX_M: u32 = 1004;
 pub const STAGE2_HINT4L_MAX_M: u32 = 7168;
 /// Single-owner served hot-expert threshold for `MoeGroupSmallMHybridCore` (`L164`, `T_HOT = 4`).
 pub const ROUTE_HYBRID_T_HOT: u32 = 4;
@@ -91,6 +92,13 @@ pub const DET5_HASH_MUL: u32 = 2654435761;
 pub const DET5_K_OUT: u32 = 2048;
 pub const DET5_VEC_W: u32 = 8;
 pub const DET5_MAX_M: u32 = 65536;
+/// Single-owner max-tiles cap shared by all Coop/Direct B256 contracts (`moe_coop_b256.zig`)
+/// and the prompt regime picker (`selectHint4PromptPath`).
+pub const COOP_B256_MAX_TILES: u32 = 8192;
+/// Exact maximum `M` for `E = SUPPORTED_EXPERTS`, `TOPK = PREFILL_ROUTER_TOPK` whose worst-case
+/// `b256MaxTiles(M * TOPK) = ceil(M * TOPK / ROUTE_B256_BM) + SUPPORTED_EXPERTS` fits in
+/// `COOP_B256_MAX_TILES` (`((8192 - 256) * 64) / 8 = 63488`).
+pub const COOP_B256_MAX_M: u32 = ((COOP_B256_MAX_TILES - SUPPORTED_EXPERTS) * ROUTE_B256_BM) / PREFILL_ROUTER_TOPK;
 /// Single-owner Prefill Coop B256 Stage-1 parameters (`L157` single-W, `L315` split-W).
 pub const COOP_S1_BM: u32 = 64;
 pub const COOP_S1_BN: u32 = 64;
@@ -155,8 +163,12 @@ comptime {
         @compileError("ROUTE_HYBRID_MAX_PAIRS must be in 1..8192");
     if (STAGE1_HINT4L_MIN_M == 0 or STAGE1_HINT4L_MIN_M > STAGE1_HINT4L_KO32_MAX_M or STAGE1_HINT4L_KO32_MAX_M > STAGE1_HINT4L_MAX_M or STAGE1_HINT4L_MAX_M > 5120)
         @compileError("STAGE1_HINT4L_MIN_M..STAGE1_HINT4L_KO32_MAX_M..STAGE1_HINT4L_MAX_M must be a valid subrange of 1..5120");
-    if (STAGE2_HINT4L_MIN_M == 0 or STAGE2_HINT4L_MIN_M > STAGE2_HINT4L_MAX_M or STAGE2_HINT4L_MAX_M > 7168)
-        @compileError("STAGE2_HINT4L_MIN_M..STAGE2_HINT4L_MAX_M must be a valid subrange of 1..7168");
+    if (STAGE2_HINT4L_MIN_M == 0 or STAGE2_HINT4L_MIN_M > STAGE2_HINT4L_BM32_MAX_M or STAGE2_HINT4L_BM32_MAX_M > STAGE2_HINT4L_MAX_M or STAGE2_HINT4L_MAX_M > 7168)
+        @compileError("STAGE2_HINT4L_MIN_M..STAGE2_HINT4L_BM32_MAX_M..STAGE2_HINT4L_MAX_M must be a valid subrange of 1..7168");
+    const max_m_tiles = (COOP_B256_MAX_M * PREFILL_ROUTER_TOPK + ROUTE_B256_BM - 1) / ROUTE_B256_BM + SUPPORTED_EXPERTS;
+    const over_m_tiles = ((COOP_B256_MAX_M + 1) * PREFILL_ROUTER_TOPK + ROUTE_B256_BM - 1) / ROUTE_B256_BM + SUPPORTED_EXPERTS;
+    if (max_m_tiles != COOP_B256_MAX_TILES or over_m_tiles <= COOP_B256_MAX_TILES or COOP_B256_MAX_M > DET5_MAX_M)
+        @compileError("COOP_B256_MAX_M must be the exact highest M fitting COOP_B256_MAX_TILES within DET5_MAX_M");
     if (ROUTE_HYBRID_T_HOT == 0 or ROUTE_HYBRID_T_HOT > 64)
         @compileError("ROUTE_HYBRID_T_HOT must be in 1..64");
     if (ROUTE_HYBRID_SMEM_BYTES != 16384)
@@ -3114,6 +3126,38 @@ pub const node_coop_s1_hint4l_hook: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+fn makeCoopS1Hint4WeightHook(comptime id: []const u8, comptime sym: []const u8) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .hook_epilogue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_COOP_S1,
+            .type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{},
+            .needs_context = c.ContextMask.empty,
+            .load_schedule = .default,
+            .block_m = COOP_S1_BM,
+            .block_k = SUPPORTED_K_OUT,
+            .cpp_symbol = sym,
+            .cpp_header = "nax_int8/moe_coop_stage1_b256_core.qkh.hpp",
+        },
+        refCoopB256,
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
+
+pub const node_coop_s1_hint4v2_s16d16_hook = makeCoopS1Hint4WeightHook(
+    "nax_int8_coop_s1_hint4v2_s16d16_kouter_hook",
+    "Stage1Hint4v2S16D16KOuterWeightHook",
+);
+
 const COOP_S1_HINT4L_LOADER_OPERANDS = [_]c.OperandDecl{
     .{ .name = "xq", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
     .{ .name = "w_gu_pack", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
@@ -3125,54 +3169,72 @@ const COOP_S1_HINT4L_LOADER_OPERANDS = [_]c.OperandDecl{
     .{ .name = "rmap", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
 };
 
-pub const node_coop_s1_hint4l_ko32_f2_loader: tree.KernelNode = tree.KernelNode.init(
+const COOP_S1_HINT4V2_M8_LOADER_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "xq", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+    .{ .name = "w_gu_pack", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+    .{ .name = "ms_gu", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+    .{ .name = "xs", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+    .{ .name = "ws_gu", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+    .{ .name = "tiles", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "tcount", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .constant, .index_domain = .flat_param } }, .required = true },
+    .{ .name = "rmap", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+};
+
+fn makeCoopS1Hint4Loader(
+    comptime id: []const u8,
+    comptime sym: []const u8,
+    comptime ops: []const c.OperandDecl,
+    comptime hook: *const tree.KernelNode,
+) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .hook_prologue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_COOP_S1,
+            .type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = ops,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = COOP_S1_BM,
+            .block_k = SUPPORTED_K_OUT,
+            .cpp_symbol = sym,
+            .cpp_header = "nax_int8/moe_coop_stage1_b256_core.qkh.hpp",
+        },
+        refCoopB256,
+        METAL_ONLY_BACKEND,
+        null,
+        hook,
+    );
+}
+
+pub const node_coop_s1_hint4l_ko32_f2_loader = makeCoopS1Hint4Loader(
     "nax_int8_coop_s1_hint4l_ko32_f2_loader",
-    .{
-        .role = .hook_prologue,
-        .in_arity = 1,
-        .out_arity = 1,
-        .granularity = .row_segment,
-        .supported_tiles = &TILES_COOP_S1,
-        .type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &COOP_S1_HINT4L_LOADER_OPERANDS,
-        .needs_context = ROW_COL_CONTEXT,
-        .load_schedule = .default,
-        .block_m = COOP_S1_BM,
-        .block_k = SUPPORTED_K_OUT,
-        .cpp_symbol = "MoeCoopStage1Hint4lKo32F2Loader",
-        .cpp_header = "nax_int8/moe_coop_stage1_b256_core.qkh.hpp",
-    },
-    refCoopB256,
-    METAL_ONLY_BACKEND,
-    null,
+    "MoeCoopStage1Hint4lKo32F2Loader",
+    &COOP_S1_HINT4L_LOADER_OPERANDS,
     &node_coop_s1_hint4l_hook,
 );
-
-pub const node_coop_s1_hint4l_ko64_f1_loader: tree.KernelNode = tree.KernelNode.init(
+pub const node_coop_s1_hint4l_ko64_f1_loader = makeCoopS1Hint4Loader(
     "nax_int8_coop_s1_hint4l_ko64_f1_loader",
-    .{
-        .role = .hook_prologue,
-        .in_arity = 1,
-        .out_arity = 1,
-        .granularity = .row_segment,
-        .supported_tiles = &TILES_COOP_S1,
-        .type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &COOP_S1_HINT4L_LOADER_OPERANDS,
-        .needs_context = ROW_COL_CONTEXT,
-        .load_schedule = .default,
-        .block_m = COOP_S1_BM,
-        .block_k = SUPPORTED_K_OUT,
-        .cpp_symbol = "MoeCoopStage1Hint4lKo64F1Loader",
-        .cpp_header = "nax_int8/moe_coop_stage1_b256_core.qkh.hpp",
-    },
-    refCoopB256,
-    METAL_ONLY_BACKEND,
-    null,
+    "MoeCoopStage1Hint4lKo64F1Loader",
+    &COOP_S1_HINT4L_LOADER_OPERANDS,
     &node_coop_s1_hint4l_hook,
+);
+pub const node_coop_s1_hint4v2_s16d16_ko32_f2_loader = makeCoopS1Hint4Loader(
+    "nax_int8_coop_s1_hint4v2_s16d16_ko32_f2_loader",
+    "MoeCoopStage1Hint4lKo32F2Loader",
+    &COOP_S1_HINT4V2_M8_LOADER_OPERANDS,
+    &node_coop_s1_hint4v2_s16d16_hook,
+);
+pub const node_coop_s1_hint4v2_s16d16_ko64_f1_loader = makeCoopS1Hint4Loader(
+    "nax_int8_coop_s1_hint4v2_s16d16_ko64_f1_loader",
+    "MoeCoopStage1Hint4lKo64F1Loader",
+    &COOP_S1_HINT4V2_M8_LOADER_OPERANDS,
+    &node_coop_s1_hint4v2_s16d16_hook,
 );
 
 pub const node_coop_s1_store: tree.KernelNode = tree.KernelNode.init(
@@ -3290,67 +3352,47 @@ pub const graph_nax_int8_moe_coop_stage1_direct_b256_splitw_bf16: tree.Graph = .
     },
 };
 
-pub const graph_nax_int8_moe_coop_stage1_hint4l_ko32_f2_b256_bf16: tree.Graph = .{
-    .single = .{
-        .map = tree.MapCore.initMinimalMetal(
-            "nax_int8_moe_coop_stage1_hint4l_ko32_f2_b256_bf16",
-            .{
-                .role = .core_map,
-                .in_arity = 1,
-                .out_arity = 1,
-                .granularity = .row_segment,
-                .supported_tiles = &TILES_COOP_S1,
-                .type_pairs = &.{.{ .in = VT_I8, .out = VT_BF16 }},
-                .width_ratio = RATIO_1_1,
-                .output_transform = .none,
-                .operands = &.{.{ .name = "m_rows", .spec = .scalar_u32, .required = true }},
-                .needs_context = c.ContextMask.empty,
-                .load_schedule = .default,
-                .block_m = COOP_S1_BM,
-                .block_k = SUPPORTED_K_OUT,
-                .cpp_symbol = "MoeCoopStage1DirectB256Core",
-                .cpp_header = "nax_int8/moe_coop_stage1_b256_core.qkh.hpp",
-            },
-            COOP_B256_OPERAND_CONSTRAINTS,
-            COOP_S1_HINT4L_KO32_SMEM_BYTES,
-            refCoopB256,
-            METAL_ONLY_BACKEND,
-            .{ .in = &node_coop_s1_hint4l_ko32_f2_loader, .store = &node_coop_s1_store },
-            MAP_SLOTS_COOP_S1,
-        ),
-    },
-};
+fn makeCoopS1Hint4Graph(comptime id: []const u8, comptime loader: *const tree.KernelNode, comptime smem: u32) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_COOP_S1,
+                    .type_pairs = &.{.{ .in = VT_I8, .out = VT_BF16 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{.{ .name = "m_rows", .spec = .scalar_u32, .required = true }},
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = COOP_S1_BM,
+                    .block_k = SUPPORTED_K_OUT,
+                    .cpp_symbol = "MoeCoopStage1DirectB256Core",
+                    .cpp_header = "nax_int8/moe_coop_stage1_b256_core.qkh.hpp",
+                },
+                COOP_B256_OPERAND_CONSTRAINTS,
+                smem,
+                refCoopB256,
+                METAL_ONLY_BACKEND,
+                .{ .in = loader, .store = &node_coop_s1_store },
+                MAP_SLOTS_COOP_S1,
+            ),
+        },
+    };
+}
 
-pub const graph_nax_int8_moe_coop_stage1_hint4l_ko64_f1_b256_bf16: tree.Graph = .{
-    .single = .{
-        .map = tree.MapCore.initMinimalMetal(
-            "nax_int8_moe_coop_stage1_hint4l_ko64_f1_b256_bf16",
-            .{
-                .role = .core_map,
-                .in_arity = 1,
-                .out_arity = 1,
-                .granularity = .row_segment,
-                .supported_tiles = &TILES_COOP_S1,
-                .type_pairs = &.{.{ .in = VT_I8, .out = VT_BF16 }},
-                .width_ratio = RATIO_1_1,
-                .output_transform = .none,
-                .operands = &.{.{ .name = "m_rows", .spec = .scalar_u32, .required = true }},
-                .needs_context = c.ContextMask.empty,
-                .load_schedule = .default,
-                .block_m = COOP_S1_BM,
-                .block_k = SUPPORTED_K_OUT,
-                .cpp_symbol = "MoeCoopStage1DirectB256Core",
-                .cpp_header = "nax_int8/moe_coop_stage1_b256_core.qkh.hpp",
-            },
-            COOP_B256_OPERAND_CONSTRAINTS,
-            COOP_S1_HINT4L_KO64_SMEM_BYTES,
-            refCoopB256,
-            METAL_ONLY_BACKEND,
-            .{ .in = &node_coop_s1_hint4l_ko64_f1_loader, .store = &node_coop_s1_store },
-            MAP_SLOTS_COOP_S1,
-        ),
-    },
-};
+pub const graph_nax_int8_moe_coop_stage1_hint4l_ko32_f2_b256_bf16 =
+    makeCoopS1Hint4Graph("nax_int8_moe_coop_stage1_hint4l_ko32_f2_b256_bf16", &node_coop_s1_hint4l_ko32_f2_loader, COOP_S1_HINT4L_KO32_SMEM_BYTES);
+pub const graph_nax_int8_moe_coop_stage1_hint4l_ko64_f1_b256_bf16 =
+    makeCoopS1Hint4Graph("nax_int8_moe_coop_stage1_hint4l_ko64_f1_b256_bf16", &node_coop_s1_hint4l_ko64_f1_loader, COOP_S1_HINT4L_KO64_SMEM_BYTES);
+pub const graph_nax_int8_moe_coop_stage1_hint4v2_s16d16_ko32_f2_b256_bf16 =
+    makeCoopS1Hint4Graph("nax_int8_moe_coop_stage1_hint4v2_s16d16_ko32_f2_b256_bf16", &node_coop_s1_hint4v2_s16d16_ko32_f2_loader, COOP_S1_HINT4L_KO32_SMEM_BYTES);
+pub const graph_nax_int8_moe_coop_stage1_hint4v2_s16d16_ko64_f1_b256_bf16 =
+    makeCoopS1Hint4Graph("nax_int8_moe_coop_stage1_hint4v2_s16d16_ko64_f1_b256_bf16", &node_coop_s1_hint4v2_s16d16_ko64_f1_loader, COOP_S1_HINT4L_KO64_SMEM_BYTES);
 
 pub const node_coop_s2_bm32_hook: tree.KernelNode = tree.KernelNode.init(
     "nax_int8_coop_s2_bm32_hook",
@@ -3441,57 +3483,39 @@ fn makeCoopS2Loader(comptime id: []const u8, comptime bm_hook: *const tree.Kerne
 pub const node_coop_s2_bm32_loader = makeCoopS2Loader("nax_int8_coop_s2_bm32_loader", &node_coop_s2_bm32_hook, 32);
 pub const node_coop_s2_bm64_loader = makeCoopS2Loader("nax_int8_coop_s2_bm64_loader", &node_coop_s2_bm64_hook, 64);
 
-pub const node_coop_s2_bm32_hint4l_hook: tree.KernelNode = tree.KernelNode.init(
-    "nax_int8_coop_s2_bm32_hint4l_hook",
-    .{
-        .role = .hook_epilogue,
-        .in_arity = 1,
-        .out_arity = 1,
-        .granularity = .row_segment,
-        .supported_tiles = &TILES_COOP_S2,
-        .type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &.{},
-        .needs_context = c.ContextMask.empty,
-        .load_schedule = .default,
-        .block_m = 32,
-        .block_k = SUPPORTED_INTER,
-        .cpp_symbol = "Stage2Bm32Hint4lPolicyHook",
-        .cpp_header = "nax_int8/moe_coop_stage2_det5_b256_core.qkh.hpp",
-    },
-    refCoopB256,
-    METAL_ONLY_BACKEND,
-    null,
-    null,
-);
+fn makeCoopS2Hint4PolicyHook(comptime id: []const u8, comptime sym: []const u8, comptime bm: u32) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .hook_epilogue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_COOP_S2,
+            .type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{},
+            .needs_context = c.ContextMask.empty,
+            .load_schedule = .default,
+            .block_m = bm,
+            .block_k = SUPPORTED_INTER,
+            .cpp_symbol = sym,
+            .cpp_header = "nax_int8/moe_coop_stage2_det5_b256_core.qkh.hpp",
+        },
+        refCoopB256,
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
 
-pub const node_coop_s2_bm64_hint4l_hook: tree.KernelNode = tree.KernelNode.init(
-    "nax_int8_coop_s2_bm64_hint4l_hook",
-    .{
-        .role = .hook_epilogue,
-        .in_arity = 1,
-        .out_arity = 1,
-        .granularity = .row_segment,
-        .supported_tiles = &TILES_COOP_S2,
-        .type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &.{},
-        .needs_context = c.ContextMask.empty,
-        .load_schedule = .default,
-        .block_m = 64,
-        .block_k = SUPPORTED_INTER,
-        .cpp_symbol = "Stage2Bm64Hint4lPolicyHook",
-        .cpp_header = "nax_int8/moe_coop_stage2_det5_b256_core.qkh.hpp",
-    },
-    refCoopB256,
-    METAL_ONLY_BACKEND,
-    null,
-    null,
-);
+pub const node_coop_s2_bm32_hint4l_hook = makeCoopS2Hint4PolicyHook("nax_int8_coop_s2_bm32_hint4l_hook", "Stage2Bm32Hint4lPolicyHook", 32);
+pub const node_coop_s2_bm64_hint4l_hook = makeCoopS2Hint4PolicyHook("nax_int8_coop_s2_bm64_hint4l_hook", "Stage2Bm64Hint4lPolicyHook", 64);
+pub const node_coop_s2_bm32_hint4v2_s16d16_hook = makeCoopS2Hint4PolicyHook("nax_int8_coop_s2_bm32_hint4v2_s16d16_hook", "Stage2Bm32Hint4v2S16D16PolicyHook", 32);
+pub const node_coop_s2_bm64_hint4v2_s16d16_hook = makeCoopS2Hint4PolicyHook("nax_int8_coop_s2_bm64_hint4v2_s16d16_hook", "Stage2Bm64Hint4v2S16D16PolicyHook", 64);
 
-fn makeCoopS2Hint4lLoader(comptime id: []const u8, comptime bm_hook: *const tree.KernelNode, comptime bm: u32) tree.KernelNode {
+fn makeCoopS2Hint4lLoader(comptime id: []const u8, comptime bm_hook: *const tree.KernelNode, comptime bm: u32, comptime ms_vt: c.ValueType) tree.KernelNode {
     return tree.KernelNode.init(
         id,
         .{
@@ -3506,7 +3530,7 @@ fn makeCoopS2Hint4lLoader(comptime id: []const u8, comptime bm_hook: *const tree
             .operands = &.{
                 .{ .name = "act_q", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
                 .{ .name = "w_dn_pack", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
-                .{ .name = "ms_dn", .spec = .{ .buffer_ro = .{ .value_type = VT_U64, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+                .{ .name = "ms_dn", .spec = .{ .buffer_ro = .{ .value_type = ms_vt, .addr_space = .device_global, .index_domain = .group } }, .required = true },
                 .{ .name = "act_s", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
                 .{ .name = "ws_dn", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
                 .{ .name = "tiles", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
@@ -3528,8 +3552,10 @@ fn makeCoopS2Hint4lLoader(comptime id: []const u8, comptime bm_hook: *const tree
     );
 }
 
-pub const node_coop_s2_bm32_hint4l_loader = makeCoopS2Hint4lLoader("nax_int8_coop_s2_bm32_hint4l_loader", &node_coop_s2_bm32_hint4l_hook, 32);
-pub const node_coop_s2_bm64_hint4l_loader = makeCoopS2Hint4lLoader("nax_int8_coop_s2_bm64_hint4l_loader", &node_coop_s2_bm64_hint4l_hook, 64);
+pub const node_coop_s2_bm32_hint4l_loader = makeCoopS2Hint4lLoader("nax_int8_coop_s2_bm32_hint4l_loader", &node_coop_s2_bm32_hint4l_hook, 32, VT_U64);
+pub const node_coop_s2_bm64_hint4l_loader = makeCoopS2Hint4lLoader("nax_int8_coop_s2_bm64_hint4l_loader", &node_coop_s2_bm64_hint4l_hook, 64, VT_U64);
+pub const node_coop_s2_bm32_hint4v2_s16d16_loader = makeCoopS2Hint4lLoader("nax_int8_coop_s2_bm32_hint4v2_s16d16_loader", &node_coop_s2_bm32_hint4v2_s16d16_hook, 32, VT_U8);
+pub const node_coop_s2_bm64_hint4v2_s16d16_loader = makeCoopS2Hint4lLoader("nax_int8_coop_s2_bm64_hint4v2_s16d16_loader", &node_coop_s2_bm64_hint4v2_s16d16_hook, 64, VT_U8);
 
 pub const node_coop_s2_store: tree.KernelNode = tree.KernelNode.init(
     "nax_int8_coop_s2_det5_store",
@@ -3625,6 +3651,10 @@ pub const graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32 =
     makeCoopS2Graph("nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32", &node_coop_s2_bm32_hint4l_loader, 32, COOP_S2_HINT4L_BM32_SMEM_BYTES);
 pub const graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64 =
     makeCoopS2Graph("nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64", &node_coop_s2_bm64_hint4l_loader, 64, COOP_S2_HINT4L_BM64_SMEM_BYTES);
+pub const graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm32 =
+    makeCoopS2Graph("nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm32", &node_coop_s2_bm32_hint4v2_s16d16_loader, 32, COOP_S2_HINT4L_BM32_SMEM_BYTES);
+pub const graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm64 =
+    makeCoopS2Graph("nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm64", &node_coop_s2_bm64_hint4v2_s16d16_loader, 64, COOP_S2_HINT4L_BM64_SMEM_BYTES);
 
 // ── Decode HINT4L-G16 MoE Stage-1 (L79, L95, L35) & Stage-2 (L80, L96, L36) ─
 
@@ -3736,36 +3766,82 @@ pub const node_h4_cold_s1_store: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
-pub const graph_nax_int8_hint4l_moe_s1_sorted_out_cold_bf16: tree.Graph = .{
-    .single = .{
-        .map = tree.MapCore.initMinimalMetal(
-            "nax_int8_hint4l_moe_s1_sorted_out_cold_bf16",
-            .{
-                .role = .core_map,
-                .in_arity = 1,
-                .out_arity = 1,
-                .granularity = .row_segment,
-                .supported_tiles = &TILES_H4_GROUPED_S1,
-                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
-                .width_ratio = RATIO_1_1,
-                .output_transform = .none,
-                .operands = &.{},
-                .needs_context = c.ContextMask.empty,
-                .load_schedule = .default,
-                .block_m = 1,
-                .block_k = H4_DECODE_S1_K,
-                .cpp_symbol = "Hint4lMoeGroupedS1Core",
-                .cpp_header = "nax_int8/hint4l_moe_grouped_s1_core.qkh.hpp",
+fn makeH4ColdS1Loader(comptime id: []const u8, comptime sym: []const u8, comptime ms_vt: c.ValueType) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_H4_GROUPED_S1,
+            .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{
+                .{ .name = "x_rot", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+                .{ .name = "w", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+                .{ .name = "ms", .spec = .{ .buffer_ro = .{ .value_type = ms_vt, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+                .{ .name = "ws", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+                .{ .name = "active_exp", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+                .{ .name = "exp_off", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+                .{ .name = "num_active", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .constant, .index_domain = .element } }, .required = true },
+                .{ .name = "sorted_pair", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+                .{ .name = "hot_meta", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .constant, .index_domain = .element } }, .required = true },
             },
-            H4_DECODE_OPERAND_CONSTRAINTS,
-            0,
-            refHint4lDecode,
-            METAL_ONLY_BACKEND,
-            .{ .in = &node_h4_cold_s1_loader, .store = &node_h4_cold_s1_store },
-            MAP_SLOTS_H4_GROUPED_S1,
-        ),
-    },
-};
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = H4_DECODE_S1_K,
+            .cpp_symbol = sym,
+            .cpp_header = "nax_int8/hint4l_moe_grouped_s1_core.qkh.hpp",
+        },
+        refHint4lDecode,
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
+
+fn makeH4ColdS1Graph(comptime id: []const u8, comptime loader: *const tree.KernelNode) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_H4_GROUPED_S1,
+                    .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{},
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = H4_DECODE_S1_K,
+                    .cpp_symbol = "Hint4lMoeGroupedS1Core",
+                    .cpp_header = "nax_int8/hint4l_moe_grouped_s1_core.qkh.hpp",
+                },
+                H4_DECODE_OPERAND_CONSTRAINTS,
+                0,
+                refHint4lDecode,
+                METAL_ONLY_BACKEND,
+                .{ .in = loader, .store = &node_h4_cold_s1_store },
+                MAP_SLOTS_H4_GROUPED_S1,
+            ),
+        },
+    };
+}
+
+pub const node_h4v2_s16d16_cold_s1_loader = makeH4ColdS1Loader("nax_int8_h4v2_s16d16_cold_s1_loader", "Hint4v2S16D16ColdS1Bf16Loader", VT_U8);
+
+pub const graph_nax_int8_hint4l_moe_s1_sorted_out_cold_bf16 =
+    makeH4ColdS1Graph("nax_int8_hint4l_moe_s1_sorted_out_cold_bf16", &node_h4_cold_s1_loader);
+pub const graph_nax_int8_hint4v2_s16d16_moe_s1_sorted_out_cold_bf16 =
+    makeH4ColdS1Graph("nax_int8_hint4v2_s16d16_moe_s1_sorted_out_cold_bf16", &node_h4v2_s16d16_cold_s1_loader);
 
 const MAP_SLOTS_H4_GROUPED_S2: tree.MapSlotContracts = .{
     .in = .{
@@ -3856,36 +3932,83 @@ pub const node_h4_cold_s2_store: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
-pub const graph_nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16: tree.Graph = .{
-    .single = .{
-        .map = tree.MapCore.initMinimalMetal(
-            "nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16",
-            .{
-                .role = .core_map,
-                .in_arity = 1,
-                .out_arity = 1,
-                .granularity = .row_segment,
-                .supported_tiles = &TILES_H4_GROUPED_S2,
-                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
-                .width_ratio = RATIO_1_1,
-                .output_transform = .none,
-                .operands = &.{},
-                .needs_context = c.ContextMask.empty,
-                .load_schedule = .default,
-                .block_m = 1,
-                .block_k = H4_DECODE_S2_INTER,
-                .cpp_symbol = "Hint4lMoeGroupedS2Core",
-                .cpp_header = "nax_int8/hint4l_moe_grouped_s2_core.qkh.hpp",
+fn makeH4ColdS2Loader(comptime id: []const u8, comptime sym: []const u8, comptime ms_vt: c.ValueType) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_H4_GROUPED_S2,
+            .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{
+                .{ .name = "x_rot", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+                .{ .name = "w", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+                .{ .name = "ms", .spec = .{ .buffer_ro = .{ .value_type = ms_vt, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+                .{ .name = "ws", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+                .{ .name = "active_exp", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+                .{ .name = "exp_off", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+                .{ .name = "num_active", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .constant, .index_domain = .element } }, .required = true },
+                .{ .name = "sorted_pair", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+                .{ .name = "scores", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+                .{ .name = "hot_meta", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .constant, .index_domain = .element } }, .required = true },
             },
-            H4_DECODE_OPERAND_CONSTRAINTS,
-            0,
-            refHint4lDecode,
-            METAL_ONLY_BACKEND,
-            .{ .in = &node_h4_cold_s2_loader, .store = &node_h4_cold_s2_store },
-            MAP_SLOTS_H4_GROUPED_S2,
-        ),
-    },
-};
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = H4_DECODE_S2_INTER,
+            .cpp_symbol = sym,
+            .cpp_header = "nax_int8/hint4l_moe_grouped_s2_core.qkh.hpp",
+        },
+        refHint4lDecode,
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
+
+fn makeH4ColdS2Graph(comptime id: []const u8, comptime loader: *const tree.KernelNode) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_H4_GROUPED_S2,
+                    .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{},
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = H4_DECODE_S2_INTER,
+                    .cpp_symbol = "Hint4lMoeGroupedS2Core",
+                    .cpp_header = "nax_int8/hint4l_moe_grouped_s2_core.qkh.hpp",
+                },
+                H4_DECODE_OPERAND_CONSTRAINTS,
+                0,
+                refHint4lDecode,
+                METAL_ONLY_BACKEND,
+                .{ .in = loader, .store = &node_h4_cold_s2_store },
+                MAP_SLOTS_H4_GROUPED_S2,
+            ),
+        },
+    };
+}
+
+pub const node_h4v2_s16d16_cold_s2_loader = makeH4ColdS2Loader("nax_int8_h4v2_s16d16_cold_s2_loader", "Hint4v2S16D16ColdS2Bf16Loader", VT_U8);
+
+pub const graph_nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16 =
+    makeH4ColdS2Graph("nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16", &node_h4_cold_s2_loader);
+pub const graph_nax_int8_hint4v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16 =
+    makeH4ColdS2Graph("nax_int8_hint4v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16", &node_h4v2_s16d16_cold_s2_loader);
 
 // ── Wave 11 Hot BF16 NAX MoE Stage-1 (`MODE 24`) & Stage-2 (`MODE 25`) ──
 
@@ -3951,36 +4074,80 @@ pub const node_h4_hot_s1_store: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
-pub const graph_nax_int8_hint4l_moe_hot_s1_ws_bf16: tree.Graph = .{
-    .single = .{
-        .map = tree.MapCore.initMinimalMetal(
-            "nax_int8_hint4l_moe_hot_s1_ws_bf16",
-            .{
-                .role = .core_map,
-                .in_arity = 1,
-                .out_arity = 1,
-                .granularity = .row_segment,
-                .supported_tiles = &TILES_H4_GROUPED_S1,
-                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
-                .width_ratio = RATIO_1_1,
-                .output_transform = .none,
-                .operands = &.{},
-                .needs_context = c.ContextMask.empty,
-                .load_schedule = .default,
-                .block_m = 1,
-                .block_k = H4_DECODE_S1_K,
-                .cpp_symbol = "Hint4lMoeHotS1WsBf16Core",
-                .cpp_header = "nax_int8/hint4l_moe_hot_s1_ws_bf16_core.qkh.hpp",
+fn makeH4HotS1Loader(comptime id: []const u8, comptime sym: []const u8, comptime ms_vt: c.ValueType) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_H4_GROUPED_S1,
+            .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{
+                .{ .name = "x_rot", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+                .{ .name = "w", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+                .{ .name = "ms", .spec = .{ .buffer_ro = .{ .value_type = ms_vt, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+                .{ .name = "ws", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+                .{ .name = "hot_tiles", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+                .{ .name = "hot_meta", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .constant, .index_domain = .element } }, .required = true },
+                .{ .name = "sorted_pair", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
             },
-            H4_DECODE_OPERAND_CONSTRAINTS,
-            H4_HOT_WS_SMEM_BYTES,
-            refHint4lDecode,
-            METAL_ONLY_BACKEND,
-            .{ .in = &node_h4_hot_s1_loader, .store = &node_h4_hot_s1_store },
-            MAP_SLOTS_H4_GROUPED_S1,
-        ),
-    },
-};
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = H4_DECODE_S1_K,
+            .cpp_symbol = sym,
+            .cpp_header = "nax_int8/hint4l_moe_hot_s1_ws_bf16_core.qkh.hpp",
+        },
+        refHint4lDecode,
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
+
+fn makeH4HotS1Graph(comptime id: []const u8, comptime loader: *const tree.KernelNode) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_H4_GROUPED_S1,
+                    .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{},
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = H4_DECODE_S1_K,
+                    .cpp_symbol = "Hint4lMoeHotS1WsBf16Core",
+                    .cpp_header = "nax_int8/hint4l_moe_hot_s1_ws_bf16_core.qkh.hpp",
+                },
+                H4_DECODE_OPERAND_CONSTRAINTS,
+                H4_HOT_WS_SMEM_BYTES,
+                refHint4lDecode,
+                METAL_ONLY_BACKEND,
+                .{ .in = loader, .store = &node_h4_hot_s1_store },
+                MAP_SLOTS_H4_GROUPED_S1,
+            ),
+        },
+    };
+}
+
+pub const node_h4v2_s16d16_hot_s1_loader = makeH4HotS1Loader("nax_int8_h4v2_s16d16_hot_s1_loader", "Hint4v2S16D16HotS1Bf16Loader", VT_U8);
+
+pub const graph_nax_int8_hint4l_moe_hot_s1_ws_bf16 =
+    makeH4HotS1Graph("nax_int8_hint4l_moe_hot_s1_ws_bf16", &node_h4_hot_s1_loader);
+pub const graph_nax_int8_hint4v2_s16d16_moe_hot_s1_ws_bf16 =
+    makeH4HotS1Graph("nax_int8_hint4v2_s16d16_moe_hot_s1_ws_bf16", &node_h4v2_s16d16_hot_s1_loader);
 
 pub const node_h4_hot_s2_loader: tree.KernelNode = tree.KernelNode.init(
     "nax_int8_h4_hot_s2_loader",
@@ -4043,36 +4210,81 @@ pub const node_h4_hot_s2_store: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
-pub const graph_nax_int8_hint4l_moe_hot_s2_ws_bf16: tree.Graph = .{
-    .single = .{
-        .map = tree.MapCore.initMinimalMetal(
-            "nax_int8_hint4l_moe_hot_s2_ws_bf16",
-            .{
-                .role = .core_map,
-                .in_arity = 1,
-                .out_arity = 1,
-                .granularity = .row_segment,
-                .supported_tiles = &TILES_H4_GROUPED_S2,
-                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
-                .width_ratio = RATIO_1_1,
-                .output_transform = .none,
-                .operands = &.{},
-                .needs_context = c.ContextMask.empty,
-                .load_schedule = .default,
-                .block_m = 1,
-                .block_k = H4_DECODE_S2_INTER,
-                .cpp_symbol = "Hint4lMoeHotS2WsBf16Core",
-                .cpp_header = "nax_int8/hint4l_moe_hot_s2_ws_bf16_core.qkh.hpp",
+fn makeH4HotS2Loader(comptime id: []const u8, comptime sym: []const u8, comptime ms_vt: c.ValueType) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_H4_GROUPED_S2,
+            .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{
+                .{ .name = "act_rot", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+                .{ .name = "w", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+                .{ .name = "ms", .spec = .{ .buffer_ro = .{ .value_type = ms_vt, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+                .{ .name = "ws", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+                .{ .name = "hot_tiles", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+                .{ .name = "hot_meta", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .constant, .index_domain = .element } }, .required = true },
+                .{ .name = "sorted_pair", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+                .{ .name = "scores", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
             },
-            H4_DECODE_OPERAND_CONSTRAINTS,
-            H4_HOT_WS_SMEM_BYTES,
-            refHint4lDecode,
-            METAL_ONLY_BACKEND,
-            .{ .in = &node_h4_hot_s2_loader, .store = &node_h4_hot_s2_store },
-            MAP_SLOTS_H4_GROUPED_S2,
-        ),
-    },
-};
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = H4_DECODE_S2_INTER,
+            .cpp_symbol = sym,
+            .cpp_header = "nax_int8/hint4l_moe_hot_s2_ws_bf16_core.qkh.hpp",
+        },
+        refHint4lDecode,
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
+
+fn makeH4HotS2Graph(comptime id: []const u8, comptime loader: *const tree.KernelNode) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_H4_GROUPED_S2,
+                    .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{},
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = H4_DECODE_S2_INTER,
+                    .cpp_symbol = "Hint4lMoeHotS2WsBf16Core",
+                    .cpp_header = "nax_int8/hint4l_moe_hot_s2_ws_bf16_core.qkh.hpp",
+                },
+                H4_DECODE_OPERAND_CONSTRAINTS,
+                H4_HOT_WS_SMEM_BYTES,
+                refHint4lDecode,
+                METAL_ONLY_BACKEND,
+                .{ .in = loader, .store = &node_h4_hot_s2_store },
+                MAP_SLOTS_H4_GROUPED_S2,
+            ),
+        },
+    };
+}
+
+pub const node_h4v2_s16d16_hot_s2_loader = makeH4HotS2Loader("nax_int8_h4v2_s16d16_hot_s2_loader", "Hint4v2S16D16HotS2Bf16Loader", VT_U8);
+
+pub const graph_nax_int8_hint4l_moe_hot_s2_ws_bf16 =
+    makeH4HotS2Graph("nax_int8_hint4l_moe_hot_s2_ws_bf16", &node_h4_hot_s2_loader);
+pub const graph_nax_int8_hint4v2_s16d16_moe_hot_s2_ws_bf16 =
+    makeH4HotS2Graph("nax_int8_hint4v2_s16d16_moe_hot_s2_ws_bf16", &node_h4v2_s16d16_hot_s2_loader);
 
 // ── Prefill Shared-Expert Dense Stage-1 SwiGLU + FWHT-256 + INT8 Quant (`L142`) ──
 
@@ -4474,6 +4686,134 @@ pub const graph_nax_int8_q2_top32_rerank_blk_nolse_k16_bf16 = makeQ2MapGraph(
     VT_I32,
 );
 
+fn makeHint4v2UnpackGraph(
+    comptime id: []const u8,
+    comptime loader_sym: []const u8,
+    comptime ms_vt: c.ValueType,
+) tree.Graph {
+    const tiles = [_]c.TileShape{.{ .m = 1, .n = 64, .k = SUPPORTED_K_OUT }};
+    const slots: tree.MapSlotContracts = .{
+        .in = .{
+            .accepted_granularity = .row_segment,
+            .accepted_tiles = &tiles,
+            .accepted_type_pairs = &.{.{ .in = VT_U8, .out = VT_U8 }},
+            .accepted_width_ratio = RATIO_1_1,
+            .accepted_transforms = c.TransformSet.only_none,
+            .available_context = FULL_CONTEXT,
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .supports_load_before_prologue = false,
+        },
+        .store = .{
+            .accepted_granularity = .row_segment,
+            .accepted_tiles = &tiles,
+            .accepted_type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
+            .accepted_width_ratio = RATIO_1_1,
+            .accepted_transforms = c.TransformSet.only_none,
+            .available_context = FULL_CONTEXT,
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .supports_load_before_prologue = false,
+        },
+    };
+    const in_ops = [_]c.OperandDecl{
+        q2RoBuf("w_pack", VT_U8),
+        q2RoBuf("m_scales", ms_vt),
+    };
+    const out_ops = [_]c.OperandDecl{
+        q2WoBuf("q_out", VT_I8),
+    };
+    const core_ops = [_]c.OperandDecl{
+        q2U32Param("total_rows"),
+        q2U32Param("k_dim"),
+        q2U32Param("grid_blocks"),
+    };
+    const loader_node = comptime tree.KernelNode.init(
+        id ++ "_loader",
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &tiles,
+            .type_pairs = &.{.{ .in = VT_U8, .out = VT_U8 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &in_ops,
+            .needs_context = COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_K_OUT,
+            .cpp_symbol = loader_sym,
+            .cpp_header = "nax_int8/hint4v2_unpack_core.qkh.hpp",
+        },
+        refHint4lDecode,
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+    const store_node = comptime tree.KernelNode.init(
+        id ++ "_store",
+        .{
+            .role = .hook_epilogue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &tiles,
+            .type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &out_ops,
+            .needs_context = COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_K_OUT,
+            .cpp_symbol = "Hint4v2UnpackStore",
+            .cpp_header = "nax_int8/hint4v2_unpack_core.qkh.hpp",
+        },
+        refHint4lDecode,
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &tiles,
+                    .type_pairs = &.{.{ .in = VT_U8, .out = VT_I8 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &core_ops,
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = SUPPORTED_K_OUT,
+                    .cpp_symbol = "Hint4v2UnpackG16Core",
+                    .cpp_header = "nax_int8/hint4v2_unpack_core.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                0,
+                refHint4lDecode,
+                METAL_ONLY_BACKEND,
+                .{ .in = &loader_node, .store = &store_node },
+                slots,
+            ),
+        },
+    };
+}
+
+pub const graph_nax_int8_hint4v2_s16d16_unpack_g16_i8 = makeHint4v2UnpackGraph(
+    "nax_int8_hint4v2_s16d16_unpack_g16_i8",
+    "Hint4v2S16D16UnpackLoader",
+    VT_U8,
+);
+
+pub const Hint4v2UnpackParams = params.HostParamsType(graph_nax_int8_hint4v2_s16d16_unpack_g16_i8.single);
+
 const NSG4_F32_COUNT: u32 = MAX_COMPILED_F32_BM - FAST1_MAX_BM; // BM=7..8 -> 2
 const FAST1_BF16_COUNT: u32 = FAST1_BF16_BMS.len; // BM in {1, 4, 5, 6} served in BF16 at N=248320 (`RPT=2, BN=16`)
 const TOTAL_GEMV_GRAPHS: u32 = MAX_COMPILED_BM + FAST1_BF16_COUNT + FAST1_MAX_BM + NSG4_F32_COUNT; // 12 + 4 + 6 + 2 = 24
@@ -4509,14 +4849,23 @@ const EXTRA_GRAPHS = [_]ExtraGraphSpec{
     .{ .graph = graph_nax_int8_moe_coop_stage1_direct_b256_splitw_bf16 },
     .{ .graph = graph_nax_int8_moe_coop_stage1_hint4l_ko32_f2_b256_bf16 },
     .{ .graph = graph_nax_int8_moe_coop_stage1_hint4l_ko64_f1_b256_bf16 },
+    .{ .graph = graph_nax_int8_moe_coop_stage1_hint4v2_s16d16_ko32_f2_b256_bf16 },
+    .{ .graph = graph_nax_int8_moe_coop_stage1_hint4v2_s16d16_ko64_f1_b256_bf16 },
     .{ .graph = graph_nax_int8_moe_coop_stage2_det5_rc_b256_bm32 },
     .{ .graph = graph_nax_int8_moe_coop_stage2_det5_rc_b256_bm64 },
     .{ .graph = graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32 },
     .{ .graph = graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64 },
+    .{ .graph = graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm32 },
+    .{ .graph = graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm64 },
     .{ .graph = graph_nax_int8_hint4l_moe_s1_sorted_out_cold_bf16, .served_base_name = "hint4l_moe_s1_sorted_out_cold" },
+    .{ .graph = graph_nax_int8_hint4v2_s16d16_moe_s1_sorted_out_cold_bf16 },
     .{ .graph = graph_nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16, .served_base_name = "hint4l_moe_s2_reuse2_sorted_io_cold" },
+    .{ .graph = graph_nax_int8_hint4v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16 },
     .{ .graph = graph_nax_int8_hint4l_moe_hot_s1_ws_bf16, .served_base_name = "hint4l_moe_hot_s1_ws_bf16" },
+    .{ .graph = graph_nax_int8_hint4v2_s16d16_moe_hot_s1_ws_bf16 },
     .{ .graph = graph_nax_int8_hint4l_moe_hot_s2_ws_bf16, .served_base_name = "hint4l_moe_hot_s2_ws_bf16" },
+    .{ .graph = graph_nax_int8_hint4v2_s16d16_moe_hot_s2_ws_bf16 },
+    .{ .graph = graph_nax_int8_hint4v2_s16d16_unpack_g16_i8 },
     .{ .graph = graph_nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512, .served_base_name = "hint8_moe_dense_stage1_swiglu_quant_b256" },
     .{ .graph = graph_nax_int8_hint8_to_q2_g64, .served_base_name = "tnx_hint8_to_q2_g64" },
     .{ .graph = graph_nax_int8_q2_g64_nax_smallm_lse0_f16, .served_base_name = "tnx_q2_g64_nax_smallm_lse0_k10" },
@@ -4665,9 +5014,13 @@ comptime {
         const rid = root.id();
         if (std.mem.startsWith(u8, rid, "nax_int8_moe_router_softmax") or
             std.mem.eql(u8, rid, "nax_int8_hint4l_moe_s1_sorted_out_cold_bf16") or
+            std.mem.eql(u8, rid, "nax_int8_hint4v2_s16d16_moe_s1_sorted_out_cold_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16") or
+            std.mem.eql(u8, rid, "nax_int8_hint4v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint4l_moe_hot_s1_ws_bf16") or
+            std.mem.eql(u8, rid, "nax_int8_hint4v2_s16d16_moe_hot_s1_ws_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint4l_moe_hot_s2_ws_bf16") or
+            std.mem.eql(u8, rid, "nax_int8_hint4v2_s16d16_moe_hot_s2_ws_bf16") or
             std.mem.eql(u8, rid, "nax_int8_moe_det5_build_table") or
             std.mem.eql(u8, rid, "nax_int8_moe_route_scan_b256_e256_bm64_ntg16") or
             std.mem.startsWith(u8, rid, "nax_int8_moe_unified_decode_") or
@@ -4686,6 +5039,8 @@ comptime {
             @sizeOf(f5b_graphs.F5bMRowsSoftcapParams)
         else if (std.mem.startsWith(u8, rid, "nax_int8_f5b_"))
             @sizeOf(f5b_graphs.F5bSoftcapParams)
+        else if (std.mem.eql(u8, rid, "nax_int8_hint4v2_s16d16_unpack_g16_i8"))
+            @sizeOf(Hint4v2UnpackParams)
         else if (std.mem.eql(u8, rid, "nax_int8_moe_coop_stage1_direct_b256_splitw_bf16"))
             @sizeOf(MoeCoopStage1SplitWParams)
         else if (std.mem.eql(u8, rid, "nax_int8_hint8_to_q2_g64"))

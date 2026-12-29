@@ -8,8 +8,9 @@
 //!   all 3 dense + narrow generated graphs; unsupported compositions fail closed
 //!   with `error.UnsupportedComposition` (zero silent fallback).
 //! - Live Metal PSO occupancy-floor gate validates `maxTotalThreadsPerThreadgroup`,
-//!   `threadExecutionWidth`, and `staticThreadgroupMemoryLength <= 16384` before
-//!   encoding any dispatch.
+//!   `threadExecutionWidth`, and static TG SRAM (`<= MAX_STATIC_TG_SRAM_BYTES` = 16384
+//!   by default, or up to Metal's 32768-byte limit for double-buffered prefill cores)
+//!   before encoding any dispatch.
 //! - Buffer binding slots and `NaxBf16GemmParams` layout come directly from the
 //!   `quickgroup_fusion` ABI derivation and `qs_fusion_generated` artifacts.
 
@@ -238,7 +239,7 @@ comptime {
         @compileError("SUPPORTED_COMPOSITIONS must cover all 3 dense + narrow nax_bf16 graphs");
     }
     for (SUPPORTED_COMPOSITIONS, 0..) |entry, idx| {
-        if (@intFromEnum(entry.graph_id) != idx) {
+        if (@backingInt(entry.graph_id) != idx) {
             @compileError("SUPPORTED_COMPOSITIONS order must match GraphId enum order");
         }
         if ((entry.tile.bm != 64 and entry.tile.bm != 16) or entry.tile.bn != 64 or entry.tile.bk != 32 or entry.tile.nsg != 4) {
@@ -265,12 +266,12 @@ pub fn selectGraphForCore(core: CoreKind, weight_format: WeightFormat, epilogue:
     if (epilogue != .none) return error.UnsupportedComposition;
     return switch (core) {
         .dense_bm64 => switch (weight_format) {
-            .dense_bf16_nt => SUPPORTED_COMPOSITIONS[@intFromEnum(GraphId.gemm_nt_bf16)],
-            .mlx_q4_g64 => SUPPORTED_COMPOSITIONS[@intFromEnum(GraphId.gemm_q4_g64_bf16)],
+            .dense_bf16_nt => SUPPORTED_COMPOSITIONS[@backingInt(GraphId.gemm_nt_bf16)],
+            .mlx_q4_g64 => SUPPORTED_COMPOSITIONS[@backingInt(GraphId.gemm_q4_g64_bf16)],
             else => error.UnsupportedComposition,
         },
         .narrow_bm16 => switch (weight_format) {
-            .dense_bf16_nt => SUPPORTED_COMPOSITIONS[@intFromEnum(GraphId.narrow_nt_bf16)],
+            .dense_bf16_nt => SUPPORTED_COMPOSITIONS[@backingInt(GraphId.narrow_nt_bf16)],
             else => error.UnsupportedComposition,
         },
     };
@@ -673,7 +674,7 @@ const SHARED_CONTRACT_ARGS: std.enums.EnumArray(NaxBf16Arg, op_contract.ArgContr
         .required = true,
         .rank = op_contract.Rank.exact(2),
         .dtypes = op_contract.DTypeSet.only(.bfloat16),
-        .dtype_as = @intFromEnum(NaxBf16Arg.x_in),
+        .dtype_as = @backingInt(NaxBf16Arg.x_in),
         .layout = .init(.{ .metal = .row_contiguous }),
         .extent = .exact,
         .in_place_with = null,
@@ -688,7 +689,7 @@ pub fn graphContract(comptime graph_id: GraphId) op_contract.OpContract(
     NaxBf16ContractScalars,
     NaxBf16Dims,
 ) {
-    const sym: [:0]const u8 = SUPPORTED_COMPOSITIONS[@intFromEnum(graph_id)].kernel_symbol;
+    const sym: [:0]const u8 = SUPPORTED_COMPOSITIONS[@backingInt(graph_id)].kernel_symbol;
     return .{
         .args = SHARED_CONTRACT_ARGS,
         .kernels = .init(.{
