@@ -36,7 +36,7 @@ def tables():
     assert k_scale == np.float32(float.fromhex(HINT4V2_K_SCALE_HEX)), f"{float(k_scale).hex()} != {HINT4V2_K_SCALE_HEX}"
     assert k_shift == np.float32(float.fromhex(HINT4V2_K_SHIFT_HEX)), f"{float(k_shift).hex()} != {HINT4V2_K_SHIFT_HEX}"
     s32 = (m + np.float32(f.b)) * k_scale
-    # Exact binary32 FMA via float64 (53-bit significand >= 2*24 bits makes float32*float32 exact before adding).
+    # f64-emulated f32 FMA (rounds to f64 then f32; identical int8 levels given the >= 1e-4 tie margin).
     d_fma = (k.astype(np.float64) * np.float64(np.float32(2.0) * k_shift)
              + np.float64(np.float32(-15.0) * k_shift)).astype(np.float32)
     got_fma = (h[None, None, :].astype(np.float64) * s32[None, :, None].astype(np.float64)
@@ -140,10 +140,12 @@ def packs():
         bad_cfg["hint4_v2"]["table"] = other_name
         bad_cfg["hint4_v2"]["levels"] = parse(other_name).table().tolist()
         (bad_pack / "config.json").write_text(json.dumps(bad_cfg))
+        bad_dst = Path(d) / "v2-bad-i8"
         try:
-            v2.expand(argparse.Namespace(pack=bad_pack, dst=Path(d) / "v2-bad-i8"))
+            v2.expand(argparse.Namespace(pack=bad_pack, dst=bad_dst))
         except SystemExit as exc:
             assert other_name in str(exc) and f8.name in str(exc), str(exc)
+            assert not bad_dst.exists() and not bad_dst.with_name(bad_dst.name + ".partial").exists()
         else:
             raise AssertionError("expand must refuse a non-locked canonical table name")
         raw = bytearray((pack8 / "a.safetensors").read_bytes())

@@ -155,8 +155,8 @@ def pack_banks(base: Path):
 def build(a: argparse.Namespace) -> int:
     f = HINT4V2_TABLE
     lut = f.table()
-    part = begin(a.dst)
     wm, _cfg, by = pack_banks(a.base)
+    part = begin(a.dst)
     src = st.Source(a.src)
     errs: Dict[str, float] = {}
     for shard, banks in by.items():
@@ -210,9 +210,9 @@ def table_of(cfg: Dict[str, Any]) -> np.ndarray:
 
 
 def expand(a: argparse.Namespace) -> int:
-    part = begin(a.dst)
     wm, cfg, by = pack_banks(a.pack)
     lut, src = table_of(cfg), st.Source(a.pack)
+    part = begin(a.dst)
     for shard, banks in by.items():
         repl = {}
         for b in banks:
