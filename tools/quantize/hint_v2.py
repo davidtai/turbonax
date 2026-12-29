@@ -502,6 +502,7 @@ def build(a: argparse.Namespace) -> int:
         raise SystemExit(f"build: no targets found in {a.base} for scope={a.scope!r}")
     hess_src = qh.hessian_source(a.hessians)
 
+    emit_i8 = bool(getattr(a, "emit_as_hint8", False))
     part = begin(a.dst)
     errs: Dict[str, Dict[str, float]] = {sc: {} for sc in scopes}
     built_tensors: Dict[str, List[str]] = {sc: [] for sc in scopes}
@@ -518,24 +519,38 @@ def build(a: argparse.Namespace) -> int:
                 raise SystemExit(f"{b}: the packed codes do not decode to the rounder's int8 values")
             errs[kind][b] = h_error(rot, q, sc, h)
             built_tensors[kind].append(b)
-            entries = [
-                (f"{b}.weight", "U8", list(codes.shape), codes.tobytes()),
-                (f"{b}.mscales", "U8", list(ms.shape), ms.tobytes()),
-                (f"{b}.scales", "F32", list(sc.shape), sc.tobytes()),
-            ]
+            if emit_i8:
+                sc_out = sc
+                if not stacked:
+                    n_rows, k_dim = q.shape
+                    sc_out = np.ascontiguousarray(
+                        sc.reshape(n_rows) if k_dim == 256 else sc.reshape(k_dim // 256, n_rows),
+                        dtype=np.float32,
+                    )
+                entries = [
+                    (f"{b}.weight", "I8", list(q.shape), q.tobytes()),
+                    (f"{b}.scales", "F32", list(sc_out.shape), sc_out.tobytes()),
+                ]
+                wm.pop(f"{b}.mscales", None)
+            else:
+                entries = [
+                    (f"{b}.weight", "U8", list(codes.shape), codes.tobytes()),
+                    (f"{b}.mscales", "U8", list(ms.shape), ms.tobytes()),
+                    (f"{b}.scales", "F32", list(sc.shape), sc.tobytes()),
+                ]
             repl[b] = entries
             for k_ent, _, _, _ in entries:
                 wm[k_ent] = shard
         new_shard(a.base, shard, part, repl)
         print(f"{shard}: {len(items)} targets, {time.time() - t0:.1f} s", flush=True)
 
-    marker: Dict[str, Any] = {}
+    marker: Dict[str, Any] = {"emit_as_hint8": True} if emit_i8 else {}
     if "experts" in scopes:
-        marker["expert_format"] = format_id(bits)
-        marker["expert_layout"] = layout_id(bits)
+        marker["expert_format"] = "hint8" if emit_i8 else format_id(bits)
+        marker["expert_layout"] = "I8-H256-B256F" if emit_i8 else layout_id(bits)
     if "trunk" in scopes:
-        marker["trunk_format"] = format_id(bits)
-        marker["trunk_layout"] = layout_id(bits)
+        marker["trunk_format"] = "hint8" if emit_i8 else format_id(bits)
+        marker["trunk_layout"] = "I8-H256-B256F" if emit_i8 else layout_id(bits)
 
     tool_commit = qh._tool_commit()
     hint_v2_update: Dict[str, Any] = {}
@@ -545,6 +560,7 @@ def build(a: argparse.Namespace) -> int:
             "format": format_id(bits),
             "layout": layout_id(bits),
             "packing": "b256-plane",
+            "emit_as_hint8": emit_i8,
             "table": f.name,
             "k_scale_hex": ks_hex,
             "k_shift_hex": kd_hex,
@@ -664,22 +680,43 @@ def check(a: argparse.Namespace) -> int:
     specs = resolve_pack_specs(cfg_p, req_scopes, expect_bits=a.bits)
     active_scopes = tuple(sc for sc in req_scopes if sc in specs)
 
-    _, _, by_p = pack_scope_targets(a.pack, active_scopes, src=None, require_mscales=True)
+    v2_cfg = cfg_p.get("hint_v2") if isinstance(cfg_p.get("hint_v2"), dict) else {}
+    emit_i8_scopes = {
+        sc for sc in active_scopes
+        if isinstance(v2_cfg.get(sc), dict) and bool(v2_cfg[sc].get("emit_as_hint8"))
+    }
+    if emit_i8_scopes and len(emit_i8_scopes) != len(active_scopes):
+        raise SystemExit(f"check: mixed emit_as_hint8 scopes {sorted(emit_i8_scopes)} vs {list(active_scopes)}")
+    is_emitted_i8 = bool(emit_i8_scopes)
+    if is_emitted_i8 and a.expanded:
+        raise SystemExit("check: --expanded cannot be passed when --pack was built with --emit-as-hint8")
+
+    _, _, by_p = pack_scope_targets(a.pack, active_scopes, src=None, require_mscales=not is_emitted_i8)
     targets: Dict[str, str] = {b: kind for items in by_p.values() for b, kind in items}
+    if is_emitted_i8:
+        recorded: Dict[str, str] = {}
+        for sc in active_scopes:
+            for b in v2_cfg[sc].get("tensors", []):
+                recorded[b] = sc
+        if recorded:
+            targets = recorded
     if not targets:
         bad.append(f"no targets found in {a.pack} for scopes {list(active_scopes)}")
 
-    # Verify weight_map only changed by expected target tensors (e.g., added .mscales on trunk linears).
+    # Verify weight_map only changed by expected target tensors (e.g., added/removed .mscales).
     mine_b = {k for b in targets for k in st.bank_names(wb, b)}
     mine_p = {k for b in targets for k in st.bank_names(wp, b)}
     outside_b = set(wb) - mine_b
     outside_p = set(wp) - mine_p
     if outside_b != outside_p:
         bad.append(f"non-target weight_map keys differ: -{sorted(outside_b - outside_p)[:5]} +{sorted(outside_p - outside_b)[:5]}")
+    req_suffixes = ("weight", "scales") if is_emitted_i8 else ("weight", "mscales", "scales")
     for b in sorted(targets):
-        for suffix in ("weight", "mscales", "scales"):
+        for suffix in req_suffixes:
             if f"{b}.{suffix}" not in wp:
                 bad.append(f"{b}.{suffix}: missing from pack")
+        if is_emitted_i8 and f"{b}.mscales" in wp:
+            bad.append(f"{b}.mscales: unexpected in emit-as-hint8 pack")
 
     B, P = st.Source(a.base), st.Source(a.pack)
     n_cmp = 0
@@ -694,8 +731,23 @@ def check(a: argparse.Namespace) -> int:
         stacked = kind == "experts"
         bits, lut, _ = specs[kind]
         w_dt, w_sh, _ = P.read(f"{b}.weight")
-        m_dt, m_sh, _ = P.read(f"{b}.mscales")
         s_dt, s_sh, _ = P.read(f"{b}.scales")
+        if is_emitted_i8:
+            if w_dt != "I8" or s_dt != "F32":
+                bad.append(f"{b}: bad emit-as-hint8 dtypes weight={w_dt} scales={s_dt}")
+                continue
+            K = w_sh[-1]
+            if K % 256 != 0:
+                bad.append(f"{b}.weight: I8 width {K} not divisible by 256")
+                continue
+            if stacked:
+                want_s = [w_sh[0], w_sh[1], K // 256]
+            else:
+                want_s = [w_sh[0]] if K == 256 else [K // 256, w_sh[0]]
+            if s_sh != want_s:
+                bad.append(f"{b}: bad emit-as-hint8 scales shape {s_sh} (want {want_s})")
+            continue
+        m_dt, m_sh, _ = P.read(f"{b}.mscales")
         want_m_dt = "U8" if lut.shape[0] > 16 else "U64"
         if w_dt != "U8" or m_dt != want_m_dt or s_dt != "F32":
             bad.append(f"{b}: bad dtypes weight={w_dt} mscales={m_dt} scales={s_dt}")
@@ -781,6 +833,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument(f"--{x}", type=Path, required=True)
     p.add_argument("--bits", type=int, choices=VALID_BITS, default=4)
     p.add_argument("--scope", choices=VALID_SCOPES, default="experts")
+    p.add_argument("--emit-as-hint8", action="store_true",
+                   help="Verify b256-plane pack/unpack round-trip in RAM and write decoded HINT8 I8+F32 directly")
 
     p = sub.add_parser("expand")
     p.set_defaults(fn=expand)

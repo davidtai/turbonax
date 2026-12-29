@@ -512,6 +512,24 @@ def test_round_tensor_and_hint_v2_e2e() -> None:
         assert st.Source(p_t5).read(f"{b_exp}.weight") == st.Source(base).read(f"{b_exp}.weight")
         assert st.Source(p_t5).read(f"{b_exp}.mscales") == st.Source(base).read(f"{b_exp}.mscales")
 
+        # 5b. Direct --emit-as-hint8 must match build + expand byte-for-byte on 3D experts + 2D trunk (K=256 & K=512).
+        direct_i8 = root / "v2-w5-direct-i8"
+        ref_exp = root / "v2-w5-all-i8"
+        assert hv2.main(["build", "--src", str(src), "--hessians", str(hess), "--base", str(base),
+                         "--dst", str(direct_i8), "--bits", "5", "--scope", "all", "--emit-as-hint8"]) == 0
+        assert hv2.main(["check", "--base", str(base), "--pack", str(direct_i8),
+                         "--bits", "5", "--scope", "all"]) == 0
+        D, R = st.Source(direct_i8), st.Source(ref_exp)
+        assert sorted(D.wm.keys()) == sorted(R.wm.keys())
+        for k in sorted(R.wm.keys()):
+            assert D.read(k) == R.read(k), f"--emit-as-hint8 tensor mismatch on {k}"
+        cfg_d = json.loads((direct_i8 / "config.json").read_text())
+        assert cfg_d["hint4l_quant"]["emit_as_hint8"] is True
+        assert cfg_d["hint4l_quant"]["expert_format"] == "hint8"
+        assert cfg_d["hint4l_quant"]["trunk_format"] == "hint8"
+        assert cfg_d["hint_v2"]["experts"]["emit_as_hint8"] is True
+        assert cfg_d["hint_v2"]["trunk"]["emit_as_hint8"] is True
+
         # 6. Probe across scope=all at bits=3 and bits=5.
         probe_out = root / "probe.json"
         assert hv2.main(["probe", "--src", str(src), "--hessians", str(hess), "--out", str(probe_out),
