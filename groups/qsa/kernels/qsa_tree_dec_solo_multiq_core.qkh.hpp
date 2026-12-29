@@ -717,7 +717,7 @@ struct QsaTreeDecSoloMultiqCore {
                 device float* pa = pacc + pidx * 256 + (long)lane * 8;
                 *reinterpret_cast<device float4*>(pa) = st.a0;
                 *reinterpret_cast<device float4*>(pa + 4) = st.a1;
-                if (st.l == 0.0f) {
+                if (st.l == 0.0f && n_tiles_tot > 0) {
                     const long q_base_w = q_base0 + (long)w * q_st2;
                     const device bfloat* qp = qb + q_base_w + long(lane * 8u);
                     bool q_nf = false;

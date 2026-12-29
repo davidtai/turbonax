@@ -599,6 +599,7 @@ struct QsaDecodePartsCore {
         float l_acc = 0.0f;
         float4 acc_lo = float4(0.0f);
         float4 acc_hi = float4(0.0f);
+        bool split_nonempty = false;
 
         if constexpr (!Loader::kHasTree) {
         const int kL = Loader::resolve_k_len(p, row);
@@ -607,8 +608,9 @@ struct QsaDecodePartsCore {
         const int L = sel_len + (kL - tail_start);
         const int j_lo = split * CH;
         const int j_hi = metal::min(j_lo + CH, L);
+        split_nonempty = (j_lo < j_hi);
 
-        if (j_lo < j_hi) {
+        if (split_nonempty) {
             // Fast path for served `RATIO == 4` and 16B-aligned contiguous KV (`k_vec && v_vec`):
             // eliminates 128 dead strided scalar loads and 64 runtime integer divisions per split
             // while keeping 0-ULP bit-exact arithmetic with verbatim v1.
@@ -780,6 +782,7 @@ struct QsaDecodePartsCore {
                 : ((tok_end_lin > 0) ? (sel_len + ntail_lin) : 0);
             const int j_lo = split * CH;
             const int j_hi = metal::min(j_lo + CH, L);
+            split_nonempty = (j_lo < j_hi);
 
             const long nk_s1 = (long)p.qs__op_nk_s1;
             const long nk_s2 = (long)p.qs__op_nk_s2;
@@ -1023,14 +1026,16 @@ struct QsaDecodePartsCore {
             }
         }
 
-        const bool q_nf =
-            qs_is_nonfinite_f32(qf_lo.x) | qs_is_nonfinite_f32(qf_lo.y) |
-            qs_is_nonfinite_f32(qf_lo.z) | qs_is_nonfinite_f32(qf_lo.w) |
-            qs_is_nonfinite_f32(qf_hi.x) | qs_is_nonfinite_f32(qf_hi.y) |
-            qs_is_nonfinite_f32(qf_hi.z) | qs_is_nonfinite_f32(qf_hi.w);
-        if (metal::simd_any(q_nf)) {
-            m_acc = qs_qnan_f32();
-            l_acc = qs_qnan_f32();
+        if (split_nonempty && l_acc == 0.0f) {
+            const bool q_nf =
+                qs_is_nonfinite_f32(qf_lo.x) | qs_is_nonfinite_f32(qf_lo.y) |
+                qs_is_nonfinite_f32(qf_lo.z) | qs_is_nonfinite_f32(qf_lo.w) |
+                qs_is_nonfinite_f32(qf_hi.x) | qs_is_nonfinite_f32(qf_hi.y) |
+                qs_is_nonfinite_f32(qf_hi.z) | qs_is_nonfinite_f32(qf_hi.w);
+            if (metal::simd_any(q_nf)) {
+                m_acc = qs_qnan_f32();
+                l_acc = qs_qnan_f32();
+            }
         }
         const long row_out = Loader::out_row_idx(p, row, head, NS, split);
         Store::store_partial(b, row_out, lane, acc_lo, acc_hi, m_acc, l_acc);

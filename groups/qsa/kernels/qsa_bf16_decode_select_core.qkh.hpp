@@ -865,15 +865,17 @@ struct SparseDecodePartsCore {
                     for (int d = 0; d < 8; ++d) acc[d] = metal::fma(pi, vf[d], acc[d]);
                 }
             }
+            if (l_acc == 0.0f) {
+                bool q_nf = false;
+#pragma clang loop unroll(full)
+                for (int d = 0; d < 8; ++d) q_nf |= qs_is_nonfinite_f32(qf[d]);
+                if (metal::simd_any(q_nf)) {
+                    m_acc = qs_qnan_f32();
+                    l_acc = qs_qnan_f32();
+                }
+            }
         }
 
-        bool q_nf = false;
-#pragma clang loop unroll(full)
-        for (int d = 0; d < 8; ++d) q_nf |= qs_is_nonfinite_f32(qf[d]);
-        if (metal::simd_any(q_nf)) {
-            m_acc = qs_qnan_f32();
-            l_acc = qs_qnan_f32();
-        }
         const long row_out = long(head) * long(NS) + long(split);
         Store::store_partial(b, row_out, lane, acc, m_acc, l_acc);
 #else

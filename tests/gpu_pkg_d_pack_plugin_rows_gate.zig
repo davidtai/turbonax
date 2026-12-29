@@ -436,7 +436,8 @@ fn verifyOffsetPrefixUntouched(gt: harness.GuardedTensor, label: []const u8) !vo
     }
 }
 
-/// v1 writes raw `(m, l)` on non-finite splits (e.g. `(+Inf, NaN)` or `(finite, NaN)`), whereas v2
+/// v1 writes raw `(m, l)` on non-finite splits (e.g. `(+Inf, NaN)` or `(finite, NaN)`) and
+/// silently writes `(-Inf, 0.0)` when `Q = +/-Inf` yields all `-Inf` scores, whereas v2
 /// canonicalizes poisoned splits via `QsSplitAttnRule::canonical_ml` to `(-Inf, qNaN)` on the
 /// injected non-finite heads `hq in 2..5, s == 0`. Verifies v2's canonical encoding on those splits
 /// and aligns v1's pair so `assertGuardedExact` checks every remaining split and guard byte bit-for-bit.
@@ -454,10 +455,12 @@ fn takeCanonicalNonFinitePml(
             const pidx = (hq * @as(usize, seq_len) + 0) * @as(usize, nsplit) + jsp;
             const m1 = s1[pidx * 2];
             const l1 = s1[pidx * 2 + 1];
+            const m2 = s2[pidx * 2];
+            const l2 = s2[pidx * 2 + 1];
             const is_empty_v1 = (m1 == -std.math.inf(f32)) and (l1 == 0.0);
-            if (!is_empty_v1 and (!std.math.isFinite(m1) or !std.math.isFinite(l1))) {
-                const m2 = s2[pidx * 2];
-                const l2 = s2[pidx * 2 + 1];
+            const is_empty_v2 = (m2 == -std.math.inf(f32)) and (l2 == 0.0);
+            if (is_empty_v1 and is_empty_v2) continue;
+            if (!std.math.isFinite(m1) or !std.math.isFinite(l1)) {
                 try std.testing.expectEqual(-std.math.inf(f32), m2);
                 try std.testing.expect(std.math.isNan(l2));
                 s1[pidx * 2] = m2;
