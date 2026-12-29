@@ -47,6 +47,7 @@
 #endif
 
 #include "quant/quant_decoder_hooks.qkh.hpp"
+#include "nax_int8/hint4v2_halfbits_decode.qkh.hpp"
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 // Model-fixed shape function constants (bound via `@import("fc_pipeline")`).
@@ -510,31 +511,6 @@ struct MoeHint8Decoder {
 #endif
 };
 
-/// Shared half-bits 4-bit code unpackers (2 codes per 32-bit integer op).
-/// Kept inside a zero-size tag struct so sibling graphs never trigger `-Wunneeded-internal-declaration`,
-/// and reusable verbatim by prompt / unpack kernels.
-struct HalfBitsDecode {
-#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-    static QS_DEVICE QS_FORCEINLINE void decode8_scale(
-        uint w, float s, thread metal::float4& wa, thread metal::float4& wb
-    ) {
-        const uint4 t = uint4(w) >> uint4(0u, 4u, 8u, 12u);
-        const uint4 h = ((t & 0x00070007u) * 384u + 0x00C000C0u) | ((t & 0x00080008u) << 12u);
-        wa = metal::rint(metal::float4(as_type<metal::half4>(metal::ushort4(h))) * s);
-        wb = metal::rint(metal::float4(as_type<metal::half4>(metal::ushort4(h >> 16u))) * s);
-    }
-
-    static QS_DEVICE QS_FORCEINLINE void decode8_scale_shift(
-        uint w, float s, float d, thread metal::float4& wa, thread metal::float4& wb
-    ) {
-        const uint4 t = uint4(w) >> uint4(0u, 4u, 8u, 12u);
-        const uint4 h = ((t & 0x00070007u) * 384u + 0x00C000C0u) | ((t & 0x00080008u) << 12u);
-        wa = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h))), s, d));
-        wb = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h >> 16u))), s, d));
-    }
-#endif
-};
-
 /// Level sources for HINT4's 16-weight groups. All share ONE `MoeHint4G16Decoder<LevelsT>` core; only the
 /// level formula and selector load width (`kMs8Bit`: 4-bit packed `u64` vs 8-bit `u8`) vary.
 /// `Hint4TableLevels`: HINT4L, the 16 x 16 table staged in threadgroup memory.
@@ -558,19 +534,16 @@ struct Hint4TableLevels {
 #endif
 };
 
-/// `Hint4HalfBitsLevels`: HINT4v2 (16s x 1d, 4.375 bpw). A code is a sign (bit 3) and a 3-bit size t; t * 384 + 192 are
-/// the bits of a half, whose exponent spaces the levels unevenly. No table, no threadgroup memory. The level is
-/// rint((m + 11) * kScale * half), the int8 value the quantizer rounds to (halfbits-s384-o192-b11).
+/// `Hint4HalfBitsLevels`: HINT4v2 (16s x 1d, 4.375 bpw). Delegates to `Hint4v2S16D1Params` + `HalfBitsDecode`.
 struct Hint4HalfBitsLevels {
     QS_STATIC_CONSTEXPR bool kUsesTable = false;
-    QS_STATIC_CONSTEXPR bool kMs8Bit = false;
+    QS_STATIC_CONSTEXPR bool kMs8Bit = Hint4v2S16D1Params::kMs8Bit;
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     static QS_DEVICE QS_FORCEINLINE float dot16_s1(
         uint2 pw, ulong m64, uint sub, const threadgroup float*,
         metal::float4 x0, metal::float4 x1, metal::float4 x2, metal::float4 x3
     ) {
-        constexpr float kScale = 126.8f / 26.0f / (3712.0f / 16777216.0f);  // half(7 * 384 + 192) = 3712 / 2^24
-        const float s = float(uint((m64 >> (sub << 2u)) & 0xFul) + 11u) * kScale;
+        const float s = Hint4v2S16D1Params::decode_s(uint((m64 >> (sub << 2u)) & 0xFul));
         metal::float4 w0, w1, w2, w3;
         HalfBitsDecode::decode8_scale(pw.x, s, w0, w1);
         HalfBitsDecode::decode8_scale(pw.y, s, w2, w3);
@@ -579,8 +552,7 @@ struct Hint4HalfBitsLevels {
     static QS_DEVICE QS_FORCEINLINE float dot16_s2(
         const device bfloat* act_row, uint k0, uint2 pw, ulong m64, uint sub, const threadgroup float*
     ) {
-        constexpr float kScale = 126.8f / 26.0f / (3712.0f / 16777216.0f);  // half(7 * 384 + 192) = 3712 / 2^24
-        const float s = float(uint((m64 >> (sub << 2u)) & 0xFul) + 11u) * kScale;
+        const float s = Hint4v2S16D1Params::decode_s(uint((m64 >> (sub << 2u)) & 0xFul));
         metal::float4 w0, w1, w2, w3;
         HalfBitsDecode::decode8_scale(pw.x, s, w0, w1);
         HalfBitsDecode::decode8_scale(pw.y, s, w2, w3);
@@ -589,28 +561,17 @@ struct Hint4HalfBitsLevels {
 #endif
 };
 
-/// `Hint4HalfBitsS4D4Levels`: HINT4v2 (4s x 4d, 4.375 bpw, halfbits-s384-o192-ns4-nd4-b3-d08-rel).
-/// Same 4-bit packed `u64` selector layout as HINT4L: low 2 bits = scale m in 0..3, high 2 bits = shift k in 0..3.
-/// Level = rint(fma(half, s, d)) with zero extra vector ALU ops and zero threadgroup memory (min tie margin 4.38e-3).
+/// `Hint4HalfBitsS4D4Levels`: HINT4v2 (4s x 4d, 4.375 bpw). Delegates to `Hint4v2S4D4Params` + `HalfBitsDecode`.
 struct Hint4HalfBitsS4D4Levels {
     QS_STATIC_CONSTEXPR bool kUsesTable = false;
-    QS_STATIC_CONSTEXPR bool kMs8Bit = false;
+    QS_STATIC_CONSTEXPR bool kMs8Bit = Hint4v2S4D4Params::kMs8Bit;
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-    static QS_DEVICE QS_FORCEINLINE void decode_sd(uint sel, thread float& s, thread float& d) {
-        constexpr float kA = 126.8f / 1.08f;
-        constexpr float kScale = kA / 6.0f / (3712.0f / 16777216.0f);  // half(7 * 384 + 192) = 3712 / 2^24
-        constexpr float kShift = kA * (0.08f / 3.0f) / 6.0f;
-        const float s_int = float((sel & 3u) + 3u);
-        const float k_int = metal::fma(float(sel >> 2u), 2.0f, -3.0f);
-        s = s_int * kScale;
-        d = (s_int * k_int) * kShift;
-    }
     static QS_DEVICE QS_FORCEINLINE float dot16_s1(
         uint2 pw, ulong m64, uint sub, const threadgroup float*,
         metal::float4 x0, metal::float4 x1, metal::float4 x2, metal::float4 x3
     ) {
         float s, d;
-        decode_sd(uint((m64 >> (sub << 2u)) & 0xFul), s, d);
+        Hint4v2S4D4Params::decode_sd(uint((m64 >> (sub << 2u)) & 0xFul), s, d);
         metal::float4 w0, w1, w2, w3;
         HalfBitsDecode::decode8_scale_shift(pw.x, s, d, w0, w1);
         HalfBitsDecode::decode8_scale_shift(pw.y, s, d, w2, w3);
@@ -620,7 +581,7 @@ struct Hint4HalfBitsS4D4Levels {
         const device bfloat* act_row, uint k0, uint2 pw, ulong m64, uint sub, const threadgroup float*
     ) {
         float s, d;
-        decode_sd(uint((m64 >> (sub << 2u)) & 0xFul), s, d);
+        Hint4v2S4D4Params::decode_sd(uint((m64 >> (sub << 2u)) & 0xFul), s, d);
         metal::float4 w0, w1, w2, w3;
         HalfBitsDecode::decode8_scale_shift(pw.x, s, d, w0, w1);
         HalfBitsDecode::decode8_scale_shift(pw.y, s, d, w2, w3);
@@ -629,27 +590,17 @@ struct Hint4HalfBitsS4D4Levels {
 #endif
 };
 
-/// `Hint4HalfBitsS16D16Levels`: HINT4v2 (16s x 16d, 4.625 bpw, halfbits-s384-o192-ns16-nd16-b13-d18-abs).
-/// 8-bit `u8` selector per 16-weight group (`[E, N, K/16]`): low 4 bits = scale m in 0..15, high 4 bits = shift k in 0..15.
-/// Stage 1 loads coalesced `ushort` (2 selectors/lane, zero 64-bit shifts); Stage 2 loads coalesced `uchar` (1 selector/lane).
-/// Level = rint(fma(half, s, d)) with independent s, d and zero threadgroup memory (min tie margin 2.59e-4).
+/// `Hint4HalfBitsS16D16Levels`: HINT4v2 (16s x 16d, 4.625 bpw). Delegates to `Hint4v2S16D16Params` + `HalfBitsDecode`.
 struct Hint4HalfBitsS16D16Levels {
     QS_STATIC_CONSTEXPR bool kUsesTable = false;
-    QS_STATIC_CONSTEXPR bool kMs8Bit = true;
+    QS_STATIC_CONSTEXPR bool kMs8Bit = Hint4v2S16D16Params::kMs8Bit;
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-    static QS_DEVICE QS_FORCEINLINE void decode_sd(uint sel, thread float& s, thread float& d) {
-        constexpr float kA = 126.8f / 1.18f;
-        constexpr float kScale = kA / 28.0f / (3712.0f / 16777216.0f);  // half(7 * 384 + 192) = 3712 / 2^24
-        constexpr float kShift = kA * (0.18f / 15.0f);
-        s = float((sel & 0xFu) + 13u) * kScale;
-        d = metal::fma(float(sel >> 4u), 2.0f * kShift, -15.0f * kShift);
-    }
     static QS_DEVICE QS_FORCEINLINE float dot16_s1(
         uint2 pw, uint sel, uint, const threadgroup float*,
         metal::float4 x0, metal::float4 x1, metal::float4 x2, metal::float4 x3
     ) {
         float s, d;
-        decode_sd(sel, s, d);
+        Hint4v2S16D16Params::decode_sd(sel, s, d);
         metal::float4 w0, w1, w2, w3;
         HalfBitsDecode::decode8_scale_shift(pw.x, s, d, w0, w1);
         HalfBitsDecode::decode8_scale_shift(pw.y, s, d, w2, w3);
@@ -659,7 +610,7 @@ struct Hint4HalfBitsS16D16Levels {
         const device bfloat* act_row, uint k0, uint2 pw, uchar sel, uint, const threadgroup float*
     ) {
         float s, d;
-        decode_sd(uint(sel), s, d);
+        Hint4v2S16D16Params::decode_sd(uint(sel), s, d);
         metal::float4 w0, w1, w2, w3;
         HalfBitsDecode::decode8_scale_shift(pw.x, s, d, w0, w1);
         HalfBitsDecode::decode8_scale_shift(pw.y, s, d, w2, w3);
