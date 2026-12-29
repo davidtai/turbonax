@@ -534,33 +534,6 @@ struct Hint4TableLevels {
 #endif
 };
 
-/// `Hint4HalfBitsLevels`: HINT4v2 (16s x 1d, 4.375 bpw). Delegates to `Hint4v2S16D1Params` + `HalfBitsDecode`.
-struct Hint4HalfBitsLevels {
-    QS_STATIC_CONSTEXPR bool kUsesTable = false;
-    QS_STATIC_CONSTEXPR bool kMs8Bit = Hint4v2S16D1Params::kMs8Bit;
-#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-    static QS_DEVICE QS_FORCEINLINE float dot16_s1(
-        uint2 pw, ulong m64, uint sub, const threadgroup float*,
-        metal::float4 x0, metal::float4 x1, metal::float4 x2, metal::float4 x3
-    ) {
-        const float s = Hint4v2S16D1Params::decode_s(uint((m64 >> (sub << 2u)) & 0xFul));
-        metal::float4 w0, w1, w2, w3;
-        HalfBitsDecode::decode8_scale(pw.x, s, w0, w1);
-        HalfBitsDecode::decode8_scale(pw.y, s, w2, w3);
-        return ::qs_moeu_detail::CommonMath::h4_s1_dot16_wregs_f32(w0, w1, w2, w3, x0, x1, x2, x3);
-    }
-    static QS_DEVICE QS_FORCEINLINE float dot16_s2(
-        const device bfloat* act_row, uint k0, uint2 pw, ulong m64, uint sub, const threadgroup float*
-    ) {
-        const float s = Hint4v2S16D1Params::decode_s(uint((m64 >> (sub << 2u)) & 0xFul));
-        metal::float4 w0, w1, w2, w3;
-        HalfBitsDecode::decode8_scale(pw.x, s, w0, w1);
-        HalfBitsDecode::decode8_scale(pw.y, s, w2, w3);
-        return ::qs_moeu_detail::CommonMath::h4_s2_dot16(act_row + k0, w0, w1, w2, w3);
-    }
-#endif
-};
-
 /// `Hint4HalfBitsS16D16Levels`: HINT4v2 (16s x 16d, 4.625 bpw). Delegates to `Hint4v2S16D16Params` + `HalfBitsDecode`.
 struct Hint4HalfBitsS16D16Levels {
     QS_STATIC_CONSTEXPR bool kUsesTable = false;
@@ -800,7 +773,6 @@ struct NAME { \
 };
 
 QS_DEFINE_HINT4_DECODER(MoeHint4lDecoder, Hint4TableLevels)
-QS_DEFINE_HINT4_DECODER(MoeHint4v2Decoder, Hint4HalfBitsLevels)
 QS_DEFINE_HINT4_DECODER(MoeHint4v2S16D16Decoder, Hint4HalfBitsS16D16Levels)
 
 /// oQ4e Affine Q4-G64 Routed Expert Decoder (`[E, N, K/8] u32`, `[E, N, K/64] bf16` scales & biases).
