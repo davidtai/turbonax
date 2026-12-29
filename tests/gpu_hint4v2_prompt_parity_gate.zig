@@ -158,9 +158,8 @@ fn decodePackedWeightsToI8(
 // ── Host Exact-Level Expression Tests ───────────────────────────────────────
 
 test "hint4v2 prompt parity: s4d4 f32 FMA level expression == f64 int8 levels, all 256 pairs" {
-    const k_a: f32 = 126.8 / 1.08;
-    const k_scale: f32 = k_a / 6.0 / (3712.0 / 16777216.0);
-    const k_shift: f32 = k_a * (0.08 / 3.0) / 6.0;
+    const k_scale: f32 = 0x1.597984p+16;
+    const k_shift: f32 = 0x1.0b2ac6p-1;
     for (0..16) |sel| {
         const s_int: f32 = @floatFromInt((sel & 3) + 3);
         const k_int: f32 = @mulAdd(f32, @floatFromInt(sel >> 2), 2.0, -3.0);
@@ -169,28 +168,29 @@ test "hint4v2 prompt parity: s4d4 f32 FMA level expression == f64 int8 levels, a
         for (0..16) |nib| {
             const hbits: u16 = @intCast(((nib & 7) * 384 + 192) | (if ((nib & 8) != 0) @as(usize, 0x8000) else 0));
             const h: f32 = @floatCast(@as(f16, @bitCast(hbits)));
-            const got = @round(@mulAdd(f32, h, s, d));
+            const got_i: i32 = @intFromFloat(@round(@mulAdd(f32, h, s, d)));
+            const got: f32 = @floatFromInt(got_i);
             const want: f32 = @floatCast(cpuHint4LevelF64(.hint4v2_s4d4, sel, nib));
-            try std.testing.expectEqual(want, got);
-            try std.testing.expect(got >= -127.0 and got <= 127.0);
+            try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
+            try std.testing.expect(got_i >= -127 and got_i <= 127);
         }
     }
 }
 
 test "hint4v2 prompt parity: s16d16 f32 FMA level expression == f64 int8 levels, all 4096 pairs" {
-    const k_a: f32 = 126.8 / 1.18;
-    const k_scale: f32 = k_a / 28.0 / (3712.0 / 16777216.0);
-    const k_shift: f32 = k_a * (0.18 / 15.0);
+    const k_scale: f32 = 0x1.0f06b0p+14;
+    const k_shift: f32 = 0x1.4a1c1ep+0;
     for (0..256) |sel| {
         const s: f32 = @as(f32, @floatFromInt((sel & 0xF) + 13)) * k_scale;
         const d: f32 = @mulAdd(f32, @floatFromInt(sel >> 4), 2.0 * k_shift, -15.0 * k_shift);
         for (0..16) |nib| {
             const hbits: u16 = @intCast(((nib & 7) * 384 + 192) | (if ((nib & 8) != 0) @as(usize, 0x8000) else 0));
             const h: f32 = @floatCast(@as(f16, @bitCast(hbits)));
-            const got = @round(@mulAdd(f32, h, s, d));
+            const got_i: i32 = @intFromFloat(@round(@mulAdd(f32, h, s, d)));
+            const got: f32 = @floatFromInt(got_i);
             const want: f32 = @floatCast(cpuHint4LevelF64(.hint4v2_s16d16, sel, nib));
-            try std.testing.expectEqual(want, got);
-            try std.testing.expect(got >= -127.0 and got <= 127.0);
+            try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
+            try std.testing.expect(got_i >= -127 and got_i <= 127);
         }
     }
 }
@@ -819,16 +819,16 @@ fn compileOneLevelMutant(
     fmt: hyb.Hint4PromptFormat,
 ) !qs.Pipeline {
     const src = bundle.msl_source.?;
-    const needle = "wa = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h))), s, d));";
+    const needle = "ia = metal::int4(metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h))), s, d)));";
     const pos = std.mem.indexOf(u8, src, needle) orelse return error.MutantNeedleNotFound;
     // Perturb ONLY ONE (sel, code) pair out of 256 (s4d4: sel=15, code=7 -> +127 -> +126)
     // or 4096 (s16d16: sel=255, code=7 -> +127 -> +126).
     const patch = if (fmt == .hint4v2_s4d4)
-        "wa = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h))), s, d));\n" ++
-            "        if (s > 500000.0f && d > 6.0f && (w & 0xFu) == 7u) wa.x -= 1.0f;"
+        "ia = metal::int4(metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h))), s, d)));\n" ++
+            "        if (s > 500000.0f && d > 6.0f && (w & 0xFu) == 7u) ia.x -= 1;"
     else
-        "wa = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h))), s, d));\n" ++
-            "        if (s > 477000.0f && d > 18.0f && (w & 0xFu) == 7u) wa.x -= 1.0f;";
+        "ia = metal::int4(metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h))), s, d)));\n" ++
+            "        if (s > 477000.0f && d > 18.0f && (w & 0xFu) == 7u) ia.x -= 1;";
     const mut_src = try std.fmt.allocPrint(alloc, "{s}{s}{s}", .{ src[0..pos], patch, src[pos + needle.len ..] });
     defer alloc.free(mut_src);
     return harness.compileRuntimeMsl(ctx, mut_src, bundle.fn_name_z, bundle.math_mode);
@@ -1054,11 +1054,7 @@ test "hint4v2 prompt parity: GPU exact level pin (256 s4d4 + 4096 s16d16) + one-
                     const col = idx % S1_N;
                     const want_f: f32 = @floatCast(cpuHint4LevelF64(fmt, idx / 16, idx & 0xF));
                     const got = got_s1[ex_row[ex] * S1_N + col];
-                    if (want_f == 0.0) {
-                        try std.testing.expectEqual(@as(u16, 0), got & 0x7FFF);
-                    } else {
-                        try std.testing.expectEqual(f32ToBf16Bits(want_f), got);
-                    }
+                    try std.testing.expectEqual(f32ToBf16Bits(want_f), got);
                 }
 
                 // Red-first one-level mutant + selector-swap mutant: MUST fail!
@@ -1084,8 +1080,7 @@ test "hint4v2 prompt parity: GPU exact level pin (256 s4d4 + 4096 s16d16) + one-
                         const col = idx % S1_N;
                         const want_f: f32 = @floatCast(cpuHint4LevelF64(fmt, idx / 16, idx & 0xF));
                         const got = got_s1[ex_row[ex] * S1_N + col];
-                        const eq = if (want_f == 0.0) (got & 0x7FFF) == 0 else got == f32ToBf16Bits(want_f);
-                        if (!eq) diffs += 1;
+                        if (got != f32ToBf16Bits(want_f)) diffs += 1;
                     }
                     if (!is_swap) {
                         // Exactly 1 (sel, code) pair was mutated -> exactly 1 mismatch!
@@ -1248,11 +1243,7 @@ test "hint4v2 prompt parity: GPU exact level pin (256 s4d4 + 4096 s16d16) + one-
                     const col = idx % S2_N;
                     const want_f: f32 = @floatCast(cpuHint4LevelF64(fmt, idx / 16, idx & 0xF));
                     const got = got_s2[ex_row[ex] * S2_N + col];
-                    if (want_f == 0.0) {
-                        try std.testing.expectEqual(@as(u16, 0), got & 0x7FFF);
-                    } else {
-                        try std.testing.expectEqual(f32ToBf16Bits(want_f), got);
-                    }
+                    try std.testing.expectEqual(f32ToBf16Bits(want_f), got);
                 }
 
                 // Red-first one-level mutant: MUST produce exactly 1 mismatch!
@@ -1276,8 +1267,7 @@ test "hint4v2 prompt parity: GPU exact level pin (256 s4d4 + 4096 s16d16) + one-
                     const col = idx % S2_N;
                     const want_f: f32 = @floatCast(cpuHint4LevelF64(fmt, idx / 16, idx & 0xF));
                     const got = got_s2[ex_row[ex] * S2_N + col];
-                    const eq = if (want_f == 0.0) (got & 0x7FFF) == 0 else got == f32ToBf16Bits(want_f);
-                    if (!eq) diffs += 1;
+                    if (got != f32ToBf16Bits(want_f)) diffs += 1;
                 }
                 try std.testing.expectEqual(@as(usize, 1), diffs);
             }

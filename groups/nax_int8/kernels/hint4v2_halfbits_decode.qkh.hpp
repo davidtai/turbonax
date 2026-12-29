@@ -34,13 +34,22 @@ struct HalfBitsDecode {
         wb = metal::rint(metal::float4(as_type<metal::half4>(metal::ushort4(h >> 16u))) * s);
     }
 
-    static QS_DEVICE QS_FORCEINLINE void decode8_scale_shift(
-        uint w, float s, float d, thread metal::float4& wa, thread metal::float4& wb
+    static QS_DEVICE QS_FORCEINLINE void decode8_scale_shift_i4(
+        uint w, float s, float d, thread metal::int4& ia, thread metal::int4& ib
     ) {
         const uint4 t = uint4(w) >> uint4(0u, 4u, 8u, 12u);
         const uint4 h = ((t & 0x00070007u) * 384u + 0x00C000C0u) | ((t & 0x00080008u) << 12u);
-        wa = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h))), s, d));
-        wb = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h >> 16u))), s, d));
+        ia = metal::int4(metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h))), s, d)));
+        ib = metal::int4(metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h >> 16u))), s, d)));
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void decode8_scale_shift(
+        uint w, float s, float d, thread metal::float4& wa, thread metal::float4& wb
+    ) {
+        metal::int4 ia, ib;
+        decode8_scale_shift_i4(w, s, d, ia, ib);
+        wa = metal::float4(ia);
+        wb = metal::float4(ib);
     }
 
     static QS_DEVICE QS_FORCEINLINE void decode16_scale_shift(
@@ -53,7 +62,8 @@ struct HalfBitsDecode {
     }
 
     /// Decodes 8 packed 4-bit weights (`w`) to 8 `bfloat` values packed in `uint4`
-    /// for BF16 NAX threadgroup staging (exact since `[-127, +127]` integers are exact in BF16).
+    /// for BF16 NAX threadgroup staging (exact since `[-127, +127]` integers are exact in BF16,
+    /// and the `int4` step guarantees `+0.0` sign matching INT8 unpack/quantizer tables).
     static QS_DEVICE QS_FORCEINLINE uint4 decode8_scale_shift_bf16_u4(uint w, float s, float d) {
         metal::float4 wa, wb;
         decode8_scale_shift(w, s, d, wa, wb);
@@ -65,14 +75,14 @@ struct HalfBitsDecode {
     /// Decodes 16 packed 4-bit weights (`pw`) to 16 signed `int8_t` bytes packed in `uint4`
     /// for NAX INT8 threadgroup staging (exact since `[-127, +127]` integers fit in `int8_t`).
     static QS_DEVICE QS_FORCEINLINE uint4 unpack_chunk16_scale_shift_i8(uint2 pw, float s, float d) {
-        metal::float4 w0, w1, w2, w3;
-        decode8_scale_shift(pw.x, s, d, w0, w1);
-        decode8_scale_shift(pw.y, s, d, w2, w3);
+        metal::int4 i0, i1, i2, i3;
+        decode8_scale_shift_i4(pw.x, s, d, i0, i1);
+        decode8_scale_shift_i4(pw.y, s, d, i2, i3);
         return uint4(
-            as_type<uint>(metal::char4(w0)),
-            as_type<uint>(metal::char4(w1)),
-            as_type<uint>(metal::char4(w2)),
-            as_type<uint>(metal::char4(w3))
+            as_type<uint>(metal::char4(i0)),
+            as_type<uint>(metal::char4(i1)),
+            as_type<uint>(metal::char4(i2)),
+            as_type<uint>(metal::char4(i3))
         );
     }
 #endif
@@ -96,9 +106,8 @@ struct Hint4v2S4D4Params {
     QS_STATIC_CONSTEXPR bool kMs8Bit = false;
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     static QS_DEVICE QS_FORCEINLINE void decode_sd(uint sel, thread float& s, thread float& d) {
-        constexpr float kA = 126.8f / 1.08f;
-        constexpr float kScale = kA / 6.0f / (3712.0f / 16777216.0f);  // half(7 * 384 + 192) = 3712 / 2^24
-        constexpr float kShift = kA * (0.08f / 3.0f) / 6.0f;
+        constexpr float kScale = 0x1.597984p+16f;
+        constexpr float kShift = 0x1.0b2ac6p-1f;
         const float s_int = float((sel & 3u) + 3u);
         const float k_int = metal::fma(float(sel >> 2u), 2.0f, -3.0f);
         s = s_int * kScale;
@@ -114,9 +123,8 @@ struct Hint4v2S16D16Params {
     QS_STATIC_CONSTEXPR bool kMs8Bit = true;
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     static QS_DEVICE QS_FORCEINLINE void decode_sd(uint sel, thread float& s, thread float& d) {
-        constexpr float kA = 126.8f / 1.18f;
-        constexpr float kScale = kA / 28.0f / (3712.0f / 16777216.0f);  // half(7 * 384 + 192) = 3712 / 2^24
-        constexpr float kShift = kA * (0.18f / 15.0f);
+        constexpr float kScale = 0x1.0f06b0p+14f;
+        constexpr float kShift = 0x1.4a1c1ep+0f;
         s = float((sel & 0xFu) + 13u) * kScale;
         d = metal::fma(float(sel >> 4u), 2.0f * kShift, -15.0f * kShift);
     }

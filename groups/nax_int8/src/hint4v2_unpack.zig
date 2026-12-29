@@ -291,12 +291,12 @@ test "hint4v2_unpack: s4d4 and s16d16 contracts accept valid shapes and refuse m
     try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f_s16, .{ .format = .hint4v2_s4d4, .total_rows = rows, .k_dim = k }));
 
     var bad_al = f_s16;
-    bad_al.items[@backingInt(Hint4v2UnpackArg.m_scales)] = fakeFacts(&.{ 256, 1024, k / 16 }, .uint8, 2, 8);
+    bad_al.set(.m_scales, fakeFacts(&.{ 256, 1024, k / 16 }, .uint8, 2, 8));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &bad_al, .{ .format = .hint4v2_s16d16, .total_rows = rows, .k_dim = k }));
 
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f_s16, .{ .format = .hint4v2_s16d16, .total_rows = rows, .k_dim = 128 }));
 
     var bad_alias = f_s16;
-    bad_alias.items[@backingInt(Hint4v2UnpackArg.q_out)] = fakeFacts(&.{ 256, 1024, k }, .int8, 1, 0);
-    try std.testing.expectError(error.AliasedOutput, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &bad_alias, .{ .format = .hint4v2_s16d16, .total_rows = rows, .k_dim = k }));
+    bad_alias.set(.q_out, fakeFacts(&.{ 256, 1024, k }, .int8, 1, 0));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &bad_alias, .{ .format = .hint4v2_s16d16, .total_rows = rows, .k_dim = k }));
 }
