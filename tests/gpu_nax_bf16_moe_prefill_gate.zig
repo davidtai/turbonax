@@ -199,6 +199,7 @@ fn buildCpuRouteRef(
     const cursor = try allocator.alloc(u32, e_cnt);
     defer allocator.free(cursor);
 
+    const bm: u32 = mpg.COMPACT_BM;
     var acc: u32 = 0;
     var total_tiles: u32 = 0;
     var max_cnt: u32 = 1;
@@ -206,7 +207,7 @@ fn buildCpuRouteRef(
         expert_offsets[e] = acc;
         cursor[e] = acc;
         acc += totals[e];
-        total_tiles += (totals[e] + 63) / 64;
+        total_tiles += (totals[e] + bm - 1) / bm;
         max_cnt = @max(max_cnt, totals[e]);
     }
     expert_offsets[e_cnt] = acc;
@@ -215,11 +216,11 @@ fn buildCpuRouteRef(
     var ti: usize = 0;
     for (0..e_cnt) |e| {
         const cnt = totals[e];
-        const nt = (cnt + 63) / 64;
+        const nt = (cnt + bm - 1) / bm;
         for (0..nt) |t| {
-            const off: u32 = @intCast(t * 64);
+            const off: u32 = @intCast(t * bm);
             const rem: u32 = cnt - off;
-            const tr: u32 = @min(rem, 64);
+            const tr: u32 = @min(rem, bm);
             tiles[ti] = .{ expert_offsets[e] + off, @intCast(e), tr, 0 };
             ti += 1;
         }
@@ -607,15 +608,15 @@ fn runMoePrefillGate(comptime run_timing: bool) !void {
         std.debug.print("  PASS: 0/9,216 act bits and 0/18,432 down bits differ vs Stock qmm_t_nax!\n", .{});
     }
 
-    // ── 3. Multi-Expert End-to-End 0-ULP Parity + Determinism + 5/5 Mutant Kills ──
-    std.debug.print("[gpu-nax-bf16-moe-prefill] 3. Multi-expert 0-ULP parity vs per-expert Stock qmm_t_nax, determinism, and 5/5 mutant kills...\n", .{});
+    // ── 3. Multi-Expert End-to-End 0-ULP Parity + Determinism + 6/6 Mutant Kills ──
+    std.debug.print("[gpu-nax-bf16-moe-prefill] 3. Multi-expert 0-ULP parity vs per-expert Stock qmm_t_nax, determinism, and 6/6 mutant kills...\n", .{});
     {
         const E2: usize = 16;
         const K2: usize = 256;
         const I2: usize = 128;
         const H2: usize = 256;
         const TOPK: usize = 8;
-        const ms2 = [_]usize{ 1, 17, 64, 65, 130 };
+        const ms2 = [_]usize{ 1, 17, 64, 65, 130, 270, mpf.DOWN_BM128_MAX_TOKENS, mpf.DOWN_BM128_MAX_TOKENS + 1 };
 
         var w_arena = try ctx.createArena(64 * 1024 * 1024);
         defer w_arena.deinit();
@@ -925,12 +926,67 @@ fn runMoePrefillGate(comptime run_timing: bool) !void {
                             max_u = @max(max_u, bf16UlpDiff(a, b));
                         }
                     }
-                    std.debug.print("  Mutant 5 (truncating BF16 down store): dn_diffs={d}/{d}, max_ulp={d}\n", .{ diffs, ta * H2, max_u });
+                    std.debug.print("  Mutant 5 (truncating BF16 down BM=128 store): dn_diffs={d}/{d}, max_ulp={d}\n", .{ diffs, ta * H2, max_u });
                     try std.testing.expect(diffs > 0 and max_u == 1);
                 }
             }
+            if (m == mpf.DOWN_BM128_MAX_TOKENS + 1) {
+                // Mutant 6 (live shader): truncating BF16 `down_out` store in `compact_q4_g64_down_bm64`
+                // on the > DOWN_BM128_MAX_TOKENS side of the border (BM=64 slicing BM=128 route tiles).
+                const snap_dn = try allocator.dupe(u16, got_dn);
+                defer allocator.free(snap_dn);
+                const orig_b = mpf.DOWN_BM64_BUNDLE;
+                const lanes = [_]struct { old: []const u8, new: []const u8 }{
+                    .{ .old = "bfloat(v0[0])", .new = "as_type<bfloat>(ushort(as_type<uint>(v0[0]) >> 16))" },
+                    .{ .old = "bfloat(v0[1])", .new = "as_type<bfloat>(ushort(as_type<uint>(v0[1]) >> 16))" },
+                    .{ .old = "bfloat(v0[2])", .new = "as_type<bfloat>(ushort(as_type<uint>(v0[2]) >> 16))" },
+                    .{ .old = "bfloat(v0[3])", .new = "as_type<bfloat>(ushort(as_type<uint>(v0[3]) >> 16))" },
+                    .{ .old = "bfloat(v1[0])", .new = "as_type<bfloat>(ushort(as_type<uint>(v1[0]) >> 16))" },
+                    .{ .old = "bfloat(v1[1])", .new = "as_type<bfloat>(ushort(as_type<uint>(v1[1]) >> 16))" },
+                    .{ .old = "bfloat(v1[2])", .new = "as_type<bfloat>(ushort(as_type<uint>(v1[2]) >> 16))" },
+                    .{ .old = "bfloat(v1[3])", .new = "as_type<bfloat>(ushort(as_type<uint>(v1[3]) >> 16))" },
+                };
+                var cur_msl = try allocator.dupe(u8, orig_b.msl_source.?);
+                defer allocator.free(cur_msl);
+                for (lanes) |ln| {
+                    try std.testing.expect(std.mem.indexOf(u8, cur_msl, ln.old) != null);
+                    const next_msl = try std.mem.replaceOwned(u8, allocator, cur_msl, ln.old, ln.new);
+                    allocator.free(cur_msl);
+                    cur_msl = next_msl;
+                }
+                var mut_cache = qs.PipelineCache.init(allocator);
+                defer mut_cache.deinit();
+                var cb_m = try ctx.beginCommandBuffer(true);
+                var enc_m = try cb_m.beginCompute();
+                try mpf.encodeMoeCompactQ4G64DownBundle(ctx.dev, &mut_cache, &enc_m, .{
+                    .fn_name_z = orig_b.fn_name_z,
+                    .msl_source = cur_msl,
+                    .math_mode = orig_b.math_mode,
+                }, .{
+                    .act = g_act.view,
+                    .w_q = dn_w,
+                    .w_s = dn_s,
+                    .w_b = dn_b,
+                    .tiles = tiles,
+                    .tile_count = tc,
+                    .down_out = g_dn.view,
+                    .plan = plan2,
+                });
+                enc_m.end();
+                _ = try cb_m.commitAndWait();
+                var diffs: usize = 0;
+                var max_u: u32 = 0;
+                for (snap_dn, g_dn.backing.hostSlice(u16).?[0 .. ta * H2]) |a, b| {
+                    if (a != b) {
+                        diffs += 1;
+                        max_u = @max(max_u, bf16UlpDiff(a, b));
+                    }
+                }
+                std.debug.print("  Mutant 6 (truncating BF16 down BM=64 store, M={d}): dn_diffs={d}/{d}, max_ulp={d}\n", .{ m, diffs, ta * H2, max_u });
+                try std.testing.expect(diffs > 0 and max_u == 1);
+            }
         }
-        std.debug.print("  PASS: 5/5 multi-expert shapes 0-ULP exact vs Stock qmm_t_nax (0/{d} act bits, 0/{d} down bits, 0-ULP gather-reduce), 3x determinism, 5/5 mutants killed.\n", .{ total_act_checked, total_dn_checked });
+        std.debug.print("  PASS: {d}/{d} multi-expert shapes 0-ULP exact vs Stock qmm_t_nax (0/{d} act bits, 0/{d} down bits, 0-ULP gather-reduce), 3x determinism, 6/6 mutants killed.\n", .{ ms2.len, ms2.len, total_act_checked, total_dn_checked });
     }
 
     // ── 4. Paired A/B/B/A Hardware GPU Sweep on Qwen4-35B-A3B-oQ4e Geometry ──

@@ -3,7 +3,7 @@
 // (`NaxBf16MoePrefillRouteHistCore`, `NaxBf16MoePrefillRouteScanTilesCore`,
 // `NaxBf16MoePrefillRouteScatterCore`) and stateless KGDAG hooks.
 //
-// Deterministic 3-launch GPU counting sort + active-tile builder (BM=64, 1 <= E <= 256, any TA >= 1):
+// Deterministic 3-launch GPU counting sort + active-tile builder (BM=128, 1 <= E <= 256, any TA >= 1):
 //   1. `HistCore`:      per-256-assignment histogram `counts[nb, E]` (TG=256, SMEM=1024 B)
 //   2. `ScanTilesCore`: exclusive prefix sums `offsets[nb, E]` + compact active tile list
 //                       `tiles[tile_count]` (`uint4(row_start, expert, tile_rows, 0)`) + `tile_count[1]`
@@ -232,7 +232,7 @@ struct NaxBf16MoePrefillRouteScanTilesCore {
                 my_total += Loader::loadCount(b, blk * E + lane);
             }
             totals[lane] = my_total;
-            ntiles[lane] = (my_total + 63u) >> 6u;
+            ntiles[lane] = (my_total + 127u) >> 7u;
         }
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
@@ -251,9 +251,9 @@ struct NaxBf16MoePrefillRouteScanTilesCore {
             }
             const uint32_t nt = ntiles[lane];
             for (uint32_t t = 0u; t < nt; ++t) {
-                const uint32_t off = t * 64u;
+                const uint32_t off = t * 128u;
                 const uint32_t rem = my_total - off;
-                const uint32_t tr = rem < 64u ? rem : 64u;
+                const uint32_t tr = rem < 128u ? rem : 128u;
                 Store::storeTile(b, tile_base + t, row_base + off, lane, tr);
             }
         }

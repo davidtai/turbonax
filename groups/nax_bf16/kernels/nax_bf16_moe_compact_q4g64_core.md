@@ -1,10 +1,10 @@
 # nax_bf16_moe_compact_q4g64_core
 
-`NaxBf16MoeCompactQ4G64Core` is a Metal 4.0 matrix-unit (`matmul2d`) GEMM core for MoE prefill with MLX affine Q4 G64 expert weights. It runs only on the active 64-row tiles that the route pack wrote (`tiles`, `tile_count`). Two hook pairs select its two modes at compile time. In gate+up mode (`NaxBf16MoeCompactQ4Loader<true, true>`) it reads token rows of `x [M, K]` through `row_map`, multiplies them by the gate and up rows of a fused `[E, 2*I, K]` weight bank, applies SwiGLU with the `sigtab` sigmoid table in registers, and writes `act [TA, I]`. In down mode (`NaxBf16MoeCompactQ4Loader<false, false>`) it reads `act [TA, I]` in sorted row order, multiplies it by `[E, H, I]` weights, and writes `down_out [TA, H]` in sorted row order. There is no `[TA, 2*I]` intermediate buffer and no atomic scatter.
+`NaxBf16MoeCompactQ4G64Core` is a Metal 4.0 matrix-unit (`matmul2d`) GEMM core for MoE prefill with MLX affine Q4 G64 expert weights. It runs only on the active 128-row tiles that the route pack wrote (`tiles`, `tile_count`). Three hook pairs parameterize one core by mode and block size (`Bm` = 128 or 64) at compile time. In gate+up mode (`NaxBf16MoeCompactQ4Loader<true, true, 128>`) it reads token rows of `x [M, K]` through `row_map`, multiplies them by the gate and up rows of a fused `[E, 2*I, K]` weight bank, applies SwiGLU with the `sigtab` sigmoid table in registers, and writes `act [TA, I]`. In down mode (`NaxBf16MoeCompactQ4Loader<false, false, 128>` for `M <= 1024`, `NaxBf16MoeCompactQ4Loader<false, false, 64>` above) it reads `act [TA, I]` in sorted row order, multiplies it by `[E, H, I]` weights, and writes `down_out [TA, H]` in sorted row order. There is no `[TA, 2*I]` intermediate buffer and no atomic scatter.
 
 ## Graph
 
-Both graphs come from `makeCompactQ4Graph` in `groups/nax_bf16/src/moe_prefill_graphs.zig`: one map core with a loader in `in` and a store in `store`. Example, `nax_bf16_moe_compact_q4_g64_gateup_swiglu`:
+All three graphs come from `makeCompactQ4Graph` in `groups/nax_bf16/src/moe_prefill_graphs.zig` (parameterized by `bm`): one map core with a loader in `in` and a store in `store`. Example, `nax_bf16_moe_compact_q4_g64_gateup_swiglu`:
 
 ```mermaid
 flowchart LR
@@ -18,9 +18,9 @@ flowchart LR
   end
 ```
 
-`nax_bf16_moe_compact_q4_g64_down` uses `NaxBf16MoeCompactQ4DownLoader` (operands `x`, `w_q`, `w_s`, `w_b`, `tiles`, `tile_count`) and `NaxBf16MoeCompactQ4DownStore`, and writes `y` (`down_out [TA, H]`).
+`nax_bf16_moe_compact_q4_g64_down` (`BM=128`) and `nax_bf16_moe_compact_q4_g64_down_bm64` (`BM=64`) use `NaxBf16MoeCompactQ4DownLoader` / `NaxBf16MoeCompactQ4DownBm64Loader` (operands `x`, `w_q`, `w_s`, `w_b`, `tiles`, `tile_count`) and `NaxBf16MoeCompactQ4DownStore`, and write `y` (`down_out [TA, H]`).
 
-The four slot structs hold a member alias `Impl`: `NaxBf16MoeCompactQ4Loader<Mapped, PairSwiglu>` for loaders and `NaxBf16MoeCompactQ4Store<PairSwiglu>` for stores. The loader supplies `fragCoord`, `loadTileCount`, `loadTileDesc`, `computeRowOffsets`, `loadWeightTileQ4G64`, `loadAFragPair`, `loadBFrag`, `mma16x32x16` and `lookupSigmoid`. The store supplies `storeVec4`. The per-element `apply` and `store(float, ctx)` members are not called by the core.
+The loader structs hold a member alias `Impl`: `NaxBf16MoeCompactQ4Loader<Mapped, PairSwiglu, Bm>` for loaders and `NaxBf16MoeCompactQ4Store<PairSwiglu>` for stores. The loader supplies `kBm`, `fragCoord`, `loadTileCount`, `loadTileDesc`, `computeRowOffsets`, `fetchWeightQ4G64` / `storeWeightQ4G64` (`BM=128`) or `loadWeightTileQ4G64Bm64` (`BM=64`), `loadAFragPairPtr`, `loadBFrag`, `mma16x32x16` and `lookupSigmoid`. The store supplies `storeVec4`. The per-element `apply` and `store(float, ctx)` members are not called by the core.
 
 ## Inputs and outputs
 
@@ -36,24 +36,26 @@ The four slot structs hold a member alias `Impl`: `NaxBf16MoeCompactQ4Loader<Map
 | gate+up | `y` | BF16 | `[TA, I]` | Sorted rows, 8-byte aligned |
 | down | `y` | BF16 | `[TA, H]` | Sorted rows, 8-byte aligned |
 
-Params: `MoeCompactQ4G64Params { n_dim, k_dim }` (`n_dim = 2*I` for gate+up, `H` for down). Buffer slots (checked by a host test): gate+up `x = 0` to `y = 8`, params 9; down `x = 0` to `y = 6`, params 7. The tile is `m = 64, n = 64, k = 64` (`TILES_COMPACT`).
+Params: `MoeCompactQ4G64Params { n_dim, k_dim }` (`n_dim = 2*I` for gate+up, `H` for down). Buffer slots (checked at comptime and by host test): gate+up `x = 0` to `y = 8`, params 9; down (`BM=128` and `BM=64`) `x = 0` to `y = 6`, params 7. The tile is `m = 128` (`TILES_COMPACT_BM128`) or `m = 64` (`TILES_COMPACT_BM64`), `n = 64, k = 64`.
 
 ## Parts that can be swapped
 
 | Slot | What a part must provide | Owner of the list |
 |---|---|---|
-| `in` | Member alias `Impl` to a type with `kMapped`, `kPairSwiglu` and the loader methods above | `makeCompactQ4Graph` (`loader_sym`) in `groups/nax_bf16/src/moe_prefill_graphs.zig` |
+| `in` | Member alias `Impl` to a type with `kMapped`, `kPairSwiglu`, `kBm` and the loader methods above | `makeCompactQ4Graph` (`loader_sym`) in `groups/nax_bf16/src/moe_prefill_graphs.zig` |
 | `store` | Member alias `Impl` with `storeVec4(b, row, ld, col, vec<bfloat, 4>)`; a `QsChain` is unwrapped to its last hook (`qs_nax_bf16_compact_q4_unwrap_store`) | Same function (`store_sym`) |
 
-Slot contracts: `makeMapSlots(&TILES_COMPACT, VT_BF16, VT_F32, VT_BF16)`. Only the two compositions above exist.
+Slot contracts: `makeMapSlots(tiles, VT_BF16, VT_F32, VT_BF16)`.
 
 ## Dispatch
 
-- Gate+up: grid `(I / 32, max_active_tiles, 1)`. Down: grid `(H / 64, max_active_tiles, 1)`. Threadgroup `(128, 1, 1)`: 4 simdgroups as 2 x 2. SMEM: `ws`, `64 * 72` BF16 = 9216 bytes (`COMPACT_SMEM_BYTES`).
-- A threadgroup with `gid.y >= tile_count[0]` returns at once.
-- Each K step of 64: every thread loads one `uint4` (32 nibbles of one weight row), dequantizes it to BF16 and stores it to `ws` (row stride `BKP = 72`). Activations are read from device memory into registers. Each simdgroup computes 32 rows against 32 staged weight rows with four 16x32x16 `matmul2d` calls per 32 K.
+- Single-owner policy (`selectCompactTilePolicy` in `groups/nax_bf16/src/moe_prefill_dispatch.zig`):
+  - Gate+up: always `BM=128`, grid `(I / 32, max_active_tiles, 1)`, threadgroup `(256, 1, 1)` (8 simdgroups `4x2`), double-buffered `ws` `2 * 64 * 72` BF16 = `18,432` bytes (`COMPACT_SMEM_BYTES`), 1 barrier per K=64 step (`uint2` weight prefetch overlapped with NAX MMA).
+  - Down (`plan.num_tokens <= DOWN_BM128_MAX_TOKENS` = `1024`): `BM=128`, grid `(H / 64, max_active_tiles, 1)`, threadgroup `(256, 1, 1)`, `18,432` bytes SMEM.
+  - Down (`plan.num_tokens > DOWN_BM128_MAX_TOKENS`): `BM=64`, grid `(H / 64, 2 * max_active_tiles, 1)`, threadgroup `(128, 1, 1)` (4 simdgroups `2x2`), single-buffered `ws` `64 * 72` BF16 = `9,216` bytes (`COMPACT_BM64_SMEM_BYTES`), 2 barriers per K=64 step (`uint4` 32-nibble load). Each `BM=128` route tile is sliced into two 64-row halves (`tile_idx = gid.y >> 1`, `sub_off = (gid.y & 1) << 6`), with empty upper halves returning immediately.
+- A threadgroup with `tile_idx >= tile_count[0]` returns at once.
 - Gate+up: the 64 staged rows are 32 gate and 32 up rows, interleaved in blocks of 16. Each simdgroup holds 16 gate columns in `c0` and the matching 16 up columns in `c1`, and writes 16 `act` columns.
-- Zig dispatchers in `groups/nax_bf16/src/moe_prefill_dispatch.zig`: `encodeMoeCompactQ4G64GateUpSwiglu` and `encodeMoeCompactQ4G64Down`, which call `encodeMoeCompactQ4G64GateUpSwigluBundle` and `encodeMoeCompactQ4G64DownBundle` with `GATEUP_SWIGLU_BUNDLE` and `DOWN_BUNDLE`. The `Bundle` forms take a caller `KernelBundle`; tests use them for shader mutants. `compileAndCheckPso` requires a NAX device, 128 threads, 4 simdgroups and static SMEM at most 16384 bytes. `compactDims` validates shapes against the `MoePrefillRoutePlan`.
+- Zig dispatchers in `groups/nax_bf16/src/moe_prefill_dispatch.zig`: `encodeMoeCompactQ4G64GateUpSwiglu` and `encodeMoeCompactQ4G64Down` select via `selectCompactTilePolicy` and delegate to `encodeMoeCompactQ4G64GateUpSwigluBundle` and `encodeMoeCompactQ4G64DownBundle`. `allServedBundles()` is the single prewarm owner wired into `groups/nax_bf16/src/root.zig`. `compileAndCheckPso` requires a NAX device, `policy.tg_threads` threads, and static SMEM at most `32768` bytes. `compactDims` validates shapes against the `MoePrefillRoutePlan`.
 - Ordering: the caller places `enc.memoryBarrierBuffers()` after the route pack, between gate+up and down, and before the gather-reduce.
 - Chips: Metal 4.0; the core's `run` exists only when `__METAL_VERSION__ >= 400`.
 

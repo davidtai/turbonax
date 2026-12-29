@@ -12,15 +12,24 @@
 //        Reads contiguous `act [TA, I]`, computes Q4-G64 `down [E, H, I]`, writes contiguous
 //        `[TA, H]` `down_out` (zero `DET_I32` zero-fill, zero atomic scatter!).
 //
-// Tile geometry: `BM=64, BN=64, BK=64`, `TG=128` (4 simdgroups `2x2`), `BKP=72`,
-// `SMEM = 64 * 72 * 2 = 9,216 B <= 16 KiB` (high occupancy).
+// Tile geometry (parameterized by `Loader::kBm` = 128 or 64 in ONE core):
+//   - `BM=128, BN=64, BK=64`: `TG=256` (8 simdgroups `4x2`), `BKP=72`, double-buffered weight
+//     tile `SMEM = 2 * 64 * 72 * 2 = 18,432 B <= 32 KiB`, 1 `threadgroup_barrier` per K=64 step
+//     (prefetch next Q4-G64 block overlapped with NAX MMA). Used by `GateUpSwiglu` at all row
+//     counts and `Down` up to `DOWN_BM128_MAX_TOKENS`.
+//   - `BM=64, BN=64, BK=64`: `TG=128` (4 simdgroups `2x2`), `BKP=72`, single-buffered weight
+//     tile `SMEM = 64 * 72 * 2 = 9,216 B`, 2 `threadgroup_barrier`s per K=64 step (higher
+//     Dynamic Caching occupancy for `Down` above `DOWN_BM128_MAX_TOKENS`). Slices each `BM=128`
+//     route-pack tile into two 64-row halves (`grid.y = 2 * max_active_tiles`) so the route
+//     pack stays single-owner with zero extra launches or buffers.
 // All accumulators, fragments, and row offsets stay in explicit named SSA registers
-// (0 LLVM AIR stack allocas across both graphs).
+// (0 LLVM AIR stack allocas across all graphs).
 //
 // Grid:
-//   - Gate+Up SwiGLU: `(half_n / 32, max_active_tiles, 1)`
-//   - Down:           `(n_dim / 64,  max_active_tiles, 1)`
-//   Threadgroups with `gid.y >= tile_count[0]` exit immediately in 1 cycle.
+//   - Gate+Up SwiGLU (`BM=128`): `(half_n / 32, max_active_tiles, 1)`
+//   - Down (`BM=128`):           `(n_dim / 64,  max_active_tiles, 1)`
+//   - Down (`BM=64`):            `(n_dim / 64,  2 * max_active_tiles, 1)`
+//   Threadgroups with `tile_idx >= tile_count[0]` (or empty upper 64-row half) exit immediately.
 
 #ifndef QS_NAX_BF16_MOE_COMPACT_Q4G64_CORE_QKH_HPP
 #define QS_NAX_BF16_MOE_COMPACT_Q4G64_CORE_QKH_HPP
@@ -32,12 +41,14 @@
 
 namespace qs_hooks {
 
-template <bool Mapped, bool PairSwiglu>
+template <bool Mapped, bool PairSwiglu, int Bm>
 struct NaxBf16MoeCompactQ4Loader {
+    static_assert(Bm == 64 || Bm == 128, "NaxBf16MoeCompactQ4Loader Bm must be 64 or 128");
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = true;
     QS_STATIC_CONSTEXPR bool kMapped = Mapped;
     QS_STATIC_CONSTEXPR bool kPairSwiglu = PairSwiglu;
+    QS_STATIC_CONSTEXPR int kBm = Bm;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
@@ -95,27 +106,59 @@ struct NaxBf16MoeCompactQ4Loader {
     }
 
     template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE void loadWeightTileQ4G64(
-        QS_CONST_REF(Bindings) b,
-        uint64_t wrow,
-        int K,
-        int k,
-        int bj,
-        threadgroup qs_native_bf16* wdst
+    static QS_DEVICE QS_FORCEINLINE void fetchWeightQ4G64(
+        const device uint32_t* wsrc_base,
+        const device bfloat* ws_base,
+        const device bfloat* wb_base,
+        int kb,
+        thread uint2& wv_out,
+        thread float& sc_out,
+        thread float& bi_out
     ) {
         // Q4-G64: 8 nibbles/uint32 -> K/8 uint32 words/row, K/64 G64 groups/row.
-        // Each of 128 threads loads 4 uint32 words (16 B uint4, 32 Q4 elements) in ONE G64 group!
-        const uint64_t kw_u32 = uint64_t(K >> 3);
-        const uint64_t kg = uint64_t(K >> 6);
-        const device uint32_t* wsrc = reinterpret_cast<const device uint32_t*>(b.qs__op_w_q)
-            + wrow * kw_u32 + uint64_t(k >> 3) + uint64_t(bj >> 3);
-        const uint64_t gi = wrow * kg + uint64_t(k >> 6);
-        const float sc = float(reinterpret_cast<const device bfloat*>(b.qs__op_w_s)[gi]);
-        const float bi = float(reinterpret_cast<const device bfloat*>(b.qs__op_w_b)[gi]);
+        // Each of 256 threads loads 2 uint32 words (8 B uint2, 16 Q4 elements) in ONE G64 group.
+        wv_out = *reinterpret_cast<const device uint2*>(wsrc_base + (uint64_t(kb) << 3));
+        sc_out = float(ws_base[kb]);
+        bi_out = float(wb_base[kb]);
+    }
 
-        const uint4 wv = *reinterpret_cast<const device uint4*>(wsrc);
+    static QS_DEVICE QS_FORCEINLINE void storeWeightQ4G64(
+        uint2 wv,
+        float sc,
+        float bi,
+        threadgroup qs_native_bf16* wdst
+    ) {
         threadgroup metal::vec<bfloat, 4>* dst4 = reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(wdst);
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t w = wv[i];
+            dst4[2 * i + 0] = metal::vec<bfloat, 4>(
+                bfloat(sc * float((w >> 0)  & 0xfu) + bi),
+                bfloat(sc * float((w >> 4)  & 0xfu) + bi),
+                bfloat(sc * float((w >> 8)  & 0xfu) + bi),
+                bfloat(sc * float((w >> 12) & 0xfu) + bi)
+            );
+            dst4[2 * i + 1] = metal::vec<bfloat, 4>(
+                bfloat(sc * float((w >> 16) & 0xfu) + bi),
+                bfloat(sc * float((w >> 20) & 0xfu) + bi),
+                bfloat(sc * float((w >> 24) & 0xfu) + bi),
+                bfloat(sc * float((w >> 28) & 0xfu) + bi)
+            );
+        }
+    }
 
+    static QS_DEVICE QS_FORCEINLINE void loadWeightTileQ4G64Bm64(
+        const device uint32_t* wsrc_base,
+        const device bfloat* ws_base,
+        const device bfloat* wb_base,
+        int kb,
+        threadgroup qs_native_bf16* wdst
+    ) {
+        // BM=64 (`TG=128`): each thread loads one uint4 (32 nibbles) in ONE G64 group.
+        const uint4 wv = *reinterpret_cast<const device uint4*>(wsrc_base + (uint64_t(kb) << 3));
+        const float sc = float(ws_base[kb]);
+        const float bi = float(wb_base[kb]);
+        threadgroup metal::vec<bfloat, 4>* dst4 = reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(wdst);
         #pragma clang loop unroll(full)
         for (int i = 0; i < 4; ++i) {
             const uint32_t w = wv[i];
@@ -134,16 +177,13 @@ struct NaxBf16MoeCompactQ4Loader {
         }
     }
 
-    template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE metal::vec<bfloat, 8> loadAFragPair(
-        QS_CONST_REF(Bindings) b,
-        uint64_t off_lo,
-        uint64_t off_hi,
+    static QS_DEVICE QS_FORCEINLINE metal::vec<bfloat, 8> loadAFragPairPtr(
+        const device bfloat* x_lo,
+        const device bfloat* x_hi,
         int k_col
     ) {
-        const device bfloat* x = reinterpret_cast<const device bfloat*>(b.qs__op_x);
-        const metal::vec<bfloat, 4> q0 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x + off_lo + uint64_t(k_col));
-        const metal::vec<bfloat, 4> q1 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x + off_hi + uint64_t(k_col));
+        const metal::vec<bfloat, 4> q0 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x_lo + k_col);
+        const metal::vec<bfloat, 4> q1 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x_hi + k_col);
         metal::vec<bfloat, 8> out;
         out[0] = q0[0]; out[1] = q0[1]; out[2] = q0[2]; out[3] = q0[3];
         out[4] = q1[0]; out[5] = q1[1]; out[6] = q1[2]; out[7] = q1[3];
@@ -245,11 +285,15 @@ struct NaxBf16MoeCompactQ4Store {
 };
 
 struct NaxBf16MoeCompactQ4GateUpSwigluLoader {
-    typedef NaxBf16MoeCompactQ4Loader<true, true> Impl;
+    typedef NaxBf16MoeCompactQ4Loader<true, true, 128> Impl;
     template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); }
 };
 struct NaxBf16MoeCompactQ4DownLoader {
-    typedef NaxBf16MoeCompactQ4Loader<false, false> Impl;
+    typedef NaxBf16MoeCompactQ4Loader<false, false, 128> Impl;
+    template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); }
+};
+struct NaxBf16MoeCompactQ4DownBm64Loader {
+    typedef NaxBf16MoeCompactQ4Loader<false, false, 64> Impl;
     template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); }
 };
 struct NaxBf16MoeCompactQ4GateUpSwigluStore {
@@ -336,14 +380,31 @@ struct NaxBf16MoeCompactQ4G64Core {
         typedef typename qs_nax_bf16_compact_q4_unwrap_store<typename Binding::store_t>::type::Impl Store;
 
         constexpr int BKP = 72; // 64 + 16 / sizeof(bfloat)
+        constexpr int kTile = 64 * BKP; // 4,608 bfloat = 9,216 B per buffer
+        constexpr bool kDoubleBuf = (Loader::kBm == 128);
 
-        const uint tile_idx = QS_BLOCK_IDX_Y();
-        if (tile_idx >= Loader::loadTileCount(b)) return;
-
-        const uint4 desc = Loader::loadTileDesc(b, tile_idx);
-        const int row_start = int(desc.x);
-        const uint32_t expert = desc.y;
-        const int tile_rows = int(desc.z);
+        int row_start;
+        uint32_t expert;
+        int tile_rows;
+        if constexpr (Loader::kBm == 128) {
+            const uint tile_idx = QS_BLOCK_IDX_Y();
+            if (tile_idx >= Loader::loadTileCount(b)) return;
+            const uint4 desc = Loader::loadTileDesc(b, tile_idx);
+            row_start = int(desc.x);
+            expert = desc.y;
+            tile_rows = int(desc.z);
+        } else {
+            const uint raw_y = QS_BLOCK_IDX_Y();
+            const uint tile_idx = raw_y >> 1u;
+            if (tile_idx >= Loader::loadTileCount(b)) return;
+            const uint4 desc = Loader::loadTileDesc(b, tile_idx);
+            const int sub_off = int((raw_y & 1u) << 6u);
+            const int rem = int(desc.z) - sub_off;
+            if (rem <= 0) return;
+            row_start = int(desc.x) + sub_off;
+            expert = desc.y;
+            tile_rows = rem < 64 ? rem : 64;
+        }
         if (tile_rows <= 0) return;
 
         const int N = int(params.qs__op_n_dim);
@@ -352,9 +413,9 @@ struct NaxBf16MoeCompactQ4G64Core {
         const uint sg = QS_HW_WARP_ID();
         const ushort lane = ushort(QS_HW_LANE_ID());
 
-        const int bi = int(t) >> 1;          // 0..63
-        const int bj = (int(t) & 1) * 32;    // 0 or 32
-        threadgroup qs_native_bf16* wdst = ws + bi * BKP + bj;
+        const int bi = kDoubleBuf ? (int(t) >> 2) : (int(t) >> 1);            // 0..63
+        const int bj = kDoubleBuf ? ((int(t) & 3) << 4) : ((int(t) & 1) << 5); // 0,16,32,48 or 0,32
+        threadgroup qs_native_bf16* wdst0 = ws + bi * BKP + bj;
 
         const int half_n = N >> 1;
         uint64_t wrow;
@@ -376,46 +437,111 @@ struct NaxBf16MoeCompactQ4G64Core {
             ldy = N;
         }
 
-        const int tm = 32 * int(sg >> 1);    // 0 or 32
+        const uint64_t kw_u32 = uint64_t(K >> 3);
+        const uint64_t kg = uint64_t(K >> 6);
+        const device uint32_t* wsrc_base = reinterpret_cast<const device uint32_t*>(b.qs__op_w_q)
+            + wrow * kw_u32 + uint64_t(bj >> 3);
+        const device bfloat* ws_base = reinterpret_cast<const device bfloat*>(b.qs__op_w_s) + wrow * kg;
+        const device bfloat* wb_base = reinterpret_cast<const device bfloat*>(b.qs__op_w_b) + wrow * kg;
+
+        const int tm = 32 * int(sg >> 1);    // 0, 32, 64, or 96
         const int tn = 32 * int(sg & 1u);    // 0 or 32
         const short2 fc = Loader::fragCoord(lane);
         const int rows_left = tile_rows - tm;
         const bool sg_active = rows_left > 0;
+        const bool has_hi_m = rows_left > 16;
 
+        const device bfloat* x_base = reinterpret_cast<const device bfloat*>(b.qs__op_x);
         uint64_t off00 = 0u, off01 = 0u, off10 = 0u, off11 = 0u;
         if (sg_active) {
             Loader::computeRowOffsets(b, row_start, tile_rows, tm, K, fc, off00, off01, off10, off11);
         }
+        const device bfloat* x00 = x_base + off00;
+        const device bfloat* x01 = x_base + off01;
+        const device bfloat* x10 = x_base + off10;
+        const device bfloat* x11 = x_base + off11;
 
         metal::vec<float, 8> c00 = metal::vec<float, 8>(0.0f);
         metal::vec<float, 8> c01 = metal::vec<float, 8>(0.0f);
         metal::vec<float, 8> c10 = metal::vec<float, 8>(0.0f);
         metal::vec<float, 8> c11 = metal::vec<float, 8>(0.0f);
 
-        const threadgroup qs_native_bf16* wt = ws + tn * BKP;
+        const threadgroup qs_native_bf16* wt0 = ws + tn * BKP;
+        const int K_it = K >> 6;
 
-        for (int k = 0; k < K; k += 64) {
+        if constexpr (kDoubleBuf) {
+            threadgroup qs_native_bf16* wdst1 = wdst0 + kTile;
+            const threadgroup qs_native_bf16* wt1 = wt0 + kTile;
+
+            uint2 wv = uint2(0u);
+            float sc = 0.0f;
+            float bi_v = 0.0f;
+            Loader::template fetchWeightQ4G64<Bindings>(wsrc_base, ws_base, wb_base, 0, wv, sc, bi_v);
+            Loader::storeWeightQ4G64(wv, sc, bi_v, wdst0);
             metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-            Loader::loadWeightTileQ4G64(b, wrow, K, k, bj, wdst);
-            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-            if (sg_active) {
-                #pragma clang loop unroll(disable)
-                for (short kk1 = 0; kk1 < 64; kk1 += 32) {
-                    const metal::vec<bfloat, 8> a00 = Loader::loadAFragPair(b, off00, off01, k + int(kk1) + 0);
-                    const metal::vec<bfloat, 8> a01 = Loader::loadAFragPair(b, off00, off01, k + int(kk1) + 16);
-                    const metal::vec<bfloat, 8> a10 = Loader::loadAFragPair(b, off10, off11, k + int(kk1) + 0);
-                    const metal::vec<bfloat, 8> a11 = Loader::loadAFragPair(b, off10, off11, k + int(kk1) + 16);
+            for (int kb = 0; kb < K_it; ++kb) {
+                const bool more = (kb + 1) < K_it;
+                if (more) {
+                    Loader::template fetchWeightQ4G64<Bindings>(wsrc_base, ws_base, wb_base, kb + 1, wv, sc, bi_v);
+                }
 
-                    const metal::vec<bfloat, 8> b00 = Loader::loadBFrag(wt + 0  * BKP + int(kk1) + 0,  fc);
-                    const metal::vec<bfloat, 8> b01 = Loader::loadBFrag(wt + 0  * BKP + int(kk1) + 16, fc);
-                    const metal::vec<bfloat, 8> b10 = Loader::loadBFrag(wt + 16 * BKP + int(kk1) + 0,  fc);
-                    const metal::vec<bfloat, 8> b11 = Loader::loadBFrag(wt + 16 * BKP + int(kk1) + 16, fc);
+                if (sg_active) {
+                    const threadgroup qs_native_bf16* wt = ((kb & 1) == 0) ? wt0 : wt1;
+                    const int k = kb << 6;
+                    #pragma clang loop unroll(full)
+                    for (short kk1 = 0; kk1 < 64; kk1 += 32) {
+                        const metal::vec<bfloat, 8> b00 = Loader::loadBFrag(wt + 0  * BKP + int(kk1) + 0,  fc);
+                        const metal::vec<bfloat, 8> b01 = Loader::loadBFrag(wt + 0  * BKP + int(kk1) + 16, fc);
+                        const metal::vec<bfloat, 8> b10 = Loader::loadBFrag(wt + 16 * BKP + int(kk1) + 0,  fc);
+                        const metal::vec<bfloat, 8> b11 = Loader::loadBFrag(wt + 16 * BKP + int(kk1) + 16, fc);
 
-                    Loader::mma16x32x16(c00, c01, a00, b00, b10);
-                    Loader::mma16x32x16(c00, c01, a01, b01, b11);
-                    Loader::mma16x32x16(c10, c11, a10, b00, b10);
-                    Loader::mma16x32x16(c10, c11, a11, b01, b11);
+                        const metal::vec<bfloat, 8> a00 = Loader::loadAFragPairPtr(x00, x01, k + int(kk1) + 0);
+                        const metal::vec<bfloat, 8> a01 = Loader::loadAFragPairPtr(x00, x01, k + int(kk1) + 16);
+                        Loader::mma16x32x16(c00, c01, a00, b00, b10);
+                        Loader::mma16x32x16(c00, c01, a01, b01, b11);
+
+                        if (has_hi_m) {
+                            const metal::vec<bfloat, 8> a10 = Loader::loadAFragPairPtr(x10, x11, k + int(kk1) + 0);
+                            const metal::vec<bfloat, 8> a11 = Loader::loadAFragPairPtr(x10, x11, k + int(kk1) + 16);
+                            Loader::mma16x32x16(c10, c11, a10, b00, b10);
+                            Loader::mma16x32x16(c10, c11, a11, b01, b11);
+                        }
+                    }
+                }
+
+                if (more) {
+                    Loader::storeWeightQ4G64(wv, sc, bi_v, (((kb + 1) & 1) == 0) ? wdst0 : wdst1);
+                    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+                }
+            }
+        } else {
+            for (int kb = 0; kb < K_it; ++kb) {
+                metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+                Loader::loadWeightTileQ4G64Bm64(wsrc_base, ws_base, wb_base, kb, wdst0);
+                metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+                if (sg_active) {
+                    const int k = kb << 6;
+                    #pragma clang loop unroll(disable)
+                    for (short kk1 = 0; kk1 < 64; kk1 += 32) {
+                        const metal::vec<bfloat, 8> a00 = Loader::loadAFragPairPtr(x00, x01, k + int(kk1) + 0);
+                        const metal::vec<bfloat, 8> a01 = Loader::loadAFragPairPtr(x00, x01, k + int(kk1) + 16);
+                        const metal::vec<bfloat, 8> b00 = Loader::loadBFrag(wt0 + 0  * BKP + int(kk1) + 0,  fc);
+                        const metal::vec<bfloat, 8> b01 = Loader::loadBFrag(wt0 + 0  * BKP + int(kk1) + 16, fc);
+                        const metal::vec<bfloat, 8> b10 = Loader::loadBFrag(wt0 + 16 * BKP + int(kk1) + 0,  fc);
+                        const metal::vec<bfloat, 8> b11 = Loader::loadBFrag(wt0 + 16 * BKP + int(kk1) + 16, fc);
+
+                        Loader::mma16x32x16(c00, c01, a00, b00, b10);
+                        Loader::mma16x32x16(c00, c01, a01, b01, b11);
+
+                        if (has_hi_m) {
+                            const metal::vec<bfloat, 8> a10 = Loader::loadAFragPairPtr(x10, x11, k + int(kk1) + 0);
+                            const metal::vec<bfloat, 8> a11 = Loader::loadAFragPairPtr(x10, x11, k + int(kk1) + 16);
+                            Loader::mma16x32x16(c10, c11, a10, b00, b10);
+                            Loader::mma16x32x16(c10, c11, a11, b01, b11);
+                        }
+                    }
                 }
             }
         }
@@ -426,10 +552,6 @@ struct NaxBf16MoeCompactQ4G64Core {
         const metal::vec<float, 4> c00_hi(c00[4], c00[5], c00[6], c00[7]);
         const metal::vec<float, 4> c01_lo(c01[0], c01[1], c01[2], c01[3]);
         const metal::vec<float, 4> c01_hi(c01[4], c01[5], c01[6], c01[7]);
-        const metal::vec<float, 4> c10_lo(c10[0], c10[1], c10[2], c10[3]);
-        const metal::vec<float, 4> c10_hi(c10[4], c10[5], c10[6], c10[7]);
-        const metal::vec<float, 4> c11_lo(c11[0], c11[1], c11[2], c11[3]);
-        const metal::vec<float, 4> c11_hi(c11[4], c11[5], c11[6], c11[7]);
 
         const int lr00 = 0 + int(fc.y);
         const int lr01 = 8 + int(fc.y);
@@ -440,13 +562,25 @@ struct NaxBf16MoeCompactQ4G64Core {
         if constexpr (Loader::kPairSwiglu) {
             storeSwigluRow<Loader, Store>(b, row_start, tm, lr00, rows_left, ldy, out_col, c00_lo, c01_lo);
             storeSwigluRow<Loader, Store>(b, row_start, tm, lr01, rows_left, ldy, out_col, c00_hi, c01_hi);
-            storeSwigluRow<Loader, Store>(b, row_start, tm, lr10, rows_left, ldy, out_col, c10_lo, c11_lo);
-            storeSwigluRow<Loader, Store>(b, row_start, tm, lr11, rows_left, ldy, out_col, c10_hi, c11_hi);
+            if (has_hi_m) {
+                const metal::vec<float, 4> c10_lo(c10[0], c10[1], c10[2], c10[3]);
+                const metal::vec<float, 4> c10_hi(c10[4], c10[5], c10[6], c10[7]);
+                const metal::vec<float, 4> c11_lo(c11[0], c11[1], c11[2], c11[3]);
+                const metal::vec<float, 4> c11_hi(c11[4], c11[5], c11[6], c11[7]);
+                storeSwigluRow<Loader, Store>(b, row_start, tm, lr10, rows_left, ldy, out_col, c10_lo, c11_lo);
+                storeSwigluRow<Loader, Store>(b, row_start, tm, lr11, rows_left, ldy, out_col, c10_hi, c11_hi);
+            }
         } else {
             storeDownRow<Store>(b, row_start, tm, lr00, rows_left, ldy, out_col, c00_lo, c01_lo);
             storeDownRow<Store>(b, row_start, tm, lr01, rows_left, ldy, out_col, c00_hi, c01_hi);
-            storeDownRow<Store>(b, row_start, tm, lr10, rows_left, ldy, out_col, c10_lo, c11_lo);
-            storeDownRow<Store>(b, row_start, tm, lr11, rows_left, ldy, out_col, c10_hi, c11_hi);
+            if (has_hi_m) {
+                const metal::vec<float, 4> c10_lo(c10[0], c10[1], c10[2], c10[3]);
+                const metal::vec<float, 4> c10_hi(c10[4], c10[5], c10[6], c10[7]);
+                const metal::vec<float, 4> c11_lo(c11[0], c11[1], c11[2], c11[3]);
+                const metal::vec<float, 4> c11_hi(c11[4], c11[5], c11[6], c11[7]);
+                storeDownRow<Store>(b, row_start, tm, lr10, rows_left, ldy, out_col, c10_lo, c11_lo);
+                storeDownRow<Store>(b, row_start, tm, lr11, rows_left, ldy, out_col, c10_hi, c11_hi);
+            }
         }
     }
 #endif

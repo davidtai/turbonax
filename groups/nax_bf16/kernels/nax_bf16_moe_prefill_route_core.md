@@ -1,6 +1,6 @@
 # nax_bf16_moe_prefill_route_core
 
-This file holds three KGDAG map cores that build the routing plan for the compact MoE prefill pipeline. Together they do a deterministic counting sort of the `TA = num_tokens * topk` expert assignments in `r_inds` and build a list of active 64-row tiles. `NaxBf16MoePrefillRouteHistCore` counts the assignments per expert in each block of 256 assignments. `NaxBf16MoePrefillRouteScanTilesCore` turns the counts into exclusive prefix sums and writes one tile descriptor for each 64 rows of each expert. `NaxBf16MoePrefillRouteScatterCore` gives each assignment its sorted position: it writes `inv_order[i] = pos` and `row_map[pos] = i / topk`. The compact GEMM core (`nax_bf16_moe_compact_q4g64_core.qkh.hpp`) reads `tiles`, `tile_count` and `row_map`. The gather-reduce core (`nax_bf16_moe_gather_reduce_core.qkh.hpp`) reads `inv_order`.
+This file holds three KGDAG map cores that build the routing plan for the compact MoE prefill pipeline. Together they do a deterministic counting sort of the `TA = num_tokens * topk` expert assignments in `r_inds` and build a list of active 128-row tiles. `NaxBf16MoePrefillRouteHistCore` counts the assignments per expert in each block of 256 assignments. `NaxBf16MoePrefillRouteScanTilesCore` turns the counts into exclusive prefix sums and writes one tile descriptor for each 128 rows of each expert. `NaxBf16MoePrefillRouteScatterCore` gives each assignment its sorted position: it writes `inv_order[i] = pos` and `row_map[pos] = i / topk`. The compact GEMM core (`nax_bf16_moe_compact_q4g64_core.qkh.hpp`) reads `tiles`, `tile_count` and `row_map`. The gather-reduce core (`nax_bf16_moe_gather_reduce_core.qkh.hpp`) reads `inv_order`.
 
 ## Graph
 
@@ -36,7 +36,7 @@ The hooks are buffer accessors. The cores call `loadInd`, `loadCount`, `loadOffs
 | scatter | `inv_order` | U32 | at least `[TA]` | Sorted position of assignment `i` |
 | scatter | `row_map` | U32 | at least `[TA]` | Token id of sorted row `pos` |
 
-`max_tiles` is `maxActiveTilesBound(TA, E) = (TA - min(TA, E)) / 64 + min(TA, E)` in `groups/nax_bf16/src/moe_prefill_dispatch.zig`. Sorted rows of one expert are in ascending assignment order (block order first, then lane order in the block).
+`max_tiles` is `maxActiveTilesBound(TA, E) = (TA - min(TA, E)) / 128 + min(TA, E)` in `groups/nax_bf16/src/moe_prefill_dispatch.zig`. Sorted rows of one expert are in ascending assignment order (block order first, then lane order in the block).
 
 Params, per graph: `MoePrefillRouteHistParams { ta, num_experts }`; `MoePrefillRouteScanTilesParams { num_blocks, num_experts }`; `MoePrefillRouteScatterParams { ta, num_experts, topk }`. The tile is `m = 1, n = 256, k = 256` (`TILES_ROUTE`).
 
