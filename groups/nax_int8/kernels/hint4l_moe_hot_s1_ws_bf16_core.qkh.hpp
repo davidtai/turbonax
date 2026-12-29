@@ -32,7 +32,7 @@ static_assert(TNX_H4_DECODE_S1_K == 2048 && TNX_H4_DECODE_S1_N == 1024 && TNX_H4
               "Hint4lMoeHotS1WsBf16Core expects K=2048, N=1024, K_TOP=8");
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-constant bfloat TNX_H4_HOT_S1_LUT_G16_BF16[256] = {
+QS_UNUSED constant bfloat TNX_H4_HOT_S1_LUT_G16_BF16[256] = {
      bfloat(-36),  bfloat(-27),  bfloat(-21),  bfloat(-16),  bfloat(-12),   bfloat(-9),   bfloat(-5),   bfloat(-2),    bfloat(2),    bfloat(5),    bfloat(9),   bfloat(12),   bfloat(16),   bfloat(21),   bfloat(27),   bfloat(36),
      bfloat(-42),  bfloat(-32),  bfloat(-25),  bfloat(-19),  bfloat(-14),  bfloat(-10),   bfloat(-6),   bfloat(-2),    bfloat(2),    bfloat(6),   bfloat(10),   bfloat(14),   bfloat(19),   bfloat(25),   bfloat(32),   bfloat(42),
      bfloat(-48),  bfloat(-36),  bfloat(-28),  bfloat(-22),  bfloat(-16),  bfloat(-11),   bfloat(-7),   bfloat(-2),    bfloat(2),    bfloat(7),   bfloat(11),   bfloat(16),   bfloat(22),   bfloat(28),   bfloat(36),   bfloat(48),

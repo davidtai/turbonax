@@ -870,7 +870,7 @@ test "hint4v2 prompt parity: prewarmHint4Prompt precompiles all 16 prompt PSOs w
 
     const cache_before = ctx.pipelines.map.count();
     const rt_before = ctx.dev.runtimeCompileCount();
-    var seen: [16]u64 = undefined;
+    var seen: [18]u64 = undefined;
     var idx: usize = 0;
     for ([_]hyb.Hint4PromptFormat{ .hint4v2_s4d4, .hint4v2_s16d16 }) |fmt| {
         for (nax_int8.hint4PromptBundles(fmt)) |bundle| {
@@ -881,8 +881,15 @@ test "hint4v2 prompt parity: prewarmHint4Prompt precompiles all 16 prompt PSOs w
             seen[idx] = pso.kernel_id;
             idx += 1;
         }
+        const ub = try nax_int8.hint4v2UnpackBundle(fmt);
+        const upso = try ctx.pipelines.getOrCompileBundle(ctx.dev, ub);
+        try std.testing.expectEqual(@as(u32, 32), upso.simd_width);
+        try std.testing.expect(upso.max_tg_threads >= 256);
+        for (seen[0..idx]) |prev| try std.testing.expect(prev != upso.kernel_id);
+        seen[idx] = upso.kernel_id;
+        idx += 1;
     }
-    try std.testing.expectEqual(@as(usize, 16), idx);
+    try std.testing.expectEqual(@as(usize, 18), idx);
     try std.testing.expectEqual(cache_before, ctx.pipelines.map.count());
     try std.testing.expectEqual(rt_before, ctx.dev.runtimeCompileCount());
 }
@@ -2339,4 +2346,123 @@ test "hint4v2 prompt parity: Coop B256 M=512..4096 s4d4 Stage-1 & Stage-2 DET5 0
 
 test "hint4v2 prompt parity: Coop B256 M=512..4096 s16d16 Stage-1 & Stage-2 DET5 0-ULP vs direct int8" {
     try runCoopFormatParity(std.testing.allocator, .hint4v2_s16d16);
+}
+
+// ── Test 8: Large-Prefill UnpackG16 -> INT8 (M=5121..18432, cosched40 + tail + level pin + mutant) ─
+
+test "hint4v2 prompt parity: UnpackG16 s4d4 + s16d16 0-ULP + 256/4096 exact level pin + 1-level mutant + cosched40" {
+    const alloc = std.testing.allocator;
+    var ctx = qs.Context.init(alloc) catch return error.SkipZigTest;
+    defer ctx.deinit();
+    if (!isNaxMetal(&ctx)) return error.SkipZigTest;
+
+    // Cover both fast_full (> 8192 chunks16) and tail (!fast_full, odd row count) + cosched40 persistent stride!
+    const Shapes = [_]struct { rows: u32, k: u32, grid_cap: u32 }{
+        .{ .rows = 17, .k = 512, .grid_cap = 0 }, // tail path (!fast_full, 544 chunks16)
+        .{ .rows = 2048, .k = 2048, .grid_cap = 0 }, // full grid (262,144 chunks16 = 32 blocks)
+        .{ .rows = 4096, .k = 2048, .grid_cap = 40 }, // cosched40 persistent grid-stride (64 blocks over 40 TGs)
+    };
+
+    for ([_]hyb.Hint4PromptFormat{ .hint4v2_s4d4, .hint4v2_s16d16 }) |fmt| {
+        const bundle = try nax_int8.hint4v2UnpackBundle(fmt);
+        const mut_pso = try compileOneLevelMutant(alloc, &ctx, bundle, fmt);
+
+        for (Shapes, 0..) |sh, s_idx| {
+            const rows: usize = sh.rows;
+            const k: usize = sh.k;
+            var w_p = try allocGuarded(&ctx, &.{ @intCast(rows), @intCast(k / 2) }, .uint8, false);
+            defer w_p.deinit();
+            var ms64 = try allocGuarded(&ctx, &.{ @intCast(rows), @intCast(k / 256) }, .uint64, false);
+            defer ms64.deinit();
+            var ms8 = try allocGuarded(&ctx, &.{ @intCast(rows), @intCast(k / 16) }, .uint8, false);
+            defer ms8.deinit();
+            var q_ref = try allocGuarded(&ctx, &.{ @intCast(rows), @intCast(k) }, .int8, false);
+            defer q_ref.deinit();
+            var q_v2 = try allocGuarded(&ctx, &.{ @intCast(rows), @intCast(k) }, .int8, true);
+            defer q_v2.deinit();
+
+            if (s_idx == 0) {
+                // Plant ALL 256 (s4d4) or 4096 (s16d16) (sel, code) pairs at nibble 0 of consecutive chunks16!
+                const n_pairs: usize = if (fmt == .hint4v2_s4d4) 256 else 4096;
+                @memset(w_p.slice(u8), 0);
+                @memset(ms64.slice(u64), 0);
+                @memset(ms8.slice(u8), 0);
+                const max_chunks = rows * (k / 16);
+                // 544 chunks16 >= 256; for s16d16 (4096 pairs), spread across 16 nibbles per chunk -> 256 chunks!
+                if (fmt == .hint4v2_s4d4) {
+                    for (0..n_pairs) |idx| {
+                        const sel = idx / 16;
+                        const nib: u8 = @intCast(idx & 0xF);
+                        w_p.slice(u8)[idx * 8 + 0] = nib;
+                        ms64.slice(u64)[idx / 16] |= @as(u64, @intCast(sel)) << @as(u6, @intCast((idx & 15) * 4));
+                    }
+                } else {
+                    // 256 selectors x 16 codes: chunk `sel` holds selector `sel` and all 16 codes in nibbles 0..15,
+                    // with code 7 explicitly at nibble 0 of chunk 255 (`sel=255, code=7`) for the 1-level mutant!
+                    try std.testing.expect(max_chunks >= 256);
+                    for (0..256) |sel| {
+                        ms8.slice(u8)[sel] = @intCast(sel);
+                        for (0..8) |b| {
+                            const c0: u8 = @intCast((b * 2 + 7) & 0xF);
+                            const c1: u8 = @intCast((b * 2 + 8) & 0xF);
+                            w_p.slice(u8)[sel * 8 + b] = c0 | (c1 << 4);
+                        }
+                    }
+                }
+            } else {
+                fillU8(w_p.slice(u8), 0xA100 +% @as(u64, sh.rows) ^ @as(u64, @backingInt(fmt)));
+                fillU64(ms64.slice(u64), 0xA200 +% @as(u64, sh.rows) ^ @as(u64, @backingInt(fmt)));
+                fillU8(ms8.slice(u8), 0xA300 +% @as(u64, sh.rows) ^ @as(u64, @backingInt(fmt)));
+            }
+
+            decodePackedWeightsToI8(
+                fmt,
+                w_p.slice(u8),
+                if (fmt.isMs8Bit()) null else ms64.slice(u64),
+                if (fmt.isMs8Bit()) ms8.slice(u8) else null,
+                rows,
+                k,
+                q_ref.slice(i8),
+            );
+
+            const spec: nax_int8.Hint4v2UnpackSpec = .{
+                .format = fmt,
+                .w_pack = w_p.t,
+                .m_scales = if (fmt.isMs8Bit()) ms8.t else ms64.t,
+                .q_out = q_v2.t,
+                .total_rows = sh.rows,
+                .k_dim = sh.k,
+                .grid_blocks = sh.grid_cap,
+            };
+
+            try q_v2.gt.resetSentinel();
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try nax_int8.encodeHint4v2Unpack(ctx.dev, &ctx.pipelines, &enc, spec);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            try harness.verifyAllOutputsExact(&.{.{ .name = "unpack_q_out", .v1 = q_ref.gt, .v2 = q_v2.gt }}, @tagName(fmt));
+
+            // On shape 0 (exact 256/4096 level pin), prove the 1-level mutant is killed with EXACT 1 mismatch!
+            if (s_idx == 0) {
+                try q_v2.gt.resetSentinel();
+                {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginCompute();
+                    _ = try nax_int8.encodeHint4v2UnpackWithPso(&enc, mut_pso, spec);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+                var diffs: usize = 0;
+                const ref_s = q_ref.slice(i8);
+                const got_s = q_v2.slice(i8);
+                for (ref_s, got_s) |a, b| if (a != b) {
+                    diffs += 1;
+                };
+                try std.testing.expectEqual(@as(usize, 1), diffs);
+            }
+        }
+    }
 }

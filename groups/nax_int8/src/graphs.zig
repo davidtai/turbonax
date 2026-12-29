@@ -4714,6 +4714,140 @@ pub const graph_nax_int8_q2_top32_rerank_blk_nolse_k16_bf16 = makeQ2MapGraph(
     VT_I32,
 );
 
+fn makeHint4v2UnpackGraph(
+    comptime id: []const u8,
+    comptime loader_sym: []const u8,
+    comptime ms_vt: c.ValueType,
+) tree.Graph {
+    const tiles = [_]c.TileShape{.{ .m = 1, .n = 64, .k = SUPPORTED_K_OUT }};
+    const slots: tree.MapSlotContracts = .{
+        .in = .{
+            .accepted_granularity = .row_segment,
+            .accepted_tiles = &tiles,
+            .accepted_type_pairs = &.{.{ .in = VT_U8, .out = VT_U8 }},
+            .accepted_width_ratio = RATIO_1_1,
+            .accepted_transforms = c.TransformSet.only_none,
+            .available_context = FULL_CONTEXT,
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .supports_load_before_prologue = false,
+        },
+        .store = .{
+            .accepted_granularity = .row_segment,
+            .accepted_tiles = &tiles,
+            .accepted_type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
+            .accepted_width_ratio = RATIO_1_1,
+            .accepted_transforms = c.TransformSet.only_none,
+            .available_context = FULL_CONTEXT,
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .supports_load_before_prologue = false,
+        },
+    };
+    const in_ops = [_]c.OperandDecl{
+        q2RoBuf("w_pack", VT_U8),
+        q2RoBuf("m_scales", ms_vt),
+    };
+    const out_ops = [_]c.OperandDecl{
+        q2WoBuf("q_out", VT_I8),
+    };
+    const core_ops = [_]c.OperandDecl{
+        q2U32Param("total_rows"),
+        q2U32Param("k_dim"),
+        q2U32Param("grid_blocks"),
+    };
+    const loader_node = comptime tree.KernelNode.init(
+        id ++ "_loader",
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &tiles,
+            .type_pairs = &.{.{ .in = VT_U8, .out = VT_U8 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &in_ops,
+            .needs_context = COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_K_OUT,
+            .cpp_symbol = loader_sym,
+            .cpp_header = "nax_int8/hint4v2_unpack_core.qkh.hpp",
+        },
+        refHint4lDecode,
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+    const store_node = comptime tree.KernelNode.init(
+        id ++ "_store",
+        .{
+            .role = .hook_epilogue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &tiles,
+            .type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &out_ops,
+            .needs_context = COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_K_OUT,
+            .cpp_symbol = "Hint4v2UnpackStore",
+            .cpp_header = "nax_int8/hint4v2_unpack_core.qkh.hpp",
+        },
+        refHint4lDecode,
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &tiles,
+                    .type_pairs = &.{.{ .in = VT_U8, .out = VT_I8 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &core_ops,
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = SUPPORTED_K_OUT,
+                    .cpp_symbol = "Hint4v2UnpackG16Core",
+                    .cpp_header = "nax_int8/hint4v2_unpack_core.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                0,
+                refHint4lDecode,
+                METAL_ONLY_BACKEND,
+                .{ .in = &loader_node, .store = &store_node },
+                slots,
+            ),
+        },
+    };
+}
+
+pub const graph_nax_int8_hint4v2_s4d4_unpack_g16_i8 = makeHint4v2UnpackGraph(
+    "nax_int8_hint4v2_s4d4_unpack_g16_i8",
+    "Hint4v2S4D4UnpackLoader",
+    VT_U64,
+);
+
+pub const graph_nax_int8_hint4v2_s16d16_unpack_g16_i8 = makeHint4v2UnpackGraph(
+    "nax_int8_hint4v2_s16d16_unpack_g16_i8",
+    "Hint4v2S16D16UnpackLoader",
+    VT_U8,
+);
+
+pub const Hint4v2UnpackParams = params.HostParamsType(graph_nax_int8_hint4v2_s4d4_unpack_g16_i8.single);
+
 const NSG4_F32_COUNT: u32 = MAX_COMPILED_F32_BM - FAST1_MAX_BM; // BM=7..8 -> 2
 const FAST1_BF16_COUNT: u32 = FAST1_BF16_BMS.len; // BM in {1, 4, 5, 6} served in BF16 at N=248320 (`RPT=2, BN=16`)
 const TOTAL_GEMV_GRAPHS: u32 = MAX_COMPILED_BM + FAST1_BF16_COUNT + FAST1_MAX_BM + NSG4_F32_COUNT; // 12 + 4 + 6 + 2 = 24
@@ -4773,6 +4907,8 @@ const EXTRA_GRAPHS = [_]ExtraGraphSpec{
     .{ .graph = graph_nax_int8_hint4l_moe_hot_s2_ws_bf16, .served_base_name = "hint4l_moe_hot_s2_ws_bf16" },
     .{ .graph = graph_nax_int8_hint4v2_s4d4_moe_hot_s2_ws_bf16 },
     .{ .graph = graph_nax_int8_hint4v2_s16d16_moe_hot_s2_ws_bf16 },
+    .{ .graph = graph_nax_int8_hint4v2_s4d4_unpack_g16_i8 },
+    .{ .graph = graph_nax_int8_hint4v2_s16d16_unpack_g16_i8 },
     .{ .graph = graph_nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512, .served_base_name = "hint8_moe_dense_stage1_swiglu_quant_b256" },
     .{ .graph = graph_nax_int8_hint8_to_q2_g64, .served_base_name = "tnx_hint8_to_q2_g64" },
     .{ .graph = graph_nax_int8_q2_g64_nax_smallm_lse0_f16, .served_base_name = "tnx_q2_g64_nax_smallm_lse0_k10" },
@@ -4950,6 +5086,9 @@ comptime {
             @sizeOf(f5b_graphs.F5bMRowsSoftcapParams)
         else if (std.mem.startsWith(u8, rid, "nax_int8_f5b_"))
             @sizeOf(f5b_graphs.F5bSoftcapParams)
+        else if (std.mem.eql(u8, rid, "nax_int8_hint4v2_s4d4_unpack_g16_i8") or
+            std.mem.eql(u8, rid, "nax_int8_hint4v2_s16d16_unpack_g16_i8"))
+            @sizeOf(Hint4v2UnpackParams)
         else if (std.mem.eql(u8, rid, "nax_int8_moe_coop_stage1_direct_b256_splitw_bf16"))
             @sizeOf(MoeCoopStage1SplitWParams)
         else if (std.mem.eql(u8, rid, "nax_int8_hint8_to_q2_g64"))

@@ -12,6 +12,7 @@ pub const prefill_route_sort = @import("prefill_route_sort.zig");
 pub const moe_det5_finalize = @import("moe_det5_finalize.zig");
 pub const moe_coop_b256 = @import("moe_coop_b256.zig");
 pub const hint4l_moe_hybrid = @import("hint4l_moe_hybrid.zig");
+pub const hint4v2_unpack = @import("hint4v2_unpack.zig");
 pub const moe_dense_stage1 = @import("moe_dense_stage1.zig");
 pub const q2_lm_head = @import("q2_lm_head.zig");
 pub const generic_dispatch = @import("generic_dispatch.zig");
@@ -56,6 +57,11 @@ pub const hybridPromptBundles = hint4l_moe_hybrid.hybridPromptBundles;
 pub const prewarmHybridPrompt = hint4l_moe_hybrid.prewarmHybridPrompt;
 pub const coopPromptBundles = moe_coop_b256.coopPromptBundles;
 pub const prewarmCoopPrompt = moe_coop_b256.prewarmCoopPrompt;
+pub const hint4v2UnpackBundle = hint4v2_unpack.hint4v2UnpackBundle;
+pub const prewarmHint4v2Unpack = hint4v2_unpack.prewarmHint4v2Unpack;
+pub const encodeHint4v2Unpack = hint4v2_unpack.encodeHint4v2Unpack;
+pub const encodeHint4v2UnpackWithPso = hint4v2_unpack.encodeHint4v2UnpackWithPso;
+pub const Hint4v2UnpackSpec = hint4v2_unpack.Hint4v2UnpackSpec;
 
 /// All 8 served prompt expert PSO bundles (4 Hybrid M=17..511 + 4 Inline Coop B256 M=512..4096+) for `fmt`.
 pub fn hint4PromptBundles(fmt: Hint4PromptFormat) [8]qs.KernelBundle {
@@ -64,10 +70,12 @@ pub fn hint4PromptBundles(fmt: Hint4PromptFormat) [8]qs.KernelBundle {
     return .{ h[0], h[1], h[2], h[3], c[0], c[1], c[2], c[3] };
 }
 
-/// Prewarm all 8 served prompt expert PSOs for `fmt` at model load (`rt_jit == 0`).
+/// Prewarm all served prompt expert PSOs for `fmt` at model load (`rt_jit == 0`),
+/// including the large-prefill (`M = 5121..18432`) HINT4v2 -> INT8 unpack PSO.
 pub fn prewarmHint4Prompt(dev: qs.Device, cache: *qs.PipelineCache, fmt: Hint4PromptFormat) dispatch.DispatchError!void {
     try prewarmHybridPrompt(dev, cache, fmt);
     try prewarmCoopPrompt(dev, cache, fmt);
+    if (fmt != .hint4l) try prewarmHint4v2Unpack(dev, cache, fmt);
 }
 
 pub const encodeHint4lMoeColdS1 = hint4l_moe_hybrid.encodeHint4lMoeColdS1;
@@ -185,6 +193,7 @@ test {
     _ = moe_det5_finalize;
     _ = moe_coop_b256;
     _ = hint4l_moe_hybrid;
+    _ = hint4v2_unpack;
     _ = moe_dense_stage1;
     _ = q2_lm_head;
     _ = generic_dispatch;
