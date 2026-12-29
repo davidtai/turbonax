@@ -446,7 +446,7 @@ fn runMoePrefillGate(comptime run_timing: bool) !void {
     const sigtab_host = sigtab.hostSlice(u16).?;
 
     // ── 1. Route Pack bit-exact CPU oracle across shapes & distributions ────
-    std.debug.print("\n[gpu-nax-bf16-moe-prefill] 1. Route pack bit-exact vs CPU oracle (BM=128 + BM=64 above border)...\n", .{});
+    std.debug.print("\n[gpu-nax-bf16-moe-prefill] 1. Route pack bit-exact vs CPU oracle (BM=128 + BM=64 above border, incl. M=18432)...\n", .{});
     const route_ms = [_]usize{ 1, 17, 64, 65, 256, 1024, 1025 };
     const route_es = [_]usize{ 16, 256 };
     for (route_es) |e_cnt| {
@@ -546,7 +546,88 @@ fn runMoePrefillGate(comptime run_timing: bool) !void {
             }
         }
     }
-    std.debug.print("  PASS: 28/28 route-pack cases bit-exact vs CPU counting sort (incl. M=1025 dense BM=64 region).\n", .{});
+    // S3: Guarded route-pack oracle at the largest served chunk (M=18432, E=256, TA=147456, bound=3963).
+    {
+        const m_max: usize = 18432;
+        const e_max: usize = 256;
+        const topk: usize = 8;
+        const ta = m_max * topk;
+        const nb = (ta + 255) / 256;
+        const max_tiles = mpf.maxActiveTilesBound(@intCast(ta), @intCast(e_max));
+        const m128 = mpf.maxActiveTilesBoundBm128(@intCast(ta), @intCast(e_max));
+        try std.testing.expectEqual(@as(u32, 3963), max_tiles);
+
+        var arena = try ctx.createArena(32 * 1024 * 1024);
+        defer arena.deinit();
+        const r_inds = try arena.allocTensor(&.{@intCast(ta)}, .uint32);
+        const counts = try arena.allocTensor(&.{@intCast(nb * e_max)}, .uint32);
+        const offsets = try arena.allocTensor(&.{@intCast(nb * e_max)}, .uint32);
+        const g_tiles = try allocGuardedU32(&arena, &.{ @intCast(max_tiles), 4 });
+        const g_tc = try allocGuardedU32(&arena, &.{1});
+        const g_inv = try allocGuardedU32(&arena, &.{@intCast(ta)});
+        const g_rmap = try allocGuardedU32(&arena, &.{@intCast(ta)});
+
+        fillRoutes(r_inds.hostSlice(u32).?, m_max, topk, e_max, true, 0x18432_7001);
+        var ref = try buildCpuRouteRef(allocator, r_inds.hostSlice(u32).?, null, e_max, topk);
+        defer ref.deinit(allocator);
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const plan = try mpf.encodeMoePrefillRoutePack(ctx.dev, &ctx.pipelines, &enc, .{
+            .r_inds = r_inds,
+            .counts = counts,
+            .offsets = offsets,
+            .tiles = g_tiles.view,
+            .tile_count = g_tc.view,
+            .inv_order = g_inv.view,
+            .row_map = g_rmap.view,
+            .num_experts = @intCast(e_max),
+            .topk = topk,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqual(max_tiles, plan.max_active_tiles);
+        try checkGuardU32(g_tiles.backing, g_tiles.elems);
+        try checkGuardU32(g_tc.backing, g_tc.elems);
+        try checkGuardU32(g_inv.backing, g_inv.elems);
+        try checkGuardU32(g_rmap.backing, g_rmap.elems);
+
+        const got_tc = g_tc.backing.hostSlice(u32).?[0];
+        try std.testing.expectEqual(ref.tile_count, got_tc);
+        const got_tiles = g_tiles.backing.hostSlice(u32).?;
+        for (0..ref.tile_count) |t| {
+            try std.testing.expectEqual(ref.tiles[t][0], got_tiles[t * 4 + 0]);
+            try std.testing.expectEqual(ref.tiles[t][1], got_tiles[t * 4 + 1]);
+            try std.testing.expectEqual(ref.tiles[t][2], got_tiles[t * 4 + 2]);
+            try std.testing.expectEqual(ref.tiles[t][3], got_tiles[t * 4 + 3]);
+        }
+        var exp_tc64: u32 = 0;
+        for (0..e_max) |e| {
+            const c = ref.expert_offsets[e + 1] - ref.expert_offsets[e];
+            exp_tc64 += @intCast((c + 63) / 64);
+        }
+        try std.testing.expectEqual(exp_tc64, got_tiles[m128 * 4 + 0]);
+        var ti64: usize = 0;
+        for (0..e_max) |e| {
+            const base_row = ref.expert_offsets[e];
+            const c = ref.expert_offsets[e + 1] - base_row;
+            var off: usize = 0;
+            while (off < c) : (off += 64) {
+                const tr = @min(c - off, 64);
+                const idx = (m128 + 1 + ti64) * 4;
+                try std.testing.expectEqual(@as(u32, @intCast(base_row + off)), got_tiles[idx + 0]);
+                try std.testing.expectEqual(@as(u32, @intCast(e)), got_tiles[idx + 1]);
+                try std.testing.expectEqual(@as(u32, @intCast(tr)), got_tiles[idx + 2]);
+                try std.testing.expectEqual(@as(u32, 0), got_tiles[idx + 3]);
+                ti64 += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, exp_tc64), ti64);
+        try std.testing.expectEqualSlices(u32, ref.inv_order, g_inv.backing.hostSlice(u32).?[0..ta]);
+        try std.testing.expectEqualSlices(u32, ref.row_map, g_rmap.backing.hostSlice(u32).?[0..ta]);
+    }
+    std.debug.print("  PASS: 29/29 route-pack cases bit-exact vs CPU counting sort (incl. M=1025 & M=18432 dense BM=64 region).\n", .{});
 
     // ── 2. Single-Expert Unsplit NAX 0-ULP Proof vs Stock `qmm_t_nax` ───────
     std.debug.print("[gpu-nax-bf16-moe-prefill] 2. Single-expert 0-ULP proof vs Stock qmm_t_nax (M=72)...\n", .{});

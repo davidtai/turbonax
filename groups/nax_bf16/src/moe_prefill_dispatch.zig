@@ -205,31 +205,21 @@ pub fn maxActiveTilesBoundBm64(ta: u32, num_experts: u32) u32 {
     return maxActiveTilesBoundForBm(ta, num_experts, mg.COMPACT_BM64);
 }
 
+/// Fail-closed checked sum for `maxActiveTilesBound` (refuses u32 overflow instead of saturating).
+pub fn checkedMaxActiveTilesBound(ta: u32, num_experts: u32) op_contract.Error!u32 {
+    if (ta == 0 or num_experts == 0) return 0;
+    const m128 = maxActiveTilesBoundBm128(ta, num_experts);
+    const m64 = maxActiveTilesBoundBm64(ta, num_experts);
+    const with_meta = std.math.add(u32, m128, 1) catch return error.InvalidShape;
+    return std.math.add(u32, with_meta, m64) catch return error.InvalidShape;
+}
+
 /// Total `uint4` tile slots required in `tiles` for the compact MoE prefill pipeline:
 ///   - `[0 .. m128 - 1]`: dense `BM=128` active tiles (`GateUpSwiglu`, and `Down` <= border)
 ///   - `[m128]`: 16-byte aligned metadata slot storing `tile_count_64` in `.x`
 ///   - `[m128 + 1 .. m128 + m64]`: dense `BM=64` active tiles (`Down` > border)
 pub fn maxActiveTilesBound(ta: u32, num_experts: u32) u32 {
-    if (ta == 0 or num_experts == 0) return 0;
-    const total: u64 = @as(u64, maxActiveTilesBoundBm128(ta, num_experts)) +
-        1 +
-        @as(u64, maxActiveTilesBoundBm64(ta, num_experts));
-    return @intCast(@min(total, std.math.maxInt(u32)));
-}
-
-fn sliceContiguousTensor(
-    base: qs.Tensor,
-    add_byte_off: usize,
-    shape: []const i32,
-) qs.Error!qs.Tensor {
-    const new_off = std.math.add(usize, base.byteOffset(), add_byte_off) catch return error.InvalidShape;
-    const new_host: ?[*]u8 = if (base.hostPtr()) |hp|
-        @as([*]u8, @ptrCast(hp)) + add_byte_off
-    else
-        null;
-    var v = try qs.Tensor.initContiguous(base.mtlBuf(), new_off, new_host, shape, base.dtype);
-    v.owner = base.owner;
-    return v;
+    return checkedMaxActiveTilesBound(ta, num_experts) catch unreachable;
 }
 
 fn ceilDivPos(a: u32, b: u32) u32 {
@@ -320,7 +310,7 @@ fn routeDims(
     if ((ta % scalars.topk) != 0) return error.InvalidShape;
     const nb = ceilDivPos(ta, mg.ROUTE_BLOCK_SIZE);
     const nb_e = try op_contract.checkedMulU64(@as(u64, nb), @as(u64, scalars.num_experts));
-    const max_tiles = maxActiveTilesBound(ta, scalars.num_experts);
+    const max_tiles = try checkedMaxActiveTilesBound(ta, scalars.num_experts);
     const tiles_u32 = try op_contract.checkedMulU64(@as(u64, max_tiles), 4);
 
     if (try op_contract.checkedPosDimU32(counts_f.shape[0]) < nb_e) return error.InvalidShape;
@@ -496,7 +486,7 @@ pub fn encodeMoePrefillRoutePack(
     const num_tokens = v.dims.ta / v.dims.topk;
     const dn_policy = selectCompactTilePolicy(false, num_tokens);
     const bm64_tiles_base: u32 = if (dn_policy.bm == mg.COMPACT_BM64)
-        maxActiveTilesBoundBm128(v.dims.ta, v.dims.num_experts) + 1
+        std.math.add(u32, maxActiveTilesBoundBm128(v.dims.ta, v.dims.num_experts), 1) catch return error.InvalidShape
     else
         0;
     {
@@ -574,7 +564,7 @@ fn validateRoutePlan(plan: MoePrefillRoutePlan) op_contract.Error!void {
     if (plan.num_experts == 0 or plan.num_experts > mg.ROUTE_MAX_EXPERTS) return error.InvalidShape;
     const expected_ta = try op_contract.checkedMulU64(@as(u64, plan.num_tokens), @as(u64, plan.topk));
     if (@as(u64, plan.total_assignments) != expected_ta) return error.InvalidShape;
-    const min_tiles = maxActiveTilesBound(plan.total_assignments, plan.num_experts);
+    const min_tiles = try checkedMaxActiveTilesBound(plan.total_assignments, plan.num_experts);
     if (plan.max_active_tiles < min_tiles) return error.InvalidShape;
 }
 
@@ -932,8 +922,9 @@ pub fn encodeMoeCompactQ4G64DownBundle(
         const m64 = maxActiveTilesBoundBm64(spec.plan.total_assignments, spec.plan.num_experts);
         const tc_off = std.math.mul(usize, @as(usize, m128), 16) catch return error.InvalidShape;
         const tiles_off = std.math.mul(usize, @as(usize, m128) + 1, 16) catch return error.InvalidShape;
-        const tc64 = try sliceContiguousTensor(spec.tiles, tc_off, &.{1});
-        const tiles64 = try sliceContiguousTensor(spec.tiles, tiles_off, &.{ @intCast(m64), 4 });
+        const tiles_len = std.math.mul(usize, @as(usize, m64), 16) catch return error.InvalidShape;
+        const tc64 = try spec.tiles.subviewBytes(tc_off, 16);
+        const tiles64 = try spec.tiles.subviewBytes(tiles_off, tiles_len);
         try enc.setTensorReadOnly(tiles64, comptime bufSlot(root, "tiles"));
         try enc.setTensorReadOnly(tc64, comptime bufSlot(root, "tile_count"));
     } else {
@@ -1254,6 +1245,19 @@ test "moe_prefill_dispatch: comptime ABI slots and maxActiveTilesBound" {
     try std.testing.expectEqual(@as(u32, 17), maxActiveTilesBound(8, 256));
     try std.testing.expectEqual(@as(u32, 519), maxActiveTilesBound(512, 256));
     try std.testing.expectEqual(@as(u32, 1275), maxActiveTilesBound(32768, 256));
+
+    // S3: Border pins at M=1024 (TA=8192), M=1025 (TA=8200), and largest served chunk M=18432 (TA=147456).
+    try std.testing.expectEqual(@as(u32, 318), maxActiveTilesBoundBm128(8192, 256));
+    try std.testing.expectEqual(@as(u32, 380), maxActiveTilesBoundBm64(8192, 256));
+    try std.testing.expectEqual(@as(u32, 699), maxActiveTilesBound(8192, 256));
+    try std.testing.expectEqual(@as(u32, 318), maxActiveTilesBoundBm128(8200, 256));
+    try std.testing.expectEqual(@as(u32, 380), maxActiveTilesBoundBm64(8200, 256));
+    try std.testing.expectEqual(@as(u32, 699), maxActiveTilesBound(8200, 256));
+    try std.testing.expectEqual(@as(u32, 1406), maxActiveTilesBoundBm128(147456, 256));
+    try std.testing.expectEqual(@as(u32, 2556), maxActiveTilesBoundBm64(147456, 256));
+    try std.testing.expectEqual(@as(u32, 3963), maxActiveTilesBound(147456, 256));
+    // N1: Fail-closed overflow refusal on checkedMaxActiveTilesBound.
+    try std.testing.expectError(error.InvalidShape, checkedMaxActiveTilesBound(std.math.maxInt(u32), std.math.maxInt(u32)));
 }
 
 test "moe_prefill_dispatch: single-owner tile policy and prewarm bundle completeness" {
@@ -1335,6 +1339,54 @@ test "moe_prefill_dispatch: single-owner tile policy and prewarm bundle complete
     });
     const v_hi = try op_contract.validate(&COMPACT_DOWN_CONTRACT, .metal, &dn_hi, .{ .plan = plan_hi, .pair_swiglu = false });
     try std.testing.expectEqual(maxActiveTilesBoundBm64(plan_hi.total_assignments, 256), v_hi.dims.grid_y);
+
+    // S3: Exact border + largest-chunk (M=1024, 1025, 18432) contract acceptance & -1 fail-closed refusal.
+    for ([_]u32{ DOWN_BM128_MAX_TOKENS, DOWN_BM128_MAX_TOKENS + 1, 18432 }) |m_border| {
+        const ta_b: u32 = m_border * 8;
+        const nb_b: u32 = ceilDivPos(ta_b, mg.ROUTE_BLOCK_SIZE);
+        const bound_b = maxActiveTilesBound(ta_b, 256);
+        const m128_b = maxActiveTilesBoundBm128(ta_b, 256);
+        const m64_b = maxActiveTilesBoundBm64(ta_b, 256);
+        try std.testing.expectEqual(m128_b + 1 + m64_b, bound_b);
+
+        const r_ok: op_contract.Facts(RouteArg) = .init(.{
+            .r_inds = try fakeFacts(.uint32, &.{@intCast(ta_b)}, 70),
+            .counts = try fakeFacts(.uint32, &.{@intCast(nb_b * 256)}, 71),
+            .offsets = try fakeFacts(.uint32, &.{@intCast(nb_b * 256)}, 72),
+            .tiles = try fakeFacts(.uint32, &.{ @intCast(bound_b), 4 }, 73),
+            .tile_count = try fakeFacts(.uint32, &.{1}, 74),
+            .inv_order = try fakeFacts(.uint32, &.{@intCast(ta_b)}, 75),
+            .row_map = try fakeFacts(.uint32, &.{@intCast(ta_b)}, 76),
+        });
+        _ = try op_contract.validate(&ROUTE_CONTRACT, .metal, &r_ok, .{ .num_experts = 256, .topk = 8 });
+        var r_short = r_ok;
+        r_short.set(.tiles, try fakeFacts(.uint32, &.{ @intCast(bound_b - 1), 4 }, 73));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&ROUTE_CONTRACT, .metal, &r_short, .{ .num_experts = 256, .topk = 8 }));
+
+        const plan_b: MoePrefillRoutePlan = .{
+            .num_tokens = m_border,
+            .topk = 8,
+            .total_assignments = ta_b,
+            .num_experts = 256,
+            .max_active_tiles = bound_b,
+        };
+        const dn_b: op_contract.Facts(CompactArg) = .init(.{
+            .x = try fakeFacts(.bfloat16, &.{ @intCast(ta_b), 64 }, 80),
+            .w_q = try fakeFacts(.uint32, &.{ 256, 128, 8 }, 81),
+            .w_s = try fakeFacts(.bfloat16, &.{ 256, 128, 1 }, 82),
+            .w_b = try fakeFacts(.bfloat16, &.{ 256, 128, 1 }, 83),
+            .tiles = try fakeFacts(.uint32, &.{ @intCast(bound_b), 4 }, 84),
+            .tile_count = try fakeFacts(.uint32, &.{1}, 85),
+            .row_map = null,
+            .sigtab = null,
+            .y = try fakeFacts(.bfloat16, &.{ @intCast(ta_b), 128 }, 86),
+        });
+        const v_b = try op_contract.validate(&COMPACT_DOWN_CONTRACT, .metal, &dn_b, .{ .plan = plan_b, .pair_swiglu = false });
+        try std.testing.expectEqual(if (m_border <= DOWN_BM128_MAX_TOKENS) m128_b else m64_b, v_b.dims.grid_y);
+        var dn_short = dn_b;
+        dn_short.set(.tiles, try fakeFacts(.uint32, &.{ @intCast(bound_b - 1), 4 }, 84));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&COMPACT_DOWN_CONTRACT, .metal, &dn_short, .{ .plan = plan_b, .pair_swiglu = false }));
+    }
 
     // B1 fail-closed bundle/policy mismatch guard on both sides of DOWN_BM128_MAX_TOKENS:
     // DOWN_BM64_BUNDLE at M=1024 and DOWN_BUNDLE at M=1025 must both fail closed.

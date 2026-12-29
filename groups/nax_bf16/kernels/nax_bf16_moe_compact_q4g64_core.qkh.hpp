@@ -557,6 +557,25 @@ struct NaxBf16MoeCompactQ4G64Core {
         const metal::vec<float, 4> c01_lo(c01[0], c01[1], c01[2], c01[3]);
         const metal::vec<float, 4> c01_hi(c01[4], c01[5], c01[6], c01[7]);
 
+        if constexpr (!kDoubleBuf) {
+            const metal::vec<float, 4> c10_lo(c10[0], c10[1], c10[2], c10[3]);
+            const metal::vec<float, 4> c10_hi(c10[4], c10[5], c10[6], c10[7]);
+            const metal::vec<float, 4> c11_lo(c11[0], c11[1], c11[2], c11[3]);
+            const metal::vec<float, 4> c11_hi(c11[4], c11[5], c11[6], c11[7]);
+
+            const int lr00 = 0 + int(fc.y);
+            const int lr01 = 8 + int(fc.y);
+            const int lr10 = 16 + int(fc.y);
+            const int lr11 = 24 + int(fc.y);
+            const int out_col = out_col_base + int(fc.x);
+
+            storeDownRow<Store>(b, row_start, tm, lr00, rows_left, ldy, out_col, c00_lo, c01_lo);
+            storeDownRow<Store>(b, row_start, tm, lr01, rows_left, ldy, out_col, c00_hi, c01_hi);
+            storeDownRow<Store>(b, row_start, tm, lr10, rows_left, ldy, out_col, c10_lo, c11_lo);
+            storeDownRow<Store>(b, row_start, tm, lr11, rows_left, ldy, out_col, c10_hi, c11_hi);
+            return;
+        }
+
         const int lr00 = 0 + int(fc.y);
         const int lr01 = 8 + int(fc.y);
         const int lr10 = 16 + int(fc.y);
@@ -577,7 +596,7 @@ struct NaxBf16MoeCompactQ4G64Core {
         } else {
             storeDownRow<Store>(b, row_start, tm, lr00, rows_left, ldy, out_col, c00_lo, c01_lo);
             storeDownRow<Store>(b, row_start, tm, lr01, rows_left, ldy, out_col, c00_hi, c01_hi);
-            if (!kDoubleBuf || has_hi_m) {
+            if (has_hi_m) {
                 const metal::vec<float, 4> c10_lo(c10[0], c10[1], c10[2], c10[3]);
                 const metal::vec<float, 4> c10_hi(c10[4], c10[5], c10[6], c10[7]);
                 const metal::vec<float, 4> c11_lo(c11[0], c11[1], c11[2], c11[3]);
