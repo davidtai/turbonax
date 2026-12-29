@@ -264,15 +264,18 @@ pub fn kernelRowsForM(family: RowFamily, m_rows: u32) u32 {
     };
 }
 
-/// The row counts of the single Q8-G64 kernels. A model that calls `encodeQ8G64Fc` with any row
-/// count runs `prewarmQ8G64Fc` for each of these at load.
+/// For each single Q8-G64 kernel, the smallest served row count that runs it. A model that calls
+/// `encodeQ8G64Fc` with any row count runs `prewarmQ8G64Fc` for each of these at load.
 pub const Q8G64_KERNEL_ROWS = blk: {
-    var rows: []const u32 = &.{};
+    var kernels: []const u32 = &.{};
+    var served: []const u32 = &.{};
     for (1..17) |m| {
         const r = kernelRowsForM(.q8_single, m);
-        if (std.mem.indexOfScalar(u32, rows, r) == null) rows = rows ++ &[_]u32{r};
+        if (std.mem.indexOfScalar(u32, kernels, r) != null) continue;
+        kernels = kernels ++ &[_]u32{r};
+        served = served ++ &[_]u32{m};
     }
-    break :blk rows[0..rows.len].*;
+    break :blk served[0..served.len].*;
 };
 
 /// Single owner for the M=1 single-matrix Q8-G64 column-tile width (`RPS in {1, 4}`) used by BOTH
@@ -998,7 +1001,8 @@ test "row_exact_qmv: kernel rows of every family for 1 to 16 rows, and the Q8 li
             try std.testing.expectEqual(rows, kernelRowsForM(family, @intCast(m)));
         }
     }
-    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 4, 5, 6, 7, 8 }, &Q8G64_KERNEL_ROWS);
+    // `prewarmQ8G64Fc` takes a served row count, so 8 would prepare the kernel of 4 rows; 15 runs the one of 8.
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3, 5, 6, 7, 15 }, &Q8G64_KERNEL_ROWS);
 }
 
 test "row_exact_qmv: fail-closed byte_offset alignment validation" {
