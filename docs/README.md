@@ -71,6 +71,7 @@ same int8 units, and a model can hold a HINT8 trunk beside HINT4 experts.
 | `HINT8-RF` | The same rotation with one f32 scale per row (`I8-H<h>-RF`); the form of the `hint8-rf` pack | [formats/hint8.md](formats/hint8.md) |
 | `HINT4` | 4-bit codes decoded by a lookup table to int8, one f32 scale per 256-value block; variants HINT4M, HINT4L and HINT4XL | [formats/hint4.md](formats/hint4.md) |
 | `HINT4 v2` | Table-free 4-bit codes decoded by an IEEE-half bit formula plus per-group 8-bit scale/shift (`16s × 16d`, `4.625 bpw`, `#268`) | [formats/hint4-v2.md](formats/hint4-v2.md) |
+| `HINT v2` | The family of `HINT4 v2` at 3, 4, 5 and 6 bits, with one formula and one packing rule. The 3-, 5- and 6-bit members are candidates without serving kernels | [formats/hint-v2.md](formats/hint-v2.md) |
 
 ### Row scales or block scales
 
