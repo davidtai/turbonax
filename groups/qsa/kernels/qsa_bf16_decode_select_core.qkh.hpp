@@ -911,14 +911,12 @@ struct SparseDecodeMergeCore {
             constexpr int SLOTS = (NS + 31) / 32;
             float ms[SLOTS], ls[SLOTS];
             float M = -INFINITY;
-            bool m_ok = true;
 #pragma clang loop unroll(full)
             for (int s_i = 0; s_i < SLOTS; ++s_i) {
                 const int j = int(lane) + s_i * 32;
                 const long r_i = long(head) * long(NS) + long(j);
                 ms[s_i] = (j < NS) ? Loader::load_pml(b, r_i * 2l) : -INFINITY;
                 ls[s_i] = (j < NS) ? Loader::load_pml(b, r_i * 2l + 1l) : 0.0f;
-                m_ok &= ::qs_hooks::QsSplitAttnRule::ml_ok(ms[s_i], ls[s_i]);
                 if (ls[s_i] > 0.0f) M = metal::max(M, ms[s_i]);
             }
             M = simd_max(M);
@@ -930,7 +928,7 @@ struct SparseDecodeMergeCore {
                 if (j < NS) wts[j] = w;
                 Z += w * ls[s_i];
             }
-            Z = simd_sum(m_ok ? Z : qs_qnan_f32());
+            Z = simd_sum(Z);
             if (lane == 0u) zsum[0] = ::qs_hooks::QsSplitAttnRule::merge_denom(Z, true);
         }
         threadgroup_barrier(metal::mem_flags::mem_threadgroup);

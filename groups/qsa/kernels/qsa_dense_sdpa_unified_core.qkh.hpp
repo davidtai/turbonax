@@ -489,22 +489,14 @@ struct AttnDenseSdpaUnifiedChainsCore {
         if constexpr (kPlan == 1) {
             device float* outs = reinterpret_cast<device float*>(b.qs__op_outs);
             const size_t c0 = size_t(row * h_total + head0) * size_t(kStride) + size_t(first);
-            if (lane == 0u) {
-                const ::qs_hooks::QsSplitAttnRule::MlPair ml0 = ::qs_hooks::QsSplitAttnRule::canonical_ml(max0, sum0);
-                maxs[c0] = ml0.m;
-                sums[c0] = ml0.l;
-            }
+            if (lane == 0u) { maxs[c0] = max0; sums[c0] = sum0; }
             const uint l2 = lane << 1;
             device float4* outs4_0 = reinterpret_cast<device float4*>(outs + c0 * size_t(kD));
             outs4_0[l2 + 0u] = o0.lo;
             outs4_0[l2 + 1u] = o0.hi;
             if constexpr (kHpt == 2) {
                 const size_t c1 = size_t(row * h_total + head0 + 1) * size_t(kStride) + size_t(first);
-                if (lane == 0u) {
-                    const ::qs_hooks::QsSplitAttnRule::MlPair ml1 = ::qs_hooks::QsSplitAttnRule::canonical_ml(max1, sum1);
-                    maxs[c1] = ml1.m;
-                    sums[c1] = ml1.l;
-                }
+                if (lane == 0u) { maxs[c1] = max1; sums[c1] = sum1; }
                 device float4* outs4_1 = reinterpret_cast<device float4*>(outs + c1 * size_t(kD));
                 outs4_1[l2 + 0u] = o1.lo;
                 outs4_1[l2 + 1u] = o1.hi;
@@ -513,9 +505,8 @@ struct AttnDenseSdpaUnifiedChainsCore {
             device bfloat* partials = reinterpret_cast<device bfloat*>(b.qs__op_partials);
             const size_t c = size_t(row * h_total + head0) * size_t(kStride) + size_t(first);
             if (lane == 0u) {
-                const ::qs_hooks::QsSplitAttnRule::MlPair ml0 = ::qs_hooks::QsSplitAttnRule::canonical_ml(max0, sum0);
-                sums[c] = ml0.l;
-                maxs[c] = ml0.m;
+                sums[c] = sum0;
+                maxs[c] = max0;
             }
             const size_t pb = c * size_t(kD) + size_t(lane) * size_t(kPt);
             // 8-byte aligned coalesced `vec<bfloat, 4>` stores (validated in `op_contract`).
@@ -633,7 +624,8 @@ struct AttnDenseSdpaUnifiedCombineCore {
                 const float sum_lane = sums[c0 + simd_lid];
                 const float new_max = qs_simd_max_nan_f32(max_score);
                 const float factor = metal::fast::exp(max_score - new_max);
-                const float sum_exp = ::qs_hooks::QsSplitAttnRule::merge_denom(metal::simd_sum(sum_lane * factor), true);
+                // `sum_exp` is bounded by `n_keys <= 16384` (never overflows); `NaN` and `0/0` propagate via `finish`.
+                const float sum_exp = metal::simd_sum(sum_lane * factor);
 
                 const uint dl0 = d4 * 4u;
                 smem[(dl0 + 0u) * 32u + p1_swz_bank(dl0 + 0u, ch0)] = v0.x;
@@ -679,7 +671,7 @@ struct AttnDenseSdpaUnifiedCombineCore {
                 sum_exp += f1 * sp[simd_lid + 1u * uint(BN)];
                 sum_exp += f2 * sp[simd_lid + 2u * uint(BN)];
                 sum_exp += f3 * sp[simd_lid + 3u * uint(BN)];
-                sum_exp = ::qs_hooks::QsSplitAttnRule::merge_denom(metal::simd_sum(sum_exp), true);
+                sum_exp = metal::simd_sum(sum_exp);
 
                 const uint d0 = simd_lid * 2u;
                 const uint d1 = d0 + 1u;
@@ -759,7 +751,8 @@ struct AttnDenseSdpaUnifiedCombineCore {
                 const float sum_lane = sums[c0 + simd_lid];
                 const float new_max = qs_simd_max_nan_f32(max_score);
                 const float factor = metal::fast::exp(max_score - new_max);
-                const float sum_exp = ::qs_hooks::QsSplitAttnRule::merge_denom(metal::simd_sum(sum_lane * factor), true);
+                // `sum_exp` is bounded by `n_keys <= 16384` (never overflows); `NaN` and `0/0` propagate via `finish`.
+                const float sum_exp = metal::simd_sum(sum_lane * factor);
 
                 const uint lane_hi = simd_lid >> 4;
                 const uint d4 = simd_lid & 15u;
@@ -825,7 +818,7 @@ struct AttnDenseSdpaUnifiedCombineCore {
                 sum_exp += f1 * sp[simd_lid + 1u * uint(BN)];
                 sum_exp += f2 * sp[simd_lid + 2u * uint(BN)];
                 sum_exp += f3 * sp[simd_lid + 3u * uint(BN)];
-                sum_exp = ::qs_hooks::QsSplitAttnRule::merge_denom(metal::simd_sum(sum_exp), true);
+                sum_exp = metal::simd_sum(sum_exp);
 
                 const uint d0 = simd_lid * 2u;
                 const uint d1 = d0 + 1u;

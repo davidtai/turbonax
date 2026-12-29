@@ -120,12 +120,12 @@ struct Dflash2AttnMergeLoader {
         const qs_u32 rows = ctx.qs__op_rows;
 
         float gmax = -INFINITY;
-        bool all_ok = true;
+        bool bad = false;
         for (qs_u32 sp = 0u; sp < splits; ++sp) {
             const qs_u64 ml_idx = ((qs_u64)sp * (qs_u64)rows + (qs_u64)row) * 2ull;
             const float m_sp = ctx.qs__op_ml[ml_idx];
             const float s_sp = ctx.qs__op_ml[ml_idx + 1ull];
-            all_ok &= ::qs_hooks::QsSplitAttnRule::ml_ok(m_sp, s_sp);
+            bad |= ::qs_hooks::QsSplitAttnRule::ml_bad(m_sp, s_sp);
             if (s_sp > 0.0f && m_sp > gmax) {
                 gmax = m_sp;
             }
@@ -135,20 +135,17 @@ struct Dflash2AttnMergeLoader {
         for (qs_u32 sp = 0u; sp < splits; ++sp) {
             const qs_u64 off = (qs_u64)sp * (qs_u64)rows + (qs_u64)row;
             const float s_sp = ctx.qs__op_ml[off * 2ull + 1ull];
-            const float w = (s_sp > 0.0f)
-                ?
+            if (s_sp > 0.0f) {
 #if defined(__METAL_VERSION__)
-                metal::fast::exp2(ctx.qs__op_ml[off * 2ull] - gmax)
+                const float w = metal::fast::exp2(ctx.qs__op_ml[off * 2ull] - gmax);
 #else
-                qs_exp2_f32(ctx.qs__op_ml[off * 2ull] - gmax)
+                const float w = qs_exp2_f32(ctx.qs__op_ml[off * 2ull] - gmax);
 #endif
-                : 0.0f;
-            den += s_sp * w;
-            if (s_sp != 0.0f) {
                 num += ctx.qs__op_part[off * 128ull + (qs_u64)col] * w;
+                den += s_sp * w;
             }
         }
-        const float denom = ::qs_hooks::QsSplitAttnRule::merge_denom(den, all_ok);
+        const float denom = ::qs_hooks::QsSplitAttnRule::merge_denom(den, !bad);
         return ::qs_hooks::QsSplitAttnRule::finish(num, denom);
     }
 };

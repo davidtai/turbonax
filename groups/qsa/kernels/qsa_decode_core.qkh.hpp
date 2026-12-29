@@ -1068,7 +1068,6 @@ struct QsaDecodeMergeCore {
             float4 ms = float4(-INFINITY);
             float4 ls = float4(0.0f);
             float M = -INFINITY;
-            bool m_ok = true;
 #pragma clang loop unroll(full)
             for (int s_i = 0; s_i < SLOTS; ++s_i) {
                 const int j = (int)lane + s_i * 32;
@@ -1077,7 +1076,6 @@ struct QsaDecodeMergeCore {
                 const float lv = (j < NS) ? Loader::load_pml(b, r_i * 2l + 1l) : 0.0f;
                 ms[s_i] = mv;
                 ls[s_i] = lv;
-                m_ok &= ::qs_hooks::QsSplitAttnRule::ml_ok(mv, lv);
                 if (lv > 0.0f) M = metal::max(M, mv);
             }
             M = metal::simd_max(M);
@@ -1090,7 +1088,7 @@ struct QsaDecodeMergeCore {
                 if (j < NS) wts[j] = w;
                 Z += w * lv;
             }
-            Z = metal::simd_sum(m_ok ? Z : qs_qnan_f32());
+            Z = metal::simd_sum(Z);
             if (lane == 0u) zsum[0] = ::qs_hooks::QsSplitAttnRule::merge_denom(Z, true);
         }
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);

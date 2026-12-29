@@ -317,12 +317,6 @@ struct QsaDecodeMergeGateCore {
             const float m3 = (j3 < ns) ? pml[j3 * 2u] : -INFINITY;
             const float l3 = (j3 < ns) ? pml[j3 * 2u + 1u] : 0.0f;
 
-            const bool m_ok =
-                ::qs_hooks::QsSplitAttnRule::ml_ok(m0, l0) &
-                ::qs_hooks::QsSplitAttnRule::ml_ok(m1, l1) &
-                ::qs_hooks::QsSplitAttnRule::ml_ok(m2, l2) &
-                ::qs_hooks::QsSplitAttnRule::ml_ok(m3, l3);
-
             float M = -INFINITY;
             if (l0 > 0.0f) M = qs_max_nan_f32(M, m0);
             if (l1 > 0.0f) M = qs_max_nan_f32(M, m1);
@@ -344,7 +338,7 @@ struct QsaDecodeMergeGateCore {
             Z += w1 * l1;
             Z += w2 * l2;
             Z += w3 * l3;
-            Z = metal::simd_sum(m_ok ? Z : qs_qnan_f32());
+            Z = metal::simd_sum(Z);
             if (lane == 0u) {
                 zsum[0] = ::qs_hooks::QsSplitAttnRule::merge_denom(Z, true);
                 // `lane == 0u` holds `j2 == 64u`: save `l64` in existing 528 B SMEM padding so the

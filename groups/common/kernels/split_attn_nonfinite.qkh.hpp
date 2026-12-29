@@ -8,12 +8,16 @@
 //        - Empty split (finite `l == 0`, `m` finite sentinel or `-INFINITY`): `(-INFINITY, 0.0f)`.
 //        - Poisoned / invalid split (non-finite `m` or `l`, `l < 0`, or active non-finite `m`):
 //          `(-INFINITY, qNaN)`.
-//   2. Merge validation & denominator (`ml_ok`, `merge_denom`):
-//        - Every merge accumulates `Z += w * l` unconditionally over all splits so `l = NaN`
-//          propagates naturally via `0 * NaN = NaN`.
-//        - `ml_ok(m, l)` additionally catches direct-merge contract violations `(l == 0, m == NaN)`,
-//          `(l > 0, m non-finite)`, and `l < 0`.
-//        - `merge_denom(z, all_ml_ok)` turns non-finite `z` or `!all_ml_ok` into `qNaN`.
+//   2. Merge validation & denominator (`ml_bad`, `ml_ok`, `merge_denom`):
+//        - Producer-backed QSA decode merges (`QsaDecodeMergeCore`, `QsaDecodeMergeGateCore`,
+//          `SparseDecodeMergeCore`) accumulate `Z += w * l` unconditionally over all splits so
+//          producer-marked `(-INFINITY, qNaN)` propagates naturally via `0 * qNaN = NaN` with
+//          zero per-split checks in the `sg == 0` barrier path; `merge_denom(z, true)` turns
+//          non-finite `z` into `qNaN`.
+//        - Direct-merge validated paths (`Dflash2AttnMergeLoader`, `QsaSmallSMergeCore`,
+//          `AttnLaneMergeBf16Core`) additionally check `ml_bad(m, l)` / `ml_ok(m, l)` using
+//          bitwise IEEE-754 ops (zero selects, safe under safe and fast math modes) to catch
+//          non-canonical `(l == 0, m == NaN)`, `(l > 0, m non-finite)`, and `l < 0` or non-finite.
 //   3. Merge finish (`finish`, `finish_rcp`):
 //        - `finish(num, denom)` returns `num / denom` with NO zero test: when all visible scores
 //          were `-Inf` (or all splits empty), `Z == 0` and `num == 0` give `0 / 0 = NaN` (F1).
@@ -49,13 +53,21 @@ struct QsSplitAttnRule {
         return { -INFINITY, qs_qnan_f32() };
     }
 
-    /// Rule 3a: True iff a split `(m, l)` obeys the split-attention producer contract.
-    /// Uses bit-level checks (`qs_nonfinite.h`) so `-fmetal-math-mode=fast` cannot fold them away.
+    /// Rule 3a: True iff a split `(m, l)` violates the split-attention producer contract:
+    /// `l` non-finite or `< 0` (allows `+/-0.0f`), `m` NaN, or `l > 0` with non-finite `m`.
+    /// Pure bitwise IEEE-754 ops (zero selects) immune to `-fmetal-math-mode=fast`.
+    static QS_DEVICE QS_FORCEINLINE bool ml_bad(float m, float l) {
+        const qs_u32 um = qs_f32_to_bits(m);
+        const qs_u32 ul = qs_f32_to_bits(l);
+        const bool l_bad = (ul >= 0x7F800000u) & (ul != 0x80000000u);
+        const bool m_nan = (um & 0x7FFFFFFFu) > 0x7F800000u;
+        const bool m_act_nf = (l > 0.0f) & ((um & 0x7F800000u) == 0x7F800000u);
+        return l_bad | m_nan | m_act_nf;
+    }
+
+    /// Rule 3a (positive form): True iff a split `(m, l)` obeys the split-attention contract.
     static QS_DEVICE QS_FORCEINLINE bool ml_ok(float m, float l) {
-        const bool m_not_nan = !qs_isnan_f32(m);
-        const bool m_active_ok = !(l > 0.0f) || !qs_is_nonfinite_f32(m);
-        const bool l_nonneg = !(l < 0.0f);
-        return m_not_nan && m_active_ok && l_nonneg;
+        return !ml_bad(m, l);
     }
 
     /// Rule 3b: Finalize merged denominator `z` (`!all_ml_ok` or non-finite `z` -> `qNaN`).

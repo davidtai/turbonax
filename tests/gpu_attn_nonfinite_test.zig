@@ -872,14 +872,26 @@ test "gpu-attn-nonfinite: Merge contract (L1) across QsaDecodeMerge, MergeGate, 
     defer arena.deinit();
 
     const L1Case = struct { label: []const u8, m: f32, l: f32, clear_row: bool };
+    // Producer-backed QSA decode merges (`QsaDecodeMerge`, `MergeGate`, `SparseDecodeMerge`) rely on
+    // Rule 1 `canonical_ml` marking poisoned splits as `(-Inf, qNaN)` + unconditional `Z += w * l`
+    // (`0 * qNaN = NaN`) + `merge_denom` + `finish` (zero per-split `ml_ok` in the `sg == 0` path).
+    const canonical_merge_cases = [_]L1Case{
+        .{ .label = "Rule1 poisoned (-Inf, qNaN)", .m = -std.math.inf(f32), .l = std.math.nan(f32), .clear_row = false },
+        .{ .label = "l=+Inf", .m = 0.25, .l = std.math.inf(f32), .clear_row = false },
+        .{ .label = "l=-Inf", .m = 0.25, .l = -std.math.inf(f32), .clear_row = false },
+        .{ .label = "m=NaN,l=1", .m = std.math.nan(f32), .l = 1.0, .clear_row = false },
+        .{ .label = "m=+Inf,l=1", .m = std.math.inf(f32), .l = 1.0, .clear_row = false },
+        .{ .label = "all-empty (F1/Rule3)", .m = -std.math.inf(f32), .l = 0.0, .clear_row = true },
+    };
     const l1_cases = [_]L1Case{
         .{ .label = "m=NaN,l=0 (L1)", .m = std.math.nan(f32), .l = 0.0, .clear_row = false },
         .{ .label = "m=-Inf,l=1 (L1)", .m = -std.math.inf(f32), .l = 1.0, .clear_row = false },
+        .{ .label = "l=-1 (L1)", .m = 0.25, .l = -1.0, .clear_row = false },
         .{ .label = "l=-Inf (L1)", .m = 0.25, .l = -std.math.inf(f32), .clear_row = false },
         .{ .label = "all-empty (F1/Rule3)", .m = -std.math.inf(f32), .l = 0.0, .clear_row = true },
     };
 
-    // 1) QsaDecodeMergeCore (NS=64)
+    // 1) QsaDecodeMergeCore (NS=64) + unconditional-Z mutant
     {
         try arena.reset();
         const plan = try qsa.decode.QsaDecodeSplitPlan.init(2048, 512, 4);
@@ -902,7 +914,7 @@ test "gpu-attn-nonfinite: Merge contract (L1) across QsaDecodeMerge, MergeGate, 
         const base = try allocator.dupe(u16, out.hostSlice(u16).?);
         defer allocator.free(base);
 
-        for (l1_cases) |tc| {
+        for (canonical_merge_cases) |tc| {
             for ([_]usize{ 1, ns - 1 }) |sp| {
                 @memcpy(pml.hostSlice(f32).?, pml_clean);
                 const ps = pml.hostSlice(f32).?;
@@ -925,6 +937,29 @@ test "gpu-attn-nonfinite: Merge contract (L1) across QsaDecodeMerge, MergeGate, 
                 }
             }
         }
+
+        // Rule 3 mutant: skipping `Z += w * lv` when `lv <= 0` lets Rule 1 `(-Inf, qNaN)` escape finite!
+        {
+            const mut_m = try compilePatchedBundleFc(
+                allocator,
+                &ctx,
+                try plan.mergeBundle(),
+                &.none,
+                "qsa_merge_skip_z_revert",
+                "Z += w * lv;",
+                "if (lv > 0.0f) Z += w * lv;",
+            );
+            @memcpy(pml.hostSlice(f32).?, pml_clean);
+            pml.hostSlice(f32).?[(4 * ns + 1) * 2 + 0] = -std.math.inf(f32);
+            pml.hostSlice(f32).?[(4 * ns + 1) * 2 + 1] = std.math.nan(f32);
+            const mp: qsa.graphs.DecodeMergeParams = .{ .hq = @intCast(hq) };
+            var cb_m = try ctx.beginCommandBuffer(false);
+            var enc_m = try cb_m.beginCompute();
+            try dispatchRawPso(&enc_m, mut_m, &.{ pacc, pml }, &.{out}, qsa.graphs.DecodeMergeParams, &mp, .{ @intCast(hq), 1, 1 }, .{ 256, 1, 1 });
+            enc_m.end();
+            _ = try cb_m.commitAndWait();
+            try expectRowAnyFinite(out.hostSlice(u16).?, 4 * d, d, "qsa_merge_skip_z_revert");
+        }
     }
 
     // 2) QsaDecodeMergeGateCore (both .bf16 and .fwht256_rot stores, NS=65)
@@ -938,7 +973,7 @@ test "gpu-attn-nonfinite: Merge contract (L1) across QsaDecodeMerge, MergeGate, 
         const pml = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(hq), @intCast(ns), 2 }, .float32);
         const gate_in = try arena.allocTensor(&.{ @intCast(m_rows), 4096 }, .bfloat16);
         const out = try arena.allocTensor(&.{ @intCast(m_rows), 4096 }, .bfloat16);
-        fillPaccPml(pacc.hostSlice(f32).?, pml.hostSlice(f32).?, m_rows * hq, ns, d, @as(u64, 0xF4_7100) + @intFromEnum(epi));
+        fillPaccPml(pacc.hostSlice(f32).?, pml.hostSlice(f32).?, m_rows * hq, ns, d, @as(u64, 0xF4_7100) + @backingInt(epi));
         @memset(gate_in.hostSlice(u16).?, BF16_POS_ONE);
         const pml_clean = try allocator.dupe(f32, pml.hostSlice(f32).?);
         defer allocator.free(pml_clean);
@@ -963,7 +998,7 @@ test "gpu-attn-nonfinite: Merge contract (L1) across QsaDecodeMerge, MergeGate, 
         defer allocator.free(base);
 
         const tgt_slot: usize = 1 * hq + 5;
-        for (l1_cases) |tc| {
+        for (canonical_merge_cases) |tc| {
             for ([_]usize{ 1, ns - 1 }) |sp| {
                 @memcpy(pml.hostSlice(f32).?, pml_clean);
                 const ps = pml.hostSlice(f32).?;
@@ -1014,7 +1049,7 @@ test "gpu-attn-nonfinite: Merge contract (L1) across QsaDecodeMerge, MergeGate, 
         const base = try allocator.dupe(u16, out.hostSlice(u16).?);
         defer allocator.free(base);
 
-        for (l1_cases) |tc| {
+        for (canonical_merge_cases) |tc| {
             @memcpy(pml.hostSlice(f32).?, pml_clean);
             const ps = pml.hostSlice(f32).?;
             if (tc.clear_row) {
@@ -1087,7 +1122,7 @@ test "gpu-attn-nonfinite: Merge contract (L1) across QsaDecodeMerge, MergeGate, 
         }
     }
 
-    // 5) Dflash2AttnMergeLoader: L1 contract + Rule 3 natural-NaN proof (all_ok deleted mutant still propagates l=NaN!)
+    // 5) Dflash2AttnMergeLoader: L1 contract + Pass-1 bitwise `ml_bad` mutant
     {
         try arena.reset();
         const pso_merge = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.dispatch.attn_merge_bundle);
@@ -1149,34 +1184,17 @@ test "gpu-attn-nonfinite: Merge contract (L1) across QsaDecodeMerge, MergeGate, 
             }
         }
 
-        // Rule 3 mutant A: delete `all_ok` check in Dflash2AttnMergeLoader -> `l = NaN` MUST STILL give NaN via unconditional `den += s_sp * w`!
+        // Rule 3 mutant: deleting pass-1 `ml_bad` lets `l = NaN` escape finite (proves pass-1 check is live!).
         {
-            const pso_no_ok = try compilePatchedBundleFc(
+            const mut_pso = try compilePatchedBundleFc(
                 allocator,
                 &ctx,
                 dflash2.dispatch.attn_merge_bundle,
                 &.none,
-                "df2_merge_no_all_ok",
-                "all_ok &= ::qs_hooks::QsSplitAttnRule::ml_ok(m_sp, s_sp);",
+                "df2_merge_no_ml_bad",
+                "bad |= ::qs_hooks::QsSplitAttnRule::ml_bad(m_sp, s_sp);",
                 "(void)m_sp; (void)s_sp;",
             );
-            @memcpy(ml.hostSlice(f32).?, ml_clean);
-            ml.hostSlice(f32).?[(1 * rows + 3) * 2 + 1] = std.math.nan(f32);
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            try dflash2.dispatch.encodeAttnMergeWithPso(&enc, pso_no_ok, .{ .splits = splits, .rows = rows }, part, ml, out_m);
-            enc.end();
-            _ = try cb.commitAndWait();
-            try expectRowNonFinite(out_m.hostSlice(u16).?, 3 * d, d, "df2_merge Rule3 l=NaN with all_ok deleted");
-        }
-        // Rule 3 mutant B: revert `den += s_sp * w;` behind `if (s_sp > 0.0f)` + delete `all_ok` -> l=NaN turns finite (proves Rule 3 is tested!).
-        {
-            const src0 = dflash2.dispatch.attn_merge_bundle.msl_source.?;
-            const p1 = try applyUniquePatch(allocator, src0, "df2_r3_p1", "all_ok &= ::qs_hooks::QsSplitAttnRule::ml_ok(m_sp, s_sp);", "(void)m_sp; (void)s_sp;");
-            defer allocator.free(p1);
-            const p2 = try applyUniquePatch(allocator, p1, "df2_r3_p2", "den += s_sp * w;", "if (s_sp > 0.0f) den += s_sp * w;");
-            defer allocator.free(p2);
-            const mut_pso = try ctx.pipelines.getOrCompileLangFc(ctx.dev, .msl, p2, dflash2.dispatch.attn_merge_bundle.fn_name_z, dflash2.dispatch.attn_merge_bundle.math_mode, &.none);
             @memcpy(ml.hostSlice(f32).?, ml_clean);
             ml.hostSlice(f32).?[(1 * rows + 3) * 2 + 1] = std.math.nan(f32);
             var cb = try ctx.beginCommandBuffer(false);
@@ -1184,7 +1202,7 @@ test "gpu-attn-nonfinite: Merge contract (L1) across QsaDecodeMerge, MergeGate, 
             try dflash2.dispatch.encodeAttnMergeWithPso(&enc, mut_pso, .{ .splits = splits, .rows = rows }, part, ml, out_m);
             enc.end();
             _ = try cb.commitAndWait();
-            try expectRowAnyFinite(out_m.hostSlice(u16).?, 3 * d, d, "df2_merge_skip_den_revert");
+            try expectRowAnyFinite(out_m.hostSlice(u16).?, 3 * d, d, "df2_merge_no_ml_bad");
         }
     }
 }
@@ -1752,9 +1770,22 @@ test "gpu-attn-nonfinite: F1 (Q=-Inf & K=-Inf) and F2 (-3.2e38 sentinel) on QsaS
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
             _ = try qsa.legacy_qsa.encodeTreeDecodeParts(ctx.dev, &ctx.pipelines, &enc, .{
-                .q = q, .hk = hk, .hv = hv, .nk = nk, .nv = nv, .blocks = blocks, .anc_mask = anc,
-                .pacc = pacc, .pml = pml, .p0 = p0, .ratio = 4, .scale = 1.0 / 16.0, .nb_blk_limit = 4,
-                .ns = ns, .ch = 32, .tree_mode = tree_mode,
+                .q = q,
+                .hk = hk,
+                .hv = hv,
+                .nk = nk,
+                .nv = nv,
+                .blocks = blocks,
+                .anc_mask = anc,
+                .pacc = pacc,
+                .pml = pml,
+                .p0 = p0,
+                .ratio = 4,
+                .scale = 1.0 / 16.0,
+                .nb_blk_limit = 4,
+                .ns = ns,
+                .ch = 32,
+                .tree_mode = tree_mode,
             });
             enc.memoryBarrierBuffers();
             _ = try qsa.verify_tree_sdpa.encodeSmallSMergeWithPso(&enc, pso_merge, .{ .pacc = pacc, .pml = pml, .out = out });
@@ -1776,9 +1807,22 @@ test "gpu-attn-nonfinite: F1 (Q=-Inf & K=-Inf) and F2 (-3.2e38 sentinel) on QsaS
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
             _ = try qsa.legacy_qsa.encodeTreeDecodeParts(ctx.dev, &ctx.pipelines, &enc, .{
-                .q = q, .hk = hk, .hv = hv, .nk = nk, .nv = nv, .blocks = blocks, .anc_mask = anc,
-                .pacc = pacc, .pml = pml, .p0 = p0, .ratio = 4, .scale = 0.6931471805599453, .nb_blk_limit = 4,
-                .ns = ns, .ch = 32, .tree_mode = tree_mode,
+                .q = q,
+                .hk = hk,
+                .hv = hv,
+                .nk = nk,
+                .nv = nv,
+                .blocks = blocks,
+                .anc_mask = anc,
+                .pacc = pacc,
+                .pml = pml,
+                .p0 = p0,
+                .ratio = 4,
+                .scale = 0.6931471805599453,
+                .nb_blk_limit = 4,
+                .ns = ns,
+                .ch = 32,
+                .tree_mode = tree_mode,
             });
             enc.memoryBarrierBuffers();
             _ = try qsa.verify_tree_sdpa.encodeSmallSMergeWithPso(&enc, pso_merge, .{ .pacc = pacc, .pml = pml, .out = out });
@@ -1901,9 +1945,23 @@ test "gpu-attn-nonfinite: QsaTreeDecSoloMultiqCore (q_len=2..8) K=NaN/+Inf, part
                 anc.hostSlice(u32).?[w] = (@as(u32, 1) << @intCast(w + 1)) - 1;
             }
             const spec: ts.TreeDecSoloSpec = .{
-                .qb = q, .nkb = nk, .nvb = nv, .blkb = blk, .ancb = anc, .hk0 = hk, .hv0 = hv,
-                .pacc = pacc, .pml = pml, .ratio = 4, .scale = 1.0 / 16.0, .m_chunk = q_len,
-                .q_len = q_len, .p0 = p0, .nk_len = q_len, .tree_mode = false, .kb = kb,
+                .qb = q,
+                .nkb = nk,
+                .nvb = nv,
+                .blkb = blk,
+                .ancb = anc,
+                .hk0 = hk,
+                .hv0 = hv,
+                .pacc = pacc,
+                .pml = pml,
+                .ratio = 4,
+                .scale = 1.0 / 16.0,
+                .m_chunk = q_len,
+                .q_len = q_len,
+                .p0 = p0,
+                .nk_len = q_len,
+                .tree_mode = false,
+                .kb = kb,
             };
 
             // Baseline
@@ -2012,9 +2070,23 @@ test "gpu-attn-nonfinite: QsaTreeDecSoloMultiqCore (q_len=2..8) K=NaN/+Inf, part
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
             _ = try ts.encodeTreeDecSoloMultiqWithPso(&enc, pso_solo, .{
-                .qb = q, .nkb = nk, .nvb = nv, .blkb = blk, .ancb = anc, .hk0 = hk, .hv0 = hv,
-                .pacc = pacc, .pml = pml, .ratio = 4, .scale = 1.0 / 16.0, .m_chunk = q_len,
-                .q_len = q_len, .p0 = p0, .nk_len = q_len, .tree_mode = false, .kb = kb,
+                .qb = q,
+                .nkb = nk,
+                .nvb = nv,
+                .blkb = blk,
+                .ancb = anc,
+                .hk0 = hk,
+                .hv0 = hv,
+                .pacc = pacc,
+                .pml = pml,
+                .ratio = 4,
+                .scale = 1.0 / 16.0,
+                .m_chunk = q_len,
+                .q_len = q_len,
+                .p0 = p0,
+                .nk_len = q_len,
+                .tree_mode = false,
+                .kb = kb,
             });
             enc.memoryBarrierBuffers();
             _ = try ts.encodeSmallSMergeWithPso(&enc, pso_merge, .{ .pacc = pacc, .pml = pml, .out = out });
@@ -2069,9 +2141,23 @@ test "gpu-attn-nonfinite: QsaTreeDecSoloMultiqCore (q_len=2..8) K=NaN/+Inf, part
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
             _ = try ts.encodeTreeDecSoloMultiqWithPso(&enc, pso_solo, .{
-                .qb = q, .nkb = nk, .nvb = nv, .blkb = blk, .ancb = anc, .hk0 = hk, .hv0 = hv,
-                .pacc = pacc, .pml = pml, .ratio = 4, .scale = 0.6931471805599453, .m_chunk = q_len,
-                .q_len = q_len, .p0 = p0, .nk_len = q_len, .tree_mode = false, .kb = kb,
+                .qb = q,
+                .nkb = nk,
+                .nvb = nv,
+                .blkb = blk,
+                .ancb = anc,
+                .hk0 = hk,
+                .hv0 = hv,
+                .pacc = pacc,
+                .pml = pml,
+                .ratio = 4,
+                .scale = 0.6931471805599453,
+                .m_chunk = q_len,
+                .q_len = q_len,
+                .p0 = p0,
+                .nk_len = q_len,
+                .tree_mode = false,
+                .kb = kb,
             });
             enc.memoryBarrierBuffers();
             _ = try ts.encodeSmallSMergeWithPso(&enc, pso_merge, .{ .pacc = pacc, .pml = pml, .out = out });
@@ -2334,11 +2420,21 @@ test "gpu-attn-nonfinite: F1 (K=-Inf & Q=-Inf) on AttnDenseNaxCore (single-pass 
     for (0..kl) |pos| k.hostSlice(u16).?[(1 * kl + pos) * dk + 3] = BF16_NEG_INF;
 
     const meta1: attn.nax_attention.DenseNaxMeta = .{
-        .B = 1, .H = h, .HKV = hkv, .DK = dk, .qL = ql, .kL = kl, .wn = 1,
+        .B = 1,
+        .H = h,
+        .HKV = hkv,
+        .DK = dk,
+        .qL = ql,
+        .kL = kl,
+        .wn = 1,
         .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(dk))),
         .window = 0,
-        .do_causal = true, .has_sinks = false, .first_pass = true, .last_pass = false,
-        .kb_begin = 0, .kb_end = 1,
+        .do_causal = true,
+        .has_sinks = false,
+        .first_pass = true,
+        .last_pass = false,
+        .kb_begin = 0,
+        .kb_end = 1,
         .q_strides = .{ @intCast(h * ql * dk), @intCast(ql * dk), @intCast(dk) },
         .k_strides = .{ @intCast(hkv * kl * dk), @intCast(kl * dk), @intCast(dk) },
         .v_strides = .{ @intCast(hkv * kl * dv), @intCast(kl * dv), @intCast(dv) },

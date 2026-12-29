@@ -9,9 +9,9 @@
    - Empty split (`l == 0` finite and `m` finite sentinel or `-INFINITY`): stores `(-INFINITY, 0.0f)`.
    - Any other state (non-finite `m` or `l`, `l < 0`, active split with non-finite `m`): stores `(-INFINITY, qNaN)`.
 2. **Producer update**: every visible score reaches `l` via `exp2(s - m)` (or `exp(s - m)`). Zero-weight guards test only the score (`y == -INFINITY`) or lane mask, never `m` or `fmax` output.
-3. **Merge (`QsSplitAttnRule::ml_ok`, `merge_denom`, `finish`, `finish_rcp`)**:
-   - Every merge accumulates `Z += w * l` unconditionally over all splits so `l = NaN` propagates naturally via `0 * NaN = NaN`.
-   - `ml_ok(m, l)` validates `(m, l)` using bit-level checks (`qs_nonfinite.h`) so direct merge calls also reject `(l == 0, m == NaN)`, `(l > 0, m non-finite)`, and `l < 0`.
+3. **Merge (`QsSplitAttnRule::ml_bad`, `ml_ok`, `merge_denom`, `finish`, `finish_rcp`)**:
+   - Producer-backed QSA decode merges (`QsaDecodeMergeCore`, `QsaDecodeMergeGateCore`, `SparseDecodeMergeCore`) accumulate `Z += w * l` unconditionally so producer-marked `(-INFINITY, qNaN)` propagates via `0 * qNaN = NaN` with zero per-split checks in the `sg == 0` barrier path, then finalize `Z` via `merge_denom(Z, true)`. `AttnDenseSdpaUnifiedCombineCore` (`sum_exp <= n_keys <= 16384`) finalizes via `finish(v, sum_exp)` directly (`0 / 0 = NaN`, `v / NaN = NaN`).
+   - `Dflash2AttnMergeLoader` validates each split in pass 1 with bitwise `ml_bad(m, l)` (zero selects) and keeps a single `if (s_sp > 0.0f)` branch in pass 2; `QsaSmallSMergeCore` and `AttnLaneMergeBf16Core` validate with `ml_ok(m, l)`.
    - A merge may skip `pacc` accumulation only when `l == 0.0f`, never when `w == 0.0f`.
    - `finish(num, denom)` divides `num / denom` with no zero test (`0 / 0 = NaN` when all visible scores were `-Inf` or all splits empty).
 
