@@ -94,7 +94,7 @@ pub fn build(b: *std.Build) void {
         "precompile-metal",
         "Pass through to Quicksilver's AOT Metal shader precompiler (default: false)",
     ) orelse false;
-    const v2_filter = b.option([]const u8, "filter", "Run only tests whose names contain this text; a step without one fails");
+    const v2_filter = b.option([]const u8, "filter", "Run only tests whose names contain this text; a test step without one fails (name a step: the default step runs no tests)");
     const v2_filters: []const []const u8 = if (v2_filter) |f| b.dupeStrings(&.{f}) else &.{};
     const quantize_python = b.option(
         []const u8,
@@ -3134,7 +3134,8 @@ pub fn build(b: *std.Build) void {
 
 /// Passes `-Dfilter` to every test program that a top-level step runs, and fails the step when no test with that text in
 /// its name passed. Each program reports its own number, so one without a match is no failure by itself.
-fn requireFilterMatch(b: *std.Build, filter: []const u8) void {
+/// Call it at the end of `build`. Public for packages whose tests use `tools/strict_test_runner.zig` too.
+pub fn requireFilterMatch(b: *std.Build, filter: []const u8) void {
     var reports = std.AutoHashMap(*std.Build.Step.Run, std.Build.LazyPath).init(b.allocator);
     for (b.top_level_steps.values()) |tls| {
         var check: ?*std.Build.Step.Run = null;
