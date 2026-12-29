@@ -3518,12 +3518,15 @@ test "gpu-attn-nonfinite: All 9 split/dense producers obey QsSplitAttnRule (+Inf
             try arena.reset();
             const ql_w: u32 = 96;
             const kl_w: u32 = 96;
+            const bq_w: u32 = 64;
+            const nq_w: u32 = (ql_w + bq_w - 1) / bq_w;
+            const state_q_w: u32 = nq_w * bq_w;
             const qw = try arena.allocTensor(&.{ 1, @intCast(h_nax), @intCast(ql_w), @intCast(dk_nax) }, .bfloat16);
             const kw = try arena.allocTensor(&.{ 1, @intCast(hkv_nax), @intCast(kl_w), @intCast(dk_nax) }, .bfloat16);
             const vw = try arena.allocTensor(&.{ 1, @intCast(hkv_nax), @intCast(kl_w), @intCast(dk_nax) }, .bfloat16);
             const sw = try arena.allocTensor(&.{@intCast(h_nax)}, .bfloat16);
-            const sa = try arena.allocTensor(&.{@intCast(h_nax * ql_w * (dk_nax + 2))}, .float32);
-            const sb = try arena.allocTensor(&.{@intCast(h_nax * ql_w * (dk_nax + 2))}, .float32);
+            const sa = try arena.allocTensor(&.{@intCast(h_nax * state_q_w * (dk_nax + 2))}, .float32);
+            const sb = try arena.allocTensor(&.{@intCast(h_nax * state_q_w * (dk_nax + 2))}, .float32);
             const ow = try arena.allocTensor(&.{ 1, @intCast(h_nax), @intCast(ql_w), @intCast(dk_nax) }, .bfloat16);
             fillBf16Small(qw.hostSlice(u16).?, 0xA9_9101);
             fillBf16Small(kw.hostSlice(u16).?, 0xA9_9102);
@@ -3558,7 +3561,8 @@ test "gpu-attn-nonfinite: All 9 split/dense producers obey QsSplitAttnRule (+Inf
                 .o_strides = .{ @intCast(h_nax * ql_w * dk_nax), @intCast(ql_w * dk_nax), @intCast(dk_nax) },
             };
 
-            // Single-pass over keys [0..32) with window=8: rows 40..95 have window >= [33..40] outside [0..32) -> 0.0; rows 0..31 active -> NaN
+            // Single-pass over keys [0..32) with window=8: rows 0..38 hit [0..32) (row 38 hits k=31) -> NaN;
+            // rows 39..95 have window >= [32..39] outside [0..32) -> exact 0.0.
             {
                 var cb = try ctx.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
@@ -3566,12 +3570,13 @@ test "gpu-attn-nonfinite: All 9 split/dense producers obey QsSplitAttnRule (+Inf
                 enc.end();
                 _ = try cb.commitAndWait();
                 const got = ow.hostSlice(u16).?;
-                for (0..32) |rr| for (got[rr * dk_nax .. (rr + 1) * dk_nax]) |b| try std.testing.expect(!isBf16NonFinite(b));
-                for (1..4) |hh| for (0..32) |rr| try expectRowNaN(got, (hh * ql_w + rr) * dk_nax, dk_nax, "P9 AttnDenseNax window 1-pass active -> NaN");
-                for (0..4) |hh| for (40..ql_w) |rr| try expectRowZero(got, (hh * ql_w + rr) * dk_nax, dk_nax, "P9 AttnDenseNax window 1-pass outside -> 0");
+                for (0..39) |rr| for (got[rr * dk_nax .. (rr + 1) * dk_nax]) |b| try std.testing.expect(!isBf16NonFinite(b));
+                for (1..4) |hh| for (0..39) |rr| try expectRowNaN(got, (hh * ql_w + rr) * dk_nax, dk_nax, "P9 AttnDenseNax window 1-pass active -> NaN");
+                for (0..4) |hh| for (39..ql_w) |rr| try expectRowZero(got, (hh * ql_w + rr) * dk_nax, dk_nax, "P9 AttnDenseNax window 1-pass outside -> 0");
             }
 
-            // Two-pass over keys [0..32) then [32..64) with window=8: rows 72..95 lie outside BOTH passes -> 0.0; rows 0..63 active -> NaN
+            // Two-pass over keys [0..32) then [32..64) with window=8: rows 0..70 hit [0..64) (row 70 hits k=63) -> NaN;
+            // rows 71..95 lie outside BOTH passes -> exact 0.0.
             {
                 var wm1 = win_meta;
                 wm1.first_pass = true;
@@ -3593,14 +3598,14 @@ test "gpu-attn-nonfinite: All 9 split/dense producers obey QsSplitAttnRule (+Inf
                 const got = ow.hostSlice(u16).?;
                 const sb_s = sb.hostSlice(f32).?;
                 const sw_stride: usize = dk_nax + 2;
-                for (1..4) |hh| for (40..ql_w) |rr| {
-                    const r_idx = (hh * ql_w + rr) * sw_stride;
+                for (0..4) |hh| for (39..ql_w) |rr| {
+                    const r_idx = (hh * state_q_w + rr) * sw_stride;
                     try std.testing.expectEqual(-std.math.inf(f32), sb_s[r_idx + dk_nax]);
                     try std.testing.expectEqual(@as(f32, 0.0), sb_s[r_idx + dk_nax + 1]);
                 };
-                for (0..64) |rr| for (got[rr * dk_nax .. (rr + 1) * dk_nax]) |b| try std.testing.expect(!isBf16NonFinite(b));
-                for (1..4) |hh| for (0..64) |rr| try expectRowNaN(got, (hh * ql_w + rr) * dk_nax, dk_nax, "P9 AttnDenseNax window 2-pass active -> NaN");
-                for (0..4) |hh| for (72..ql_w) |rr| try expectRowZero(got, (hh * ql_w + rr) * dk_nax, dk_nax, "P9 AttnDenseNax window 2-pass outside -> 0");
+                for (0..71) |rr| for (got[rr * dk_nax .. (rr + 1) * dk_nax]) |b| try std.testing.expect(!isBf16NonFinite(b));
+                for (1..4) |hh| for (0..71) |rr| try expectRowNaN(got, (hh * ql_w + rr) * dk_nax, dk_nax, "P9 AttnDenseNax window 2-pass active -> NaN");
+                for (0..4) |hh| for (71..ql_w) |rr| try expectRowZero(got, (hh * ql_w + rr) * dk_nax, dk_nax, "P9 AttnDenseNax window 2-pass outside -> 0");
             }
         }
     }
