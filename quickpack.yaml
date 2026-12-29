@@ -1,0 +1,13 @@
+package:
+  name: turbonax
+  version: 0.1.0
+  kind: kernel
+  license: Apache-2.0
+  language: zig
+  description: "Composable Metal 4.0 NAX/HINT8/HINT4/GDN/QSA/BF16 kernel groups for Apple Silicon M5 GPUs"
+
+endpoints:
+  - metal
+
+scripts:
+  test: zig build test

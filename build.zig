@@ -1921,6 +1921,19 @@ pub fn build(b: *std.Build) void {
     run_hybrid_moe_gpu.has_side_effects = true;
     gpu_hybrid_moe_gate_step.dependOn(&run_hybrid_moe_gpu.step);
 
+    const hint4l_moe_decode_parity_test = addStrictTest(b, .{
+        .name = "turbonax-hint4l-moe-decode-parity",
+        .root_module = hybrid_moe_gate_mod,
+        .filters = &.{"gpu-hint4l-moe-decode-parity:"},
+    });
+    gpu_hybrid_moe_compile_step.dependOn(&hint4l_moe_decode_parity_test.step);
+    const gpu_hint4l_moe_decode_compile_step = b.step("gpu-hint4l-moe-decode-compile", "Compile the HINT4L MoE step against v1 GPU parity gate without running");
+    gpu_hint4l_moe_decode_compile_step.dependOn(&hint4l_moe_decode_parity_test.step);
+    const gpu_hint4l_moe_decode_parity_step = b.step("gpu-hint4l-moe-decode-parity", "Compare the served HINT4L MoE step on 1 to 16 rows with v1's kernels bit for bit");
+    const run_hint4l_moe_decode_parity = b.addRunArtifact(hint4l_moe_decode_parity_test);
+    run_hint4l_moe_decode_parity.has_side_effects = true;
+    gpu_hint4l_moe_decode_parity_step.dependOn(&run_hint4l_moe_decode_parity.step);
+
     // Production Bit-Identical Inline 4-bit HINT4L-G16 Coop Stage-1 (`f1`, M in 512..4096)
     const moe_inline_s1_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_moe_inline_s1_gate.zig"),
@@ -2432,6 +2445,33 @@ pub fn build(b: *std.Build) void {
     run_qsa_unified_parity.has_side_effects = true;
     gpu_qsa_unified_parity_step.dependOn(&run_qsa_unified_parity.step);
 
+    // Served HINT verify kernels (GDN step, QSA merge gate, attention prep) against the frozen v1 texts
+    const hint_verify_v1_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_hint_verify_v1_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
+            .{ .name = "quickgroup_catalog", .module = catalog_mod },
+            .{ .name = "turbonax_gdn", .module = gdn_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+            .{ .name = "microbench_core", .module = mb_core_mod },
+        },
+    });
+    const hint_verify_v1_test = addStrictTest(b, .{
+        .name = "turbonax-hint-verify-v1-parity",
+        .root_module = hint_verify_v1_mod,
+        .filters = &.{"gpu-hint-verify-v1-parity:"},
+    });
+    const gpu_hint_verify_v1_compile_step = b.step("gpu-hint-verify-v1-compile", "Compile the served HINT verify vs v1 parity gate without touching GPU");
+    gpu_hint_verify_v1_compile_step.dependOn(&b.addInstallArtifact(hint_verify_v1_test, .{}).step);
+
+    const gpu_hint_verify_v1_parity_step = b.step("gpu-hint-verify-v1-parity", "Run served HINT GDN verify, QSA merge gate and attention prep 0-ULP parity vs v1 + GPU mutants");
+    const run_hint_verify_v1 = b.addRunArtifact(hint_verify_v1_test);
+    run_hint_verify_v1.has_side_effects = true;
+    gpu_hint_verify_v1_parity_step.dependOn(&run_hint_verify_v1.step);
+
     // Family 3 Non-Finite Propagation Gate (`QsaPrefillNaxI8PairedCore`)
     const qsa_prefill_nonfinite_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_qsa_prefill_nonfinite_test.zig"),
@@ -2913,6 +2953,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_catalog", .module = catalog_mod },
             .{ .name = "turbonax_qsa", .module = qsa_mod },
             .{ .name = "turbonax_dflash2", .module = dflash2_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },

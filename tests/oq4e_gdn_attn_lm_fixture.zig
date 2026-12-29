@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Inputs and stock MLX 0.33.0 reference values for the oQ4e decode kernels:
-//!   - GDN recurrent block (Q8-G64 in/out projections + F32 recurrent state, 1..16 rows)
+//!   - GDN recurrent block (Q8-G64 in/out projections + F32 recurrent state, 1..16 rows); its step is
+//!     oMLX's with mlx-serve's F32 decay gate (ref/oq4e_gdn/ORIGIN.txt)
 //!   - Full attention dense block (Q8-G64 projections + F32 1+w Q/K norms + MRoPE + Plan 1 & Plan 2 SDPA+gate, 1..16 rows)
 //!   - LM head (Q6-G64, K=2048, compact vocab=1024, 1..16 rows)
 //!
@@ -121,8 +122,12 @@ pub const gdn = struct {
         return data[HASH_OFF + step_idx * 64 + 32 ..][0..32];
     }
 
+    const ORIGIN_OFF = HASH_OFF + ROW_COUNTS.len * 64;
+    /// SHA-256 of the ORIGIN.txt that names the kernel texts behind `gated`, `output` and the state hashes.
+    pub const origin_sha256: *const [32]u8 = data[ORIGIN_OFF..][0..32];
+
     comptime {
-        std.debug.assert(data.len == HASH_OFF + ROW_COUNTS.len * 64 + 8);
+        std.debug.assert(data.len == ORIGIN_OFF + 32 + 8);
     }
     pub const inputs_sum = std.mem.readInt(u64, data[data.len - 8 ..], .little);
 };

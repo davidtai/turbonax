@@ -155,6 +155,19 @@ pub fn l1Schedule(quant: HcQuant, with_inj: bool, m_rows: u32) L1Schedule {
     }
 }
 
+/// Single owner for oQ4e `.q8g64` L2 kernel selection: returns the verbatim pre-#243
+/// `NO` tile width (`64` at `M = 3`, `128` at `M = 6`, `TG = 320`, `SMEM = 17408 B`) where
+/// pre-#243 beats `#243` on M5 Ultra, or `null` for all other rows (`M = 1, 2, 4, 5, 7, 8`)
+/// which stay on `#243` (`TG = 256`, `SMEM = 4736 B`). Chunked `M = 11` (`8 + 3`) and
+/// `M = 14` (`8 + 6`) automatically route their tail slice through the same predicate.
+pub fn l2Q8G64Pre243No(m_rows: u32) ?u32 {
+    return switch (m_rows) {
+        3 => 64,
+        6 => 128,
+        else => null,
+    };
+}
+
 pub const L2Schedule = struct {
     grid: [3]u32,
     tg: [3]u32,
@@ -172,10 +185,19 @@ pub fn l2Schedule(quant: HcQuant, m_rows: u32) L2Schedule {
             .tg = .{ TG_THREADS, 1, 1 },
             .smem_bytes = ugraphs.L2_ID_SMEM_BYTES,
         },
-        .q8g64 => return .{
-            .grid = .{ 1, ugraphs.L2_AFFINE_TGS_PER_ROW, m_rows },
-            .tg = .{ TG_THREADS, 1, 1 },
-            .smem_bytes = ugraphs.L2_AFFINE_SMEM_BYTES,
+        .q8g64 => {
+            if (l2Q8G64Pre243No(m_rows)) |no| {
+                return .{
+                    .grid = .{ 1, SUPPORTED_K / no, m_rows },
+                    .tg = .{ ugraphs.L2_AFFINE_PRE243_TG_THREADS, 1, 1 },
+                    .smem_bytes = ugraphs.L2_AFFINE_PRE243_SMEM_BYTES,
+                };
+            }
+            return .{
+                .grid = .{ 1, ugraphs.L2_AFFINE_TGS_PER_ROW, m_rows },
+                .tg = .{ TG_THREADS, 1, 1 },
+                .smem_bytes = ugraphs.L2_AFFINE_SMEM_BYTES,
+            };
         },
     }
 }
@@ -197,7 +219,11 @@ pub fn buildL2FnConstants(quant: HcQuant, m_rows: u32) DispatchError!qs.FnConsta
     var fc: qs.FnConstants = .none;
     switch (quant) {
         .hint8 => try fc.putInt32(ugraphs.FC_SLOT_ROWS, @intCast(m_rows)),
-        .q8g64 => {},
+        .q8g64 => {
+            if (l2Q8G64Pre243No(m_rows)) |no| {
+                try fc.putInt32(ugraphs.FC_SLOT_NO, @intCast(no));
+            }
+        },
     }
     return fc;
 }
@@ -856,6 +882,7 @@ pub const HcL2UnifiedDims = struct {
 pub const L2Row = struct {
     quant: HcQuant,
     with_inj: bool,
+    pre243: bool = false,
     bundle: qs.KernelBundle,
 };
 
@@ -864,6 +891,8 @@ pub const L2_TABLE = [_]L2Row{
     .{ .quant = .hint8, .with_inj = true, .bundle = bundleFor("hc_unified_l2_hint8_inj") },
     .{ .quant = .q8g64, .with_inj = false, .bundle = bundleFor("hc_unified_l2_q8g64_noinj") },
     .{ .quant = .q8g64, .with_inj = true, .bundle = bundleFor("hc_unified_l2_q8g64_inj") },
+    .{ .quant = .q8g64, .with_inj = false, .pre243 = true, .bundle = bundleFor("hc_unified_l2_q8g64_pre243_noinj") },
+    .{ .quant = .q8g64, .with_inj = true, .pre243 = true, .bundle = bundleFor("hc_unified_l2_q8g64_pre243_inj") },
 };
 
 const L2_ROOTS = [_]fusion.tree.Root{
@@ -871,13 +900,16 @@ const L2_ROOTS = [_]fusion.tree.Root{
     ugraphs.graph_hc_unified_l2_hint8_inj.single,
     ugraphs.graph_hc_unified_l2_q8g64_noinj.single,
     ugraphs.graph_hc_unified_l2_q8g64_inj.single,
+    ugraphs.graph_hc_unified_l2_q8g64_pre243_noinj.single,
+    ugraphs.graph_hc_unified_l2_q8g64_pre243_inj.single,
 };
 
 const L2_KERNELS = kernelsFrom(L2Row, &L2_TABLE);
 
-fn findL2Row(quant: HcQuant, with_inj: bool) ?usize {
+pub fn findL2Row(quant: HcQuant, with_inj: bool, m_rows: u32) ?usize {
+    const want_pre243 = (quant == .q8g64 and l2Q8G64Pre243No(m_rows) != null);
     for (L2_TABLE, 0..) |row, idx| {
-        if (row.quant == quant and row.with_inj == with_inj) return idx;
+        if (row.quant == quant and row.with_inj == with_inj and row.pre243 == want_pre243) return idx;
     }
     return null;
 }
@@ -972,7 +1004,7 @@ fn validateL2Dims(
         },
     }
 
-    const tidx = findL2Row(extra.quant, with_inj) orelse return error.InvalidShape;
+    const tidx = findL2Row(extra.quant, with_inj, m) orelse return error.InvalidShape;
     const mixed_elems = try op_contract.checkedMulU64(m, SUPPORTED_HIDDEN);
     return .{
         .dims = .{
@@ -1089,7 +1121,7 @@ pub fn prewarmHcL2UnifiedFc(
     with_inj: bool,
     m_rows: u32,
 ) DispatchError!qs.Pipeline {
-    const tidx = findL2Row(quant, with_inj) orelse return error.InvalidShape;
+    const tidx = findL2Row(quant, with_inj, m_rows) orelse return error.InvalidShape;
     const sched = l2Schedule(quant, m_rows);
     const fc = try buildL2FnConstants(quant, m_rows);
     const pso = try fc_pipeline.compileStaticFc(dev, cache, L2_TABLE[tidx].bundle, &fc);
@@ -1167,10 +1199,11 @@ pub fn encodeHcL2Unified(
             .quant = s_spec.quant,
             .inv_hc = s_spec.inv_hc,
         });
-        if (s_v.dims.m_rows != slice_m or s_v.dims.table_idx != d.table_idx) return error.InvalidShape;
+        if (s_v.dims.m_rows != slice_m or s_v.dims.quant != d.quant or s_v.dims.with_inj != d.with_inj) return error.InvalidShape;
+        const s_row = L2_TABLE[s_v.dims.table_idx];
         const sched = l2Schedule(d.quant, slice_m);
         const fc = try buildL2FnConstants(d.quant, slice_m);
-        const pso = try fc_pipeline.compileStaticFc(dev, cache, row.bundle, &fc);
+        const pso = try fc_pipeline.compileStaticFc(dev, cache, s_row.bundle, &fc);
         if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < sched.tg[0]) return error.OccupancyFloorFailed;
         slice_specs[n_chunks] = s_spec;
         slice_psos[n_chunks] = pso;
@@ -1186,8 +1219,8 @@ pub fn encodeHcL2Unified(
 }
 
 comptime {
-    if (L1_TABLE.len != 8 or L2_TABLE.len != 4 or ugraphs.GRAPHS.len != 12) {
-        @compileError("hc_unified must register exactly 12 served HC graphs (8 L1 + 4 L2)");
+    if (L1_TABLE.len != 8 or L2_TABLE.len != 6 or ugraphs.GRAPHS.len != 14) {
+        @compileError("hc_unified must register exactly 14 served HC graphs (8 L1 + 6 L2)");
     }
     if (L1_TABLE.len + L2_TABLE.len != ugraphs.GRAPHS.len) {
         @compileError("hc_unified dispatch tables must cover 100% of unified_graphs.GRAPHS");
@@ -1432,6 +1465,53 @@ test "hc_unified L2 contract: validates HINT8 and oQ4e across M=1..16 (128 TGs f
         bad_q8_dp.set(.down_part, dp_mis);
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_L2_UNIFIED_CONTRACT, .metal, &bad_q8_dp, .{ .quant = .q8g64 }));
     }
+
+    // Pin the single-owner oQ4e L2 pre-#243 restore selector across M = 1..8 (and M = 11 chunking 8 + 3):
+    // M = 3 (NO = 64) and M = 6 (NO = 128) select `pre243` (TG = 320, SMEM = 17408 B, FC slot 3);
+    // all other rows (M = 1, 2, 4, 5, 7, 8) keep #243 (TG = 256, SMEM = 4736 B, unspecialized FC).
+    for (1..9) |m_u| {
+        const m: u32 = @intCast(m_u);
+        const sched = l2Schedule(.q8g64, m);
+        const fc = try buildL2FnConstants(.q8g64, m);
+        const row_ni = L2_TABLE[findL2Row(.q8g64, false, m).?];
+        const row_in = L2_TABLE[findL2Row(.q8g64, true, m).?];
+        if (m == 3 or m == 6) {
+            const want_no: u32 = if (m == 3) 64 else 128;
+            try std.testing.expectEqual(@as(?u32, want_no), l2Q8G64Pre243No(m));
+            try std.testing.expect(row_ni.pre243 and row_in.pre243);
+            try std.testing.expectEqual(@as(u32, 320), sched.tg[0]);
+            try std.testing.expectEqual(@as(u32, 17408), sched.smem_bytes);
+            try std.testing.expectEqual(@as(u32, (SUPPORTED_K / want_no) * m), sched.totalTgs());
+            try std.testing.expectEqual(@as(u8, 1), fc.len);
+        } else {
+            try std.testing.expectEqual(@as(?u32, null), l2Q8G64Pre243No(m));
+            try std.testing.expect(!row_ni.pre243 and !row_in.pre243);
+            try std.testing.expectEqual(@as(u32, 256), sched.tg[0]);
+            try std.testing.expectEqual(@as(u32, 4736), sched.smem_bytes);
+            try std.testing.expectEqual(@as(u32, 256 * m), sched.totalTgs());
+            try std.testing.expectEqual(@as(u8, 0), fc.len);
+        }
+    }
+
+    // Verify 8-row L2 slicing for M=11 (.q8g64 -> 8 on #243 + 3 on pre-#243 NO=64) and M=12.
+    const l2_m11: HcL2UnifiedSpec = .{
+        .quant = .q8g64,
+        .down_part = makeDummyTensor(&.{ 11, 4, 260 }, .float32, 1),
+        .up_w = makeDummyTensor(&.{ 8192, 64 }, .uint32, 2),
+        .up_s = makeDummyTensor(&.{ 8192, 4 }, .bfloat16, 3),
+        .up_b = makeDummyTensor(&.{ 8192, 4 }, .bfloat16, 4),
+        .n4 = makeDummyTensor(&.{ 11, 8192 }, .bfloat16, 5),
+        .mixed = makeDummyTensor(&.{ 11, 2048 }, .bfloat16, 6),
+        .inj = makeDummyTensor(&.{ 11, 4 }, .bfloat16, 7),
+    };
+    const s11_a = try sliceL2Spec(l2_m11, .q8g64, 0, 8);
+    const s11_b = try sliceL2Spec(l2_m11, .q8g64, 8, 3);
+    const s11_a_f = l2FactsFromSpec(s11_a);
+    const s11_b_f = l2FactsFromSpec(s11_b);
+    const s11_a_v = try op_contract.validate(&HC_L2_UNIFIED_CONTRACT, .metal, &s11_a_f, .{ .quant = .q8g64 });
+    const s11_b_v = try op_contract.validate(&HC_L2_UNIFIED_CONTRACT, .metal, &s11_b_f, .{ .quant = .q8g64 });
+    try std.testing.expect(!L2_TABLE[s11_a_v.dims.table_idx].pre243);
+    try std.testing.expect(L2_TABLE[s11_b_v.dims.table_idx].pre243);
 
     // Verify 8-row L2 slicing for M=12 (.q8g64) produces exact byte offsets and valid sub-contracts.
     const l2_m12: HcL2UnifiedSpec = .{

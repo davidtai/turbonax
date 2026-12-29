@@ -9,18 +9,25 @@
 //!   - Cold S2:    `nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16` vs `MODE 17` slot 16 (`H4_COLD_OFFSET=1`, `H4_S2_REUSE=2`, `H4_S2_OUT_SORTED=1`, `H4_S2_SORTED_X=1`)
 //!   - Hot S2:     `nax_int8_hint4l_moe_hot_s2_ws_bf16` vs `MODE 25`
 //!   - Both arms compiled in `.mlx_safe` (matching `tests/data/qwen4-served-dispatches.tsv` MATH_MODE for served plugin `14487ec6` / `quicksilver` `#1253`).
+//!
+//! `gpu-hint4l-moe-decode-parity` compares the served `moe_unified` HINT4L step on 1 to 16 rows with v1's
+//! `MODE 15` (`moe.metal`), `MODE 6` (`hint8_moe_fused.metal`) and `MODE 3` (`moe.metal`). v1 served these on 1 to 3 rows.
+//! From 4 rows on v1 served its grouped kernels, which round each expert to bf16 before the sum; a row must not
+//! change with the number of rows, so the reference stays the same three kernels.
 
 const std = @import("std");
 const qs = @import("quicksilver");
 const qmlx = @import("quickmlx");
 const nax_int8 = @import("turbonax_nax_int8");
 const hyb = nax_int8.hint4l_moe_hybrid;
+const moe_u = nax_int8.moe_unified;
 const route = nax_int8.moe_route_gate;
 const harness = @import("gpu_gate_harness.zig");
 
 const v1_hint4l_moe_src = @embedFile("ref/v1/hint4l/moe.metal");
 const v1_hint4l_moe_zig = @embedFile("ref/v1/hint4l/moe.zig");
 const v1_hint4l_lut_src = @embedFile("ref/v1/hint4l/lut.metal");
+const v1_hint8_moe_fused_src = @embedFile("ref/v1/w8a8/hint8_moe_fused.metal");
 const v1_mpp_src = @embedFile("v1_mpp_metal");
 const v1_sign_lut = @import("v1_sign_lut");
 
@@ -223,9 +230,49 @@ fn compileV1Custom(
         tmpls,
     );
     errdefer gen.deinit(allocator);
-    const pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, math_mode);
+    const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, math_mode);
     return .{ .gen = gen, .pso = pso };
 }
+
+const RoutedWeights = struct {
+    w1: OwnedGuarded,
+    ms1: OwnedGuarded,
+    ws1: OwnedGuarded,
+    w2: OwnedGuarded,
+    ms2: OwnedGuarded,
+    ws2: OwnedGuarded,
+
+    fn init(ctx: *qs.Context, e_cnt: i32) !RoutedWeights {
+        var w1 = try allocInput(ctx, &.{ e_cnt, hyb.S1_N, hyb.S1_K / 2 }, .uint8);
+        errdefer w1.deinit();
+        var ms1 = try allocInput(ctx, &.{ e_cnt, hyb.S1_N, hyb.S1_NB }, .uint64);
+        errdefer ms1.deinit();
+        var ws1 = try allocInput(ctx, &.{ e_cnt, hyb.S1_N, hyb.S1_NB }, .float32);
+        errdefer ws1.deinit();
+        var w2 = try allocInput(ctx, &.{ e_cnt, hyb.S2_N, hyb.S2_K / 2 }, .uint8);
+        errdefer w2.deinit();
+        var ms2 = try allocInput(ctx, &.{ e_cnt, hyb.S2_N, hyb.S2_NB }, .uint64);
+        errdefer ms2.deinit();
+        const ws2 = try allocInput(ctx, &.{ e_cnt, hyb.S2_N, hyb.S2_NB }, .float32);
+
+        fillU8(w1.slice(u8), 0x1001);
+        fillU64(ms1.slice(u64), 0x1002);
+        fillF32(ws1.slice(f32), 0x1003, 0.008);
+        fillU8(w2.slice(u8), 0x2001);
+        fillU64(ms2.slice(u64), 0x2002);
+        fillF32(ws2.slice(f32), 0x2003, 0.008);
+        return .{ .w1 = w1, .ms1 = ms1, .ws1 = ws1, .w2 = w2, .ms2 = ms2, .ws2 = ws2 };
+    }
+
+    fn deinit(self: *RoutedWeights) void {
+        self.w1.deinit();
+        self.ms1.deinit();
+        self.ws1.deinit();
+        self.w2.deinit();
+        self.ms2.deinit();
+        self.ws2.deinit();
+    }
+};
 
 const DistMode = enum { zipf, all_cold, all_hot, exact_64, multi_tile_tail };
 
@@ -936,26 +983,8 @@ fn runAll(do_timing: bool) !void {
     defer allocator.free(h4_fast_hdr);
 
     // Allocate one full E=256 weight set reused across all shapes (real Qwen4-35B-A3B dimensions)
-    const e_cnt: i32 = 256;
-    var w1 = try allocInput(&ctx, &.{ e_cnt, hyb.S1_N, hyb.S1_K / 2 }, .uint8);
-    defer w1.deinit();
-    var ms1 = try allocInput(&ctx, &.{ e_cnt, hyb.S1_N, hyb.S1_NB }, .uint64);
-    defer ms1.deinit();
-    var ws1 = try allocInput(&ctx, &.{ e_cnt, hyb.S1_N, hyb.S1_NB }, .float32);
-    defer ws1.deinit();
-    var w2 = try allocInput(&ctx, &.{ e_cnt, hyb.S2_N, hyb.S2_K / 2 }, .uint8);
-    defer w2.deinit();
-    var ms2 = try allocInput(&ctx, &.{ e_cnt, hyb.S2_N, hyb.S2_NB }, .uint64);
-    defer ms2.deinit();
-    var ws2 = try allocInput(&ctx, &.{ e_cnt, hyb.S2_N, hyb.S2_NB }, .float32);
-    defer ws2.deinit();
-
-    fillU8(w1.slice(u8), 0x1001);
-    fillU64(ms1.slice(u64), 0x1002);
-    fillF32(ws1.slice(f32), 0x1003, 0.008);
-    fillU8(w2.slice(u8), 0x2001);
-    fillU64(ms2.slice(u64), 0x2002);
-    fillF32(ws2.slice(f32), 0x2003, 0.008);
+    var w = try RoutedWeights.init(&ctx, 256);
+    defer w.deinit();
 
     const cases = [_]struct {
         row_line: u32,
@@ -995,7 +1024,7 @@ fn runAll(do_timing: bool) !void {
             allocator, &ctx, h4_fast_hdr, modes, cs.tag, cs.m, cs.mode,
             cs.served, cs.oracle, cs.mutants, do_timing,
             &served_gate,
-            w1.t, ms1.t, ws1.t, w2.t, ms2.t, ws2.t,
+            w.w1.t, w.ms1.t, w.ws1.t, w.w2.t, w.ms2.t, w.ws2.t,
         );
         if (cs.served) visited_served_rows += 1;
     }
@@ -1014,6 +1043,205 @@ fn runAll(do_timing: bool) !void {
         speed_done = true;
     }
     std.debug.print("[HYBRID-GATE] ALL {d} hybrid (incl. served M=32,49) shapes PASS (0-ULP vs v1 [TSV mlx_safe] + f64 oracle + 4 GPU mutants)!\n", .{cases.len});
+}
+
+const DecodeValues = enum {
+    /// Every value near 1.
+    plain,
+    /// Exponents from 2^-12 to 2^12 and negative zeros: the order of a sum and each rounding show in the bits.
+    wide,
+};
+
+fn fillDecodeBf16(dst: []u16, seed: u64, values: DecodeValues) void {
+    if (values == .plain) return fillBf16(dst, seed, 1.0);
+    var s = seed;
+    for (dst) |*v| {
+        s = splitmix64(s +% 0x9E3779B97F4A7C15);
+        const exponent: u16 = @intCast(115 + (s >> 16) % 25);
+        const bits: u16 = @truncate(s);
+        v.* = if ((s >> 32) % 16 == 0) 0x8000 else (bits & 0x807F) | (exponent << 7);
+    }
+}
+
+/// Runs the HINT4L MoE step on `m` rows in v1's three kernels and in the served `moe_unified` route,
+/// and compares the activations between the stages and the output bit for bit.
+fn runDecodeCase(
+    allocator: std.mem.Allocator,
+    ctx: *qs.Context,
+    h4_fast_hdr: []const u8,
+    w: *const RoutedWeights,
+    m: u32,
+    values: DecodeValues,
+) !void {
+    const topk = moe_u.TOPK;
+    const e_cnt: u32 = 256;
+    const inter: u32 = hyb.S2_K;
+    const pairs = m * topk;
+    const act_rows = pairs + m;
+    const act_elems = act_rows * inter;
+
+    var x = try allocInput(ctx, &.{ @intCast(m), hyb.S1_K }, .bfloat16);
+    defer x.deinit();
+    var inds = try allocInput(ctx, &.{@intCast(pairs)}, .uint32);
+    defer inds.deinit();
+    var scores = try allocInput(ctx, &.{@intCast(pairs)}, .bfloat16);
+    defer scores.deinit();
+    var gate = try allocInput(ctx, &.{@intCast(m)}, .bfloat16);
+    defer gate.deinit();
+    var w_sgu = try allocInput(ctx, &.{ hyb.S1_N, hyb.S1_K }, .int8);
+    defer w_sgu.deinit();
+    var ws_sgu = try allocInput(ctx, &.{ hyb.S1_NB, hyb.S1_N }, .float32);
+    defer ws_sgu.deinit();
+    var w_sdn = try allocInput(ctx, &.{ hyb.S2_N, hyb.S2_K }, .int8);
+    defer w_sdn.deinit();
+    var ws_sdn = try allocInput(ctx, &.{ hyb.S2_NB, hyb.S2_N }, .float32);
+    defer ws_sdn.deinit();
+
+    const seed = 0xDEC0_0000 +% (@as(u64, m) << 8) +% @intFromEnum(values);
+    fillDecodeBf16(x.slice(u16), seed ^ 0x11, values);
+    fillDecodeBf16(scores.slice(u16), seed ^ 0x22, values);
+    var s = seed ^ 0x33;
+    for (inds.slice(u32)) |*ex| {
+        s = splitmix64(s +% 0x9E3779B97F4A7C15);
+        ex.* = @intCast(s % e_cnt);
+    }
+    inds.slice(u32)[0] = e_cnt - 1;
+    const gates = [_]f32{ 0.5, -0.0, -3.0, 20.0, -20.0, 88.0, -88.0, 120.0, -120.0 };
+    for (gate.slice(u16), 0..) |*g, i| g.* = f32ToBf16Bits(gates[(i + m) % gates.len]);
+    fillU8(std.mem.sliceAsBytes(w_sgu.slice(i8)), seed ^ 0x44);
+    fillF32(ws_sgu.slice(f32), seed ^ 0x55, 0.008);
+    fillU8(std.mem.sliceAsBytes(w_sdn.slice(i8)), seed ^ 0x66);
+    fillF32(ws_sdn.slice(f32), seed ^ 0x77, 0.008);
+
+    var y1 = try allocInput(ctx, &.{ @intCast(act_rows), hyb.S1_N }, .bfloat16);
+    defer y1.deinit();
+    var act_v1 = try allocGuarded(ctx, &.{ @intCast(act_rows), @intCast(inter) }, .bfloat16, false);
+    defer act_v1.deinit();
+    var out_v1 = try allocGuarded(ctx, &.{ @intCast(m), hyb.S2_N }, .bfloat16, false);
+    defer out_v1.deinit();
+    var sw_v2 = try allocGuarded(ctx, &.{@intCast(act_elems)}, .float32, true);
+    defer sw_v2.deinit();
+    var act_v2 = try allocGuarded(ctx, &.{@intCast(act_elems)}, .bfloat16, true);
+    defer act_v2.deinit();
+    var out_v2 = try allocGuarded(ctx, &.{ @intCast(m), hyb.S2_N }, .bfloat16, true);
+    defer out_v2.deinit();
+
+    const s1_name = "hint4l_moe_gemv_s1_shared_fast_sgs2_r2";
+    const rot_name = "hint8_moe_swiglu_rot";
+    const s2_name = "hint4l_moe_gemv_stage2_wsum_inline_shared";
+
+    const s1_hdr = try std.mem.concat(allocator, u8, &.{
+        "#define HINT4_MOE_MODE 15\n#define HINT4_N_LUT 16\n#define WITH_SHARED_S1 1\n#define FAST_ROWS_SG 2\n", h4_fast_hdr,
+    });
+    defer allocator.free(s1_hdr);
+    const s1_ins = [_]qs.Tensor{ x.t, w.w1.t, w.ms1.t, w.ws1.t, inds.t, w_sgu.t, ws_sgu.t };
+    const s1_outs = [_]qs.Tensor{y1.t};
+    var v1_s1 = try compileV1Custom(allocator, ctx, try harness.servedMathModeForBaseName(s1_name), s1_name, s1_hdr, v1_hint4l_moe_src, &.{ "X_ROT", "W", "MS", "WS", "INDS", "W_SGU", "WS_SGU" }, &.{"Y"}, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "XT", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "K", .value = .{ .int = hyb.S1_K } },
+        .{ .name = "N", .value = .{ .int = hyb.S1_N } },
+        .{ .name = "K_TOP", .value = .{ .int = topk } },
+        .{ .name = "IS_STAGE1", .value = .{ .int = 1 } },
+        .{ .name = "TOTAL_PAIRS", .value = .{ .int = @intCast(pairs) } },
+        .{ .name = "M_TOK", .value = .{ .int = @intCast(m) } },
+    }, &s1_ins, &s1_outs);
+    defer v1_s1.deinit(allocator);
+
+    const rot_ins = [_]qs.Tensor{y1.t};
+    const rot_outs = [_]qs.Tensor{act_v1.t};
+    var v1_rot = try compileV1Custom(allocator, ctx, try harness.servedMathModeForBaseName(rot_name), rot_name, "#define FUSED_MOE_MODE 6\n" ++ v1_sign_lut.SIGN_LUT_HEADER, v1_hint8_moe_fused_src, &.{"Y1"}, &.{"ACT_ROT"}, &.{
+        .{ .name = "IN_T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "OT", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "INTER", .value = .{ .int = hyb.S2_K } },
+    }, &rot_ins, &rot_outs);
+    defer v1_rot.deinit(allocator);
+
+    const s2_hdr = "#define HINT4_MOE_MODE 3\n#define HINT4_N_LUT 16\n#define WITH_SHARED 2\n" ++ v1_sign_lut.SIGN_LUT_HEADER ++ "\n" ++ v1_hint4l_lut_src;
+    const s2_ins = [_]qs.Tensor{ act_v1.t, w.w2.t, w.ms2.t, w.ws2.t, inds.t, scores.t, w_sdn.t, ws_sdn.t, gate.t };
+    const s2_outs = [_]qs.Tensor{out_v1.t};
+    var v1_s2 = try compileV1Custom(allocator, ctx, try harness.servedMathModeForBaseName(s2_name), s2_name, s2_hdr, v1_hint4l_moe_src, &.{ "ACT_ROT", "W_DN", "MS_DN", "WS_DN", "INDS", "SCORES", "W_SDN", "WS_SDN", "GATE" }, &.{"OUT"}, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "AT", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "K_OUT", .value = .{ .int = hyb.S2_N } },
+        .{ .name = "INTER", .value = .{ .int = hyb.S2_K } },
+        .{ .name = "TOPK", .value = .{ .int = topk } },
+        .{ .name = "ROWS_SG", .value = .{ .int = 1 } },
+        .{ .name = "GROUP_SIZE", .value = .{ .int = 16 } },
+        .{ .name = "M_TOK", .value = .{ .int = @intCast(m) } },
+    }, &s2_ins, &s2_outs);
+    defer v1_s2.deinit(allocator);
+
+    // v1 served these kernels on 1 to 3 rows, so there the exact pipeline names must be on record.
+    if (m <= 3) {
+        for ([_][]const u8{ v1_s1.gen.fn_name_z, v1_rot.gen.fn_name_z, v1_s2.gen.fn_name_z }) |name| {
+            _ = try harness.servedMathModeForPipeline(name);
+        }
+    }
+
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1_s1.pso, v1_s1.gen.shape_infos, &s1_ins, &s1_outs, .{ 32, hyb.S1_N / 2, act_rows }, .{ 32, 2, 1 }, null);
+        enc.memoryBarrierBuffers();
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1_rot.pso, v1_rot.gen.shape_infos, &rot_ins, &rot_outs, .{ inter / 256 * 32, act_rows, 1 }, .{ 32, 1, 1 }, null);
+        enc.memoryBarrierBuffers();
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1_s2.pso, v1_s2.gen.shape_infos, &s2_ins, &s2_outs, .{ hyb.S2_N / 8 * 256, (m + 3) / 4, 1 }, .{ 256, 1, 1 }, null);
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        if (m == 1) {
+            _ = try moe_u.encodeMoeUnifiedDecodeS1(ctx.dev, &ctx.pipelines, &enc, .{
+                .pack = .hint4l, .k_dim = hyb.S1_K, .inter = inter, .ns = inter, .e_dim = e_cnt,
+                .x_in = x.t, .inds = inds.t,
+                .w_q = w.w1.t, .w_ms = w.ms1.t, .w_s = w.ws1.t, .w_sgu = w_sgu.t, .ws_sgu = ws_sgu.t,
+                .sw_scratch_f32 = sw_v2.t, .act_out = act_v2.t,
+            });
+            enc.memoryBarrierBuffers();
+            _ = try moe_u.encodeMoeUnifiedDecodeS2(ctx.dev, &ctx.pipelines, &enc, .{
+                .pack = .hint4l, .h_dim = hyb.S2_N, .inter = inter, .ns = inter, .e_dim = e_cnt,
+                .act_in = act_v2.t, .inds = inds.t, .scores = scores.t, .gate = gate.t,
+                .w_q = w.w2.t, .w_ms = w.ms2.t, .w_s = w.ws2.t, .w_sdn = w_sdn.t, .ws_sdn = ws_sdn.t,
+                .out = out_v2.t,
+            });
+        } else {
+            _ = try moe_u.encodeMoeUnifiedVerify(ctx.dev, &ctx.pipelines, &enc, .{
+                .pack = .hint4l, .m_rows = m, .k_dim = hyb.S1_K, .h_dim = hyb.S2_N, .inter = inter, .ns = inter, .e_dim = e_cnt,
+                .x_in = x.t, .inds = inds.t, .scores = scores.t, .gate = gate.t,
+                .w_gu_q = w.w1.t, .w_gu_ms = w.ms1.t, .w_gu_s = w.ws1.t, .w_sgu = w_sgu.t, .ws_sgu = ws_sgu.t,
+                .w_dn_q = w.w2.t, .w_dn_ms = w.ms2.t, .w_dn_s = w.ws2.t, .w_sdn = w_sdn.t, .ws_sdn = ws_sdn.t,
+                .sw_scratch_f32 = sw_v2.t, .act_scratch = act_v2.t, .out = out_v2.t,
+            });
+        }
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    var tag_buf: [32]u8 = undefined;
+    const tag = try std.fmt.bufPrint(&tag_buf, "decode_m{d}_{t}", .{ m, values });
+    try harness.verifyAllOutputsExact(&.{.{ .name = "act", .v1 = act_v1.gt, .v2 = act_v2.gt }}, tag);
+    try harness.verifyAllOutputsExact(&.{.{ .name = "out", .v1 = out_v1.gt, .v2 = out_v2.gt }}, tag);
+    try harness.assertGuardTailUntouched(sw_v2.gt);
+}
+
+test "gpu-hint4l-moe-decode-parity: served moe_unified == v1 bit for bit on 1 to 16 rows" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+
+    const h4_fast_hdr = try extractH4lFastHeader(allocator);
+    defer allocator.free(h4_fast_hdr);
+    var w = try RoutedWeights.init(&ctx, 256);
+    defer w.deinit();
+
+    for (1..moe_u.VERIFY_DISPATCH_MAX_M + 1) |m| {
+        for ([_]DecodeValues{ .plain, .wide }) |values| {
+            try runDecodeCase(allocator, &ctx, h4_fast_hdr, &w, @intCast(m), values);
+        }
+    }
 }
 
 test "gpu-hint4l-moe-hybrid-parity: 0-ULP + f64 oracle + 4 GPU mutants across M=17..511" {

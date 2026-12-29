@@ -52,3 +52,4 @@ The `*2Disp` helpers chain Stage 1 (`GdnStepSplit4Core`) -> `enc.memoryBarrierBu
 
 - Host: `groups/gdn/src/gdn_unified.zig` (`gdn/unified_step_split4: ...`) and `tools/turbonax_air_check.zig`.
 - GPU: `tests/gpu_gdn_unified_parity_gate.zig` (`zig build gpu-gdn-unified-parity`).
+- GPU against the frozen v1 text, verify modes only: `tests/gpu_hint_verify_v1_gate.zig` (`zig build gpu-hint-verify-v1-parity`).
