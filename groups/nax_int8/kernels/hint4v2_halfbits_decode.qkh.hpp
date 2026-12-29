@@ -45,7 +45,7 @@ struct HalfBitsDecode {
         wb = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h >> 16u))), s, d));
     }
 
-    /// Strict `+0.0`-canonical 8-weight f32 decode for `.mlx_safe` BF16 prompt kernels
+    /// Strict `+0.0`-canonical 8-weight f32 decode for strict-IEEE (`-fno-fast-math`) BF16 prompt kernels
     /// (IEEE-754 `(-0.0f) + (+0.0f) == +0.0f`: 1 fadd vs `fptosi+sitofp`).
     static QS_DEVICE QS_FORCEINLINE void decode8_scale_shift(
         uint w, float s, float d, thread metal::float4& wa, thread metal::float4& wb
@@ -67,7 +67,7 @@ struct HalfBitsDecode {
 
     /// Decodes 8 packed 4-bit weights (`w`) to 8 `bfloat` values packed in `uint4`
     /// for BF16 NAX threadgroup staging (exact since `[-127, +127]` integers are exact in BF16,
-    /// and `+ 0.0f` in `.mlx_safe` guarantees `+0.0` sign matching INT8 unpack/quantizer tables).
+    /// and `+ 0.0f` under `-fno-fast-math` guarantees `+0.0` sign matching INT8 unpack/quantizer tables).
     static QS_DEVICE QS_FORCEINLINE uint4 decode8_scale_shift_bf16_u4(uint w, float s, float d) {
         metal::float4 wa, wb;
         decode8_scale_shift(w, s, d, wa, wb);
