@@ -31,6 +31,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import quantize_hint4l as qh  # noqa: E402
+import quantize_ple_ngram as qn  # noqa: E402
 import splice_trunk as st  # noqa: E402
 from formats.block_lut import HINT4_LUT_G16  # noqa: E402
 from formats.formula_lut import FormulaLut, HalfBitsLut, HalfBitsShiftLut, parse  # noqa: E402
@@ -43,20 +44,10 @@ V2_FORMAT = "hint4v2-g16"  # never hint4l-g16: an engine that knows only today's
 V2_M8_FORMAT = "hint4v2-g16-m8"  # 8-bit selector (256 rows, 4.625 bpw)
 
 
-def _load_hint4xl_lut() -> np.ndarray:
-    import hashlib
-    import hint_spec
-    path = HERE / "data" / "lut_g16_m8_v1.npy"
-    lut = np.load(path)
-    if lut.dtype != np.int8 or lut.shape != (256, 16) or hashlib.sha256(np.ascontiguousarray(lut).tobytes()).hexdigest() != hint_spec.LUT_TABLE_SHA256:
-        raise SystemExit(f"STOP {path} is not {hint_spec.LUT_ID}")
-    return lut
-
-
 def recipe_form(lut: np.ndarray) -> RoundForm:
     """The standard recipe's rounding of an expert bank (tools/quantize/README.md), with this table."""
     s = qh.convert_settings(qh.with_parser_defaults(argparse.Namespace(src=Path("."), dst=Path("."), no_hessians=True)))
-    alphas = (0.94, 1.00, 1.06) if lut.shape[0] > 16 else s["alphas"]
+    alphas = qn.M8_ALPHAS if lut.shape[0] > 16 else s["alphas"]
     return RoundForm("hint4", stacked=True, group_size=16, lut=lut, passes=s["passes"], alphas=alphas,
                      bf16_outer=s["bf16_scales"], damp=s["gptq_damp"], cd_iters=s["cd_iters"])
 
@@ -94,7 +85,7 @@ def probe(a: argparse.Namespace) -> int:
             if name == "hint4l":
                 continue
             elif name == "hint4xl":
-                tables["hint4xl"] = _load_hint4xl_lut()
+                tables["hint4xl"] = qn.load_hint4xl_lut()
             else:
                 tables[name] = parse(name).table()
     else:
@@ -192,7 +183,10 @@ def build(a: argparse.Namespace) -> int:
                 if not np.array_equal(st_decode(codes, ms, lut), q):
                     raise SystemExit(f"{b}: the packed codes do not decode to the rounder's int8 values")
                 errs[f.name][b] = h_error(rot, q, sc, h)
-                ms_dt = "U8" if lut.shape[0] > 16 else "U64"
+                want_ms_dt = np.uint8 if lut.shape[0] > 16 else np.uint64
+                if ms.dtype != want_ms_dt:
+                    raise SystemExit(f"{b}: expected mscales dtype {want_ms_dt}, got {ms.dtype}")
+                ms_dt = "U8" if ms.dtype == np.uint8 else "U64"
                 repl[i][b] = [(f"{b}.weight", "U8", list(codes.shape), codes.tobytes()),
                               (f"{b}.mscales", ms_dt, list(ms.shape), ms.tobytes()),
                               (f"{b}.scales", "F32", list(sc.shape), sc.tobytes())]
@@ -293,9 +287,10 @@ def main() -> int:
     p = sub.add_parser("build"); p.set_defaults(fn=build)
     for x in ("src", "hessians", "base"):
         p.add_argument(f"--{x}", type=Path, required=True)
-    p.add_argument("--probe", type=Path, default=None)
+    src_tbl = p.add_mutually_exclusive_group(required=True)
+    src_tbl.add_argument("--probe", type=Path, default=None)
+    src_tbl.add_argument("--tables", nargs="+", default=None, help="explicit formula table names instead of --probe + --kinds")
     p.add_argument("--kinds", nargs="+", choices=("halfbits", "cubic", "affine"))
-    p.add_argument("--tables", nargs="+", default=None, help="explicit formula table names instead of --probe + --kinds")
     p.add_argument("--dst", type=Path, nargs="+", required=True)
     p = sub.add_parser("expand"); p.set_defaults(fn=expand)
     p.add_argument("--pack", type=Path, required=True); p.add_argument("--dst", type=Path, required=True)
@@ -303,6 +298,11 @@ def main() -> int:
     p.add_argument("--base", type=Path, required=True); p.add_argument("--pack", type=Path, required=True)
     p.add_argument("--expanded", type=Path)
     a = ap.parse_args()
+    if a.cmd == "build":
+        if a.probe is not None and not a.kinds:
+            ap.error("build: --probe requires --kinds")
+        if a.tables is not None and a.kinds:
+            ap.error("build: --kinds cannot be combined with --tables")
     return a.fn(a)
 
 

@@ -154,20 +154,24 @@ _V2_SHIFT_KEYS = {
 FORMAT_KEYS = ("hint4l", "hint4xl", "hint4v2", "hint4v2-m8-b63", "hint4v2-m8-b103", "hint4v2-m8-b137", *_V2_SHIFT_KEYS)
 
 
+def load_hint4xl_lut() -> np.ndarray:
+    import hint_spec  # the g16-m8-v1 table's id and sha256 (docs/formats/hint4.md)
+
+    path = Path(__file__).resolve().parent / "data" / "lut_g16_m8_v1.npy"
+    lut = np.load(path)
+    if lut.dtype != np.int8 or lut.shape != (256, 16):
+        raise SystemExit(f"STOP {path}: the M8 table must be int8 [256, 16], got {lut.dtype} {lut.shape}")
+    if hashlib.sha256(np.ascontiguousarray(lut).tobytes()).hexdigest() != hint_spec.LUT_TABLE_SHA256:
+        raise SystemExit(f"STOP {path} is not {hint_spec.LUT_ID}")
+    return lut
+
+
 def fmt_of(key: str) -> Fmt:
     if key not in _FMTS:
         if key == "hint4l":
             _FMTS[key] = Fmt("hint4l", "L4G16-B128F", "HINT4_LUT_G16", HINT4_LUT_G16, 4, ALPHAS)
         elif key == "hint4xl":
-            import hint_spec  # the g16-m8-v1 table's id and sha256 (docs/formats/hint4.md)
-
-            path = Path(__file__).resolve().parent / "data" / "lut_g16_m8_v1.npy"
-            lut = np.load(path)
-            if lut.dtype != np.int8 or lut.shape != (256, 16):
-                raise SystemExit(f"STOP {path}: the M8 table must be int8 [256, 16], got {lut.dtype} {lut.shape}")
-            if hashlib.sha256(np.ascontiguousarray(lut).tobytes()).hexdigest() != hint_spec.LUT_TABLE_SHA256:
-                raise SystemExit(f"STOP {path} is not {hint_spec.LUT_ID}")
-            _FMTS[key] = Fmt("hint4xl", "L4G16M8-B128F", "HINT4_LUT_G16_M8", lut, 8, M8_ALPHAS)
+            _FMTS[key] = Fmt("hint4xl", "L4G16M8-B128F", "HINT4_LUT_G16_M8", load_hint4xl_lut(), 8, M8_ALPHAS)
         elif key in _V2_SHIFT_KEYS:
             from formats.formula_lut import HalfBitsShiftLut
 

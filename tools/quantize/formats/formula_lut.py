@@ -123,16 +123,21 @@ class HalfBitsShiftLut:
 
 
 def parse(name: str):
-    """The inverse of FormulaLut.name, HalfBitsLut.name, and HalfBitsShiftLut.name."""
+    """The inverse of FormulaLut.name, HalfBitsLut.name, and HalfBitsShiftLut.name (canonical names only)."""
+    lut = None
     ms = re.fullmatch(r"halfbits-s(\d+)-o(\d+)-ns(\d+)-nd(\d+)-b(\d+)-d(\d+)-(abs|rel)", name)
     if ms:
-        return HalfBitsShiftLut(*map(int, ms.groups()[:6]), rel=(ms[7] == "rel"))
-    m = re.fullmatch(r"halfbits-s(\d+)-o(\d+)-b(\d+)(-m8)?", name)
-    if m:
-        return HalfBitsLut(*map(int, m.groups()[:3]), rows=256 if m[4] else 16)
-    kind, *rest = name.split("-")
-    if kind == "cubic" and len(rest) == 2 and rest[0][0] == "c" and rest[1][0] == "b":
-        return FormulaLut(float(rest[0][1:]), int(rest[1][1:]))
-    if kind == "affine" and len(rest) == 1 and rest[0][0] == "b":
-        return FormulaLut(0.0, int(rest[0][1:]))
-    raise ValueError(f"{name!r} is not a known formula LUT name")
+        lut = HalfBitsShiftLut(*map(int, ms.groups()[:6]), rel=(ms[7] == "rel"))
+    else:
+        m = re.fullmatch(r"halfbits-s(\d+)-o(\d+)-b(\d+)(-m8)?", name)
+        if m:
+            lut = HalfBitsLut(*map(int, m.groups()[:3]), rows=256 if m[4] else 16)
+        else:
+            kind, *rest = name.split("-")
+            if kind == "cubic" and len(rest) == 2 and rest[0].startswith("c") and rest[1].startswith("b"):
+                lut = FormulaLut(float(rest[0][1:]), int(rest[1][1:]))
+            elif kind == "affine" and len(rest) == 1 and rest[0].startswith("b"):
+                lut = FormulaLut(0.0, int(rest[0][1:]))
+    if lut is None or lut.name != name:
+        raise ValueError(f"{name!r} is not a known canonical formula LUT name")
+    return lut
