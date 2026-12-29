@@ -56,9 +56,11 @@ pub const AFFINE_Q8G64_PREFILL_NORM_TG_THREADS: u32 = SUPPORTED_HIDDEN / 4; // 5
 pub const AFFINE_Q8G64_PREFILL_NORM_SMEM_BYTES: u32 = 32 * 4 + 64 * 4; // 384 (partial[32] + ipart[64])
 pub const AFFINE_Q8G64_PREFILL_UPMIX_TG_THREADS: u32 = 128;
 pub const AFFINE_Q8G64_PREFILL_UPMIX_BM: u32 = 64;
+pub const AFFINE_Q8G64_PREFILL_UPMIX_BM128_TG_THREADS: u32 = 256;
+pub const AFFINE_Q8G64_PREFILL_UPMIX_BM128: u32 = 128;
 pub const AFFINE_Q8G64_PREFILL_UPMIX_H_TILE: u32 = 16;
 pub const AFFINE_Q8G64_PREFILL_UPMIX_BKP: u32 = 72; // 64 + 16 / sizeof(bf16)
-pub const AFFINE_Q8G64_PREFILL_UPMIX_SMEM_BYTES: u32 = 64 * 72 * 2 + 64 * 16 * 2; // 11264
+pub const AFFINE_Q8G64_PREFILL_UPMIX_SMEM_BYTES: u32 = 2 * 64 * 72 * 2; // 18432 (double-buffered ws; half01 aliases ws[0])
 pub const SIGTAB_ELEMS: u32 = 65536;
 
 // Single-owner PLE Layer-2 geometry constants (L103, L110, L296, L311, L753).
@@ -1132,8 +1134,7 @@ const SMEM_AFFINE_Q8G64_PREFILL_NORM = [_]c.SmemArrayDecl{
 };
 
 const SMEM_AFFINE_Q8G64_PREFILL_UPMIX = [_]c.SmemArrayDecl{
-    .{ .name = "ws", .elem_type = .bf16, .count = 64 * AFFINE_Q8G64_PREFILL_UPMIX_BKP },
-    .{ .name = "half01", .elem_type = .bf16, .count = 64 * AFFINE_Q8G64_PREFILL_UPMIX_H_TILE },
+    .{ .name = "ws", .elem_type = .bf16, .count = 2 * 64 * AFFINE_Q8G64_PREFILL_UPMIX_BKP },
 };
 
 fn makeHcAffineQ8G64PrefillNormGraph(
@@ -1266,9 +1267,15 @@ fn makeHcAffineQ8G64PrefillNormGraph(
     };
 }
 
-fn makeHcAffineQ8G64PrefillUpMixGraph() tree.Graph {
-    const tiles = [_]c.TileShape{.{ .m = AFFINE_Q8G64_PREFILL_UPMIX_BM, .n = AFFINE_Q8G64_PREFILL_UPMIX_H_TILE, .k = SUPPORTED_N_DOWN }};
-    const id = "hc_affine_q8g64_prefill_upmix";
+fn makeHcAffineQ8G64PrefillUpMixGraph(comptime bm: u32) tree.Graph {
+    comptime {
+        if (bm != AFFINE_Q8G64_PREFILL_UPMIX_BM and bm != AFFINE_Q8G64_PREFILL_UPMIX_BM128) {
+            @compileError("makeHcAffineQ8G64PrefillUpMixGraph supports BM in {64, 128}");
+        }
+    }
+    const tiles = [_]c.TileShape{.{ .m = bm, .n = AFFINE_Q8G64_PREFILL_UPMIX_H_TILE, .k = SUPPORTED_N_DOWN }};
+    const id = if (bm == AFFINE_Q8G64_PREFILL_UPMIX_BM) "hc_affine_q8g64_prefill_upmix" else "hc_affine_q8g64_prefill_upmix_bm128";
+    const loader_sym = if (bm == AFFINE_Q8G64_PREFILL_UPMIX_BM) "HcAffineQ8PrefillUpMixLoader" else "HcAffineQ8PrefillUpMixBm128Loader";
     const in_ops = [_]c.OperandDecl{
         roBuf("act", VT_BF16),
         roBuf("up_w", VT_U32),
@@ -1293,9 +1300,9 @@ fn makeHcAffineQ8G64PrefillUpMixGraph() tree.Graph {
             .operands = &in_ops,
             .needs_context = ROW_COL_CONTEXT,
             .load_schedule = .default,
-            .block_m = AFFINE_Q8G64_PREFILL_UPMIX_BM,
+            .block_m = bm,
             .block_k = SUPPORTED_N_DOWN,
-            .cpp_symbol = "HcAffineQ8PrefillUpMixLoader",
+            .cpp_symbol = loader_sym,
             .cpp_header = "hc/hc_affine_q8g64_prefill_upmix_core.qkh.hpp",
         },
         refStub(id ++ "_loader"),
@@ -1318,7 +1325,7 @@ fn makeHcAffineQ8G64PrefillUpMixGraph() tree.Graph {
             .operands = &out_ops,
             .needs_context = ROW_COL_CONTEXT,
             .load_schedule = .default,
-            .block_m = AFFINE_Q8G64_PREFILL_UPMIX_BM,
+            .block_m = bm,
             .block_k = SUPPORTED_N_DOWN,
             .cpp_symbol = "HcAffineQ8PrefillUpMixStore",
             .cpp_header = "hc/hc_affine_q8g64_prefill_upmix_core.qkh.hpp",
@@ -1345,7 +1352,7 @@ fn makeHcAffineQ8G64PrefillUpMixGraph() tree.Graph {
                     .operands = &.{scalarU32("m_rows")},
                     .needs_context = c.ContextMask.empty,
                     .load_schedule = .default,
-                    .block_m = AFFINE_Q8G64_PREFILL_UPMIX_BM,
+                    .block_m = bm,
                     .block_k = SUPPORTED_N_DOWN,
                     .cpp_symbol = "HcAffineQ8G64PrefillUpMixCore",
                     .cpp_header = "hc/hc_affine_q8g64_prefill_upmix_core.qkh.hpp",
@@ -1366,7 +1373,8 @@ pub const graph_hc_affine_q8g64_prefill_norm_noinj = makeHcAffineQ8G64PrefillNor
 pub const graph_hc_affine_q8g64_prefill_norm_inj = makeHcAffineQ8G64PrefillNormGraph(false, true);
 pub const graph_hc_affine_q8g64_prefill_norm_write_noinj = makeHcAffineQ8G64PrefillNormGraph(true, false);
 pub const graph_hc_affine_q8g64_prefill_norm_write_inj = makeHcAffineQ8G64PrefillNormGraph(true, true);
-pub const graph_hc_affine_q8g64_prefill_upmix = makeHcAffineQ8G64PrefillUpMixGraph();
+pub const graph_hc_affine_q8g64_prefill_upmix = makeHcAffineQ8G64PrefillUpMixGraph(AFFINE_Q8G64_PREFILL_UPMIX_BM);
+pub const graph_hc_affine_q8g64_prefill_upmix_bm128 = makeHcAffineQ8G64PrefillUpMixGraph(AFFINE_Q8G64_PREFILL_UPMIX_BM128);
 
 pub const ple_ext_graphs = @import("ple_ext_graphs.zig");
 pub const unified_graphs = @import("unified_graphs.zig");
@@ -1934,6 +1942,7 @@ const SERVED_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_hc_affine_q8g64_prefill_norm_write_noinj },
     .{ .graph = graph_hc_affine_q8g64_prefill_norm_write_inj },
     .{ .graph = graph_hc_affine_q8g64_prefill_upmix },
+    .{ .graph = graph_hc_affine_q8g64_prefill_upmix_bm128 },
     .{ .graph = graph_hc_smallm_norm_quant_bf16 },
     .{ .graph = graph_hc_smallm_norm_quant_inj_bf16 },
     .{ .graph = graph_hc_smallm_norm_quant_write_bf16 },
@@ -1981,6 +1990,7 @@ comptime {
         .{ .g = graph_hc_affine_q8g64_prefill_norm_write_noinj, .sz = @sizeOf(HcAffineQ8G64PrefillNormParams) },
         .{ .g = graph_hc_affine_q8g64_prefill_norm_write_inj, .sz = @sizeOf(HcAffineQ8G64PrefillNormParams) },
         .{ .g = graph_hc_affine_q8g64_prefill_upmix, .sz = @sizeOf(HcAffineQ8G64PrefillUpMixParams) },
+        .{ .g = graph_hc_affine_q8g64_prefill_upmix_bm128, .sz = @sizeOf(HcAffineQ8G64PrefillUpMixParams) },
         .{ .g = graph_hc_smallm_norm_quant_bf16, .sz = @sizeOf(HcSmallMNormQuantParams) },
         .{ .g = graph_hc_smallm_norm_quant_inj_bf16, .sz = @sizeOf(HcSmallMNormQuantParams) },
         .{ .g = graph_hc_smallm_norm_quant_write_bf16, .sz = @sizeOf(HcSmallMNormQuantParams) },

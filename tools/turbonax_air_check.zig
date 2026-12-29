@@ -1917,9 +1917,8 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\    QS_METAL_MIN_TIDX_ATTRS
         \\) {
         \\    ::qs_gen__hc_affine_q8g64_prefill_upmix__metal::Bindings qs__b = { qs__op_act, qs__op_up_w, qs__op_up_s, qs__op_up_b, qs__op_xn, qs__op_sigtab, qs__op_mixed };
-        \\    QS_SHARED(qs_native_bf16, qs__tg_ws, 4608u) __attribute__((aligned(16)));
-        \\    QS_SHARED(qs_native_bf16, qs__tg_half01, 1024u) __attribute__((aligned(16)));
-        \\    ::qs_cores::HcAffineQ8G64PrefillUpMixCore::template run<QsDirectHcAffineQ8G64PrefillUpMixBinding>(qs__b, qs__params, qs__tg_ws, qs__tg_half01 QS_METAL_MIN_TIDX_PASS_ATTRS);
+        \\    QS_SHARED(qs_native_bf16, qs__tg_ws, 9216u) __attribute__((aligned(16)));
+        \\    ::qs_cores::HcAffineQ8G64PrefillUpMixCore::template run<QsDirectHcAffineQ8G64PrefillUpMixBinding>(qs__b, qs__params, qs__tg_ws QS_METAL_MIN_TIDX_PASS_ATTRS);
         \\}
         \\
         ,
@@ -2719,7 +2718,7 @@ fn analyzeCoopTensorsInEntry(
                 const tgt = trimmed[start..end];
                 for (bb_labels[0..bb_count], 0..) |bl, bi| {
                     if (bi <= cur_bb and std.mem.eql(u8, bl, tgt)) {
-                        for (bi .. cur_bb + 1) |k| bb_in_loop[k] = true;
+                        for (bi..cur_bb + 1) |k| bb_in_loop[k] = true;
                         break;
                     }
                 }

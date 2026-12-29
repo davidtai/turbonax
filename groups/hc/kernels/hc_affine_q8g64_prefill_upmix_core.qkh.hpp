@@ -3,22 +3,23 @@
 // (`HcAffineQ8G64PrefillUpMixCore`) and stateless KGDAG hooks.
 //
 // Fused prefill (any M >= 1) NAX up-projection + sigmoid mix + 4-stream mean (`HC=4, H=2048, R=256, GS=64`):
-//   - Tiles `[M, 256] @ [4 * 2048, 256]^T` in `(BM=64, BN=64, BK=64)` tiles using Metal 4.0
-//     `mpp::tensor_ops::matmul2d(16, 32, 16, false, true, true, multiply_accumulate)` in the exact
-//     `k = 0, 64, 128, 192` K-order of `qmm_t_nax`.
-//   - Each threadgroup covers 16 hidden columns across all 4 streams (`wrow = (bi / 16) * H + h0 + (bi % 16)`):
-//     simdgroup column half 0 holds streams 0 and 1, half 1 holds streams 2 and 3.
-//   - Epilogue applies `sigtab[as_type<ushort>(bfloat(acc))]`, multiplies by `xn`, sums streams in exact
-//     BF16 stream order `(s0 + s1) + s2 + s3`, and stores `mixed[M, 2048] = bfloat(sum * 0.25f)`.
+//   - Tiles `[M, 256] @ [4 * 2048, 256]^T` in `(BM, BN=64, BK=64)` tiles (`BM=64/NSG=4` or `BM=128/NSG=8`)
+//     using Metal 4.0 `mpp::tensor_ops::matmul2d(16, 32, 16, false, true, true, multiply_accumulate)`
+//     in the exact `k = 0, 64, 128, 192` K-order of `qmm_t_nax`.
+//   - Double-buffered weight staging (`2 x 64 x 72` BF16 = 18,432 B) with 128-bit `uint4` weight loads
+//     and 1 barrier per K-step (prefetching `k + 64` raw weights across the `k` NAX MMAs).
+//   - Epilogue aliases `half01` onto stage 0 of `ws` (free after the `k = 192` barrier since `k = 192`
+//     reads stage 1), applies `sigtab[as_type<ushort>(bfloat(acc))]`, multiplies by `xn`, sums streams
+//     in exact BF16 stream order `((s0 + s1) + s2) + s3`, and stores `mixed[M, 2048] = bfloat(sum * 0.25f)`.
 //   - Never materializes `[M, 8192]` `up`, `mix`, or `prod` in DRAM.
 //
-// All tile accumulators and fragments live in explicit named SSA registers (0 LLVM AIR stack allocas).
+// All tile accumulators and fragments live in explicit named SSA registers (0 non-MPP LLVM AIR allocas).
 //
 // Swappable KGDAG slots (zero direct buffer accesses in core):
-//   - `Binding::in_t`    (`HcAffineQ8PrefillUpMixLoader`)
+//   - `Binding::in_t`    (`HcAffineQ8PrefillUpMixLoader` [BM=64, NSG=4] / `HcAffineQ8PrefillUpMixBm128Loader` [BM=128, NSG=8])
 //   - `Binding::store_t` (`HcAffineQ8PrefillUpMixStore`)
 //
-// Grid: `(128, ceilDiv(M, 64), 1)` threadgroups (`128 = 2048 / 16`), Threadgroup: `(128, 1, 1)` (4 simdgroups).
+// Grid: `(128, ceilDiv(M, BM), 1)` threadgroups (`128 = 2048 / 16`), Threadgroup: `(NSG * 32, 1, 1)`.
 
 #ifndef QS_HC_AFFINE_Q8G64_PREFILL_UPMIX_CORE_QKH_HPP
 #define QS_HC_AFFINE_Q8G64_PREFILL_UPMIX_CORE_QKH_HPP
@@ -38,10 +39,14 @@ static_assert(TNX_HC_N_DOWN == 256, "HcAffineQ8G64PrefillUpMixCore serves N_DOWN
 
 namespace qs_hooks {
 
-struct HcAffineQ8PrefillUpMixLoader {
-    typedef HcAffineQ8PrefillUpMixLoader Impl;
+template <int kBmVal, int kNsgVal>
+struct HcAffineQ8PrefillUpMixLoaderT {
+    typedef HcAffineQ8PrefillUpMixLoaderT<kBmVal, kNsgVal> Impl;
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = true;
+    QS_STATIC_CONSTEXPR int kBm = kBmVal;
+    QS_STATIC_CONSTEXPR int kNsg = kNsgVal;
+    static_assert((kBm == 64 && kNsg == 4) || (kBm == 128 && kNsg == 8), "HcAffineQ8PrefillUpMixLoaderT supports (64,4) or (128,8)");
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
@@ -49,6 +54,13 @@ struct HcAffineQ8PrefillUpMixLoader {
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    struct RawWeightTile {
+        uint4 v0;
+        uint4 v1; // unused when kNsg == 8
+        float sc;
+        float bi;
+    };
+
     static QS_DEVICE QS_FORCEINLINE short2 fragCoord(ushort lane) {
         const short qid = short(lane >> 2);
         const short fm = (qid & 4) | ((short(lane) >> 1) & 3);
@@ -57,103 +69,81 @@ struct HcAffineQ8PrefillUpMixLoader {
     }
 
     template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE void loadWeightTileQ8G64(
+    static QS_DEVICE QS_FORCEINLINE RawWeightTile prefetchWeightTileQ8G64(
         QS_CONST_REF(Bindings) b,
         int wrow,
         int k,
-        int bj,
-        threadgroup qs_native_bf16* wdst
+        int bj
     ) {
         // R=256 -> 64 uint32 words/row, 4 G64 groups/row.
-        // Each of 128 threads unpacks 32 Q8 elements (8 uint32 words) into Ws[bi * 72 + bj .. +31].
+        // kNsg==4 (128 threads): 2x uint4 (32 Q8 elems/thread); kNsg==8 (256 threads): 1x uint4 (16 Q8 elems/thread).
+        // `wrow * 64`, `k >> 2` (0/16/32/48), and `bj >> 2` (0/4/8/12) are all 16-byte aligned; dispatcher enforces up_w 16B alignment.
         const device uint32_t* wsrc = reinterpret_cast<const device uint32_t*>(b.qs__op_up_w)
             + size_t(wrow) * 64u + size_t(k >> 2) + size_t(bj >> 2);
         const size_t gi = size_t(wrow) * 4u + size_t(k >> 6);
-        const float sc = float(reinterpret_cast<const device bfloat*>(b.qs__op_up_s)[gi]);
-        const float bi = float(reinterpret_cast<const device bfloat*>(b.qs__op_up_b)[gi]);
+        RawWeightTile raw;
+        raw.v0 = *reinterpret_cast<const device uint4*>(wsrc);
+        if constexpr (kNsg == 4) {
+            raw.v1 = *reinterpret_cast<const device uint4*>(wsrc + 4);
+        } else {
+            raw.v1 = uint4(0u);
+        }
+        raw.sc = float(reinterpret_cast<const device bfloat*>(b.qs__op_up_s)[gi]);
+        raw.bi = float(reinterpret_cast<const device bfloat*>(b.qs__op_up_b)[gi]);
+        return raw;
+    }
 
-        const uint32_t w0 = wsrc[0];
-        const uint32_t w1 = wsrc[1];
-        const uint32_t w2 = wsrc[2];
-        const uint32_t w3 = wsrc[3];
-        const uint32_t w4 = wsrc[4];
-        const uint32_t w5 = wsrc[5];
-        const uint32_t w6 = wsrc[6];
-        const uint32_t w7 = wsrc[7];
-
-        threadgroup metal::vec<bfloat, 4>* dst4 = reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(wdst);
-        dst4[0] = metal::vec<bfloat, 4>(
-            bfloat(sc * float(w0 & 0xffu) + bi),
-            bfloat(sc * float((w0 >> 8) & 0xffu) + bi),
-            bfloat(sc * float((w0 >> 16) & 0xffu) + bi),
-            bfloat(sc * float((w0 >> 24) & 0xffu) + bi)
-        );
-        dst4[1] = metal::vec<bfloat, 4>(
-            bfloat(sc * float(w1 & 0xffu) + bi),
-            bfloat(sc * float((w1 >> 8) & 0xffu) + bi),
-            bfloat(sc * float((w1 >> 16) & 0xffu) + bi),
-            bfloat(sc * float((w1 >> 24) & 0xffu) + bi)
-        );
-        dst4[2] = metal::vec<bfloat, 4>(
-            bfloat(sc * float(w2 & 0xffu) + bi),
-            bfloat(sc * float((w2 >> 8) & 0xffu) + bi),
-            bfloat(sc * float((w2 >> 16) & 0xffu) + bi),
-            bfloat(sc * float((w2 >> 24) & 0xffu) + bi)
-        );
-        dst4[3] = metal::vec<bfloat, 4>(
-            bfloat(sc * float(w3 & 0xffu) + bi),
-            bfloat(sc * float((w3 >> 8) & 0xffu) + bi),
-            bfloat(sc * float((w3 >> 16) & 0xffu) + bi),
-            bfloat(sc * float((w3 >> 24) & 0xffu) + bi)
-        );
-        dst4[4] = metal::vec<bfloat, 4>(
-            bfloat(sc * float(w4 & 0xffu) + bi),
-            bfloat(sc * float((w4 >> 8) & 0xffu) + bi),
-            bfloat(sc * float((w4 >> 16) & 0xffu) + bi),
-            bfloat(sc * float((w4 >> 24) & 0xffu) + bi)
-        );
-        dst4[5] = metal::vec<bfloat, 4>(
-            bfloat(sc * float(w5 & 0xffu) + bi),
-            bfloat(sc * float((w5 >> 8) & 0xffu) + bi),
-            bfloat(sc * float((w5 >> 16) & 0xffu) + bi),
-            bfloat(sc * float((w5 >> 24) & 0xffu) + bi)
-        );
-        dst4[6] = metal::vec<bfloat, 4>(
-            bfloat(sc * float(w6 & 0xffu) + bi),
-            bfloat(sc * float((w6 >> 8) & 0xffu) + bi),
-            bfloat(sc * float((w6 >> 16) & 0xffu) + bi),
-            bfloat(sc * float((w6 >> 24) & 0xffu) + bi)
-        );
-        dst4[7] = metal::vec<bfloat, 4>(
-            bfloat(sc * float(w7 & 0xffu) + bi),
-            bfloat(sc * float((w7 >> 8) & 0xffu) + bi),
-            bfloat(sc * float((w7 >> 16) & 0xffu) + bi),
-            bfloat(sc * float((w7 >> 24) & 0xffu) + bi)
+    static QS_DEVICE QS_FORCEINLINE metal::vec<bfloat, 4> unpackWord4(uint32_t w, float sc, float bi) {
+        return metal::vec<bfloat, 4>(
+            bfloat(sc * float(w & 0xffu) + bi),
+            bfloat(sc * float((w >> 8) & 0xffu) + bi),
+            bfloat(sc * float((w >> 16) & 0xffu) + bi),
+            bfloat(sc * float((w >> 24) & 0xffu) + bi)
         );
     }
 
-    template <bool Full, typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE metal::vec<bfloat, 8> loadAFrag(
+    static QS_DEVICE QS_FORCEINLINE void storeWeightTileQ8G64(
+        RawWeightTile raw,
+        threadgroup qs_native_bf16* wdst
+    ) {
+        threadgroup metal::vec<bfloat, 4>* dst4 = reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(wdst);
+        dst4[0] = unpackWord4(raw.v0.x, raw.sc, raw.bi);
+        dst4[1] = unpackWord4(raw.v0.y, raw.sc, raw.bi);
+        dst4[2] = unpackWord4(raw.v0.z, raw.sc, raw.bi);
+        dst4[3] = unpackWord4(raw.v0.w, raw.sc, raw.bi);
+        if constexpr (kNsg == 4) {
+            dst4[4] = unpackWord4(raw.v1.x, raw.sc, raw.bi);
+            dst4[5] = unpackWord4(raw.v1.y, raw.sc, raw.bi);
+            dst4[6] = unpackWord4(raw.v1.z, raw.sc, raw.bi);
+            dst4[7] = unpackWord4(raw.v1.w, raw.sc, raw.bi);
+        }
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE const device bfloat* actRowPtr(
         QS_CONST_REF(Bindings) b,
-        int base_row,
+        int row,
+        short fc_x
+    ) {
+        return reinterpret_cast<const device bfloat*>(b.qs__op_act) + size_t(row) * 256u + size_t(int(fc_x));
+    }
+
+    template <bool Full>
+    static QS_DEVICE QS_FORCEINLINE metal::vec<bfloat, 8> loadAFragPtr(
+        const device bfloat* row0_ptr,
+        const device bfloat* row1_ptr,
         int k_col,
-        short2 fc,
+        int r0,
+        int r1,
         int rows_left
     ) {
-        const device bfloat* act = reinterpret_cast<const device bfloat*>(b.qs__op_act);
-        const int r0 = int(fc.y);
-        const int r1 = int(fc.y) + 8;
         metal::vec<bfloat, 4> q0 = metal::vec<bfloat, 4>(bfloat(0.0f));
         metal::vec<bfloat, 4> q1 = metal::vec<bfloat, 4>(bfloat(0.0f));
         if (Full || r0 < rows_left) {
-            q0 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(
-                act + size_t(base_row + r0) * 256u + size_t(k_col + int(fc.x))
-            );
+            q0 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(row0_ptr + k_col);
         }
         if (Full || r1 < rows_left) {
-            q1 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(
-                act + size_t(base_row + r1) * 256u + size_t(k_col + int(fc.x))
-            );
+            q1 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(row1_ptr + k_col);
         }
         metal::vec<bfloat, 8> out;
         out[0] = q0[0]; out[1] = q0[1]; out[2] = q0[2]; out[3] = q0[3];
@@ -217,16 +207,19 @@ struct HcAffineQ8PrefillUpMixLoader {
     }
 
     template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE metal::vec<bfloat, 4> loadXn4(
+    static QS_DEVICE QS_FORCEINLINE const device bfloat* xnRowPtr(
         QS_CONST_REF(Bindings) b,
         int row,
-        int stream_idx,
         int col
     ) {
-        const device bfloat* xn = reinterpret_cast<const device bfloat*>(b.qs__op_xn);
-        return *reinterpret_cast<const device metal::vec<bfloat, 4>*>(
-            xn + size_t(row) * 8192u + size_t(stream_idx) * 2048u + size_t(col)
-        );
+        return reinterpret_cast<const device bfloat*>(b.qs__op_xn) + size_t(row) * 8192u + size_t(col);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE metal::vec<bfloat, 4> loadXn4Ptr(
+        const device bfloat* xn_row,
+        int stream_idx
+    ) {
+        return *reinterpret_cast<const device metal::vec<bfloat, 4>*>(xn_row + stream_idx * 2048);
     }
 
     template <typename Bindings>
@@ -235,6 +228,13 @@ struct HcAffineQ8PrefillUpMixLoader {
         return sigtab[as_type<ushort>(x)];
     }
 #endif
+};
+
+struct HcAffineQ8PrefillUpMixLoader {
+    typedef HcAffineQ8PrefillUpMixLoaderT<64, 4> Impl;
+};
+struct HcAffineQ8PrefillUpMixBm128Loader {
+    typedef HcAffineQ8PrefillUpMixLoaderT<128, 8> Impl;
 };
 
 struct HcAffineQ8PrefillUpMixStore {
@@ -248,14 +248,19 @@ struct HcAffineQ8PrefillUpMixStore {
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE void storeMixed4(
+    static QS_DEVICE QS_FORCEINLINE device bfloat* mixedRowPtr(
         QS_CONST_REF(Bindings) b,
         int row,
-        int col,
+        int col
+    ) {
+        return reinterpret_cast<device bfloat*>(b.qs__op_mixed) + size_t(row) * 2048u + size_t(col);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void storeMixed4Ptr(
+        device bfloat* dst,
         metal::vec<bfloat, 4> val
     ) {
-        device bfloat* mixed = reinterpret_cast<device bfloat*>(b.qs__op_mixed);
-        *reinterpret_cast<device metal::vec<bfloat, 4>*>(mixed + size_t(row) * 2048u + size_t(col)) = val;
+        *reinterpret_cast<device metal::vec<bfloat, 4>*>(dst) = val;
     }
 #endif
 };
@@ -276,6 +281,42 @@ struct qs_hc_affine_pf_upmix_unwrap_store<::QsChain<Pro, Mid, Epi>> {
 
 struct HcAffineQ8G64PrefillUpMixCore {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <bool Full, typename Loader>
+    static QS_DEVICE QS_FORCEINLINE void runKStep(
+        const device bfloat* act_r0,
+        const device bfloat* act_r1,
+        const device bfloat* act_r2,
+        const device bfloat* act_r3,
+        int k,
+        int r0,
+        int rows_left,
+        const threadgroup qs_native_bf16* wt,
+        short2 fc,
+        thread metal::vec<float, 8>& c00,
+        thread metal::vec<float, 8>& c01,
+        thread metal::vec<float, 8>& c10,
+        thread metal::vec<float, 8>& c11
+    ) {
+        constexpr int BKP = 72;
+        #pragma clang loop unroll(full)
+        for (short kk1 = 0; kk1 < 64; kk1 += 32) {
+            const metal::vec<bfloat, 8> a00 = Loader::template loadAFragPtr<Full>(act_r0, act_r1, k + int(kk1) + 0,  r0,      r0 + 8,  rows_left);
+            const metal::vec<bfloat, 8> a01 = Loader::template loadAFragPtr<Full>(act_r0, act_r1, k + int(kk1) + 16, r0,      r0 + 8,  rows_left);
+            const metal::vec<bfloat, 8> a10 = Loader::template loadAFragPtr<Full>(act_r2, act_r3, k + int(kk1) + 0,  r0 + 16, r0 + 24, rows_left);
+            const metal::vec<bfloat, 8> a11 = Loader::template loadAFragPtr<Full>(act_r2, act_r3, k + int(kk1) + 16, r0 + 16, r0 + 24, rows_left);
+
+            const metal::vec<bfloat, 8> b00 = Loader::loadBFrag(wt + 0  * BKP + int(kk1) + 0,  fc);
+            const metal::vec<bfloat, 8> b01 = Loader::loadBFrag(wt + 0  * BKP + int(kk1) + 16, fc);
+            const metal::vec<bfloat, 8> b10 = Loader::loadBFrag(wt + 16 * BKP + int(kk1) + 0,  fc);
+            const metal::vec<bfloat, 8> b11 = Loader::loadBFrag(wt + 16 * BKP + int(kk1) + 16, fc);
+
+            Loader::mma16x32x16(c00, c01, a00, b00, b10);
+            Loader::mma16x32x16(c00, c01, a01, b01, b11);
+            Loader::mma16x32x16(c10, c11, a10, b00, b10);
+            Loader::mma16x32x16(c10, c11, a11, b01, b11);
+        }
+    }
+
     template <bool Full, typename Loader, typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void runGemmKLoop(
         QS_CONST_REF(Bindings) b,
@@ -283,59 +324,59 @@ struct HcAffineQ8G64PrefillUpMixCore {
         int rows_left,
         int wrow,
         int bj,
-        const threadgroup qs_native_bf16* wt,
-        threadgroup qs_native_bf16* wdst,
+        int tn,
+        int w_off,
+        threadgroup qs_native_bf16* ws0,
         short2 fc,
         thread metal::vec<float, 8>& c00,
         thread metal::vec<float, 8>& c01,
         thread metal::vec<float, 8>& c10,
         thread metal::vec<float, 8>& c11
     ) {
-        constexpr int R = TNX_HC_N_DOWN;  // 256
         constexpr int BKP = 72;
-        for (int k = 0; k < R; k += 64) {
+        constexpr int STAGE = 64 * BKP; // 4608 bf16
+        threadgroup qs_native_bf16* ws1 = ws0 + STAGE;
+
+        const int r0 = int(fc.y);
+        const device bfloat* act_r0 = Loader::actRowPtr(b, base_row + r0, fc.x);
+        const device bfloat* act_r1 = act_r0 + 8 * 256;
+        const device bfloat* act_r2 = act_r0 + 16 * 256;
+        const device bfloat* act_r3 = act_r0 + 24 * 256;
+
+        // Prefetch k = 0 into stage 0 (ws0).
+        Loader::storeWeightTileQ8G64(Loader::prefetchWeightTileQ8G64(b, wrow, 0, bj), ws0 + w_off);
+        metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+        // Steps s = 0, 1, 2 (k = 0, 64, 128): prefetch raw k+64 weights across the k MMAs.
+        for (int s = 0; s < 3; ++s) {
+            const int k = s * 64;
+            threadgroup qs_native_bf16* cur_ws = (s & 1) ? ws1 : ws0;
+            threadgroup qs_native_bf16* nxt_ws = (s & 1) ? ws0 : ws1;
+            const auto raw_next = Loader::prefetchWeightTileQ8G64(b, wrow, k + 64, bj);
+            runKStep<Full, Loader>(act_r0, act_r1, act_r2, act_r3, k, r0, rows_left, cur_ws + tn * BKP, fc, c00, c01, c10, c11);
+            Loader::storeWeightTileQ8G64(raw_next, nxt_ws + w_off);
             metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-            Loader::loadWeightTileQ8G64(b, wrow, k, bj, wdst);
-            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-
-            #pragma clang loop unroll(disable)
-            for (short kk1 = 0; kk1 < 64; kk1 += 32) {
-                const metal::vec<bfloat, 8> a00 = Loader::template loadAFrag<Full>(b, base_row + 0,  k + int(kk1) + 0,  fc, rows_left - 0);
-                const metal::vec<bfloat, 8> a01 = Loader::template loadAFrag<Full>(b, base_row + 0,  k + int(kk1) + 16, fc, rows_left - 0);
-                const metal::vec<bfloat, 8> a10 = Loader::template loadAFrag<Full>(b, base_row + 16, k + int(kk1) + 0,  fc, rows_left - 16);
-                const metal::vec<bfloat, 8> a11 = Loader::template loadAFrag<Full>(b, base_row + 16, k + int(kk1) + 16, fc, rows_left - 16);
-
-                const metal::vec<bfloat, 8> b00 = Loader::loadBFrag(wt + 0  * BKP + int(kk1) + 0,  fc);
-                const metal::vec<bfloat, 8> b01 = Loader::loadBFrag(wt + 0  * BKP + int(kk1) + 16, fc);
-                const metal::vec<bfloat, 8> b10 = Loader::loadBFrag(wt + 16 * BKP + int(kk1) + 0,  fc);
-                const metal::vec<bfloat, 8> b11 = Loader::loadBFrag(wt + 16 * BKP + int(kk1) + 16, fc);
-
-                Loader::mma16x32x16(c00, c01, a00, b00, b10);
-                Loader::mma16x32x16(c00, c01, a01, b01, b11);
-                Loader::mma16x32x16(c10, c11, a10, b00, b10);
-                Loader::mma16x32x16(c10, c11, a11, b01, b11);
-            }
         }
+
+        // Final step k = 192 reads stage 1 (ws1); stage 0 (ws0) is synchronized and free for half01.
+        runKStep<Full, Loader>(act_r0, act_r1, act_r2, act_r3, 192, r0, rows_left, ws1 + tn * BKP, fc, c00, c01, c10, c11);
     }
 
     template <typename Loader, typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void storeHalf01Row(
         QS_CONST_REF(Bindings) b,
-        int y_row,
+        const device bfloat* xn_row,
         int tm,
         int lr,
         int rows,
-        int h0,
         short fc_x,
         metal::vec<float, 4> u0,
         metal::vec<float, 4> u1,
         threadgroup qs_native_bf16* half01
     ) {
         if (lr >= rows) return;
-        const int row = y_row + tm + lr;
-        const int col = h0 + int(fc_x);
-        const metal::vec<bfloat, 4> x0 = Loader::loadXn4(b, row, 0, col);
-        const metal::vec<bfloat, 4> x1 = Loader::loadXn4(b, row, 1, col);
+        const metal::vec<bfloat, 4> x0 = Loader::loadXn4Ptr(xn_row, 0);
+        const metal::vec<bfloat, 4> x1 = Loader::loadXn4Ptr(xn_row, 1);
         const float p00 = float(bfloat(float(Loader::lookupSigmoid(b, bfloat(u0[0]))) * float(x0[0])));
         const float p01 = float(bfloat(float(Loader::lookupSigmoid(b, bfloat(u0[1]))) * float(x0[1])));
         const float p02 = float(bfloat(float(Loader::lookupSigmoid(b, bfloat(u0[2]))) * float(x0[2])));
@@ -345,31 +386,29 @@ struct HcAffineQ8G64PrefillUpMixCore {
         const float p12 = float(bfloat(float(Loader::lookupSigmoid(b, bfloat(u1[2]))) * float(x1[2])));
         const float p13 = float(bfloat(float(Loader::lookupSigmoid(b, bfloat(u1[3]))) * float(x1[3])));
         threadgroup bfloat* dst = reinterpret_cast<threadgroup bfloat*>(half01) + (tm + lr) * 16 + int(fc_x);
-        dst[0] = bfloat(p00 + p10);
-        dst[1] = bfloat(p01 + p11);
-        dst[2] = bfloat(p02 + p12);
-        dst[3] = bfloat(p03 + p13);
+        *reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(dst) = metal::vec<bfloat, 4>(
+            bfloat(p00 + p10), bfloat(p01 + p11), bfloat(p02 + p12), bfloat(p03 + p13)
+        );
     }
 
     template <typename Loader, typename Store, typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void finishHalf23Row(
         QS_CONST_REF(Bindings) b,
-        int y_row,
+        const device bfloat* xn_row,
+        device bfloat* mix_row,
         int tm,
         int lr,
         int rows,
-        int h0,
         short fc_x,
         metal::vec<float, 4> u2,
         metal::vec<float, 4> u3,
         const threadgroup qs_native_bf16* half01
     ) {
         if (lr >= rows) return;
-        const int row = y_row + tm + lr;
-        const int col = h0 + int(fc_x);
-        const metal::vec<bfloat, 4> x2 = Loader::loadXn4(b, row, 2, col);
-        const metal::vec<bfloat, 4> x3 = Loader::loadXn4(b, row, 3, col);
-        const threadgroup bfloat* h01 = reinterpret_cast<const threadgroup bfloat*>(half01) + (tm + lr) * 16 + int(fc_x);
+        const metal::vec<bfloat, 4> x2 = Loader::loadXn4Ptr(xn_row, 2);
+        const metal::vec<bfloat, 4> x3 = Loader::loadXn4Ptr(xn_row, 3);
+        const threadgroup bfloat* h01p = reinterpret_cast<const threadgroup bfloat*>(half01) + (tm + lr) * 16 + int(fc_x);
+        const metal::vec<bfloat, 4> h01 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(h01p);
 
         const float p20 = float(bfloat(float(Loader::lookupSigmoid(b, bfloat(u2[0]))) * float(x2[0])));
         const float p21 = float(bfloat(float(Loader::lookupSigmoid(b, bfloat(u2[1]))) * float(x2[1])));
@@ -384,15 +423,14 @@ struct HcAffineQ8G64PrefillUpMixCore {
         const bfloat m1 = bfloat(float(bfloat(float(bfloat(float(h01[1]) + p21)) + p31)) * 0.25f);
         const bfloat m2 = bfloat(float(bfloat(float(bfloat(float(h01[2]) + p22)) + p32)) * 0.25f);
         const bfloat m3 = bfloat(float(bfloat(float(bfloat(float(h01[3]) + p23)) + p33)) * 0.25f);
-        Store::storeMixed4(b, row, col, metal::vec<bfloat, 4>(m0, m1, m2, m3));
+        Store::storeMixed4Ptr(mix_row, metal::vec<bfloat, 4>(m0, m1, m2, m3));
     }
 
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run(
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) params,
-        QS_SHARED_PTR(qs_native_bf16) ws,
-        QS_SHARED_PTR(qs_native_bf16) half01
+        QS_SHARED_PTR(qs_native_bf16) ws
         QS_METAL_MIN_TIDX_ATTRS
     ) {
         typedef typename Binding::in_t::Impl Loader;
@@ -400,21 +438,23 @@ struct HcAffineQ8G64PrefillUpMixCore {
 
         constexpr int H = TNX_HC_HIDDEN;  // 2048
         constexpr int BKP = 72;           // 64 + 16 / sizeof(bfloat)
+        constexpr int BM = Loader::kBm;
+        constexpr int NSG = Loader::kNsg;
 
         const int M = int(params.qs__op_m_rows);
         const uint t = QS_THREAD_IDX_FLAT();
         const uint sg = QS_HW_WARP_ID();
         const ushort lane = ushort(QS_HW_LANE_ID());
         const int h0 = int(QS_BLOCK_IDX_X()) * 16;
-        const int y_row = int(QS_BLOCK_IDX_Y()) * 64;
+        const int y_row = int(QS_BLOCK_IDX_Y()) * BM;
 
-        const int bi = int(t) >> 1;          // 0..63
-        const int bj = (int(t) & 1) * 32;    // 0 or 32
+        const int bi = (NSG == 4) ? (int(t) >> 1) : (int(t) >> 2);
+        const int bj = (NSG == 4) ? ((int(t) & 1) * 32) : ((int(t) & 3) * 16);
         const int wrow = (bi >> 4) * H + h0 + (bi & 15);
-        threadgroup qs_native_bf16* wdst = ws + bi * BKP + bj;
+        const int w_off = bi * BKP + bj;
 
-        const int tm = 32 * int(sg >> 1);    // 0 or 32
-        const int tn = 32 * int(sg & 1u);    // 0 or 32
+        const int tm = 32 * int(sg >> 1);
+        const int tn = 32 * int(sg & 1u);
         const short2 fc = Loader::fragCoord(lane);
         const int base_row = y_row + tm;
         const int rows = M - base_row;
@@ -424,10 +464,10 @@ struct HcAffineQ8G64PrefillUpMixCore {
         metal::vec<float, 8> c10 = metal::vec<float, 8>(0.0f);
         metal::vec<float, 8> c11 = metal::vec<float, 8>(0.0f);
 
-        if (y_row + 64 <= M) {
-            runGemmKLoop<true, Loader>(b, base_row, rows, wrow, bj, ws + tn * BKP, wdst, fc, c00, c01, c10, c11);
+        if (y_row + BM <= M) {
+            runGemmKLoop<true, Loader>(b, base_row, rows, wrow, bj, tn, w_off, ws, fc, c00, c01, c10, c11);
         } else {
-            runGemmKLoop<false, Loader>(b, base_row, rows, wrow, bj, ws + tn * BKP, wdst, fc, c00, c01, c10, c11);
+            runGemmKLoop<false, Loader>(b, base_row, rows, wrow, bj, tn, w_off, ws, fc, c00, c01, c10, c11);
         }
 
         const int s0 = 2 * int(sg & 1u);
@@ -445,18 +485,24 @@ struct HcAffineQ8G64PrefillUpMixCore {
         const metal::vec<float, 4> c11_lo(c11[0], c11[1], c11[2], c11[3]);
         const metal::vec<float, 4> c11_hi(c11[4], c11[5], c11[6], c11[7]);
 
+        const int col = h0 + int(fc.x);
+        const device bfloat* xn_r0 = Loader::xnRowPtr(b, base_row + lr00, col);
+        device bfloat* mix_r0 = Store::mixedRowPtr(b, base_row + lr00, col);
+
+        // half01 (BM * 16 bf16 <= 2048 bf16) safely aliases stage 0 of ws (4608 bf16),
+        // which was last read during k = 128 before the k = 192 barrier.
         if (s0 == 0) {
-            storeHalf01Row<Loader>(b, y_row, tm, lr00, rows, h0, fc.x, c00_lo, c01_lo, half01);
-            storeHalf01Row<Loader>(b, y_row, tm, lr01, rows, h0, fc.x, c00_hi, c01_hi, half01);
-            storeHalf01Row<Loader>(b, y_row, tm, lr10, rows, h0, fc.x, c10_lo, c11_lo, half01);
-            storeHalf01Row<Loader>(b, y_row, tm, lr11, rows, h0, fc.x, c10_hi, c11_hi, half01);
+            storeHalf01Row<Loader>(b, xn_r0 + 0 * 8192,  tm, lr00, rows, fc.x, c00_lo, c01_lo, ws);
+            storeHalf01Row<Loader>(b, xn_r0 + 8 * 8192,  tm, lr01, rows, fc.x, c00_hi, c01_hi, ws);
+            storeHalf01Row<Loader>(b, xn_r0 + 16 * 8192, tm, lr10, rows, fc.x, c10_lo, c11_lo, ws);
+            storeHalf01Row<Loader>(b, xn_r0 + 24 * 8192, tm, lr11, rows, fc.x, c10_hi, c11_hi, ws);
         }
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         if (s0 != 0) {
-            finishHalf23Row<Loader, Store>(b, y_row, tm, lr00, rows, h0, fc.x, c00_lo, c01_lo, half01);
-            finishHalf23Row<Loader, Store>(b, y_row, tm, lr01, rows, h0, fc.x, c00_hi, c01_hi, half01);
-            finishHalf23Row<Loader, Store>(b, y_row, tm, lr10, rows, h0, fc.x, c10_lo, c11_lo, half01);
-            finishHalf23Row<Loader, Store>(b, y_row, tm, lr11, rows, h0, fc.x, c10_hi, c11_hi, half01);
+            finishHalf23Row<Loader, Store>(b, xn_r0 + 0 * 8192,  mix_r0 + 0 * 2048,  tm, lr00, rows, fc.x, c00_lo, c01_lo, ws);
+            finishHalf23Row<Loader, Store>(b, xn_r0 + 8 * 8192,  mix_r0 + 8 * 2048,  tm, lr01, rows, fc.x, c00_hi, c01_hi, ws);
+            finishHalf23Row<Loader, Store>(b, xn_r0 + 16 * 8192, mix_r0 + 16 * 2048, tm, lr10, rows, fc.x, c10_lo, c11_lo, ws);
+            finishHalf23Row<Loader, Store>(b, xn_r0 + 24 * 8192, mix_r0 + 24 * 2048, tm, lr11, rows, fc.x, c10_hi, c11_hi, ws);
         }
     }
 #endif

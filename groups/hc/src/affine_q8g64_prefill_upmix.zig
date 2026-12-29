@@ -19,6 +19,8 @@ const op_contract = qs.op_contract;
 pub const SIMD_WIDTH: u32 = 32;
 pub const TG_THREADS: u32 = graphs.AFFINE_Q8G64_PREFILL_UPMIX_TG_THREADS; // 128
 pub const BM: u32 = graphs.AFFINE_Q8G64_PREFILL_UPMIX_BM; // 64
+pub const BM128_TG_THREADS: u32 = graphs.AFFINE_Q8G64_PREFILL_UPMIX_BM128_TG_THREADS; // 256
+pub const BM128: u32 = graphs.AFFINE_Q8G64_PREFILL_UPMIX_BM128; // 128
 pub const H_TILE: u32 = graphs.AFFINE_Q8G64_PREFILL_UPMIX_H_TILE; // 16
 pub const SUPPORTED_HC: u32 = graphs.SUPPORTED_HC; // 4
 pub const SUPPORTED_HIDDEN: u32 = graphs.SUPPORTED_HIDDEN; // 2048
@@ -122,6 +124,10 @@ fn validateUpMixDims(
     if (usf.shape[0] != SUPPORTED_K or usf.shape[1] != groups_r) return error.InvalidShape;
     if (ubf.shape[0] != SUPPORTED_K or ubf.shape[1] != groups_r) return error.InvalidShape;
     if (stf.shape[0] != SIGTAB_ELEMS) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(uwf, 16)) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(af, 8)) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(xnf, 8)) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(mf, 8)) return error.InvalidShape;
 
     return .{
         .dims = .{ .m_rows = m },
@@ -161,12 +167,16 @@ pub const HC_AFFINE_Q8G64_PREFILL_UPMIX_CONTRACT: op_contract.OpContract(
         .mixed = woArg(op_contract.Rank.range(2, 3), .bfloat16),
     }),
     .kernels = .init(.{
-        .metal = &.{fusion_gen.hc_affine_q8g64_prefill_upmix_metal_fn},
+        .metal = &.{
+            fusion_gen.hc_affine_q8g64_prefill_upmix_metal_fn,
+            fusion_gen.hc_affine_q8g64_prefill_upmix_bm128_metal_fn,
+        },
     }),
     .dims = validateUpMixDims,
 };
 
-pub fn encodeHcAffineQ8G64PrefillUpMix(
+fn encodeWithVariant(
+    comptime bm128: bool,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
@@ -184,12 +194,19 @@ pub fn encodeHcAffineQ8G64PrefillUpMix(
     });
     const v = try op_contract.validate(&HC_AFFINE_Q8G64_PREFILL_UPMIX_CONTRACT, .metal, &facts, .{});
 
-    const root = graphs.graph_hc_affine_q8g64_prefill_upmix.single;
-    const bundle: qs.KernelBundle = .{
+    const root = if (bm128) graphs.graph_hc_affine_q8g64_prefill_upmix_bm128.single else graphs.graph_hc_affine_q8g64_prefill_upmix.single;
+    const bundle: qs.KernelBundle = if (bm128) .{
+        .fn_name_z = fusion_gen.hc_affine_q8g64_prefill_upmix_bm128_metal_fn,
+        .msl_source = fusion_gen.hc_affine_q8g64_prefill_upmix_bm128_metal_msl,
+        .math_mode = fusion_gen.hc_affine_q8g64_prefill_upmix_bm128_metal_math_mode,
+    } else .{
         .fn_name_z = fusion_gen.hc_affine_q8g64_prefill_upmix_metal_fn,
         .msl_source = fusion_gen.hc_affine_q8g64_prefill_upmix_metal_msl,
         .math_mode = fusion_gen.hc_affine_q8g64_prefill_upmix_metal_math_mode,
     };
+    const tg_threads: u32 = if (bm128) BM128_TG_THREADS else TG_THREADS;
+    const bm: u32 = if (bm128) BM128 else BM;
+
     const pso = try cache.getOrCompileBundle(dev, bundle);
     const metrics: common.PsoMetrics = .{
         .max_total_threads_per_threadgroup = pso.max_tg_threads,
@@ -197,15 +214,15 @@ pub fn encodeHcAffineQ8G64PrefillUpMix(
         .static_tg_memory_bytes = graphs.AFFINE_Q8G64_PREFILL_UPMIX_SMEM_BYTES,
     };
     if (metrics.thread_execution_width != SIMD_WIDTH) return error.OccupancyFloorFailed;
-    if (metrics.max_total_threads_per_threadgroup < TG_THREADS) return error.OccupancyFloorFailed;
+    if (metrics.max_total_threads_per_threadgroup < tg_threads) return error.OccupancyFloorFailed;
 
     const p: graphs.HcAffineQ8G64PrefillUpMixParams = .{ .m_rows = v.dims.m_rows };
     const grid: [3]u32 = .{
         SUPPORTED_HIDDEN / H_TILE, // 128
-        common.ceilDiv(v.dims.m_rows, BM),
+        common.ceilDiv(v.dims.m_rows, bm),
         1,
     };
-    const tg: [3]u32 = .{ TG_THREADS, 1, 1 };
+    const tg: [3]u32 = .{ tg_threads, 1, 1 };
 
     try enc.bindPipeline(v.ticket(), pso);
     try enc.setTensorReadOnly(spec.act, comptime common.bufSlot(root, "act"));
@@ -224,6 +241,33 @@ pub fn encodeHcAffineQ8G64PrefillUpMix(
         .tg = tg,
         .metrics = metrics,
     };
+}
+
+pub fn encodeHcAffineQ8G64PrefillUpMixBm64(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: HcAffineQ8G64PrefillUpMixSpec,
+) common.DispatchError!common.DispatchResult {
+    return encodeWithVariant(false, dev, cache, enc, spec);
+}
+
+pub fn encodeHcAffineQ8G64PrefillUpMixBm128(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: HcAffineQ8G64PrefillUpMixSpec,
+) common.DispatchError!common.DispatchResult {
+    return encodeWithVariant(true, dev, cache, enc, spec);
+}
+
+pub fn encodeHcAffineQ8G64PrefillUpMix(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: HcAffineQ8G64PrefillUpMixSpec,
+) common.DispatchError!common.DispatchResult {
+    return encodeWithVariant(false, dev, cache, enc, spec);
 }
 
 test "hc affine q8g64 prefill upmix: comptime ABI slots" {
@@ -265,4 +309,17 @@ test "hc affine q8g64 prefill upmix: fail-closed contract validation" {
     var bad_dt = base;
     bad_dt.set(.up_w, common.makeFakeFacts(&.{ 8192, 64 }, .int8, 2));
     try std.testing.expectError(error.InvalidDType, op_contract.validate(&HC_AFFINE_Q8G64_PREFILL_UPMIX_CONTRACT, .metal, &bad_dt, .{}));
+
+    // Unaligned up_w (< 16B) and act/xn/mixed (< 8B) refused.
+    var bad_align = base;
+    var uw_unaligned = common.makeFakeFacts(&.{ 8192, 64 }, .uint32, 2);
+    uw_unaligned.byte_offset = 4;
+    bad_align.set(.up_w, uw_unaligned);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_AFFINE_Q8G64_PREFILL_UPMIX_CONTRACT, .metal, &bad_align, .{}));
+
+    var bad_act_align = base;
+    var act_unaligned = common.makeFakeFacts(&.{ 129, 256 }, .bfloat16, 1);
+    act_unaligned.byte_offset = 2;
+    bad_act_align.set(.act, act_unaligned);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_AFFINE_Q8G64_PREFILL_UPMIX_CONTRACT, .metal, &bad_act_align, .{}));
 }
