@@ -2,7 +2,8 @@
 //! Stock MLX 0.33.0 0-ULP parity + negative contract + standard speed gate for the
 //! oQ4e decode KGDAG kernels (`groups/nax_bf16`, `groups/gdn`, `groups/qsa`):
 //!   - `RowExactAffineQmvCore` (Q8-G64 single & group4, Q6-G64 BF16 & F32-direct)
-//!   - `GdnOq4eDecodeStepCore` (single-dispatch conv+L2+decay/beta+F32-state+norm-gate)
+//!   - `GdnOq4eDecodeStepCore` (single-dispatch conv+L2+decay/beta+F32-state+norm-gate), against
+//!     oMLX's step with mlx-serve's decay gate (ref/oq4e_gdn/ORIGIN.txt)
 //!   - `AttnOq4ePrepQkCore` + `AttnOq4eDenseSdpa{Chains,Combine}Core` (Plan 1 & Plan 2)
 
 const std = @import("std");
@@ -49,201 +50,12 @@ fn firstRows(t: qs.Tensor, count: usize) qs.Tensor {
 fn checkDiff(label: []const u8, rows: usize, got: qs.Tensor, want: []const u16) usize {
     const n = fx.differing(got.hostSlice(u16).?[0..want.len], want);
     if (n > 0) {
-        std.debug.print("[oq4e-gdn-attn-lm] FAIL {s} (M={d}): {d}/{d} bits differ from stock MLX 0.33.0\n", .{ label, rows, n, want.len });
+        std.debug.print("[oq4e-gdn-attn-lm] FAIL {s} (M={d}): {d}/{d} values differ from the reference\n", .{ label, rows, n, want.len });
     }
     return n;
 }
 
-const GDN_REF_FN_NAME: [:0]const u8 = "qs_ref__gdn_oq4e_f32_gate_step";
 const GDN_MUT_FN_NAME: [:0]const u8 = "qs_mut__gdn_oq4e_fast_exp_gate";
-
-const GDN_REF_MSL: []const u8 =
-    \\#include <metal_stdlib>
-    \\using namespace metal;
-    \\
-    \\struct GdnRefParams {
-    \\    uint s_steps;
-    \\    float q_scale;
-    \\    float eps;
-    \\};
-    \\
-    \\static inline float ref_log1p(float x) {
-    \\    const float xp1 = 1.0f + x;
-    \\    if (xp1 == numeric_limits<float>::max()) return numeric_limits<float>::max();
-    \\    if (xp1 == 1.0f) return x;
-    \\    return x * (log(xp1) / (xp1 - 1.0f));
-    \\}
-    \\
-    \\static inline bfloat ref_sigmoid_bf16(bfloat x) {
-    \\    const bfloat ax = bfloat(fabs(float(x)));
-    \\    const bfloat ex = bfloat(precise::exp(float(ax)));
-    \\    const bfloat den = bfloat(1.0f + float(ex));
-    \\    const bfloat y = bfloat(1.0f / float(den));
-    \\    return (float(x) < 0.0f) ? y : bfloat(1.0f - float(y));
-    \\}
-    \\
-    \\static inline float ref_btree32(float v) {
-    \\    v += simd_shuffle_xor(v, ushort(1));
-    \\    v += simd_shuffle_xor(v, ushort(2));
-    \\    v += simd_shuffle_xor(v, ushort(4));
-    \\    v += simd_shuffle_xor(v, ushort(8));
-    \\    v += simd_shuffle_xor(v, ushort(16));
-    \\    return v;
-    \\}
-    \\
-    \\kernel void qs_ref__gdn_oq4e_f32_gate_step(
-    \\    const device bfloat* qkv        [[buffer(0)]],
-    \\    const device bfloat* z_in       [[buffer(1)]],
-    \\    const device bfloat* b_in       [[buffer(2)]],
-    \\    const device bfloat* a_in       [[buffer(3)]],
-    \\    const device bfloat* conv_state [[buffer(4)]],
-    \\    const device bfloat* conv_w     [[buffer(5)]],
-    \\    const device bfloat* a_log      [[buffer(6)]],
-    \\    const device bfloat* dt_bias    [[buffer(7)]],
-    \\    const device float*  state_in   [[buffer(8)]],
-    \\    const device bfloat* norm_w     [[buffer(9)]],
-    \\    device bfloat*       conv_out   [[buffer(10)]],
-    \\    device float*        state_out  [[buffer(11)]],
-    \\    device bfloat*       out        [[buffer(12)]],
-    \\    constant GdnRefParams& p        [[buffer(13)]],
-    \\    uint lane [[thread_index_in_simdgroup]],
-    \\    uint3 bid [[threadgroup_position_in_grid]]
-    \\) {
-    \\    constexpr uint HK = 16u, HV = 32u, DK = 128u, DV = 128u, C = 8192u;
-    \\    const uint hv = bid.z;
-    \\    const uint hk = hv / (HV / HK);
-    \\    const uint s_steps = p.s_steps;
-    \\    const bfloat q_scale = bfloat(p.q_scale);
-    \\    const float eps = p.eps;
-    \\
-    \\    threadgroup bfloat tq[128], tk[128], tv[128], ty[128];
-    \\
-    \\    // Initialize state_out from state_in.
-    \\    for (uint dv = 0u; dv < DV; ++dv) {
-    \\        const size_t base = (size_t(hv) * DV + dv) * DK + lane * 4u;
-    \\        for (uint j = 0u; j < 4u; ++j) state_out[base + j] = state_in[base + j];
-    \\    }
-    \\
-    \\    for (uint t = 0u; t < s_steps; ++t) {
-    \\        for (uint kind = 0u; kind < 3u; ++kind) {
-    \\            const bool is_q = (kind == 0u);
-    \\            const bool is_k = (kind == 1u);
-    \\            const uint head = (is_q || is_k) ? hk : hv;
-    \\            const uint cb = is_q ? (head * DK) : (is_k ? (HK * DK + head * DK) : (2u * HK * DK + head * DV));
-    \\            const bool write_conv = (t == 0u) && (!(is_q || is_k) || ((hv % (HV / HK)) == 0u));
-    \\            bfloat act[4];
-    \\            bfloat l2acc = bfloat(0.0f);
-    \\            for (uint j = 0u; j < 4u; ++j) {
-    \\                const uint ch = cb + lane * 4u + j;
-    \\                const bfloat cs0 = conv_state[ch];
-    \\                const bfloat cs1 = conv_state[C + ch];
-    \\                const bfloat cs2 = conv_state[2u * C + ch];
-    \\                float acc = 0.0f;
-    \\                for (uint tap = 0u; tap < 3u; ++tap) {
-    \\                    const uint src = t + tap;
-    \\                    const bfloat xv = (src < 3u) ? ((src == 0u) ? cs0 : ((src == 1u) ? cs1 : cs2)) : qkv[size_t(src - 3u) * C + ch];
-    \\                    acc += float(xv) * float(conv_w[ch * 4u + tap]);
-    \\                }
-    \\                const bfloat xt = qkv[size_t(t) * C + ch];
-    \\                acc += float(xt) * float(conv_w[ch * 4u + 3u]);
-    \\                if (write_conv) {
-    \\                    const uint s0 = s_steps, s1 = s_steps + 1u, s2 = s_steps + 2u;
-    \\                    conv_out[ch] = (s0 < 3u) ? ((s0 == 1u) ? cs1 : cs2) : qkv[size_t(s0 - 3u) * C + ch];
-    \\                    conv_out[C + ch] = (s1 < 3u) ? cs2 : qkv[size_t(s1 - 3u) * C + ch];
-    \\                    conv_out[2u * C + ch] = qkv[size_t(s2 - 3u) * C + ch];
-    \\                }
-    \\                const bfloat conv = bfloat(acc);
-    \\                act[j] = bfloat(float(conv) * float(ref_sigmoid_bf16(conv)));
-    \\                const bfloat sqv = bfloat(float(act[j]) * float(act[j]));
-    \\                l2acc = bfloat(float(l2acc) + float(sqv));
-    \\            }
-    \\            if (is_q || is_k) {
-    \\                float tv_sum = float(l2acc);
-    \\                tv_sum += simd_shuffle_xor(tv_sum, ushort(16));
-    \\                tv_sum += simd_shuffle_xor(tv_sum, ushort(8));
-    \\                tv_sum += simd_shuffle_xor(tv_sum, ushort(4));
-    \\                tv_sum += simd_shuffle_xor(tv_sum, ushort(2));
-    \\                tv_sum += simd_shuffle_xor(tv_sum, ushort(1));
-    \\                const bfloat eps_l2 = bfloat(float(bfloat(tv_sum)) + float(bfloat(1e-6f)));
-    \\                const bfloat inv = bfloat(precise::rsqrt(float(eps_l2)));
-    \\                for (uint j = 0u; j < 4u; ++j) {
-    \\                    const bfloat lv = bfloat(float(act[j]) * float(inv));
-    \\                    if (is_q) tq[lane * 4u + j] = bfloat(float(lv) * float(q_scale));
-    \\                    else tk[lane * 4u + j] = lv;
-    \\                }
-    \\            } else {
-    \\                for (uint j = 0u; j < 4u; ++j) tv[lane * 4u + j] = act[j];
-    \\            }
-    \\        }
-    \\        const float beta_t = float(ref_sigmoid_bf16(b_in[t * HV + hv]));
-    \\        const float apd = float(a_in[t * HV + hv]) + float(dt_bias[hv]);
-    \\        const float sp_v = ref_log1p(precise::exp(apd));
-    \\        const float ea = precise::exp(float(a_log[hv]));
-    \\        const float gt = precise::exp(-(ea * sp_v));
-    \\
-    \\        const float4 kv = float4(float(tk[lane * 4u + 0u]), float(tk[lane * 4u + 1u]), float(tk[lane * 4u + 2u]), float(tk[lane * 4u + 3u]));
-    \\        const float4 qv = float4(float(tq[lane * 4u + 0u]), float(tq[lane * 4u + 1u]), float(tq[lane * 4u + 2u]), float(tq[lane * 4u + 3u]));
-    \\        for (uint dv = 0u; dv < DV; ++dv) {
-    \\            const size_t base = (size_t(hv) * DV + dv) * DK + lane * 4u;
-    \\            float4 st = float4(state_out[base + 0u], state_out[base + 1u], state_out[base + 2u], state_out[base + 3u]);
-    \\            float dacc = 0.0f;
-    \\            st.x = st.x * gt; dacc += st.x * kv.x;
-    \\            st.y = st.y * gt; dacc += st.y * kv.y;
-    \\            st.z = st.z * gt; dacc += st.z * kv.z;
-    \\            st.w = st.w * gt; dacc += st.w * kv.w;
-    \\            const float kv_mem = ref_btree32(dacc);
-    \\            const float delta = (float(tv[dv]) - kv_mem) * beta_t;
-    \\            float oacc = 0.0f;
-    \\            st.x = st.x + kv.x * delta; oacc += st.x * qv.x;
-    \\            st.y = st.y + kv.y * delta; oacc += st.y * qv.y;
-    \\            st.z = st.z + kv.z * delta; oacc += st.z * qv.z;
-    \\            st.w = st.w + kv.w * delta; oacc += st.w * qv.w;
-    \\            const float row_out = ref_btree32(oacc);
-    \\            state_out[base + 0u] = st.x;
-    \\            state_out[base + 1u] = st.y;
-    \\            state_out[base + 2u] = st.z;
-    \\            state_out[base + 3u] = st.w;
-    \\            if (lane == 0u) ty[dv] = bfloat(row_out);
-    \\        }
-    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\        const size_t obase = (size_t(t) * HV + hv) * DV + lane * 4u;
-    \\        float x0 = float(ty[lane * 4u + 0u]);
-    \\        float x1 = float(ty[lane * 4u + 1u]);
-    \\        float x2 = float(ty[lane * 4u + 2u]);
-    \\        float x3 = float(ty[lane * 4u + 3u]);
-    \\        float sumsq = 0.0f;
-    \\        sumsq += x0 * x0; sumsq += x1 * x1; sumsq += x2 * x2; sumsq += x3 * x3;
-    \\        sumsq = simd_sum(sumsq);
-    \\        const float inv = precise::rsqrt(sumsq / float(DV) + eps);
-    \\        const uint nw = lane * 4u;
-    \\        {
-    \\            const bfloat n0 = norm_w[nw + 0u] * bfloat(x0 * inv);
-    \\            const float z0 = float(z_in[obase + 0u]);
-    \\            const float s0 = 1.0f / (1.0f + precise::exp(fabs(z0)));
-    \\            out[obase + 0u] = bfloat(float(n0) * ((z0 < 0.0f) ? s0 : (1.0f - s0)));
-    \\        }
-    \\        {
-    \\            const bfloat n1 = norm_w[nw + 1u] * bfloat(x1 * inv);
-    \\            const float z1 = float(z_in[obase + 1u]);
-    \\            const float s1 = 1.0f / (1.0f + precise::exp(fabs(z1)));
-    \\            out[obase + 1u] = bfloat(float(n1) * ((z1 < 0.0f) ? s1 : (1.0f - s1)));
-    \\        }
-    \\        {
-    \\            const bfloat n2 = norm_w[nw + 2u] * bfloat(x2 * inv);
-    \\            const float z2 = float(z_in[obase + 2u]);
-    \\            const float s2 = 1.0f / (1.0f + precise::exp(fabs(z2)));
-    \\            out[obase + 2u] = bfloat(float(n2) * ((z2 < 0.0f) ? s2 : (1.0f - s2)));
-    \\        }
-    \\        {
-    \\            const bfloat n3 = norm_w[nw + 3u] * bfloat(x3 * inv);
-    \\            const float z3 = float(z_in[obase + 3u]);
-    \\            const float s3 = 1.0f / (1.0f + precise::exp(fabs(z3)));
-    \\            out[obase + 3u] = bfloat(float(n3) * ((z3 < 0.0f) ? s3 : (1.0f - s3)));
-    \\        }
-    \\    }
-    \\}
-    \\
-;
 
 const GdnRefArg = enum { qkv, z_in, b_in, a_in, conv_state, conv_w, a_log, dt_bias, state_in, norm_w, conv_out, state_out, out };
 fn gdnRefElems(_: *const qs.op_contract.Facts(GdnRefArg), s_steps: u32) qs.op_contract.Error!std.EnumArray(GdnRefArg, u64) {
@@ -267,7 +79,7 @@ fn gdnRefElems(_: *const qs.op_contract.Facts(GdnRefArg), s_steps: u32) qs.op_co
     });
 }
 
-const GdnRefLaunch = harness.RefLauncher(GdnRefArg, u32, &.{ GDN_REF_FN_NAME, GDN_MUT_FN_NAME }, .init(.{
+const GdnRefLaunch = harness.RefLauncher(GdnRefArg, u32, &.{GDN_MUT_FN_NAME}, .init(.{
     .qkv = .{ .slot = 0, .ro = true, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
     .z_in = .{ .slot = 1, .ro = true, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
     .b_in = .{ .slot = 2, .ro = true, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
@@ -300,16 +112,6 @@ fn msvLog1p(x: f32) f32 {
     return x * (@log(xp1) / (xp1 - 1.0));
 }
 
-// Reference: mlx-serve@6cb55125 src/kernels/gdn/decode_k1.metal:61-63, gdn_prework.metal:66-69.
-fn gdnSigmoidMlxBf16(x_bf16: u16) u16 {
-    const xf = fx.toF32(x_bf16);
-    const ax = qs.f32ToBf16(@abs(xf));
-    const ex = qs.f32ToBf16(@exp(fx.toF32(ax)));
-    const den = qs.f32ToBf16(1.0 + fx.toF32(ex));
-    const y = qs.f32ToBf16(1.0 / fx.toF32(den));
-    return if (xf < 0.0) y else qs.f32ToBf16(1.0 - fx.toF32(y));
-}
-
 // Reference: mlx-serve@6cb55125 src/sdk/blocks/gdn/decode.zig:29-31,
 // src/kernels/gdn/decode_k1.metal:64-67, src/kernels/gdn/decode_k1s_head.metal:101-108,
 // src/kernels/gdn/gdn_prework.metal:71-74, src/kernels/gdn/log1p.metal:1-6.
@@ -318,173 +120,6 @@ fn gdnGateF32LogDecay(a_bf16: u16, dt_bias_bf16: u16, a_log_f32: f32) f32 {
     const sp_v: f32 = msvLog1p(@exp(apd));
     const ea: f32 = @exp(a_log_f32);
     return -(ea * sp_v);
-}
-
-fn bf16UlpDist(a: u16, b: u16) u32 {
-    if (a == b) return 0;
-    const sa = if ((a & 0x8000) != 0) @as(i32, 0x8000) - @as(i32, a) else @as(i32, a);
-    const sb = if ((b & 0x8000) != 0) @as(i32, 0x8000) - @as(i32, b) else @as(i32, b);
-    return @abs(sa - sb);
-}
-
-fn f32UlpDist(a: f32, b: f32) u32 {
-    const ua: u32 = @bitCast(a);
-    const ub: u32 = @bitCast(b);
-    if (ua == ub) return 0;
-    const sa: i64 = if ((ua & 0x8000_0000) != 0) @as(i64, 0x8000_0000) - @as(i64, ua) else @as(i64, ua);
-    const sb: i64 = if ((ub & 0x8000_0000) != 0) @as(i64, 0x8000_0000) - @as(i64, ub) else @as(i64, ub);
-    return @intCast(@abs(sa - sb));
-}
-
-fn btreeSum32Cpu(vals: [32]f32) f32 {
-    var a: [16]f32 = undefined;
-    for (0..16) |i| a[i] = vals[2 * i] + vals[2 * i + 1];
-    var b: [8]f32 = undefined;
-    for (0..8) |i| b[i] = a[2 * i] + a[2 * i + 1];
-    var c: [4]f32 = undefined;
-    for (0..4) |i| c[i] = b[2 * i] + b[2 * i + 1];
-    return (c[0] + c[1]) + (c[2] + c[3]);
-}
-
-/// Exact CPU reference for `GdnOq4eDecodeStepCore` using the `mlx-serve@6cb55125` F32 gate `g`
-/// formula (`src/sdk/blocks/gdn/decode.zig:29-31`, `src/kernels/gdn/decode_k1.metal:64-67`,
-/// `src/kernels/gdn/decode_k1s_head.metal:101-108`, `src/kernels/gdn/log1p.metal:1-6`).
-fn cpuRefOq4eGdnDecodeStep(
-    s_steps: usize,
-    qkv: []const u16,
-    z_in: []const u16,
-    b_in: []const u16,
-    a_in: []const u16,
-    conv_state: []const u16,
-    conv_w: []const u16,
-    a_log: []const u16,
-    dt_bias: []const u16,
-    state_in: []const f32,
-    norm_w: []const u16,
-    eps: f32,
-    state_out: []f32,
-    gated_out: []u16,
-) void {
-    const HK: usize = fx.GDN_HK;
-    const HV: usize = fx.GDN_HV;
-    const DK: usize = fx.GDN_DK;
-    const DV: usize = fx.GDN_DV;
-    const C: usize = fx.GDN_C;
-    const q_scale_bf = qs.f32ToBf16(@floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(DK)))));
-    @memcpy(state_out[0 .. HV * DV * DK], state_in[0 .. HV * DV * DK]);
-
-    for (0..HV) |hv| {
-        const hk = hv / (HV / HK);
-        const ea: f32 = @exp(fx.toF32(a_log[hv]));
-        for (0..s_steps) |t| {
-            var tq: [DK]u16 = undefined;
-            var tk: [DK]u16 = undefined;
-            var tv: [DV]u16 = undefined;
-
-            // Stage 1: conv1d(k=4) + SiLU + L2 Q/K norm (matching 32-lane BF16 butterfly)
-            inline for (.{ 0, 1, 2 }) |kind| {
-                const head = if (kind < 2) hk else hv;
-                const ch_base = if (kind == 0) head * DK else if (kind == 1) HK * DK + head * DK else 2 * HK * DK + head * DV;
-                var acts: [128]u16 = undefined;
-                var l2_lane: [32]f32 = undefined;
-                for (0..32) |lane| {
-                    var l2acc: u16 = qs.f32ToBf16(0.0);
-                    for (0..4) |j| {
-                        const ch = ch_base + lane * 4 + j;
-                        var acc: f32 = 0.0;
-                        for (0..3) |tap| {
-                            const src = t + tap;
-                            const xv: u16 = if (src < 3) conv_state[src * C + ch] else qkv[(src - 3) * C + ch];
-                            acc = @mulAdd(f32, fx.toF32(xv), fx.toF32(conv_w[ch * 4 + tap]), acc);
-                        }
-                        const xt = qkv[t * C + ch];
-                        acc = @mulAdd(f32, fx.toF32(xt), fx.toF32(conv_w[ch * 4 + 3]), acc);
-                        const conv_bf = qs.f32ToBf16(acc);
-                        const act_bf = qs.f32ToBf16(fx.toF32(conv_bf) * fx.toF32(gdnSigmoidMlxBf16(conv_bf)));
-                        const sq_bf = qs.f32ToBf16(fx.toF32(act_bf) * fx.toF32(act_bf));
-                        l2acc = qs.f32ToBf16(fx.toF32(l2acc) + fx.toF32(sq_bf));
-                        acts[lane * 4 + j] = act_bf;
-                    }
-                    l2_lane[lane] = fx.toF32(l2acc);
-                }
-                if (kind < 2) {
-                    var s = l2_lane;
-                    inline for (.{ 16, 8, 4, 2, 1 }) |off| {
-                        var nxt: [32]f32 = undefined;
-                        for (0..32) |l| nxt[l] = s[l] + s[l ^ off];
-                        s = nxt;
-                    }
-                    const eps_l2 = qs.f32ToBf16(fx.toF32(qs.f32ToBf16(s[0])) + fx.toF32(qs.f32ToBf16(1e-6)));
-                    const inv = qs.f32ToBf16(1.0 / @sqrt(fx.toF32(eps_l2)));
-                    for (0..DK) |i| {
-                        const lv = qs.f32ToBf16(fx.toF32(acts[i]) * fx.toF32(inv));
-                        if (kind == 0) {
-                            tq[i] = qs.f32ToBf16(fx.toF32(lv) * fx.toF32(q_scale_bf));
-                        } else {
-                            tk[i] = lv;
-                        }
-                    }
-                } else {
-                    for (0..DV) |i| tv[i] = acts[i];
-                }
-            }
-
-            // Stage 2: mlx-serve@6cb55125 F32 gate g + BF16 sigmoid beta + F32 state recurrence
-            const apd: f32 = fx.toF32(a_in[t * HV + hv]) + fx.toF32(dt_bias[hv]);
-            const gt: f32 = @exp(-(ea * msvLog1p(@exp(apd))));
-            const beta_t: f32 = fx.toF32(gdnSigmoidMlxBf16(b_in[t * HV + hv]));
-
-            var ty: [DV]u16 = undefined;
-            for (0..DV) |dv| {
-                const row = state_out[(hv * DV + dv) * DK ..][0..DK];
-                var d_lane: [32]f32 = undefined;
-                for (0..32) |lane| {
-                    var acc: f32 = 0.0;
-                    for (0..4) |j| {
-                        const idx = lane * 4 + j;
-                        row[idx] = row[idx] * gt;
-                        acc = @mulAdd(f32, row[idx], fx.toF32(tk[idx]), acc);
-                    }
-                    d_lane[lane] = acc;
-                }
-                const kv_mem = btreeSum32Cpu(d_lane);
-                const delta = (fx.toF32(tv[dv]) - kv_mem) * beta_t;
-                var u_lane: [32]f32 = undefined;
-                for (0..32) |lane| {
-                    var acc: f32 = 0.0;
-                    for (0..4) |j| {
-                        const idx = lane * 4 + j;
-                        row[idx] = @mulAdd(f32, fx.toF32(tk[idx]), delta, row[idx]);
-                        acc = @mulAdd(f32, row[idx], fx.toF32(tq[idx]), acc);
-                    }
-                    u_lane[lane] = acc;
-                }
-                ty[dv] = qs.f32ToBf16(btreeSum32Cpu(u_lane));
-            }
-
-            // Stage 3: per-head RMSNorm(128) * norm_w * FP32 sigmoid(z) -> BF16 gated output
-            var sq_lane: [32]f32 = undefined;
-            for (0..32) |lane| {
-                var acc: f32 = 0.0;
-                for (0..4) |j| {
-                    const xv = fx.toF32(ty[lane * 4 + j]);
-                    acc = @mulAdd(f32, xv, xv, acc);
-                }
-                sq_lane[lane] = acc;
-            }
-            const sumsq = btreeSum32Cpu(sq_lane);
-            const inv = 1.0 / @sqrt(sumsq / @as(f32, @floatFromInt(DV)) + eps);
-            const out_base = (t * HV + hv) * DV;
-            for (0..DV) |dv| {
-                const nw = fx.toF32(norm_w[dv]);
-                const n_bf = qs.f32ToBf16(nw * fx.toF32(qs.f32ToBf16(fx.toF32(ty[dv]) * inv)));
-                const zv = fx.toF32(z_in[out_base + dv]);
-                const sv = 1.0 / (1.0 + @exp(@abs(zv)));
-                const sig_z = if (zv < 0.0) sv else (1.0 - sv);
-                gated_out[out_base + dv] = qs.f32ToBf16(fx.toF32(n_bf) * sig_z);
-            }
-        }
-    }
 }
 
 test "gpu-oq4e-gdn-attn-lm-parity: fixture checksums match generator inputs" {
@@ -544,6 +179,16 @@ test "gpu-oq4e-gdn-attn-lm-parity: fixture checksums match generator inputs" {
         try std.testing.expectEqual(fx.gdn.inputs_sum, got);
     }
 
+    // The GDN record names its kernel texts, and the two kept here are the ones it ran.
+    {
+        const origin = @embedFile("ref/oq4e_gdn/ORIGIN.txt");
+        try std.testing.expectEqualSlices(u8, fx.gdn.origin_sha256, &fx.sha256Bytes(origin));
+        for ([_][]const u8{ @embedFile("ref/oq4e_gdn/gdn_prework.metal"), @embedFile("ref/oq4e_gdn/log1p.metal") }) |text| {
+            const hex = std.fmt.bytesToHex(fx.sha256Bytes(text), .lower);
+            try std.testing.expect(std.mem.indexOf(u8, origin, &hex) != null);
+        }
+    }
+
     // Attention inputs checksum
     {
         var got: u64 = 0;
@@ -579,7 +224,7 @@ test "gpu-oq4e-gdn-attn-lm-parity: fixture checksums match generator inputs" {
     }
 }
 
-test "gpu-oq4e-gdn-attn-lm-parity: GDN recurrent block 0-ULP vs stock MLX 0.33.0 (1..16 rows)" {
+test "gpu-oq4e-gdn-attn-lm-parity: GDN recurrent block 0-ULP vs oMLX's step with mlx-serve's decay gate on MLX 0.33.0 (1..16 rows)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (!nax(&ctx)) return error.SkipZigTest;
@@ -715,22 +360,6 @@ test "gpu-oq4e-gdn-attn-lm-parity: GDN recurrent block 0-ULP vs stock MLX 0.33.0
         }
     }
 
-    const cpu_state_ref = try std.testing.allocator.alloc(f32, fx.GDN_HV * fx.GDN_DV * fx.GDN_DK);
-    defer std.testing.allocator.free(cpu_state_ref);
-    const cpu_gated_ref = try std.testing.allocator.alloc(u16, fx.ROWS * fx.GDN_HV * fx.GDN_DV);
-    defer std.testing.allocator.free(cpu_gated_ref);
-    const ref_conv_out = try arena.allocTensor(&.{ 3, fx.GDN_C }, .bfloat16);
-    const ref_state_out = try arena.allocTensor(&.{ fx.GDN_HV, fx.GDN_DV, fx.GDN_DK }, .float32);
-    const ref_gated = try arena.allocTensor(&.{ fx.ROWS, fx.GDN_HV * fx.GDN_DV }, .bfloat16);
-    const s1_bundle = gdn.oq4e_decode_step.allServedBundles()[0];
-    const ref_pso = try harness.compileRuntimeMsl(
-        &ctx,
-        GDN_REF_MSL,
-        GDN_REF_FN_NAME,
-        s1_bundle.math_mode,
-    );
-    var gdn_m1_tg: [3]u32 = .{ 32, 16, 1 };
-
     var total_wrong: usize = 0;
     for (fx.ROW_COUNTS, 0..) |m, step_idx| {
         var inplace_state_sha: [32]u8 = undefined;
@@ -774,7 +403,6 @@ test "gpu-oq4e-gdn-attn-lm-parity: GDN recurrent block 0-ULP vs stock MLX 0.33.0
                 .eps = fx.EPS,
             });
             if (m == 1) {
-                gdn_m1_tg = gdn_step_res.tg;
                 try std.testing.expectEqual([3]u32{ 1, 1, fx.GDN_HV }, gdn_step_res.grid);
                 try std.testing.expectEqual([3]u32{ 32, 32, 1 }, gdn_step_res.tg);
                 try std.testing.expect(gdn_step_res.metrics.max_total_threads_per_threadgroup >= 1024);
@@ -813,109 +441,12 @@ test "gpu-oq4e-gdn-attn-lm-parity: GDN recurrent block 0-ULP vs stock MLX 0.33.0
                 try std.testing.expectEqualSlices(u8, &inplace_state_sha, &got_state_sha);
             }
 
-            // RED vs legacy BF16-softplus fixture state SHA-256: proves mlx-serve F32 gate g is active!
-            try std.testing.expect(!std.mem.eql(u8, fx.gdn.stateSha256(step_idx), &got_state_sha));
-
-            // Compare at 0 differing bits against independent GPU Metal F32-gate reference shader,
-            // plus verify bounded distance against CPU reference.
-            if (state_inplace) {
-                @memset(ref_conv_out.hostSlice(u16).?, 0);
-                @memset(ref_state_out.hostSlice(f32).?, 0);
-                @memset(ref_gated.hostSlice(u16).?, 0);
-                const ref_tensors: GdnRefLaunch.Tensors = .init(.{
-                    .qkv = firstRows(y_qkv, m),
-                    .z_in = firstRows(y_z, m),
-                    .b_in = firstRows(y_b, m),
-                    .a_in = firstRows(y_a, m),
-                    .conv_state = conv_state_init,
-                    .conv_w = conv_w,
-                    .a_log = a_log,
-                    .dt_bias = dt_bias,
-                    .state_in = state_init,
-                    .norm_w = norm_w,
-                    .conv_out = ref_conv_out,
-                    .state_out = ref_state_out,
-                    .out = firstRows(ref_gated, m),
-                });
-                const ref_ticket = try GdnRefLaunch.ticketForTensors(ref_tensors, @intCast(m));
-                const ref_params: gdn.oq4e_decode_step.Oq4eDecodeStepParams = .{
-                    .s_steps = @intCast(m),
-                    .q_scale = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(fx.GDN_DK)))),
-                    .eps = fx.EPS,
-                };
-                {
-                    var cb_ref = try ctx.beginCommandBuffer(true);
-                    var enc_ref = try cb_ref.beginCompute();
-                    try enc_ref.bindPipeline(ref_ticket, ref_pso);
-                    try GdnRefLaunch.bindTensors(&enc_ref, ref_tensors);
-                    try enc_ref.setValue(gdn.oq4e_decode_step.Oq4eDecodeStepParams, &ref_params, 13);
-                    try enc_ref.launchThreadgroups(ref_ticket, .{ 1, 1, fx.GDN_HV }, .{ 32, 1, 1 });
-                    enc_ref.end();
-                    _ = try cb_ref.commitAndWait();
-                }
-
-                // Exact 0 differing bits vs independent GPU F32-gate reference shader on state_out, gated, conv_out!
-                const ref_st_sha = fx.sha256Bytes(std.mem.sliceAsBytes(ref_state_out.hostSlice(f32).?));
-                const ref_g_sha = fx.sha256Bytes(std.mem.sliceAsBytes(ref_gated.hostSlice(u16).?[0 .. m * fx.GDN_HV * fx.GDN_DV]));
-                const got_g_sha = fx.sha256Bytes(std.mem.sliceAsBytes(y_gated.hostSlice(u16).?[0 .. m * fx.GDN_HV * fx.GDN_DV]));
-                const ref_c_sha = fx.sha256Bytes(std.mem.sliceAsBytes(ref_conv_out.hostSlice(u16).?));
-                var st_hex: [64]u8 = undefined;
-                var g_hex: [64]u8 = undefined;
-                _ = std.fmt.bufPrint(&st_hex, "{x}", .{ref_st_sha}) catch unreachable;
-                _ = std.fmt.bufPrint(&g_hex, "{x}", .{ref_g_sha}) catch unreachable;
-                std.debug.print("[oq4e-gdn-f32-ref-anchor] M={d}: state_sha={s} gated_sha={s}\n", .{ m, st_hex, g_hex });
-                try std.testing.expectEqualSlices(u8, &ref_st_sha, &got_state_sha);
-                try std.testing.expectEqualSlices(u8, &ref_g_sha, &got_g_sha);
-                try std.testing.expectEqualSlices(u8, &ref_c_sha, &got_conv_sha);
-
-                cpuRefOq4eGdnDecodeStep(
-                    m,
-                    y_qkv.hostSlice(u16).?[0 .. m * fx.GDN_C],
-                    y_z.hostSlice(u16).?[0 .. m * fx.GDN_HV * fx.GDN_DV],
-                    y_b.hostSlice(u16).?[0 .. m * fx.GDN_HV],
-                    y_a.hostSlice(u16).?[0 .. m * fx.GDN_HV],
-                    conv_state_init.hostSlice(u16).?,
-                    conv_w.hostSlice(u16).?,
-                    a_log.hostSlice(u16).?,
-                    dt_bias.hostSlice(u16).?,
-                    state_init.hostSlice(f32).?,
-                    norm_w.hostSlice(u16).?,
-                    fx.EPS,
-                    cpu_state_ref,
-                    cpu_gated_ref[0 .. m * fx.GDN_HV * fx.GDN_DV],
-                );
-                var max_st_err: f32 = 0.0;
-                var max_st_ulp: u32 = 0;
-                const got_st = st_dst.hostSlice(f32).?;
-                for (got_st, cpu_state_ref) |g, w| {
-                    const err = @abs(g - w);
-                    if (err > max_st_err) max_st_err = err;
-                    const u = f32UlpDist(g, w);
-                    if (u > max_st_ulp) max_st_ulp = u;
-                }
-                var max_g_ulp: u32 = 0;
-                var max_g_abs_err: f32 = 0.0;
-                var g_diffs: usize = 0;
-                const got_g = y_gated.hostSlice(u16).?[0 .. m * fx.GDN_HV * fx.GDN_DV];
-                for (got_g, cpu_gated_ref[0 .. m * fx.GDN_HV * fx.GDN_DV]) |g, w| {
-                    const ge = @abs(fx.toF32(g) - fx.toF32(w));
-                    if (ge > max_g_abs_err) max_g_abs_err = ge;
-                    if (g != w) {
-                        g_diffs += 1;
-                        const u = bf16UlpDist(g, w);
-                        if (u > max_g_ulp) max_g_ulp = u;
-                    }
-                }
-                std.debug.print(
-                    "[oq4e-gdn-f32-gate] M={d}: gpu_ref=0-bit-exact; cpu state max_abs_err={e:.3} max_f32_ulp={d}; gated diffs={d} max_abs_err={e:.3} max_bf16_ulp={d}\n",
-                    .{ m, max_st_err, max_st_ulp, g_diffs, max_g_abs_err, max_g_ulp },
-                );
-                // 0-bit-exact against independent GPU ref was already asserted above; the host
-                // Zig CPU oracle uses ARM64 libm (`@exp`/`@log`/`1/@sqrt`) vs Metal `precise::`
-                // (<= 1-2 F32 ULPs per transcendental), which can move near-zero BF16 outputs by
-                // <= 1e-5 abs (<= 2 BF16 ULPs when |val| ~ 1e-5).
-                try std.testing.expect(max_st_err <= 1e-5);
-                try std.testing.expect(max_g_abs_err <= 1e-4);
+            // The record of the oMLX + mlx-serve + mlx-lm chain (tests/ref/oq4e_gdn/ORIGIN.txt).
+            total_wrong += checkDiff("gdn.gated", m, firstRows(y_gated, m), fx.gdn.gated[0 .. m * fx.GDN_HV * fx.GDN_DV]);
+            total_wrong += checkDiff("gdn.output", m, firstRows(y_out, m), fx.gdn.output[0 .. m * fx.H]);
+            if (!std.mem.eql(u8, fx.gdn.stateSha256(step_idx), &got_state_sha)) {
+                std.debug.print("[oq4e-gdn-attn-lm] FAIL gdn.state (M={d}, in place={}): SHA-256 differs from the record\n", .{ m, state_inplace });
+                total_wrong += 1;
             }
         }
     }
@@ -953,10 +484,10 @@ test "gpu-oq4e-gdn-attn-lm-parity: GDN recurrent block 0-ULP vs stock MLX 0.33.0
     }
 
     // GPU shader mutant kill: mutating `metal::precise::exp` -> `metal::fast::exp` in
-    // `GdnOq4eDecodeStepCore`'s F32 gate MUST fail the 0-bit state_out SHA-256 anchor.
-    {
+    // `GdnOq4eDecodeStepCore`'s F32 gate MUST miss the recorded state, in each served kernel (s1, s4, s16).
+    for (gdn.oq4e_decode_step.allServedBundles(), [_]usize{ 1, 4, 16 }, [_]u32{ 32, 16, 16 }) |bundle, m, simdgroups| {
         const alloc = std.testing.allocator;
-        const m1 = try replaceAllAlloc(alloc, s1_bundle.msl_source.?, s1_bundle.fn_name_z, GDN_MUT_FN_NAME);
+        const m1 = try replaceAllAlloc(alloc, bundle.msl_source.?, bundle.fn_name_z, GDN_MUT_FN_NAME);
         defer alloc.free(m1);
         const m2 = try replaceAllAlloc(alloc, m1, "const float e = metal::precise::exp(apd);", "const float e = metal::fast::exp(apd);");
         defer alloc.free(m2);
@@ -972,7 +503,7 @@ test "gpu-oq4e-gdn-attn-lm-parity: GDN recurrent block 0-ULP vs stock MLX 0.33.0
             &mut_cache,
             mut_msl,
             GDN_MUT_FN_NAME,
-            s1_bundle.math_mode,
+            bundle.math_mode,
             &.none,
         );
 
@@ -980,10 +511,10 @@ test "gpu-oq4e-gdn-attn-lm-parity: GDN recurrent block 0-ULP vs stock MLX 0.33.0
         @memset(state_out_oop.hostSlice(f32).?, 0);
         @memset(y_gated.hostSlice(u16).?, 0);
         const mut_tensors: GdnRefLaunch.Tensors = .init(.{
-            .qkv = firstRows(y_qkv, 1),
-            .z_in = firstRows(y_z, 1),
-            .b_in = firstRows(y_b, 1),
-            .a_in = firstRows(y_a, 1),
+            .qkv = firstRows(y_qkv, m),
+            .z_in = firstRows(y_z, m),
+            .b_in = firstRows(y_b, m),
+            .a_in = firstRows(y_a, m),
             .conv_state = conv_state_init,
             .conv_w = conv_w,
             .a_log = a_log,
@@ -992,11 +523,11 @@ test "gpu-oq4e-gdn-attn-lm-parity: GDN recurrent block 0-ULP vs stock MLX 0.33.0
             .norm_w = norm_w,
             .conv_out = conv_out,
             .state_out = state_out_oop,
-            .out = firstRows(y_gated, 1),
+            .out = firstRows(y_gated, m),
         });
-        const mut_ticket = try GdnRefLaunch.ticketForTensors(mut_tensors, 1);
+        const mut_ticket = try GdnRefLaunch.ticketForTensors(mut_tensors, @intCast(m));
         const mut_params: gdn.oq4e_decode_step.Oq4eDecodeStepParams = .{
-            .s_steps = 1,
+            .s_steps = @intCast(m),
             .q_scale = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(fx.GDN_DK)))),
             .eps = fx.EPS,
         };
@@ -1005,13 +536,16 @@ test "gpu-oq4e-gdn-attn-lm-parity: GDN recurrent block 0-ULP vs stock MLX 0.33.0
         try enc.bindPipeline(mut_ticket, mut_pso);
         try GdnRefLaunch.bindTensors(&enc, mut_tensors);
         try enc.setValue(gdn.oq4e_decode_step.Oq4eDecodeStepParams, &mut_params, 13);
-        try enc.launchThreadgroups(mut_ticket, .{ 1, 1, fx.GDN_HV }, gdn_m1_tg);
+        try enc.launchThreadgroups(mut_ticket, .{ 1, 1, fx.GDN_HV }, .{ 32, simdgroups, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
         const fast_exp_sha = fx.sha256Bytes(std.mem.sliceAsBytes(state_out_oop.hostSlice(f32).?));
-        std.debug.print("[oq4e-gdn-mutant-kill] precise::exp -> fast::exp gate mutant KILLED (sha differs={})\n", .{!std.mem.eql(u8, &seq_state_shas[0], &fast_exp_sha)});
-        try std.testing.expect(!std.mem.eql(u8, &seq_state_shas[0], &fast_exp_sha));
+        const step_idx = std.mem.indexOfScalar(usize, &fx.ROW_COUNTS, m).?;
+        try std.testing.expect(!std.mem.eql(u8, fx.gdn.stateSha256(step_idx), &fast_exp_sha));
+        // Only the gate is mutated: the same launch still writes the recorded conv state.
+        const conv_sha = fx.sha256Bytes(std.mem.sliceAsBytes(conv_out.hostSlice(u16).?));
+        try std.testing.expectEqualSlices(u8, fx.gdn.convSha256(step_idx), &conv_sha);
     }
 }
 

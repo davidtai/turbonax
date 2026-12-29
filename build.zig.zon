@@ -8,6 +8,7 @@
     .paths = .{
         "build.zig",
         "build.zig.zon",
+        "quickpack.yaml",
         "groups",
         "scripts",
         "tools",
@@ -26,10 +27,10 @@
         },
         // Pinned Quicksilver runtime, op_contract (CBC + alignment checks #2017), quickgroup_fusion
         // DAG compiler, quickgroup-catalog (#1905), single-owner `qs_nonfinite.h` / `qs_nonfinite_lint`
-        // (#1749), Batches 28-51 (913b4822).
+        // (#1749), Batches 28-60 (ff2c5cf8).
         .quicksilver = .{
-            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#913b4822ecdbef6cf9b0723df7ab985fb3aa82b6",
-            .hash = "quicksilver-0.1.0-v3PSM19EBANTwnvocedzBrPMOG5gC6pz_Kq1YUm_H6o6",
+            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#ff2c5cf8bff3eb3a60b59d92af1b46beaac97913",
+            .hash = "quicksilver-0.1.0-v3PSM7BrJgPHtf8h7KlGkGezW5jhYhBQrQmu7zrDXNpD",
         },
     },
 }

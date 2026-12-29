@@ -6,6 +6,10 @@
 //!     against `q_q`/`q_s`) and independent CPU `f64` oracle across `S = 64, 65, 127, 2048`
 //!     (joined `qkvi` and separate `q/k/v` projections, compact and direct KV cache writes with
 //!     unwritten sentinel verification) + 3 live GPU mutants (`oq`, `ok`, `ov`).
+//!     `ok` and `ov` are also compared bit for bit with the kernels of MLX 0.33.0: `rms_norm.metal` with a bf16
+//!     weight, and `rope.metal`. `oq` is not: it keeps `x * inv` in f32 where that norm rounds it to bf16, so about
+//!     26 % of its values differ by 1 ULP. The stock model computes neither: it gives the norm its scale `1 + w`
+//!     in f32 and rounds once, at the end.
 //!   - Part B (`#70` item 2a): `turbonax_dflash2.encodeKvNormRopeRingWithPso`
 //!     (`Dflash2KvNormRopeCore` + `Dflash2KvNormRopeRingStore`) vs untouched contiguous sibling
 //!     `turbonax_dflash2.encodeKvNormRopeWithPso` + circular ring scatter (0-ULP across non-wrap,
@@ -19,6 +23,7 @@ const qsa = @import("turbonax_qsa");
 const dflash2 = @import("turbonax_dflash2");
 const fusion_gen = @import("turbonax_fusion_generated");
 const harness = @import("gpu_gate_harness.zig");
+const catalog = @import("quickgroup_catalog");
 
 const GuardedTensor = harness.GuardedTensor;
 const allocGuardedTensor = harness.allocGuardedTensor;
@@ -195,6 +200,121 @@ fn verifyQkvPrepOracleCpuF64(
                 }
             }
         }
+    }
+}
+
+test "gpu-qkv-df2-ring-parity: AttnPrefillQkvPrepKvBf16 K and V == MLX 0.33.0 kernels with a bf16 norm weight" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(256 * 1024 * 1024);
+    defer arena.deinit();
+
+    const rms_pso = try harness.compileRuntimeMsl(&ctx, catalog.metal_units.get(.kg_ops_rms_norm_mlx).source, "rmsbfloat16", .mlx_stock);
+    var rope_fc: qs.FnConstants = .none;
+    try rope_fc.putBool(1, true); // forward
+    try rope_fc.putBool(2, false); // traditional
+    try rope_fc.putBool(3, false); // hs_transpose
+    const rope_pso = try harness.compileRuntimeMslFc(&ctx, catalog.metal_units.get(.kg_ops_rope_mlx).source, "rope_bfloat16", .mlx_stock, &rope_fc);
+
+    const cols: usize = 9856;
+    const k_off: usize = 8192;
+    const v_off: usize = 8704;
+    const heads: usize = 2;
+    const rope_theta: f32 = 10_000_000.0;
+    const log2_theta: f32 = @floatCast(@log2(@as(f64, rope_theta)));
+    const scale: f32 = 1.0;
+    const eps: f32 = 1e-6;
+
+    for ([_]struct { s: u32, offset: u32 }{
+        .{ .s = 64, .offset = 0 },
+        .{ .s = 65, .offset = 123 },
+        .{ .s = 1279, .offset = 0 },
+        .{ .s = 1024, .offset = 1027 },
+        .{ .s = 2051, .offset = 0 },
+    }) |tc| {
+        try arena.reset();
+        const s: usize = tc.s;
+        const rows: u32 = @intCast(heads * s);
+        const cap: usize = tc.offset + s;
+
+        const qkvi = try arena.allocTensor(&.{ @intCast(s), cols }, .bfloat16);
+        const q_norm = try arena.allocTensor(&.{256}, .bfloat16);
+        const k_norm = try arena.allocTensor(&.{256}, .bfloat16);
+        fillDeterministicBf16(qkvi.hostSlice(u16).?, 0x57_0C10 + s, 1.5);
+        fillDeterministicBf16(q_norm.hostSlice(u16).?, 0x57_0C20 + s, 1.2);
+        fillDeterministicBf16(k_norm.hostSlice(u16).?, 0x57_0C30 + s, 1.2);
+
+        const k_raw = try arena.allocTensor(&.{ @intCast(rows), 256 }, .bfloat16);
+        const normed = try arena.allocTensor(&.{ @intCast(rows), 256 }, .bfloat16);
+        const rotated = try arena.allocTensor(&.{ @intCast(rows), 256 }, .bfloat16);
+        const src = qkvi.hostSlice(u16).?;
+        for (0..heads) |h| for (0..s) |t| {
+            @memcpy(k_raw.hostSlice(u16).?[(h * s + t) * 256 ..][0..256], src[t * cols + k_off + h * 256 ..][0..256]);
+        };
+
+        const oq = try allocGuardedTensor(&arena, &.{ 1, 16, @intCast(s), 256 }, .bfloat16, true);
+        const ok = try allocGuardedTensor(&arena, &.{ 1, heads, @intCast(cap), 256 }, .bfloat16, true);
+        const ov = try allocGuardedTensor(&arena, &.{ 1, heads, @intCast(cap), 256 }, .bfloat16, true);
+
+        const ticket = qs.op_contract.mintTestTicket();
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        try enc.bindPipeline(ticket, rms_pso);
+        try enc.setTensorReadOnly(k_raw, 0);
+        try enc.setTensorReadOnly(k_norm, 1);
+        try enc.setTensor(normed, 2);
+        try enc.setValue(f32, &eps, 3);
+        try enc.setValue(u32, &@as(u32, 256), 4);
+        try enc.setValue(u32, &@as(u32, 1), 5);
+        try enc.launchThreadgroups(ticket, .{ rows, 1, 1 }, .{ 64, 1, 1 });
+        enc.memoryBarrierBuffers();
+
+        const strides = [3]i64{ @intCast(s * 256), 256, 1 };
+        try enc.bindSpecializedPipeline(ticket, rope_pso, &rope_fc);
+        try enc.setTensorReadOnly(normed, 0);
+        try enc.setTensor(rotated, 1);
+        try enc.setValue(i32, &@as(i32, @intCast(tc.offset)), 2);
+        try enc.setValue(f32, &scale, 3);
+        try enc.setValue([3]i64, &strides, 4);
+        try enc.setValue([3]i64, &strides, 5);
+        try enc.setValue(i64, &@as(i64, 0), 6);
+        try enc.setValue(i32, &@as(i32, heads), 7);
+        try enc.setValue(f32, &log2_theta, 10);
+        try enc.launchThreads(ticket, .{ 32, tc.s, 1 }, .{ 32, 8, 1 });
+
+        _ = try qsa.encodeAttnPrefillQkvPrepKvBf16(ctx.dev, &ctx.pipelines, &enc, .{
+            .q_proj = qkvi,
+            .k_proj = qkvi,
+            .v_proj = qkvi,
+            .q_norm = q_norm,
+            .k_norm = k_norm,
+            .oq = oq.view,
+            .ok = ok.view,
+            .ov = ov.view,
+            .offset = @intCast(tc.offset),
+            .rope_theta = rope_theta,
+            .eps = eps,
+            .k_col_off = k_off,
+            .v_col_off = v_off,
+            .kv_write_off = tc.offset,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        // MLX rotates dims 0..64 and copies the rest of the normed row.
+        const want_rot = rotated.hostSlice(u16).?;
+        const want_norm = normed.hostSlice(u16).?;
+        const got_k = ok.view.hostSlice(u16).?;
+        const got_v = ov.view.hostSlice(u16).?;
+        for (0..heads) |h| for (0..s) |t| {
+            const ref = (h * s + t) * 256;
+            const got = (h * cap + tc.offset + t) * 256;
+            try std.testing.expectEqualSlices(u16, want_norm[ref + 64 ..][0..192], got_k[got + 64 ..][0..192]);
+            try std.testing.expectEqualSlices(u16, want_rot[ref..][0..64], got_k[got..][0..64]);
+            try std.testing.expectEqualSlices(u16, src[t * cols + v_off + h * 256 ..][0..256], got_v[got..][0..256]);
+        };
+        try harness.assertGuardTailUntouched(ok);
+        try harness.assertGuardTailUntouched(ov);
     }
 }
 

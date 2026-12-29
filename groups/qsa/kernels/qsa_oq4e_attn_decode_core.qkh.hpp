@@ -27,6 +27,13 @@ struct AttnOq4ePrepQkLoader {
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
         return ctx.qs__op_q_proj[ctx.col_idx];
     }
+
+    /// Position that row 0 of Q and K is rotated for.
+    template <typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE int rotation_pos(QS_CONST_REF(Bindings) b, QS_PARAM_REF(Params) p) {
+        (void)b;
+        return int(p.qs__op_kv_pos);
+    }
 };
 
 struct AttnOq4ePrepQkStore {
@@ -72,7 +79,7 @@ struct AttnOq4ePrepQkCore {
         const int h = int(QS_BLOCK_IDX_X());
         const int t = int(QS_BLOCK_IDX_Y());
         const int q_len = int(p.qs__op_q_len);
-        const int kv_pos = int(p.qs__op_kv_pos);  // rotation
+        const int kv_pos = Binding::in_t::rotation_pos(b, p);
         const int kv_write_pos = int(p.qs__op_kv_write_pos);  // first cache row written
         const int kv_max_seq = int(p.qs__op_kv_max_seq);
         const float eps = p.qs__op_eps;

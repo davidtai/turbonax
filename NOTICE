@@ -41,6 +41,8 @@ Moved from mlx-serve (MIT), unchanged but for their imports:
     exact mat-vec path (`r1_rps4` single and group4) ports `rq_load`, `rq_qdot`, and `rq_rowdot`
     (per-simdgroup math, MLX `qmv_fast` grid) from `src/kernels/qmm/rowqmv_header.metal` and
     `rowqmv_qmv.metal` (Copyright (c) 2026 David Dalcu, MIT License).
+  * tests/ref/oq4e_gdn/*.metal: the GatedDeltaNet prework and its log1p, unchanged (from
+    src/kernels/gdn/), run by tools/gen_oq4e_gdn_attn_lm_reference.py.
 groups/gemm_gather/ ports the four tests/ref/v1/ entries to kernel graphs.
 
 --------------------------------------------------------------------------------
@@ -49,8 +51,8 @@ https://github.com/jundot/omlx
 Copyright oMLX contributors
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 
-tests/ref/v1/gather/ (each file marked SPDX-License-Identifier: Apache-2.0 where it
-carries the port) and its port in groups/gemm_gather/: the segmented sorted
+tests/ref/v1/gather/ (each file carrying the port uses an Apache-2.0 SPDX header)
+and its port in groups/gemm_gather/: the segmented sorted
 NAX gather_qmm tile scan and affine matmul schedules, with row-mapped inputs and the paired gate/up SwiGLU
 epilogue, ported by mlx-serve from `omlx/patches/m5_gather_qmm_nax.py` at
 d6b2b92. The fp4 formats, the per-expert scales, the routed epilogue and the
