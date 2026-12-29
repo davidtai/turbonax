@@ -253,6 +253,14 @@ test "nax_int8: HINTv2 s16d16 exact spec hex literals, safe math mode, format fa
             .kscale = "0x1.7f7e50p+13f",
             .kshift = "0x1.4099bap-1f",
         },
+        .{
+            .fmt = .hint3v2_s16d16,
+            .tag = "hint3v2_s16d16",
+            .hook_tag = "Hint3v2",
+            .param_spec = "struct HintV2Params<3u> {",
+            .kscale = "0x1.9225a0p+14f",
+            .kshift = "0x1.be8cfap+0f",
+        },
     };
 
     const checkBundle = struct {
@@ -299,12 +307,19 @@ test "nax_int8: HINTv2 s16d16 exact spec hex literals, safe math mode, format fa
     try std.testing.expectEqual(@as(u32, 128), HintPromptFormat.hint6v2_s16d16.msLastDim(2048));
     try std.testing.expect(hintFormatFacts(.hint5v2_s16d16).served_expert_decode);
     try std.testing.expect(hintFormatFacts(.hint6v2_s16d16).served_expert_decode);
+    try std.testing.expectEqual(@as(u16, 96), hintFormatFacts(.hint3v2_s16d16).block_bytes);
+    try std.testing.expectEqual(@as(usize, 16), hintFormatFacts(.hint3v2_s16d16).s2_w_align_bytes);
+    try std.testing.expectEqual(@as(u32, 128), HintPromptFormat.hint3v2_s16d16.msLastDim(2048));
+    try std.testing.expect(hintFormatFacts(.hint3v2_s16d16).served_expert_decode);
     try std.testing.expectEqualStrings("hint5v2-g16-m8", hintFormatFacts(.hint5v2_s16d16).format_name);
     try std.testing.expectEqualStrings("hint6v2-g16-m8", hintFormatFacts(.hint6v2_s16d16).format_name);
+    try std.testing.expectEqualStrings("hint3v2-g16-m8", hintFormatFacts(.hint3v2_s16d16).format_name);
     try std.testing.expect(!hintFormatFacts(.hint5v2_s16d16).served_expert_prompt);
     try std.testing.expect(!hintFormatFacts(.hint6v2_s16d16).served_expert_prompt);
+    try std.testing.expect(!hintFormatFacts(.hint3v2_s16d16).served_expert_prompt);
     try std.testing.expectEqual(HintPromptFormat.hint5v2_s16d16, moe_unified.packHintFormat(.hint5v2_s16d16).?);
     try std.testing.expectEqual(HintPromptFormat.hint6v2_s16d16, moe_unified.packHintFormat(.hint6v2_s16d16).?);
+    try std.testing.expectEqual(HintPromptFormat.hint3v2_s16d16, moe_unified.packHintFormat(.hint3v2_s16d16).?);
 
     // Single-owner picker agrees with EVERY encoder's domain and variant selector at EVERY border.
     const hdom = hint4l_moe_hybrid.HINT4L_HYBRID_DOMAIN;
@@ -356,8 +371,8 @@ test "nax_int8: HINTv2 s16d16 exact spec hex literals, safe math mode, format fa
         }
     }
 
-    // Unmeasured prompt widths (HINT5/HINT6 prior to M5 Ultra crossover timing) fail closed with named refusal.
-    for ([_]HintPromptFormat{ .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
+    // Unmeasured prompt widths (HINT5/HINT6/HINT3 prior to M5 Ultra crossover timing) fail closed with named refusal.
+    for ([_]HintPromptFormat{ .hint5v2_s16d16, .hint6v2_s16d16, .hint3v2_s16d16 }) |fmt| {
         for ([_]HintPromptStage{ .stage1, .stage2 }) |st| {
             try std.testing.expectError(error.UnservedPromptWidth, selectHintPromptPath(fmt, st, 512));
         }
