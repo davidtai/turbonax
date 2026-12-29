@@ -2332,7 +2332,7 @@ test "gpu-attn-nonfinite: QsaTreeDecSoloMultiqCore (q_len=2..8) K=NaN/+Inf, part
     }
 }
 
-test "gpu-attn-nonfinite: F4 MergeGate NS=65 underflowed tail w==0 with pacc=+Inf gives NaN (while empty tail l==0 keeps NS=64 bits) + revert mutant" {
+test "gpu-attn-nonfinite: F4 MergeGate NS=65 underflowed tail w==0 with pacc=+Inf gives NaN (while empty tail l==0 with stale +Inf/NaN keeps NS=64 bits, both epilogues) + revert mutants" {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
@@ -2342,77 +2342,124 @@ test "gpu-attn-nonfinite: F4 MergeGate NS=65 underflowed tail w==0 with pacc=+In
 
     const hq: usize = 16;
     const d: usize = 256;
-    const pacc64 = try arena.allocTensor(&.{ 1, @intCast(hq), 64, @intCast(d) }, .float32);
-    const pml64 = try arena.allocTensor(&.{ 1, @intCast(hq), 64, 2 }, .float32);
-    const pacc65 = try arena.allocTensor(&.{ 1, @intCast(hq), 65, @intCast(d) }, .float32);
-    const pml65 = try arena.allocTensor(&.{ 1, @intCast(hq), 65, 2 }, .float32);
-    const gate_in = try arena.allocTensor(&.{ 1, 4096 }, .bfloat16);
-    const out64 = try arena.allocTensor(&.{ 1, 4096 }, .bfloat16);
-    const out65 = try arena.allocTensor(&.{ 1, 4096 }, .bfloat16);
-    fillPaccPml(pacc64.hostSlice(f32).?, pml64.hostSlice(f32).?, hq, 64, d, 0xF4_6500);
-    @memset(gate_in.hostSlice(u16).?, BF16_POS_ONE);
+    for ([_]qsa.qsa_unified.OutEpilogueKind{ .bf16, .fwht256_rot }) |epi| {
+        try arena.reset();
+        const pacc64 = try arena.allocTensor(&.{ 1, @intCast(hq), 64, @intCast(d) }, .float32);
+        const pml64 = try arena.allocTensor(&.{ 1, @intCast(hq), 64, 2 }, .float32);
+        const pacc65 = try arena.allocTensor(&.{ 1, @intCast(hq), 65, @intCast(d) }, .float32);
+        const pml65 = try arena.allocTensor(&.{ 1, @intCast(hq), 65, 2 }, .float32);
+        const gate_in = try arena.allocTensor(&.{ 1, 4096 }, .bfloat16);
+        const out64 = try arena.allocTensor(&.{ 1, 4096 }, .bfloat16);
+        const out65 = try arena.allocTensor(&.{ 1, 4096 }, .bfloat16);
+        fillPaccPml(pacc64.hostSlice(f32).?, pml64.hostSlice(f32).?, hq, 64, d, @as(u64, 0xF4_6500) + @backingInt(epi));
+        @memset(gate_in.hostSlice(u16).?, BF16_POS_ONE);
 
-    for (0..hq) |h| {
-        for (0..64) |sp| {
-            pml65.hostSlice(f32).?[(h * 65 + sp) * 2 + 0] = pml64.hostSlice(f32).?[(h * 64 + sp) * 2 + 0];
-            pml65.hostSlice(f32).?[(h * 65 + sp) * 2 + 1] = pml64.hostSlice(f32).?[(h * 64 + sp) * 2 + 1];
-            @memcpy(
-                pacc65.hostSlice(f32).?[(h * 65 + sp) * d .. (h * 65 + sp + 1) * d],
-                pacc64.hostSlice(f32).?[(h * 64 + sp) * d .. (h * 64 + sp + 1) * d],
+        for (0..hq) |h| {
+            for (0..64) |sp| {
+                pml65.hostSlice(f32).?[(h * 65 + sp) * 2 + 0] = pml64.hostSlice(f32).?[(h * 64 + sp) * 2 + 0];
+                pml65.hostSlice(f32).?[(h * 65 + sp) * 2 + 1] = pml64.hostSlice(f32).?[(h * 64 + sp) * 2 + 1];
+                @memcpy(
+                    pacc65.hostSlice(f32).?[(h * 65 + sp) * d .. (h * 65 + sp + 1) * d],
+                    pacc64.hostSlice(f32).?[(h * 64 + sp) * d .. (h * 64 + sp + 1) * d],
+                );
+            }
+            // Empty tail split 64 (`l == 0`, `m == -Inf`) with stale `+Inf` (heads 0..7) and
+            // stale `NaN` (heads 8..15) in pacc[64] -> MUST match NS=64 bit-for-bit!
+            pml65.hostSlice(f32).?[(h * 65 + 64) * 2 + 0] = -std.math.inf(f32);
+            pml65.hostSlice(f32).?[(h * 65 + 64) * 2 + 1] = 0.0;
+            const stale_val: f32 = if (h < 8) std.math.inf(f32) else std.math.nan(f32);
+            @memset(pacc65.hostSlice(f32).?[(h * 65 + 64) * d .. (h * 65 + 65) * d], stale_val);
+        }
+
+        const spec64: qsa.qsa_unified.DecodeMergeGateSpec = .{
+            .pacc = pacc64,
+            .pml = pml64,
+            .gate_in = gate_in,
+            .out = if (epi == .bf16) out64 else null,
+            .x_rot = if (epi == .fwht256_rot) out64 else null,
+            .epilogue = epi,
+            .gate_mode = .pre_sigmoid_bf16,
+        };
+        const spec65: qsa.qsa_unified.DecodeMergeGateSpec = .{
+            .pacc = pacc65,
+            .pml = pml65,
+            .gate_in = gate_in,
+            .out = if (epi == .bf16) out65 else null,
+            .x_rot = if (epi == .fwht256_rot) out65 else null,
+            .epilogue = epi,
+            .gate_mode = .pre_sigmoid_bf16,
+        };
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.qsa_unified.encodeDecodeMergeGate(ctx.dev, &ctx.pipelines, &enc, spec64);
+            _ = try qsa.qsa_unified.encodeDecodeMergeGate(ctx.dev, &ctx.pipelines, &enc, spec65);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try std.testing.expectEqualSlices(u16, out64.hostSlice(u16).?, out65.hostSlice(u16).?);
+
+        const fc_mg = try qsa.qsa_unified.makeDecodeMergeGateFnConstants(4096, .pre_sigmoid_bf16, 65);
+        const mg_bundle = qsa.qsa_unified.MERGE_GATE_BUNDLES[@backingInt(epi)];
+
+        // Mutant without empty-tail sentinel (`always with_tail`): fails bit-exact NS=64 check on stale +Inf/NaN!
+        {
+            const mut_no_sent = try compilePatchedBundleFc(
+                allocator,
+                &ctx,
+                mg_bundle,
+                &fc_mg,
+                if (epi == .bf16) "f4_merge_gate_bf16_always_with_tail" else "f4_merge_gate_rot_always_with_tail",
+                "a0 = (tail_w < 0.0f) ? a0 : with_tail;",
+                "a0 = with_tail;",
             );
+            var cb_s = try ctx.beginCommandBuffer(false);
+            var enc_s = try cb_s.beginCompute();
+            _ = try qsa.qsa_unified.encodeDecodeMergeGateWithPso(&enc_s, mut_no_sent, spec65);
+            enc_s.end();
+            _ = try cb_s.commitAndWait();
+            const got_s = out65.hostSlice(u16).?;
+            try std.testing.expect(!std.mem.eql(u16, out64.hostSlice(u16).?, got_s));
+            for (got_s[0..d]) |b| try std.testing.expect(isBf16NonFinite(b));
+            try expectRowNaN(got_s, 8 * d, d, "always_with_tail stale NaN");
         }
-        // Empty tail split 64 (`l == 0`, `m == -Inf`) with stale `+Inf` in pacc[64] -> MUST match NS=64 bit-for-bit!
-        pml65.hostSlice(f32).?[(h * 65 + 64) * 2 + 0] = -std.math.inf(f32);
-        pml65.hostSlice(f32).?[(h * 65 + 64) * 2 + 1] = 0.0;
-        @memset(pacc65.hostSlice(f32).?[(h * 65 + 64) * d .. (h * 65 + 65) * d], std.math.inf(f32));
-    }
 
-    {
-        var cb = try ctx.beginCommandBuffer(false);
-        var enc = try cb.beginCompute();
-        _ = try qsa.qsa_unified.encodeDecodeMergeGate(ctx.dev, &ctx.pipelines, &enc, .{ .pacc = pacc64, .pml = pml64, .gate_in = gate_in, .out = out64, .epilogue = .bf16, .gate_mode = .pre_sigmoid_bf16 });
-        _ = try qsa.qsa_unified.encodeDecodeMergeGate(ctx.dev, &ctx.pipelines, &enc, .{ .pacc = pacc65, .pml = pml65, .gate_in = gate_in, .out = out65, .epilogue = .bf16, .gate_mode = .pre_sigmoid_bf16 });
-        enc.end();
-        _ = try cb.commitAndWait();
-    }
-    try std.testing.expectEqualSlices(u16, out64.hostSlice(u16).?, out65.hostSlice(u16).?);
-
-    // Now set head 3 split 64 to active (`l = 1.0`, `m = -200.0` so `w = exp2(-200 - M)` underflows to `0.0`) with `pacc = +Inf` -> MUST be NaN (F4)!
-    pml65.hostSlice(f32).?[(3 * 65 + 64) * 2 + 0] = -200.0;
-    pml65.hostSlice(f32).?[(3 * 65 + 64) * 2 + 1] = 1.0;
-    {
-        var cb = try ctx.beginCommandBuffer(false);
-        var enc = try cb.beginCompute();
-        _ = try qsa.qsa_unified.encodeDecodeMergeGate(ctx.dev, &ctx.pipelines, &enc, .{ .pacc = pacc65, .pml = pml65, .gate_in = gate_in, .out = out65, .epilogue = .bf16, .gate_mode = .pre_sigmoid_bf16 });
-        enc.end();
-        _ = try cb.commitAndWait();
-    }
-    const got = out65.hostSlice(u16).?;
-    for (0..hq) |h| {
-        if (h == 3) {
-            try expectRowNaN(got, h * d, d, "F4 MergeGate NS=65 underflowed tail pacc=+Inf");
-        } else {
-            try std.testing.expectEqualSlices(u16, out64.hostSlice(u16).?[h * d .. (h + 1) * d], got[h * d .. (h + 1) * d]);
+        // Now set head 3 split 64 to active (`l = 1.0`, `m = -200.0` so `w = exp2(-200 - M)` underflows to `0.0`) with `pacc = +Inf` -> MUST be NaN (F4)!
+        pml65.hostSlice(f32).?[(3 * 65 + 64) * 2 + 0] = -200.0;
+        pml65.hostSlice(f32).?[(3 * 65 + 64) * 2 + 1] = 1.0;
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.qsa_unified.encodeDecodeMergeGate(ctx.dev, &ctx.pipelines, &enc, spec65);
+            enc.end();
+            _ = try cb.commitAndWait();
         }
-    }
+        const got = out65.hostSlice(u16).?;
+        for (0..hq) |h| {
+            if (h == 3) {
+                try expectRowNaN(got, h * d, d, "F4 MergeGate NS=65 underflowed tail pacc=+Inf");
+            } else {
+                try std.testing.expectEqualSlices(u16, out64.hostSlice(u16).?[h * d .. (h + 1) * d], got[h * d .. (h + 1) * d]);
+            }
+        }
 
-    // Revert mutant restoring `tail_w == 0.0f` skip -> turns F4 finite!
-    const fc_mg = try qsa.qsa_unified.makeDecodeMergeGateFnConstants(4096, .pre_sigmoid_bf16, 65);
-    const mut_mg = try compilePatchedBundleFc(
-        allocator,
-        &ctx,
-        qsa.qsa_unified.MERGE_GATE_BUNDLES[0],
-        &fc_mg,
-        "f4_merge_gate_tail_w_revert",
-        "a0 = (tail_w < 0.0f) ? a0 : with_tail;",
-        "a0 = (tail_w == 0.0f) ? a0 : with_tail;",
-    );
-    var cb_m = try ctx.beginCommandBuffer(false);
-    var enc_m = try cb_m.beginCompute();
-    _ = try qsa.qsa_unified.encodeDecodeMergeGateWithPso(&enc_m, mut_mg, .{ .pacc = pacc65, .pml = pml65, .gate_in = gate_in, .out = out65, .epilogue = .bf16, .gate_mode = .pre_sigmoid_bf16 });
-    enc_m.end();
-    _ = try cb_m.commitAndWait();
-    try expectRowAnyFinite(out65.hostSlice(u16).?, 3 * d, d, "f4_merge_gate_tail_w_revert");
+        // Revert mutant restoring `tail_w == 0.0f` skip -> turns F4 finite!
+        const mut_mg = try compilePatchedBundleFc(
+            allocator,
+            &ctx,
+            mg_bundle,
+            &fc_mg,
+            if (epi == .bf16) "f4_merge_gate_bf16_tail_w_revert" else "f4_merge_gate_rot_tail_w_revert",
+            "a0 = (tail_w < 0.0f) ? a0 : with_tail;",
+            "a0 = (tail_w == 0.0f) ? a0 : with_tail;",
+        );
+        var cb_m = try ctx.beginCommandBuffer(false);
+        var enc_m = try cb_m.beginCompute();
+        _ = try qsa.qsa_unified.encodeDecodeMergeGateWithPso(&enc_m, mut_mg, spec65);
+        enc_m.end();
+        _ = try cb_m.commitAndWait();
+        try expectRowAnyFinite(out65.hostSlice(u16).?, 3 * d, d, "f4_merge_gate_tail_w_revert");
+    }
 }
 
 test "gpu-attn-nonfinite: F3 AttnLanePartial/Tail/Merge propagates full-chunk K=NaN (partial & tail) + revert mutant" {
