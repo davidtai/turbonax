@@ -27,10 +27,10 @@
         },
         // Pinned Quicksilver runtime, op_contract (CBC + alignment checks #2017), quickgroup_fusion
         // DAG compiler, quickgroup-catalog (#1905), single-owner `qs_nonfinite.h` / `qs_nonfinite_lint`
-        // (#1749), Batches 28-53 (1e9d4397).
+        // (#1749), CUDA Graph runtime + Linux NVIDIA quickdevice probe (f829ba8393).
         .quicksilver = .{
-            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#1e9d439784088b7ee88e47744dca4bb70a496734",
-            .hash = "quicksilver-0.1.0-v3PSM-B7BQP_mV_c08gGWAh3SU4ZmYTE3GXJfSMrn1sl",
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/f829ba83932f5f0bfac76992e8ffe78a764231b7.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSM1QVJwORq8RlMJyrjKKssnjR8IsUi2qYtPDfD75Z",
         },
     },
 }
