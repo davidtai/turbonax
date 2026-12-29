@@ -43,22 +43,21 @@ static_assert(TNX_GDN_HK >= 1 && TNX_GDN_HV >= TNX_GDN_HK && (TNX_GDN_HV % TNX_G
 namespace qs_hooks {
 
 // UStageMode:
-//   0 = direct cooperative tensor `d_u.load(tU)` (0 SMEM for `u`, 2 barriers/chunk)
-//   1 = coalesced `uint4` `u_pref` into disjoint `tg_u` (+2 KB SMEM, 2 barriers/chunk)
-template <bool StateIsF32, bool HasSsmInit, int DvSplitVal = TNX_GDN_DV_SPLIT, int SerialNsgVal = TNX_GDN_SERIAL_NSG, int UStageModeVal = 0>
+//   0 = direct cooperative tensor `d_u.load(tU)` (8,192 B SMEM, 2 barriers/chunk)
+//   1 = coalesced `uint4` `u_pref` into disjoint `tg_u` (10,240 B SMEM, 2 barriers/chunk)
+template <bool StateIsF32, bool HasSsmInit, int UStageModeVal = 0>
 struct GdnWyStateOutLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR int kHk = TNX_GDN_HK;
     QS_STATIC_CONSTEXPR int kHv = TNX_GDN_HV;
-    QS_STATIC_CONSTEXPR int kDvSplit = DvSplitVal;
-    QS_STATIC_CONSTEXPR int kSerialNsg = SerialNsgVal;
+    QS_STATIC_CONSTEXPR int kDvSplit = TNX_GDN_DV_SPLIT;
+    QS_STATIC_CONSTEXPR int kSerialNsg = TNX_GDN_SERIAL_NSG;
     QS_STATIC_CONSTEXPR int kUStageMode = UStageModeVal;
-    QS_STATIC_CONSTEXPR int kDvRows = TNX_GDN_DV / DvSplitVal;
+    QS_STATIC_CONSTEXPR int kDvRows = TNX_GDN_DV / TNX_GDN_DV_SPLIT;
     QS_STATIC_CONSTEXPR int kSmemBytes = (kDvRows * TNX_GDN_DK + ((UStageModeVal == 1) ? 3 : 2) * TNX_GDN_CHUNK_BT * kDvRows) * 2;
     QS_STATIC_CONSTEXPR bool kHasSsmInit = HasSsmInit;
-    static_assert((DvSplitVal == 8 && SerialNsgVal == 4) || (DvSplitVal == 4 && SerialNsgVal == 8), "GdnWyStateOutLoader supports (DV_SPLIT=8,NSG=4) or (DV_SPLIT=4,NSG=8)");
-    static_assert(UStageModeVal == 0 || (UStageModeVal == 1 && DvSplitVal == 8 && SerialNsgVal == 4), "UStageMode == 1 requires DV_SPLIT == 8 and SERIAL_NSG == 4");
+    static_assert(UStageModeVal == 0 || UStageModeVal == 1, "UStageMode must be 0 or 1");
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
@@ -108,37 +107,31 @@ struct GdnWyStateOutLoader {
 };
 
 struct GdnWyStateOutBf16NoInitLoader {
-    typedef GdnWyStateOutLoader<false, false, 8, 4, 0> Impl;
+    typedef GdnWyStateOutLoader<false, false, 0> Impl;
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
 };
 
 struct GdnWyStateOutBf16InitLoader {
-    typedef GdnWyStateOutLoader<false, true, 8, 4, 0> Impl;
+    typedef GdnWyStateOutLoader<false, true, 0> Impl;
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
 };
 
 struct GdnWyStateOutF32NoInitLoader {
-    typedef GdnWyStateOutLoader<true, false, 8, 4, 0> Impl;
+    typedef GdnWyStateOutLoader<true, false, 0> Impl;
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
 };
 
 struct GdnWyStateOutF32InitLoader {
-    typedef GdnWyStateOutLoader<true, true, 8, 4, 0> Impl;
+    typedef GdnWyStateOutLoader<true, true, 0> Impl;
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
 };
 
 struct GdnWyStateOutF32NoInitSmem10kLoader {
-    typedef GdnWyStateOutLoader<true, false, 8, 4, 1> Impl;
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
-};
-
-struct GdnWyStateOutF32NoInitDv4Nsg8Loader {
-    typedef GdnWyStateOutLoader<true, false, 4, 8, 0> Impl;
+    typedef GdnWyStateOutLoader<true, false, 1> Impl;
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
 };
@@ -264,13 +257,11 @@ struct GdnWyStateOutV6Dv8Core {
         constexpr int DV = TNX_GDN_DV;
         constexpr int BT = TNX_GDN_CHUNK_BT;
         constexpr int DV_SPLIT = InLoader::kDvSplit;
-        constexpr int DV_ROWS = DV / DV_SPLIT; // 16 (DV_SPLIT=8) or 32 (DV_SPLIT=4)
-        constexpr int NSG = InLoader::kSerialNsg; // 4 or 8
+        constexpr int DV_ROWS = DV / DV_SPLIT; // 16
+        constexpr int NSG = InLoader::kSerialNsg; // 4
         constexpr int U_STAGE_MODE = InLoader::kUStageMode;
-        constexpr int TG_THREADS = NSG * 32; // 128 or 256
+        constexpr int TG_THREADS = NSG * 32; // 128
         constexpr int QK_ROW_STRIDE = HK * DK;
-        constexpr uint DV_SHIFT = (DV_SPLIT == 8) ? 3u : 2u;
-        constexpr uint DV_MASK = uint(DV_SPLIT - 1);
 
         const uint gx = QS_BLOCK_IDX_X();
         const int b = (int)QS_BLOCK_IDX_Y();
@@ -283,8 +274,8 @@ struct GdnWyStateOutV6Dv8Core {
         const int S_qk = n_chunks * BT;
         const int S_out = Store::kSOutTail ? (int)p.qs__op_seq_len : S_qk;
 
-        const uint hv_u = gx >> DV_SHIFT;
-        const uint dv_blk_u = gx & DV_MASK;
+        const uint hv_u = gx >> 3;
+        const uint dv_blk_u = gx & 7u;
         const int hv = int(hv_u);
         const int dv0 = int(dv_blk_u) * DV_ROWS;
         const int hk = int(hv_u / uint(HV / HK));

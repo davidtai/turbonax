@@ -185,7 +185,6 @@ pub const WY_STATE_OUT_CONTRACT: op_contract.OpContract(WyStateOutArg, common.Ro
             fusion_gen.gdn_wy_state_out_v6_dv8_f32_tail_metal_fn,
             fusion_gen.gdn_wy_state_out_v6_dv8_f32_tail_init_metal_fn,
             fusion_gen.gdn_wy_state_out_v6_dv8_smem10k_f32_tail_metal_fn,
-            fusion_gen.gdn_wy_state_out_v6_dv4_nsg8_f32_tail_metal_fn,
         },
     }),
     .dims = validateWyStateOutDims,
@@ -359,19 +358,6 @@ pub fn encodeWyStateOutV6Dv8Smem10k(
         .msl_source = fusion_gen.gdn_wy_state_out_v6_dv8_smem10k_f32_tail_metal_msl,
         .math_mode = fusion_gen.gdn_wy_state_out_v6_dv8_smem10k_f32_tail_metal_math_mode,
     }, 8, 128, graphs.WY_STATE_OUT_SMEM10K_BYTES);
-}
-
-pub fn encodeWyStateOutV6Dv4Nsg8(
-    dev: qs.Device,
-    cache: *qs.PipelineCache,
-    enc: *qs.Encoder,
-    spec: WyStateOutSpec,
-) common.DispatchError!common.DispatchResult {
-    return encodeCandidateF32Tail(dev, cache, enc, spec, .{
-        .fn_name_z = fusion_gen.gdn_wy_state_out_v6_dv4_nsg8_f32_tail_metal_fn,
-        .msl_source = fusion_gen.gdn_wy_state_out_v6_dv4_nsg8_f32_tail_metal_msl,
-        .math_mode = fusion_gen.gdn_wy_state_out_v6_dv4_nsg8_f32_tail_metal_math_mode,
-    }, 4, 256, graphs.WY_STATE_OUT_DV4_SMEM_BYTES);
 }
 
 test "gdn/wy_state_out: comptime ABI slots and fail-closed contract" {
