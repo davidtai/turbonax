@@ -234,34 +234,7 @@ fn verifySha256Hex(bytes: []const u8, expected: []const u8) !void {
     try std.testing.expectEqualStrings(expected, &got);
 }
 
-/// Independent f64 port of `HalfBitsShiftLut.table()` (`tools/quantize/formats/formula_lut.py:90-104`
-/// at `35d5dd3dabb5dcc3001371d6df5c957e33297681`), using integer spec parameters only and asserting
-/// the `1e-4` non-tie margin before round-to-nearest-even (`np.rint`).
-fn cpuHalfBitsShiftTableF64(
-    bits: u32,
-    step: u16,
-    off: u16,
-    b_off: usize,
-    dm_bp: usize,
-    sel: usize,
-    code: usize,
-) !i8 {
-    const n_mag: usize = @as(usize, 1) << @intCast(bits - 1);
-    const mag: usize = code & (n_mag - 1);
-    const neg: bool = (code & n_mag) != 0;
-    const h_max: f64 = @floatCast(@as(f16, @bitCast(@as(u16, @intCast((n_mag - 1) * step + off)))));
-    const h_mag: f64 = @floatCast(@as(f16, @bitCast(@as(u16, @intCast(mag * step + off)))));
-    const u: f64 = (if (neg) -h_mag else h_mag) / h_max;
-    const m: f64 = @floatFromInt(sel & 0xF);
-    const k: f64 = @floatFromInt(sel >> 4);
-    const dm: f64 = @as(f64, @floatFromInt(dm_bp)) / 100.0;
-    const s: f64 = (m + @as(f64, @floatFromInt(b_off))) / (15.0 + @as(f64, @floatFromInt(b_off)));
-    const d: f64 = dm * (2.0 * k - 15.0) / 15.0;
-    const x: f64 = (s * u + d) * (126.8 / (1.0 + dm));
-    const frac: f64 = x - @floor(x);
-    if (@abs(frac - 0.5) < 1e-4) return error.NearRoundingTie;
-    return @intFromFloat(@round(x));
-}
+const cpuHalfBitsShiftTableF64 = @import("hint_v2_oracle_f64.zig").cpuHalfBitsShiftTableF64;
 
 // ── Host Exact-Level Expression Tests (Pinned vs `#301` `decode_packed` + f64 `table()`) ──
 
@@ -391,7 +364,7 @@ const TestPromptShim = struct {
             _ = try hyb.encodeHint4lMoeColdS1WithPso(enc, pso, spec);
             return;
         }
-        try std.testing.expectError(error.InvalidDType, hyb.encodeHint4lMoeColdS1WithPso(enc, pso, spec));
+        try std.testing.expectError(error.UnservedPromptWidth, hyb.encodeHint4lMoeColdS1WithPso(enc, pso, spec));
         const tk = try ticketFor(&COLD_S1_C, spec.y);
         try enc.bindPipeline(tk, pso);
         try enc.setTensorReadOnly(spec.x_rot, 0);
@@ -413,7 +386,7 @@ const TestPromptShim = struct {
             _ = try hyb.encodeHint4lMoeColdS1(dev, cache, enc, spec);
             return;
         }
-        try std.testing.expectError(error.InvalidDType, hyb.encodeHint4lMoeColdS1(dev, cache, enc, spec));
+        try std.testing.expectError(error.UnservedPromptWidth, hyb.encodeHint4lMoeColdS1(dev, cache, enc, spec));
         const pso = try cache.getOrCompileBundle(dev, hyb.coldS1Bundle(spec.format));
         try coldS1WithPso(enc, pso, spec);
     }
@@ -423,7 +396,7 @@ const TestPromptShim = struct {
             _ = try hyb.encodeHint4lMoeHotS1WithPso(enc, pso, spec);
             return;
         }
-        try std.testing.expectError(error.InvalidDType, hyb.encodeHint4lMoeHotS1WithPso(enc, pso, spec));
+        try std.testing.expectError(error.UnservedPromptWidth, hyb.encodeHint4lMoeHotS1WithPso(enc, pso, spec));
         const tk = try ticketFor(&HOT_S1_C, spec.y);
         try enc.bindPipeline(tk, pso);
         try enc.setTensorReadOnly(spec.x_rot, 0);
@@ -443,7 +416,7 @@ const TestPromptShim = struct {
             _ = try hyb.encodeHint4lMoeHotS1(dev, cache, enc, spec);
             return;
         }
-        try std.testing.expectError(error.InvalidDType, hyb.encodeHint4lMoeHotS1(dev, cache, enc, spec));
+        try std.testing.expectError(error.UnservedPromptWidth, hyb.encodeHint4lMoeHotS1(dev, cache, enc, spec));
         const pso = try cache.getOrCompileBundle(dev, hyb.hotS1Bundle(spec.format));
         try hotS1WithPso(enc, pso, spec);
     }
@@ -453,7 +426,7 @@ const TestPromptShim = struct {
             _ = try hyb.encodeHint4lMoeColdS2WithPso(enc, pso, spec);
             return;
         }
-        try std.testing.expectError(error.InvalidDType, hyb.encodeHint4lMoeColdS2WithPso(enc, pso, spec));
+        try std.testing.expectError(error.UnservedPromptWidth, hyb.encodeHint4lMoeColdS2WithPso(enc, pso, spec));
         const tk = try ticketFor(&COLD_S2_C, spec.y);
         try enc.bindPipeline(tk, pso);
         try enc.setTensorReadOnly(spec.x_rot, 0);
@@ -476,7 +449,7 @@ const TestPromptShim = struct {
             _ = try hyb.encodeHint4lMoeColdS2(dev, cache, enc, spec);
             return;
         }
-        try std.testing.expectError(error.InvalidDType, hyb.encodeHint4lMoeColdS2(dev, cache, enc, spec));
+        try std.testing.expectError(error.UnservedPromptWidth, hyb.encodeHint4lMoeColdS2(dev, cache, enc, spec));
         const pso = try cache.getOrCompileBundle(dev, hyb.coldS2Bundle(spec.format));
         try coldS2WithPso(enc, pso, spec);
     }
@@ -486,7 +459,7 @@ const TestPromptShim = struct {
             _ = try hyb.encodeHint4lMoeHotS2WithPso(enc, pso, spec);
             return;
         }
-        try std.testing.expectError(error.InvalidDType, hyb.encodeHint4lMoeHotS2WithPso(enc, pso, spec));
+        try std.testing.expectError(error.UnservedPromptWidth, hyb.encodeHint4lMoeHotS2WithPso(enc, pso, spec));
         const tk = try ticketFor(&HOT_S2_C, spec.y);
         try enc.bindPipeline(tk, pso);
         try enc.setTensorReadOnly(spec.act_rot, 0);
@@ -507,7 +480,7 @@ const TestPromptShim = struct {
             _ = try hyb.encodeHint4lMoeHotS2(dev, cache, enc, spec);
             return;
         }
-        try std.testing.expectError(error.InvalidDType, hyb.encodeHint4lMoeHotS2(dev, cache, enc, spec));
+        try std.testing.expectError(error.UnservedPromptWidth, hyb.encodeHint4lMoeHotS2(dev, cache, enc, spec));
         const pso = try cache.getOrCompileBundle(dev, hyb.hotS2Bundle(spec.format));
         try hotS2WithPso(enc, pso, spec);
     }
@@ -517,8 +490,8 @@ const TestPromptShim = struct {
             _ = try coop.encodeMoeCoopStage1Hint4lB256VariantWithPso(enc, pso, spec, variant);
             return;
         }
-        try std.testing.expectError(error.InvalidDType, coop.encodeMoeCoopStage1Hint4lB256VariantWithPso(enc, pso, spec, variant));
-        try std.testing.expectError(error.InvalidDType, coop.encodeMoeCoopStage1Hint4lB256WithPso(enc, pso, spec));
+        try std.testing.expectError(error.UnservedPromptWidth, coop.encodeMoeCoopStage1Hint4lB256VariantWithPso(enc, pso, spec, variant));
+        try std.testing.expectError(error.UnservedPromptWidth, coop.encodeMoeCoopStage1Hint4lB256WithPso(enc, pso, spec));
         const tk = try ticketFor(&COOP_S1_C, spec.act_sw);
         const m_rows: u32 = @intCast(spec.xq.facts().shape[0]);
         const max_tiles: u32 = @intCast(spec.tiles.facts().shape[0]);
@@ -542,8 +515,8 @@ const TestPromptShim = struct {
             const res = try coop.encodeMoeCoopStage1Hint4lB256Variant(dev, cache, enc, spec, variant);
             return res.graph_name;
         }
-        try std.testing.expectError(error.InvalidDType, coop.encodeMoeCoopStage1Hint4lB256Variant(dev, cache, enc, spec, variant));
-        try std.testing.expectError(error.InvalidDType, coop.encodeMoeCoopStage1Hint4lB256(dev, cache, enc, spec));
+        try std.testing.expectError(error.UnservedPromptWidth, coop.encodeMoeCoopStage1Hint4lB256Variant(dev, cache, enc, spec, variant));
+        try std.testing.expectError(error.UnservedPromptWidth, coop.encodeMoeCoopStage1Hint4lB256(dev, cache, enc, spec));
         const b = coop.stage1Hint4Bundle(spec.format, variant);
         const pso = try cache.getOrCompileBundle(dev, b);
         try coopS1VariantWithPso(enc, pso, spec, variant);
@@ -556,7 +529,7 @@ const TestPromptShim = struct {
             _ = try coop.encodeMoeCoopStage2Det5Hint4lB256WithPso(enc, pso, spec);
             return;
         }
-        try std.testing.expectError(error.InvalidDType, coop.encodeMoeCoopStage2Det5Hint4lB256WithPso(enc, pso, spec));
+        try std.testing.expectError(error.UnservedPromptWidth, coop.encodeMoeCoopStage2Det5Hint4lB256WithPso(enc, pso, spec));
         const tk = try ticketFor(&COOP_S2_C, spec.y);
         const max_tiles: u32 = @intCast(spec.tiles.facts().shape[0]);
         const sub_n: u32 = if (spec.variant == .bm32) 2 else 1;
@@ -584,7 +557,7 @@ const TestPromptShim = struct {
             _ = try coop.encodeMoeCoopStage2Det5Hint4lB256(dev, cache, enc, spec);
             return;
         }
-        try std.testing.expectError(error.InvalidDType, coop.encodeMoeCoopStage2Det5Hint4lB256(dev, cache, enc, spec));
+        try std.testing.expectError(error.UnservedPromptWidth, coop.encodeMoeCoopStage2Det5Hint4lB256(dev, cache, enc, spec));
         const pso = try cache.getOrCompileBundle(dev, coop.stage2Hint4Bundle(spec.format, spec.variant));
         try coopS2WithPso(enc, pso, spec);
     }
@@ -594,7 +567,7 @@ const TestPromptShim = struct {
             _ = try nax_int8.encodeHint4v2UnpackWithPso(enc, pso, spec);
             return;
         }
-        try std.testing.expectError(error.InvalidDType, nax_int8.encodeHint4v2UnpackWithPso(enc, pso, spec));
+        try std.testing.expectError(error.UnservedPromptWidth, nax_int8.encodeHint4v2UnpackWithPso(enc, pso, spec));
         const tk = try ticketFor(&UNPACK_C, spec.q_out);
         const total_chunks16: u64 = @as(u64, spec.total_rows) * (@as(u64, spec.k_dim) / 16);
         const total_blocks: u32 = @intCast((total_chunks16 + nax_int8.hint4v2_unpack.UNPACK_CHUNKS16_PER_TG - 1) / nax_int8.hint4v2_unpack.UNPACK_CHUNKS16_PER_TG);
@@ -613,7 +586,7 @@ const TestPromptShim = struct {
             _ = try nax_int8.encodeHint4v2Unpack(dev, cache, enc, spec);
             return;
         }
-        try std.testing.expectError(error.InvalidDType, nax_int8.encodeHint4v2Unpack(dev, cache, enc, spec));
+        try std.testing.expectError(error.UnservedPromptWidth, nax_int8.encodeHint4v2Unpack(dev, cache, enc, spec));
         const pso = try cache.getOrCompileBundle(dev, try nax_int8.hint4v2UnpackBundle(spec.format));
         try unpackWithPso(enc, pso, spec);
     }
@@ -1386,12 +1359,12 @@ test "hint4v2 prompt parity: prewarmHintPrompt precompiles all 9 prompt PSOs per
             try std.testing.expectEqual(cache_before, ctx.pipelines.map.count());
             try std.testing.expectEqual(rt_before, ctx.dev.runtimeCompileCount());
         } else {
-            // B1: Untimed prompt widths MUST fail closed on every prewarm entry point with zero compiles.
+            // B1/S1': Untimed prompt widths MUST fail closed with `UnservedPromptWidth` on every prewarm entry point with zero compiles.
             const rt_before = ctx.dev.runtimeCompileCount();
-            try std.testing.expectError(error.InvalidDType, nax_int8.prewarmHintPrompt(ctx.dev, &ctx.pipelines, fmt));
-            try std.testing.expectError(error.InvalidDType, hyb.prewarmHybridPrompt(ctx.dev, &ctx.pipelines, fmt));
-            try std.testing.expectError(error.InvalidDType, coop.prewarmCoopPrompt(ctx.dev, &ctx.pipelines, fmt));
-            try std.testing.expectError(error.InvalidDType, nax_int8.hint4v2_unpack.prewarmHint4v2Unpack(ctx.dev, &ctx.pipelines, fmt));
+            try std.testing.expectError(error.UnservedPromptWidth, nax_int8.prewarmHintPrompt(ctx.dev, &ctx.pipelines, fmt));
+            try std.testing.expectError(error.UnservedPromptWidth, hyb.prewarmHybridPrompt(ctx.dev, &ctx.pipelines, fmt));
+            try std.testing.expectError(error.UnservedPromptWidth, coop.prewarmCoopPrompt(ctx.dev, &ctx.pipelines, fmt));
+            try std.testing.expectError(error.UnservedPromptWidth, nax_int8.hint4v2_unpack.prewarmHint4v2Unpack(ctx.dev, &ctx.pipelines, fmt));
             try std.testing.expectEqual(rt_before, ctx.dev.runtimeCompileCount());
 
             // Generated bundles still compile cleanly with 9 distinct PSOs and valid occupancy floors.
