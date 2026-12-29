@@ -97,21 +97,32 @@ struct Hint4v2UnpackG16Core {
             const bool fast_full = (sg_base16 + size_t(CHUNKS16_PER_THREAD - 1u) * 256u + 31u) < total_chunks16;
 
             if (fast_full) {
-                uint2 pw_cur = Loader::loadPack16(b, base16);
-                uchar sel_cur = Loader::loadMScaleU8(b, base16);
+                const device uint2* w_base = reinterpret_cast<const device uint2*>(b.qs__op_w_pack) + base16;
+                const device uint4* ms_base = reinterpret_cast<const device uint4*>(b.qs__op_m_scales) + (sg_base16 >> 4);
+                device uint4* out_base = reinterpret_cast<device uint4*>(b.qs__op_q_out) + base16;
+                const ushort sg_half = ushort(lane >> 4);
+                const bool ms_hi_pair = (lane & 8u) != 0u;
+                const bool ms_hi_word = (lane & 4u) != 0u;
+                const uint ms_bsh = (lane & 3u) << 3u;
+                uint2 pw_cur = w_base[0];
+                uint4 ms_cur = (lane < 2u) ? ms_base[lane] : uint4(0u);
 #pragma clang loop unroll_count(4)
                 for (uint u = 0u; u < CHUNKS16_PER_THREAD; ++u) {
-                    const size_t idx16 = base16 + size_t(u) * 256u;
+                    const uint off = u * 256u;
                     uint2 pw_nxt = uint2(0u);
-                    uchar sel_nxt = 0u;
+                    uint4 ms_nxt = uint4(0u);
                     if (u + 1u < CHUNKS16_PER_THREAD) {
-                        const size_t nxt16 = idx16 + 256u;
-                        pw_nxt = Loader::loadPack16(b, nxt16);
-                        sel_nxt = Loader::loadMScaleU8(b, nxt16);
+                        pw_nxt = w_base[off + 256u];
+                        ms_nxt = (lane < 2u) ? ms_base[(u + 1u) * 16u + lane] : uint4(0u);
                     }
-                    Store::storeI8x16(b, idx16, Loader::unpack16(pw_cur, uint(sel_cur)));
+                    const uint4 ms_bcast = metal::simd_shuffle(ms_cur, sg_half);
+                    const uint ms_w = ms_hi_pair
+                        ? (ms_hi_word ? ms_bcast.w : ms_bcast.z)
+                        : (ms_hi_word ? ms_bcast.y : ms_bcast.x);
+                    const uint sel = (ms_w >> ms_bsh) & 0xFFu;
+                    out_base[off] = Loader::unpack16(pw_cur, sel);
                     pw_cur = pw_nxt;
-                    sel_cur = sel_nxt;
+                    ms_cur = ms_nxt;
                 }
             } else {
                 for (uint u = 0u; u < CHUNKS16_PER_THREAD; ++u) {

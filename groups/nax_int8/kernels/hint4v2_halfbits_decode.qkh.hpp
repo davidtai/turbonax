@@ -34,17 +34,9 @@ struct HalfBitsDecode {
         wb = metal::rint(metal::float4(as_type<metal::half4>(metal::ushort4(h >> 16u))) * s);
     }
 
-    static QS_DEVICE QS_FORCEINLINE void decode8_scale_shift_i4(
-        uint w, float s, float d, thread metal::int4& ia, thread metal::int4& ib
-    ) {
-        const uint4 t = uint4(w) >> uint4(0u, 4u, 8u, 12u);
-        const uint4 h = ((t & 0x00070007u) * 384u + 0x00C000C0u) | ((t & 0x00080008u) << 12u);
-        ia = metal::int4(metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h))), s, d)));
-        ib = metal::int4(metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h >> 16u))), s, d)));
-    }
-
-    /// Direct f32 decode (zero int4 round-trip) for M=1..16 unified f32 dot products.
-    static QS_DEVICE QS_FORCEINLINE void decode8_scale_shift(
+    /// Direct f32 decode (zero int4 round-trip) for M=1..16 unified f32 dot products
+    /// and direct `char4` INT8 unpack.
+    static QS_DEVICE QS_FORCEINLINE void decode8_scale_shift_raw(
         uint w, float s, float d, thread metal::float4& wa, thread metal::float4& wb
     ) {
         const uint4 t = uint4(w) >> uint4(0u, 4u, 8u, 12u);
@@ -53,43 +45,49 @@ struct HalfBitsDecode {
         wb = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h >> 16u))), s, d));
     }
 
-    /// Strict `+0.0`-canonical 16-weight decode (via `int4`) for Cold S1/S2 prompt kernels.
+    /// Strict `+0.0`-canonical 8-weight f32 decode for `.mlx_safe` BF16 prompt kernels
+    /// (IEEE-754 `(-0.0f) + (+0.0f) == +0.0f`: 1 fadd vs `fptosi+sitofp`).
+    static QS_DEVICE QS_FORCEINLINE void decode8_scale_shift(
+        uint w, float s, float d, thread metal::float4& wa, thread metal::float4& wb
+    ) {
+        decode8_scale_shift_raw(w, s, d, wa, wb);
+        wa += 0.0f;
+        wb += 0.0f;
+    }
+
+    /// Strict `+0.0`-canonical 16-weight decode for Cold S1/S2 prompt kernels.
     static QS_DEVICE QS_FORCEINLINE void decode16_scale_shift(
         uint2 pw, float s, float d,
         thread metal::float4& w0, thread metal::float4& w1,
         thread metal::float4& w2, thread metal::float4& w3
     ) {
-        metal::int4 i0, i1, i2, i3;
-        decode8_scale_shift_i4(pw.x, s, d, i0, i1);
-        decode8_scale_shift_i4(pw.y, s, d, i2, i3);
-        w0 = metal::float4(i0);
-        w1 = metal::float4(i1);
-        w2 = metal::float4(i2);
-        w3 = metal::float4(i3);
+        decode8_scale_shift(pw.x, s, d, w0, w1);
+        decode8_scale_shift(pw.y, s, d, w2, w3);
     }
 
     /// Decodes 8 packed 4-bit weights (`w`) to 8 `bfloat` values packed in `uint4`
     /// for BF16 NAX threadgroup staging (exact since `[-127, +127]` integers are exact in BF16,
-    /// and the `int4` step guarantees `+0.0` sign matching INT8 unpack/quantizer tables).
+    /// and `+ 0.0f` in `.mlx_safe` guarantees `+0.0` sign matching INT8 unpack/quantizer tables).
     static QS_DEVICE QS_FORCEINLINE uint4 decode8_scale_shift_bf16_u4(uint w, float s, float d) {
-        metal::int4 ia, ib;
-        decode8_scale_shift_i4(w, s, d, ia, ib);
-        const metal::vec<bfloat, 4> ba = metal::vec<bfloat, 4>(metal::float4(ia));
-        const metal::vec<bfloat, 4> bb = metal::vec<bfloat, 4>(metal::float4(ib));
+        metal::float4 wa, wb;
+        decode8_scale_shift(w, s, d, wa, wb);
+        const metal::vec<bfloat, 4> ba = metal::vec<bfloat, 4>(wa);
+        const metal::vec<bfloat, 4> bb = metal::vec<bfloat, 4>(wb);
         return uint4(as_type<uint2>(ba), as_type<uint2>(bb));
     }
 
     /// Decodes 16 packed 4-bit weights (`pw`) to 16 signed `int8_t` bytes packed in `uint4`
-    /// for NAX INT8 threadgroup staging (exact since `[-127, +127]` integers fit in `int8_t`).
+    /// for NAX INT8 threadgroup staging (exact since `[-127, +127]` integers fit in `int8_t`
+    /// directly via single-step `char4(rint(...))` without an intermediate `int4` or `+0.0f`).
     static QS_DEVICE QS_FORCEINLINE uint4 unpack_chunk16_scale_shift_i8(uint2 pw, float s, float d) {
-        metal::int4 i0, i1, i2, i3;
-        decode8_scale_shift_i4(pw.x, s, d, i0, i1);
-        decode8_scale_shift_i4(pw.y, s, d, i2, i3);
+        metal::float4 w0, w1, w2, w3;
+        decode8_scale_shift_raw(pw.x, s, d, w0, w1);
+        decode8_scale_shift_raw(pw.y, s, d, w2, w3);
         return uint4(
-            as_type<uint>(metal::char4(i0)),
-            as_type<uint>(metal::char4(i1)),
-            as_type<uint>(metal::char4(i2)),
-            as_type<uint>(metal::char4(i3))
+            as_type<uint>(metal::char4(w0)),
+            as_type<uint>(metal::char4(w1)),
+            as_type<uint>(metal::char4(w2)),
+            as_type<uint>(metal::char4(w3))
         );
     }
 #endif

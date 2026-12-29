@@ -796,12 +796,12 @@ fn compileOneLevelMutant(
     bundle: qs.KernelBundle,
 ) !qs.Pipeline {
     const src = bundle.msl_source.?;
-    const needle = "ia = metal::int4(metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h))), s, d)));";
+    const needle = "wa = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h))), s, d));";
     const pos = std.mem.indexOf(u8, src, needle) orelse return error.MutantNeedleNotFound;
     // Perturb ONLY ONE (sel, code) pair out of 4096 (s16d16: sel=255, code=7 -> +127 -> +126).
     const patch =
         needle ++ "\n" ++
-        "        if (s > 477000.0f && d > 18.0f && (w & 0xFu) == 7u) ia.x -= 1;";
+        "        if (s > 477000.0f && d > 18.0f && (w & 0xFu) == 7u) wa.x -= 1.0f;";
     const mut_src = try std.fmt.allocPrint(alloc, "{s}{s}{s}", .{ src[0..pos], patch, src[pos + needle.len ..] });
     defer alloc.free(mut_src);
     return harness.compileRuntimeMsl(ctx, mut_src, bundle.fn_name_z, bundle.math_mode);

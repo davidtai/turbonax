@@ -573,8 +573,8 @@ struct Hint4HalfBitsS16D16Levels {
         float s, d;
         Hint4v2S16D16Params::decode_sd(sel, s, d);
         metal::float4 w0, w1, w2, w3;
-        HalfBitsDecode::decode8_scale_shift(pw.x, s, d, w0, w1);
-        HalfBitsDecode::decode8_scale_shift(pw.y, s, d, w2, w3);
+        HalfBitsDecode::decode8_scale_shift_raw(pw.x, s, d, w0, w1);
+        HalfBitsDecode::decode8_scale_shift_raw(pw.y, s, d, w2, w3);
         return ::qs_moeu_detail::CommonMath::h4_s1_dot16_wregs_f32(w0, w1, w2, w3, x0, x1, x2, x3);
     }
     static QS_DEVICE QS_FORCEINLINE float dot16_s2(
@@ -583,8 +583,8 @@ struct Hint4HalfBitsS16D16Levels {
         float s, d;
         Hint4v2S16D16Params::decode_sd(uint(sel), s, d);
         metal::float4 w0, w1, w2, w3;
-        HalfBitsDecode::decode8_scale_shift(pw.x, s, d, w0, w1);
-        HalfBitsDecode::decode8_scale_shift(pw.y, s, d, w2, w3);
+        HalfBitsDecode::decode8_scale_shift_raw(pw.x, s, d, w0, w1);
+        HalfBitsDecode::decode8_scale_shift_raw(pw.y, s, d, w2, w3);
         return ::qs_moeu_detail::CommonMath::h4_s2_dot16(act_row + k0, w0, w1, w2, w3);
     }
 #endif
