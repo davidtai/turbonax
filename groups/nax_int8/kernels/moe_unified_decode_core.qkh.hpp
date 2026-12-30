@@ -131,6 +131,22 @@ struct CommonMath {
         x3 = metal::float4(as_type<metal::vec<bfloat, 4>>(u1.zw));
     }
 
+    static QS_DEVICE QS_FORCEINLINE void load_x16_bf16(
+        const threadgroup bfloat* xp,
+        thread metal::float4& x0,
+        thread metal::float4& x1,
+        thread metal::float4& x2,
+        thread metal::float4& x3
+    ) {
+        const threadgroup uint4* xu = reinterpret_cast<const threadgroup uint4*>(xp);
+        const uint4 u0 = xu[0];
+        const uint4 u1 = xu[1];
+        x0 = metal::float4(as_type<metal::vec<bfloat, 4>>(u0.xy));
+        x1 = metal::float4(as_type<metal::vec<bfloat, 4>>(u0.zw));
+        x2 = metal::float4(as_type<metal::vec<bfloat, 4>>(u1.xy));
+        x3 = metal::float4(as_type<metal::vec<bfloat, 4>>(u1.zw));
+    }
+
     static QS_DEVICE QS_FORCEINLINE float dot16_i8_u4(
         uint4 w4,
         metal::float4 x0,
@@ -208,8 +224,9 @@ struct CommonMath {
         return h4_s1_dot16_wregs_f32(w0, w1, w2, w3, x0, x1, x2, x3);
     }
 
+    template <typename ActPtr>
     static QS_DEVICE QS_FORCEINLINE float h4_s2_dot16(
-        const device bfloat* x,
+        ActPtr x,
         metal::float4 w0,
         metal::float4 w1,
         metal::float4 w2,
@@ -526,8 +543,9 @@ struct Hint4TableLevels {
     ) {
         return ::qs_moeu_detail::CommonMath::h4_s1_dot16_tg_f32_regs(pw, m64, sub, lut_tg, x0, x1, x2, x3);
     }
+    template <typename ActPtr>
     static QS_DEVICE QS_FORCEINLINE float dot16_s2(
-        const device bfloat* act_row, uint k0, uint2 pw, ulong m64, uint sub, const threadgroup float* lut_tg
+        ActPtr act_row, uint k0, uint2 pw, ulong m64, uint sub, const threadgroup float* lut_tg
     ) {
         metal::float4 w0, w1, w2, w3;
         ::qs_moeu_detail::CommonMath::decode_h4_tg_16(pw, m64, sub, lut_tg, w0, w1, w2, w3);
@@ -553,8 +571,9 @@ struct Hint4HalfBitsS16D16Levels {
         HalfBitsDecode::decode8_scale_shift_raw(pw.y, s, d, w2, w3);
         return ::qs_moeu_detail::CommonMath::h4_s1_dot16_wregs_f32(w0, w1, w2, w3, x0, x1, x2, x3);
     }
+    template <typename ActPtr>
     static QS_DEVICE QS_FORCEINLINE float dot16_s2(
-        const device bfloat* act_row, uint k0, uint2 pw, uchar sel, uint, const threadgroup float*
+        ActPtr act_row, uint k0, uint2 pw, uchar sel, uint, const threadgroup float*
     ) {
         float s, d;
         Hint4v2S16D16Params::decode_sd(uint(sel), s, d);
@@ -584,8 +603,9 @@ struct HintV2PlaneLevels {
         Plane::decode16_canonical(pw, sel, w0, w1, w2, w3);
         return ::qs_moeu_detail::CommonMath::h4_s1_dot16_wregs_f32(w0, w1, w2, w3, x0, x1, x2, x3);
     }
+    template <typename ActPtr>
     static QS_DEVICE QS_FORCEINLINE float dot16_s2(
-        const device bfloat* act_row, uint k0, typename Plane::Pack16 pw, typename Plane::Sel16 sel, uint, const threadgroup float*
+        ActPtr act_row, uint k0, typename Plane::Pack16 pw, typename Plane::Sel16 sel, uint, const threadgroup float*
     ) {
         metal::float4 w0, w1, w2, w3;
         Plane::decode16_canonical(pw, sel, w0, w1, w2, w3);
@@ -857,14 +877,14 @@ struct MoeHint4G16Decoder {
         }
     }
 
-    template <typename Bindings>
+    template <typename Bindings, typename ActPtr>
     static QS_DEVICE QS_FORCEINLINE float s2_routed_lane_acc(
         QS_CONST_REF(Bindings) b,
         uint exp_id,
         uint col,
         uint h_dim,
         uint inter,
-        const device bfloat* act_row,
+        ActPtr act_row,
         const threadgroup float* lut_tg,
         uint half_sg,
         uint sub
@@ -941,6 +961,7 @@ struct NAME { \
     typedef LEVELS Levels; \
     QS_STATIC_CONSTEXPR qs_u32 kPack = Impl::kPack; \
     QS_STATIC_CONSTEXPR QsReductionOrder kReductionOrder = Impl::kReductionOrder; \
+    QS_STATIC_CONSTEXPR bool kFuseMidFwht = false; \
     QS_STATIC_CONSTEXPR qs_u32 kDecodeS1SmemBytes = Impl::kDecodeS1SmemBytes; \
     QS_STATIC_CONSTEXPR qs_u32 kDecodeS2SmemBytes = Impl::kDecodeS2SmemBytes; \
     template <typename CtxT> \
@@ -953,6 +974,18 @@ QS_DEFINE_HINT4_DECODER(MoeHint4v2S16D16Decoder, Hint4HalfBitsS16D16Levels)
 QS_DEFINE_HINT4_DECODER(MoeHint5v2S16D16Decoder, HintV2PlaneLevels<5u>)
 QS_DEFINE_HINT4_DECODER(MoeHint6v2S16D16Decoder, HintV2PlaneLevels<6u>)
 QS_DEFINE_HINT4_DECODER(MoeHint3v2S16D16Decoder, HintV2PlaneLevels<3u>)
+
+struct MoeHint4v2S16D16MidFusedDecoder {
+    typedef MoeHint4G16Decoder<Hint4HalfBitsS16D16Levels> Impl;
+    typedef Hint4HalfBitsS16D16Levels Levels;
+    QS_STATIC_CONSTEXPR qs_u32 kPack = Impl::kPack;
+    QS_STATIC_CONSTEXPR QsReductionOrder kReductionOrder = Impl::kReductionOrder;
+    QS_STATIC_CONSTEXPR bool kFuseMidFwht = true;
+    QS_STATIC_CONSTEXPR qs_u32 kDecodeS1SmemBytes = 0u;
+    QS_STATIC_CONSTEXPR qs_u32 kDecodeS2SmemBytes = 64u + 9216u;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
+};
 
 /// oQ4e Affine Q4-G64 Routed Expert Decoder (`[E, N, K/8] u32`, `[E, N, K/64] bf16` scales & biases).
 struct MoeAffineQ4G64Decoder {
@@ -1268,13 +1301,13 @@ struct MoeHint4lSharedI8Decoder {
         out_u = metal::simd_sum(acc_u);
     }
 
-    template <typename Bindings>
+    template <typename Bindings, typename ActPtr>
     static QS_DEVICE QS_FORCEINLINE float s2_shared_tot(
         QS_CONST_REF(Bindings) b,
         uint col,
         uint h_dim,
         uint ns,
-        const device bfloat* act_row,
+        ActPtr act_row,
         uint half_sg,
         uint sub
     ) {
@@ -1414,13 +1447,13 @@ struct MoeHintV2SharedDecoderBase {
         out_u = metal::simd_sum(acc_u);
     }
 
-    template <typename Bindings>
+    template <typename Bindings, typename ActPtr>
     static QS_DEVICE QS_FORCEINLINE float s2_shared_tot(
         QS_CONST_REF(Bindings) b,
         uint col,
         uint h_dim,
         uint ns,
-        const device bfloat* act_row,
+        ActPtr act_row,
         uint half_sg,
         uint sub
     ) {
@@ -2016,6 +2049,48 @@ struct MoeUnifiedDecodeS2WsumCore {
         return qs_moeu_in_unwrap<typename Binding::in_t>::routed_t::kDecodeS2SmemBytes;
     }
 
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <uint kNumSgs>
+    static QS_DEVICE QS_FORCEINLINE void fuse_mid_fwht_to_tg(
+        const device float* sw_in,
+        threadgroup bfloat* act_tg,
+        uint m_rows,
+        uint tok,
+        uint pair_base,
+        uint inter,
+        uint ns,
+        uint sgid,
+        uint lane
+    ) {
+        constexpr uint TOPK = 8u;
+        const uint n_r_blks = inter >> 8u;
+        const uint n_s_blks = ns >> 8u;
+        const uint total_r_blks = TOPK * n_r_blks;
+        const uint total_blks = total_r_blks + n_s_blks;
+        const bool r_is_2 = (n_r_blks == 2u);
+        for (uint bidx = sgid; bidx < total_blks; bidx += kNumSgs) {
+            const bool is_sh = (bidx >= total_r_blks);
+            const uint g_loc = is_sh ? (bidx - total_r_blks) : (r_is_2 ? (bidx & 1u) : 0u);
+            const uint slot_loc = is_sh ? 0u : (r_is_2 ? (bidx >> 1u) : bidx);
+            const size_t src_row_off = is_sh
+                ? (size_t(m_rows << 3u) * size_t(inter) + size_t(tok) * size_t(ns))
+                : (size_t(pair_base + slot_loc) * size_t(inter));
+            const size_t dst_row_off = is_sh
+                ? (size_t(TOPK) * size_t(inter))
+                : (size_t(slot_loc) * size_t(inter));
+            const uint k0 = (g_loc << 8u) + (lane << 3u);
+            const device float* src = sw_in + src_row_off + size_t(k0);
+            const metal::float4 a0 = *reinterpret_cast<const device metal::float4*>(src);
+            const metal::float4 a1 = *reinterpret_cast<const device metal::float4*>(src + 4u);
+            ::qs_hooks::Fwht256RotEpilogue::apply_and_store8_lut(
+                act_tg, dst_row_off, k0, lane,
+                a0.x, a0.y, a0.z, a0.w,
+                a1.x, a1.y, a1.z, a1.w
+            );
+        }
+    }
+#endif
+
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run_impl(
         QS_CONST_REF(Bindings) b,
@@ -2102,27 +2177,53 @@ struct MoeUnifiedDecodeS2WsumCore {
                 ex_tg[tid] = b.qs__op_inds[pair_base + tid];
                 sc_tg[tid] = float(scores[pair_base + tid]);
             }
+            constexpr uint kS2ColShift = 3u;
+            constexpr uint kS2NumSgs = 1u << kS2ColShift;
+            QS_STATIC_ASSERT(kS2NumSgs == 8u, "S2 decode grid assumes TG=256 (8 simdgroups)");
+            if constexpr (RoutedDecoder::kFuseMidFwht) {
+                fuse_mid_fwht_to_tg<kS2NumSgs>(
+                    reinterpret_cast<const device float*>(b.qs__op_act_in),
+                    reinterpret_cast<threadgroup bfloat*>(smem + 64u),
+                    m_rows, tok, pair_base, inter, ns, sgid, lane
+                );
+            }
             metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-            const uint col = (col_blk << 3u) + sgid;
+            const uint col = (col_blk << kS2ColShift) + sgid;
             if (col >= h_dim) return;
             const uint half_sg = lane >> 4u;
             const uint sub = lane & 15u;
 
-            const device bfloat* sh_act = act_in + size_t(m_rows << 3u) * size_t(inter) + size_t(tok) * size_t(ns);
-            const float sh_tot = SharedDecoder::s2_shared_tot(
-                b, col, h_dim, ns, sh_act, half_sg, sub
-            );
-
+            float sh_tot;
             float tok_acc = 0.0f;
-            for (uint t = 0u; t < TOPK; ++t) {
-                const uint exp_id = ex_tg[t];
-                if (exp_id >= e_dim) continue;
-                const float w_score = sc_tg[t];
-                const float expert_acc = RoutedDecoder::Impl::s2_routed_lane_acc(
-                    b, exp_id, col, h_dim, inter, act_in + size_t(pair_base + t) * size_t(inter), lut_tg, half_sg, sub
+            if constexpr (RoutedDecoder::kFuseMidFwht) {
+                const threadgroup bfloat* act_tg = reinterpret_cast<const threadgroup bfloat*>(smem + 64u);
+                sh_tot = SharedDecoder::s2_shared_tot(
+                    b, col, h_dim, ns, act_tg + size_t(TOPK) * size_t(inter), half_sg, sub
                 );
-                tok_acc = metal::fma(expert_acc, w_score, tok_acc);
+                for (uint t = 0u; t < TOPK; ++t) {
+                    const uint exp_id = ex_tg[t];
+                    if (exp_id >= e_dim) continue;
+                    const float w_score = sc_tg[t];
+                    const float expert_acc = RoutedDecoder::Impl::s2_routed_lane_acc(
+                        b, exp_id, col, h_dim, inter, act_tg + size_t(t) * size_t(inter), lut_tg, half_sg, sub
+                    );
+                    tok_acc = metal::fma(expert_acc, w_score, tok_acc);
+                }
+            } else {
+                const device bfloat* sh_act = act_in + size_t(m_rows << 3u) * size_t(inter) + size_t(tok) * size_t(ns);
+                sh_tot = SharedDecoder::s2_shared_tot(
+                    b, col, h_dim, ns, sh_act, half_sg, sub
+                );
+                for (uint t = 0u; t < TOPK; ++t) {
+                    const uint exp_id = ex_tg[t];
+                    if (exp_id >= e_dim) continue;
+                    const float w_score = sc_tg[t];
+                    const float expert_acc = RoutedDecoder::Impl::s2_routed_lane_acc(
+                        b, exp_id, col, h_dim, inter, act_in + size_t(pair_base + t) * size_t(inter), lut_tg, half_sg, sub
+                    );
+                    tok_acc = metal::fma(expert_acc, w_score, tok_acc);
+                }
             }
             const float total = metal::simd_sum(tok_acc);
             if (lane == 0u) {
