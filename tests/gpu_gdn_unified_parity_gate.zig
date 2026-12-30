@@ -2512,6 +2512,7 @@ test "gpu-gdn-unified-parity: decode_1disp_tl1 0-ULP vs step_split4_2disp (serve
         try std.testing.expectEqualSlices(u16, co_m.hostSlice(u16).?, cur_cs.hostSlice(u16).?);
         try std.testing.expectEqualSlices(u16, so_m.hostSlice(u16).?, st_seq.hostSlice(u16).?);
     }
+    std.debug.print("[GDN-UNIFIED] PASS decode_1disp_tl1 0-ULP comparisons (10A served/FC/in-place, 10B standalone/joined-ab, 10C NaN/Inf, 10D 8x M=1 vs TL=8 row-invariance)\n", .{});
 
     // 10E. Live GPU shader mutants on gdn_decode_1disp_tl1_fwht256_rot_bf16.
     {
@@ -2606,9 +2607,9 @@ test "gpu-gdn-unified-parity: decode_1disp_tl1 0-ULP vs step_split4_2disp (serve
             .{
                 .patch = .{
                     .name = "d1d_fwht_scale_corrupt",
-                    .site_class = .rounding,
-                    .needle = "::qs_fwht::scale_vec8(v0, v1, v2, v3, v4, v5, v6, v7, as_type<float>(0x3D800000u));",
-                    .replacement = "::qs_fwht::scale_vec8(v0, v1, v2, v3, v4, v5, v6, v7, as_type<float>(0x3E000000u));",
+                    .site_class = .sign_or_scale,
+                    .needle = "::qs_fwht::scale_vec8(v0, v1, v2, v3, v4, v5, v6, v7, as_type<float>(0x3D800000u));\n            Store::storeXRot8(b, b_idx, k_blk, v0, v1, v2, v3, v4, v5, v6, v7);",
+                    .replacement = "::qs_fwht::scale_vec8(v0, v1, v2, v3, v4, v5, v6, v7, as_type<float>(0x3E000000u));\n            Store::storeXRot8(b, b_idx, k_blk, v0, v1, v2, v3, v4, v5, v6, v7);",
                 },
                 .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
                 .unchanged_outputs = &.{ 1, 2 },
