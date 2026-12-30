@@ -624,8 +624,8 @@ fn verifyMergeGate(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Ar
         .patch = .{
             .name = "merge_parts_added_in_line",
             .site_class = .reduction,
-            .needle = "(((a0 + a1) + (a2 + a3)) / denom)",
-            .replacement = "((((a0 + a1) + a2) + a3) / denom)",
+            .needle = "QsSplitAttnRule::finish((a0 + a1) + (a2 + a3), denom)",
+            .replacement = "QsSplitAttnRule::finish(((a0 + a1) + a2) + a3, denom)",
         },
         .killed_outputs = &.{.{ .output_idx = 0 }},
     };

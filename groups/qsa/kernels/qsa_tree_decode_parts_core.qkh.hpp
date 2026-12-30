@@ -15,6 +15,7 @@
 #define QS_QSA_TREE_DECODE_PARTS_CORE_QKH_HPP
 
 #include "qsa/qsa_decode_core.qkh.hpp"
+#include "common/split_attn_nonfinite.qkh.hpp"
 
 namespace qs_qsa_tree_dec_detail {
 
@@ -289,14 +290,16 @@ struct QsaTreeDecodePartsCore {
         const int j_lo = split * CH;
         const int j_hi = metal::min(j_lo + CH, L);
 
-        float m_acc = -3.0e38f;
+        float m_acc = -INFINITY;
         float l_acc = 0.0f;
         float4 acc_lo = float4(0.0f);
         float4 acc_hi = float4(0.0f);
+        bool any_vis_lane = false;
+        ::qs_qsa_decode_detail::F32x8 qf = { float4(0.0f), float4(0.0f) };
 
         if (j_lo < j_hi) {
             const long q_base = (long)head * (long)p.qs__op_q_s1 + (long)s * (long)p.qs__op_q_s2;
-            ::qs_qsa_decode_detail::F32x8 qf = LoaderT::load_q8(
+            qf = LoaderT::load_q8(
                 b, q_base, (long)p.qs__op_q_s1, (long)p.qs__op_q_s2, (long)p.qs__op_q_s3, lane);
             qf.lo *= scale_log2e;
             qf.hi *= scale_log2e;
@@ -401,13 +404,14 @@ struct QsaTreeDecodePartsCore {
                 }
                 const float total = ::qs_qsa_decode_detail::reduce8(part_lo, part_hi, lane);
                 const bool lane_valid = (sm.tok_ok_tg[lane >> 2] != 0u) && (jb + int(lane >> 2) < j_hi);
+                any_vis_lane |= lane_valid;
                 const float y = lane_valid ? total : -INFINITY;
                 float bm = metal::max(y, metal::simd_shuffle_xor(y, ushort(4)));
                 bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(8)));
                 bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(16)));
                 const float m_new = metal::max(m_acc, bm);
-                const float factor = (m_acc == -3.0e38f) ? 0.0f : metal::exp2(m_acc - m_new);
-                const float p_wt = (m_new == -INFINITY) ? 0.0f : metal::exp2(y - m_new);
+                const float factor = (m_acc == -INFINITY) ? 0.0f : metal::exp2(m_acc - m_new);
+                const float p_wt = (y == -INFINITY) ? 0.0f : metal::exp2(y - m_new);
                 float lb = p_wt + metal::simd_shuffle_xor(p_wt, ushort(4));
                 lb += metal::simd_shuffle_xor(lb, ushort(8));
                 lb += metal::simd_shuffle_xor(lb, ushort(16));
@@ -425,11 +429,19 @@ struct QsaTreeDecodePartsCore {
             }
         }
 
+        const bool any_visible = metal::simd_any(any_vis_lane);
+        const ::qs_hooks::QsSplitAttnRule::MlPair ml =
+            ::qs_hooks::QsSplitAttnRule::canonical_ml_simd(
+                ::qs_hooks::QsSplitAttnRule::reduced_ml(m_acc, l_acc),
+                any_visible,
+                [&]() __attribute__((always_inline)) {
+                    return ::qs_hooks::QsSplitAttnRule::q_nonfinite_f32x8(qf.lo, qf.hi);
+                });
+
         const long pidx = ((long)head * (long)qL + (long)s) * (long)NS + (long)split;
         StoreT::store_pacc8(b, pidx, lane, acc_lo, acc_hi);
         if (lane == 0u) {
-            const bool empty = (j_lo >= j_hi) || (l_acc <= 0.0f);
-            StoreT::store_pml(b, pidx, empty ? -INFINITY : m_acc, empty ? 0.0f : l_acc);
+            StoreT::store_pml(b, pidx, ml.m, ml.l);
         }
 #else
         (void)b;

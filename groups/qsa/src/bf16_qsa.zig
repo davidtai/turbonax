@@ -14,7 +14,7 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const fusion = @import("quickgroup_fusion");
 const fusion_gen = @import("turbonax_fusion_generated");
-const graphs = @import("bf16_qsa_graphs.zig");
+pub const graphs = @import("bf16_qsa_graphs.zig");
 
 const op_contract = qs.op_contract;
 
