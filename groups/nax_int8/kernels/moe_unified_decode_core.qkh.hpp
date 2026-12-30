@@ -2135,17 +2135,28 @@ struct MoeUnifiedDecodeS2WsumCore {
             }
             constexpr uint kS2ColShift = 3u;
             constexpr uint kS2NumSgs = 1u << kS2ColShift;
-            QS_STATIC_ASSERT(kS2NumSgs == 8u, "S2 decode grid assumes TG=256 (8 simdgroups)");
+            QS_STATIC_ASSERT(kS2NumSgs == 8u, "S2 decode grid assumes TG=256 (8 simdgroups) for unfused / M>=2");
             if constexpr (RoutedDecoder::kFuseMidFwht) {
-                fuse_mid_fwht_to_tg<kS2NumSgs>(
-                    reinterpret_cast<const device float*>(b.qs__op_act_in),
-                    reinterpret_cast<threadgroup bfloat*>(smem + 64u),
-                    m_rows, tok, pair_base, inter, ns, sgid, lane
-                );
+                if (m_rows == 1u) {
+                    fuse_mid_fwht_to_tg<4u>(
+                        reinterpret_cast<const device float*>(b.qs__op_act_in),
+                        reinterpret_cast<threadgroup bfloat*>(smem + 64u),
+                        m_rows, tok, pair_base, inter, ns, sgid, lane
+                    );
+                } else {
+                    fuse_mid_fwht_to_tg<kS2NumSgs>(
+                        reinterpret_cast<const device float*>(b.qs__op_act_in),
+                        reinterpret_cast<threadgroup bfloat*>(smem + 64u),
+                        m_rows, tok, pair_base, inter, ns, sgid, lane
+                    );
+                }
             }
             metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-            const uint col = (col_blk << kS2ColShift) + sgid;
+            const uint col = (RoutedDecoder::kFuseMidFwht && m_rows == 1u)
+                ? ((col_blk << 2u) + sgid)
+                : ((col_blk << kS2ColShift) + sgid);
+
             if (col >= h_dim) return;
             const uint half_sg = lane >> 4u;
             const uint sub = lane & 15u;
