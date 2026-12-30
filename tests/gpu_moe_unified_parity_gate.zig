@@ -180,6 +180,12 @@ const DECODER_301_HINT4_BYTES = @embedFile("testdata/hint4v2_301_decode_packed.b
 const DECODER_301_HINT5_BYTES = @embedFile("testdata/hint5v2_301_decode_packed.bin");
 const DECODER_301_HINT6_BYTES = @embedFile("testdata/hint6v2_301_decode_packed.bin");
 
+// Real `#301` (`101c56a3`) packed bytes golden for HINT2 (`E=1, N=2, K=512`, 4 blocks = 128 G8 groups, all 128 pairs,
+// odd 20B block & 40B row strides): `[0..256)` = `pack_codes_b256_plane`, `[256..336)` = `pack_mscales_g8_m5`,
+// `[336..1360)` = `decode_packed` int8 output. Feeds raw `#301` bytes to the GPU without using the test packer.
+const PACKED_301_HINT2_BYTES = @embedFile("testdata/hint2v2_301_packed_golden.bin");
+const PACKED_301_HINT2_SHA256 = "932af4f1741cc1407bbb086adf31472bbf5210e5fab41d7e6c4dbf5882a93c85";
+
 const DECODER_301_HINT2_SHA256 = "e69cecb6748a8ff712b2b0082796c9d27fe0e279f5e1baf8e787066a50cac90f";
 const DECODER_301_HINT4_SHA256 = "0e7a84528fea7ce9a4a66a2f9001367d61b5b54fcf74aed8bb216321232f629e";
 const DECODER_301_HINT5_SHA256 = "a50643c4eff5a3370f5ec71e71a6bb5d84c75056feb6d39565285c9edb389c49";
@@ -385,6 +391,7 @@ const cpuHalfBitsShiftTableF64 = @import("hint_v2_oracle_f64.zig").cpuHalfBitsSh
 
 test "moe unified parity: HINT2/4/5/6 f64 table() + f32 FMA == #301 decode_packed int8 levels + signed-zero counts" {
     try verifySha256Hex(DECODER_301_HINT2_BYTES, DECODER_301_HINT2_SHA256);
+    try verifySha256Hex(PACKED_301_HINT2_BYTES, PACKED_301_HINT2_SHA256);
     try verifySha256Hex(DECODER_301_HINT4_BYTES, DECODER_301_HINT4_SHA256);
     try verifySha256Hex(DECODER_301_HINT5_BYTES, DECODER_301_HINT5_SHA256);
     try verifySha256Hex(DECODER_301_HINT6_BYTES, DECODER_301_HINT6_SHA256);
@@ -434,6 +441,22 @@ test "moe unified parity: HINT2/4/5/6 f64 table() + f32 FMA == #301 decode_packe
             }
         };
         try std.testing.expectEqual(sp.expected_neg_zeros, neg_zero_cnt);
+    }
+
+    // Cross-check `#301` (`101c56a3`) real packed bytes (`E=1, N=2, K=512`, 4 blocks = 128 G8 groups,
+    // odd 20B block & 40B row strides) against our host reader so test packers cannot drift from `#301`.
+    const g_w = PACKED_301_HINT2_BYTES[0..256];
+    const g_m = PACKED_301_HINT2_BYTES[256..336];
+    const g_q: *const [1024]i8 = @ptrCast(PACKED_301_HINT2_BYTES[336..1360]);
+    for (0..2) |n| {
+        const w_row = g_w[n * 128 ..][0..128];
+        const m_row = g_m[n * 40 ..][0..40];
+        for (0..512) |k| {
+            const sel = readPackedMScale(.hint2v2_g8m5, m_row, k);
+            const code = readPackedCode(.hint2v2_g8m5, w_row, k);
+            const got: i8 = DECODER_301_HINT2_I8[sel * 4 + code];
+            try std.testing.expectEqual(g_q[n * 512 + k], got);
+        }
     }
 }
 
@@ -3543,8 +3566,14 @@ fn fillCancelingSumHint2(h2_w_gu: []u8, h2_ms_gu: []u8, h2_w_dn: []u8, h2_ms_dn:
         for (0..H_DIM) |r| {
             const wbase = (e * H_DIM + r) * (INTER / 4);
             const mbase = (e * H_DIM + r) * (NB_I * 20);
+            for (0..64) |bi| {
+                const byte_v: u8 = @truncate(splitmix64(&st));
+                h2_w_dn[wbase + bi] = byte_v;
+                // Mirror sub-lanes 0..7 (first 32 B of each 64 B block) across blk0/blk1 so +sc/-sc
+                // cancels strongly while sub-lanes 8..15 stay distinct (matches HINT4's S2 canceling fill).
+                h2_w_dn[wbase + 64 + bi] = if (bi < 32) byte_v else @truncate(splitmix64(&st));
+            }
             for (0..NB_I) |b| {
-                for (0..64) |bi| h2_w_dn[wbase + b * 64 + bi] = @truncate(splitmix64(&st));
                 // High selector (31) on g=0..15 vs low selector (0) on g=16..31 so S2 lanes cancel strongly.
                 @memset(h2_ms_dn[mbase + b * 20 ..][0..8], 0xFF);
                 @memset(h2_ms_dn[mbase + b * 20 + 8 ..][0..8], 0x00);

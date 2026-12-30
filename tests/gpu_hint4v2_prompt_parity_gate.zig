@@ -66,6 +66,12 @@ const DECODER_301_HINT4_BYTES = @embedFile("testdata/hint4v2_301_decode_packed.b
 const DECODER_301_HINT5_BYTES = @embedFile("testdata/hint5v2_301_decode_packed.bin");
 const DECODER_301_HINT6_BYTES = @embedFile("testdata/hint6v2_301_decode_packed.bin");
 
+// Real `#301` (`101c56a3`) packed bytes golden for HINT2 (`E=1, N=2, K=512`, 4 blocks = 128 G8 groups, all 128 pairs,
+// odd 20B block & 40B row strides): `[0..256)` = `pack_codes_b256_plane`, `[256..336)` = `pack_mscales_g8_m5`,
+// `[336..1360)` = `decode_packed` int8 output. Fed raw to GPU `UnpackG16` without using the test packer.
+const PACKED_301_HINT2_BYTES = @embedFile("testdata/hint2v2_301_packed_golden.bin");
+const PACKED_301_HINT2_SHA256 = "932af4f1741cc1407bbb086adf31472bbf5210e5fab41d7e6c4dbf5882a93c85";
+
 const DECODER_301_HINT2_SHA256 = "e69cecb6748a8ff712b2b0082796c9d27fe0e279f5e1baf8e787066a50cac90f";
 const DECODER_301_HINT4_SHA256 = "0e7a84528fea7ce9a4a66a2f9001367d61b5b54fcf74aed8bb216321232f629e";
 const DECODER_301_HINT5_SHA256 = "a50643c4eff5a3370f5ec71e71a6bb5d84c75056feb6d39565285c9edb389c49";
@@ -333,6 +339,7 @@ const cpuHalfBitsShiftTableF64 = @import("hint_v2_oracle_f64.zig").cpuHalfBitsSh
 
 test "hint4v2 prompt parity: HINT2/4/5/6 f64 table() + f32 FMA == #301 decode_packed int8 levels + signed-zero counts" {
     try verifySha256Hex(DECODER_301_HINT2_BYTES, DECODER_301_HINT2_SHA256);
+    try verifySha256Hex(PACKED_301_HINT2_BYTES, PACKED_301_HINT2_SHA256);
     try verifySha256Hex(DECODER_301_HINT4_BYTES, DECODER_301_HINT4_SHA256);
     try verifySha256Hex(DECODER_301_HINT5_BYTES, DECODER_301_HINT5_SHA256);
     try verifySha256Hex(DECODER_301_HINT6_BYTES, DECODER_301_HINT6_SHA256);
@@ -3776,6 +3783,40 @@ test "hint4v2 prompt parity: UnpackG16 HINT4/5/6 s16d16 0-ULP + 4096/8192/16384 
                         try std.testing.expect(diffs > swap_min);
                     }
                 }
+            }
+            if (s_idx == 0 and fmt == .hint2v2_g8m5) {
+                // Direct raw `#301` (`101c56a3`) packed-bytes check: feed `pack_codes_b256_plane` +
+                // `pack_mscales_g8_m5` bytes directly to GPU UnpackG16 (bypassing test packers) and assert
+                // 0-ULP match across all 1,024 weights (2 rows x 2 blocks = 128 G8 groups, odd 20B/40B strides)
+                // against `#301` `decode_packed`.
+                var gw = try allocGuarded(&ctx, &.{ 2, 128 }, .uint8, false);
+                defer gw.deinit();
+                var gm = try allocGuarded(&ctx, &.{ 2, 40 }, .uint8, false);
+                defer gm.deinit();
+                var gq_ref = try allocGuarded(&ctx, &.{ 2, 512 }, .int8, false);
+                defer gq_ref.deinit();
+                var gq_gpu = try allocGuarded(&ctx, &.{ 2, 512 }, .int8, true);
+                defer gq_gpu.deinit();
+                @memcpy(gw.slice(u8), PACKED_301_HINT2_BYTES[0..256]);
+                @memcpy(gm.slice(u8), PACKED_301_HINT2_BYTES[256..336]);
+                @memcpy(std.mem.sliceAsBytes(gq_ref.slice(i8)), PACKED_301_HINT2_BYTES[336..1360]);
+                try gq_gpu.gt.resetSentinel();
+                {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginCompute();
+                    try TestPromptShim.unpack(ctx.dev, &ctx.pipelines, &enc, .{
+                        .format = .hint2v2_g8m5,
+                        .w_pack = gw.t,
+                        .m_scales = gm.t,
+                        .q_out = gq_gpu.t,
+                        .total_rows = 2,
+                        .k_dim = 512,
+                        .grid_blocks = 0,
+                    });
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+                try harness.verifyAllOutputsExact(&.{.{ .name = "hint2_301_packed_golden", .v1 = gq_ref.gt, .v2 = gq_gpu.gt }}, "hint2v2_301_packed_golden");
             }
         }
     }

@@ -28,6 +28,16 @@ pub const UNPACK_HINT2_G8M5_BUNDLE: qs.KernelBundle = .{
     .math_mode = fusion_gen.nax_int8_hint2v2_g8m5_unpack_g16_i8_metal_math_mode,
 };
 
+comptime {
+    @setEvalBranchQuota(2_000_000);
+    const f2 = HintPromptFormat.hint2v2_g8m5.facts();
+    const msl2 = UNPACK_HINT2_G8M5_BUNDLE.msl_source.?;
+    const want_blk = std.fmt.comptimePrint("kBlockBytes = {d}u;", .{f2.block_bytes});
+    const want_ms = std.fmt.comptimePrint("kMsBlockBytes = {d}u;", .{f2.m_bytes_per_256});
+    if (std.mem.indexOf(u8, msl2, want_blk) == null) @compileError("HintV2Params<2u>::kBlockBytes drifted from HintFormatFacts");
+    if (std.mem.indexOf(u8, msl2, want_ms) == null) @compileError("HintV2Params<2u>::kMsBlockBytes drifted from HintFormatFacts");
+}
+
 pub const UNPACK_S16D16_BUNDLE: qs.KernelBundle = .{
     .fn_name_z = fusion_gen.nax_int8_hint4v2_s16d16_unpack_g16_i8_metal_fn,
     .msl_source = fusion_gen.nax_int8_hint4v2_s16d16_unpack_g16_i8_metal_msl,

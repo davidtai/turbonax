@@ -95,13 +95,13 @@ pub const HintFormatFacts = struct {
     bits: u8,
     /// Packed code bytes per 256-weight block (`32 * bits`).
     block_bytes: u16,
-    /// Micro-scale selector bytes per 256-weight block (`8` for u64 HINT4L, `16` for u8 G16 v2).
+    /// Micro-scale selector bytes per 256-weight block (`8` for u64 HINT4L, `16` for u8 G16 v2, `20` for u8 G8M5 HINT2v2).
     m_bytes_per_256: u16,
-    /// Micro-scale selector tensor element dtype (`.uint64` for HINT4L, `.uint8` for G16 v2).
+    /// Micro-scale selector tensor element dtype (`.uint64` for HINT4L, `.uint8` for G16 / G8M5 v2).
     ms_dtype: op_contract.DType,
     /// Required byte alignment for packed weights (`w` / `w_q`) in S1 / Hybrid / Coop / Unpack.
     w_align_bytes: usize,
-    /// Required byte alignment for packed weights (`w_q`) in Unified S2 (`8` for 4-bit `uint2`, `16` for 5/6-bit `uint4`).
+    /// Required byte alignment for packed weights (`w_q`) in Unified S2 (`8` for 4-bit `uint2`, `16` for 2/5/6-bit).
     s2_w_align_bytes: usize,
     /// Required byte alignment for micro-scale selectors (`ms` / `w_ms`).
     ms_align_bytes: usize,
@@ -291,7 +291,7 @@ pub fn selectHintPromptPath(fmt: HintPromptFormat, stage: HintPromptStage, m_row
 }
 
 /// Single-owner validator for `ms` / `ms_gu` / `ms_dn` dtype, shape, and byte alignment
-/// across all HINT prompt formats (`hint4l`, `hint4v2_s16d16`, `hint5v2_s16d16`, `hint6v2_s16d16`),
+/// across all HINT prompt formats (`hint4l`, `hint4v2_s16d16`, `hint5v2_s16d16`, `hint6v2_s16d16`, `hint2v2_g8m5`),
 /// without the `served_expert_prompt` gate (used by `validateHint4Ms` after `requireServedPromptFormat`
 /// and by internal host contract unit tests exercising unserved widths' shape/alignment rules).
 pub fn validateHint4MsDimsOnly(
@@ -313,7 +313,7 @@ pub fn validateHint4MsDimsOnly(
 }
 
 /// Single-owner validator for `ms` / `ms_gu` / `ms_dn` dtype, shape, and byte alignment
-/// across all HINT prompt formats (`hint4l`, `hint4v2_s16d16`, `hint5v2_s16d16`, `hint6v2_s16d16`).
+/// across all HINT prompt formats (`hint4l`, `hint4v2_s16d16`, `hint5v2_s16d16`, `hint6v2_s16d16`, `hint2v2_g8m5`).
 pub fn validateHint4Ms(
     msf: op_contract.ArgFacts,
     e_cnt: u32,

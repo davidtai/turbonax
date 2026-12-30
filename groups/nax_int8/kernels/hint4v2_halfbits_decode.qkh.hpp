@@ -130,13 +130,11 @@ struct HintV2Params;
 template <>
 struct HintV2Params<2u> {
     QS_STATIC_CONSTEXPR qs_u32 kBits = 2u;
-    QS_STATIC_CONSTEXPR qs_u32 kGroupSize = 8u;
     QS_STATIC_CONSTEXPR qs_u32 kBlockBytes = 64u;
     QS_STATIC_CONSTEXPR qs_u32 kMsBlockBytes = 20u;
     QS_STATIC_CONSTEXPR qs_u32 kStep = 1792u;
     QS_STATIC_CONSTEXPR qs_u32 kOffPair = 0x06000600u; // 1536 packed into 2 x u16 (subnormal-free exp in {1,3})
     QS_STATIC_CONSTEXPR qs_u32 kBOff = 3u;
-    QS_STATIC_CONSTEXPR bool kMs8Bit = true;
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     /// Exact FMA order matching `tools/quantize/formats/formula_lut.py:111-149` (`verify_f32_fma`: 0/128 diffs, 0 `-0.0` pairs).
     static QS_DEVICE QS_FORCEINLINE void decode_sd(uint sel, thread float& s, thread float& d) {
@@ -232,6 +230,7 @@ struct HalfBitsPlaneDecode<5u> {
     typedef HintV2Params<5u> Params;
     QS_STATIC_CONSTEXPR qs_u32 kBits = 5u;
     QS_STATIC_CONSTEXPR qs_u32 kBlockBytes = Params::kBlockBytes; // 160
+    QS_STATIC_CONSTEXPR qs_u32 kMsBlockBytes = 16u;
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     struct Pack16 {
         uint2 lo;
@@ -241,9 +240,25 @@ struct HalfBitsPlaneDecode<5u> {
         uint4 lo;
         uint hi;
     };
+    typedef uint Sel16;
+    struct Sel32 {
+        uint s0;
+        uint s1;
+    };
+    typedef ushort Sel32Row;
+    typedef uint Sel32Idx;
+    typedef const device ushort* SelRow32;
+    typedef const device uchar* SelRow16;
+    struct SelCoopCtx {
+        const device uchar* ms_base;
+        size_t k_chunks16;
+        size_t chunk_off;
+    };
 
     static QS_DEVICE QS_FORCEINLINE Pack16 zero16() { return { uint2(0u), ushort(0u) }; }
     static QS_DEVICE QS_FORCEINLINE Pack32 zero32() { return { uint4(0u), 0u }; }
+    static QS_DEVICE QS_FORCEINLINE Sel32 zero_sel32() { return { 0u, 0u }; }
+    static QS_DEVICE QS_FORCEINLINE Sel32Row zero_sel32_row() { return ushort(0u); }
 
     static QS_DEVICE QS_FORCEINLINE Pack16 load16_at_blk(const device uchar* blk_ptr, uint sub) {
         Pack16 p;
@@ -266,6 +281,43 @@ struct HalfBitsPlaneDecode<5u> {
 
     static QS_DEVICE QS_FORCEINLINE Pack16 sub0_of(Pack32 p) { return { p.lo.xy, ushort(p.hi & 0xFFFFu) }; }
     static QS_DEVICE QS_FORCEINLINE Pack16 sub1_of(Pack32 p) { return { p.lo.zw, ushort(p.hi >> 16u) }; }
+
+    static QS_DEVICE QS_FORCEINLINE size_t make_sel_row32_stride(uint nb) { return size_t(nb << 3u); }
+    static QS_DEVICE QS_FORCEINLINE SelRow32 make_sel_row32(const device uchar* ms_base, size_t row, size_t stride) {
+        return reinterpret_cast<const device ushort*>(ms_base) + row * stride;
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32Idx make_sel32_idx(uint blk, uint chunk32) {
+        return (blk << 3u) + chunk32;
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32Row load_sel32_row(SelRow32 ms_row, Sel32Idx idx) {
+        return ms_row[idx];
+    }
+    static QS_DEVICE QS_FORCEINLINE size_t make_sel_row16_stride(uint nb) { return size_t(nb << 4u); }
+    static QS_DEVICE QS_FORCEINLINE SelRow16 make_sel_row16(const device uchar* ms_base, size_t row, size_t stride) {
+        return ms_base + row * stride;
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel16 load_sel16_row(SelRow16 ms_row, uint blk, uint sub) {
+        return uint(ms_row[(blk << 4u) + sub]);
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32 load_sel32_blk(const device uchar* ms_base, size_t blk_idx, uint chunk32) {
+        const ushort ms16 = reinterpret_cast<const device ushort*>(ms_base)[blk_idx * 8u + size_t(chunk32)];
+        return { uint(ms16 & 0xFFu), uint(ms16 >> 8u) };
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32 load_sel32_cold_s2(const device uchar* ms_base, size_t row_my, uint sub16) {
+        const ushort ms16 = reinterpret_cast<const device ushort*>(ms_base)[row_my * 16u + size_t(sub16)];
+        return { uint(ms16 & 0xFFu), uint(ms16 >> 8u) };
+    }
+    static QS_DEVICE QS_FORCEINLINE SelCoopCtx make_sel_coop_ctx(const device uchar* ms_base, int k_dim, int blk, uint sub) {
+        return { ms_base, size_t(k_dim >> 4), size_t(blk * 16) + size_t(sub) };
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel16 load_sel16_coop(SelCoopCtx ctx, size_t row) {
+        return uint(ctx.ms_base[row * ctx.k_chunks16 + ctx.chunk_off]);
+    }
+    static QS_DEVICE QS_FORCEINLINE uint widen_sel32_row(Sel32Row s) { return uint(s); }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel0_of(Sel32 s) { return s.s0; }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel1_of(Sel32 s) { return s.s1; }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel0_wide(uint s) { return s & 0xFFu; }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel1_wide(uint s) { return s >> 8u; }
 
     /// Exact formula matching `formula_lut.py:106-138` (`verify_f32_fma`: 0/8192 diffs vs f64 `table()`).
     static QS_DEVICE QS_FORCEINLINE void decode16_raw(
@@ -315,6 +367,12 @@ struct HalfBitsPlaneDecode<5u> {
         wdst[3] = uint4(as_type<uint2>(metal::vec<bfloat, 4>(w2)), as_type<uint2>(metal::vec<bfloat, 4>(w3)));
     }
 
+    static QS_DEVICE QS_FORCEINLINE void decode32_bf16_u4(
+        Pack32 p, Sel32 sel, threadgroup uint4* wdst
+    ) {
+        decode32_bf16_u4(p, sel0_of(sel), sel1_of(sel), wdst);
+    }
+
     static QS_DEVICE QS_FORCEINLINE uint4 unpack16_i8(Pack16 p, uint sel) {
         float s, d;
         Params::decode_sd(sel, s, d);
@@ -335,6 +393,7 @@ struct HalfBitsPlaneDecode<6u> {
     typedef HintV2Params<6u> Params;
     QS_STATIC_CONSTEXPR qs_u32 kBits = 6u;
     QS_STATIC_CONSTEXPR qs_u32 kBlockBytes = Params::kBlockBytes; // 192
+    QS_STATIC_CONSTEXPR qs_u32 kMsBlockBytes = 16u;
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     struct Pack16 {
         uint2 lo;
@@ -344,9 +403,25 @@ struct HalfBitsPlaneDecode<6u> {
         uint4 lo;
         uint2 hi;
     };
+    typedef uint Sel16;
+    struct Sel32 {
+        uint s0;
+        uint s1;
+    };
+    typedef ushort Sel32Row;
+    typedef uint Sel32Idx;
+    typedef const device ushort* SelRow32;
+    typedef const device uchar* SelRow16;
+    struct SelCoopCtx {
+        const device uchar* ms_base;
+        size_t k_chunks16;
+        size_t chunk_off;
+    };
 
     static QS_DEVICE QS_FORCEINLINE Pack16 zero16() { return { uint2(0u), 0u }; }
     static QS_DEVICE QS_FORCEINLINE Pack32 zero32() { return { uint4(0u), uint2(0u) }; }
+    static QS_DEVICE QS_FORCEINLINE Sel32 zero_sel32() { return { 0u, 0u }; }
+    static QS_DEVICE QS_FORCEINLINE Sel32Row zero_sel32_row() { return ushort(0u); }
 
     static QS_DEVICE QS_FORCEINLINE Pack16 load16_at_blk(const device uchar* blk_ptr, uint sub) {
         Pack16 p;
@@ -369,6 +444,43 @@ struct HalfBitsPlaneDecode<6u> {
 
     static QS_DEVICE QS_FORCEINLINE Pack16 sub0_of(Pack32 p) { return { p.lo.xy, p.hi.x }; }
     static QS_DEVICE QS_FORCEINLINE Pack16 sub1_of(Pack32 p) { return { p.lo.zw, p.hi.y }; }
+
+    static QS_DEVICE QS_FORCEINLINE size_t make_sel_row32_stride(uint nb) { return size_t(nb << 3u); }
+    static QS_DEVICE QS_FORCEINLINE SelRow32 make_sel_row32(const device uchar* ms_base, size_t row, size_t stride) {
+        return reinterpret_cast<const device ushort*>(ms_base) + row * stride;
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32Idx make_sel32_idx(uint blk, uint chunk32) {
+        return (blk << 3u) + chunk32;
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32Row load_sel32_row(SelRow32 ms_row, Sel32Idx idx) {
+        return ms_row[idx];
+    }
+    static QS_DEVICE QS_FORCEINLINE size_t make_sel_row16_stride(uint nb) { return size_t(nb << 4u); }
+    static QS_DEVICE QS_FORCEINLINE SelRow16 make_sel_row16(const device uchar* ms_base, size_t row, size_t stride) {
+        return ms_base + row * stride;
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel16 load_sel16_row(SelRow16 ms_row, uint blk, uint sub) {
+        return uint(ms_row[(blk << 4u) + sub]);
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32 load_sel32_blk(const device uchar* ms_base, size_t blk_idx, uint chunk32) {
+        const ushort ms16 = reinterpret_cast<const device ushort*>(ms_base)[blk_idx * 8u + size_t(chunk32)];
+        return { uint(ms16 & 0xFFu), uint(ms16 >> 8u) };
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32 load_sel32_cold_s2(const device uchar* ms_base, size_t row_my, uint sub16) {
+        const ushort ms16 = reinterpret_cast<const device ushort*>(ms_base)[row_my * 16u + size_t(sub16)];
+        return { uint(ms16 & 0xFFu), uint(ms16 >> 8u) };
+    }
+    static QS_DEVICE QS_FORCEINLINE SelCoopCtx make_sel_coop_ctx(const device uchar* ms_base, int k_dim, int blk, uint sub) {
+        return { ms_base, size_t(k_dim >> 4), size_t(blk * 16) + size_t(sub) };
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel16 load_sel16_coop(SelCoopCtx ctx, size_t row) {
+        return uint(ctx.ms_base[row * ctx.k_chunks16 + ctx.chunk_off]);
+    }
+    static QS_DEVICE QS_FORCEINLINE uint widen_sel32_row(Sel32Row s) { return uint(s); }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel0_of(Sel32 s) { return s.s0; }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel1_of(Sel32 s) { return s.s1; }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel0_wide(uint s) { return s & 0xFFu; }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel1_wide(uint s) { return s >> 8u; }
 
     /// Exact formula matching `formula_lut.py:106-138` (`verify_f32_fma`: 0/16384 diffs vs f64 `table()`).
     static QS_DEVICE QS_FORCEINLINE void decode16_raw(
@@ -419,6 +531,12 @@ struct HalfBitsPlaneDecode<6u> {
         wdst[3] = uint4(as_type<uint2>(metal::vec<bfloat, 4>(w2)), as_type<uint2>(metal::vec<bfloat, 4>(w3)));
     }
 
+    static QS_DEVICE QS_FORCEINLINE void decode32_bf16_u4(
+        Pack32 p, Sel32 sel, threadgroup uint4* wdst
+    ) {
+        decode32_bf16_u4(p, sel0_of(sel), sel1_of(sel), wdst);
+    }
+
     static QS_DEVICE QS_FORCEINLINE uint4 unpack16_i8(Pack16 p, uint sel) {
         float s, d;
         Params::decode_sd(sel, s, d);
@@ -439,6 +557,7 @@ struct HalfBitsPlaneDecode<3u> {
     typedef HintV2Params<3u> Params;
     QS_STATIC_CONSTEXPR qs_u32 kBits = 3u;
     QS_STATIC_CONSTEXPR qs_u32 kBlockBytes = Params::kBlockBytes; // 96
+    QS_STATIC_CONSTEXPR qs_u32 kMsBlockBytes = 16u;
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     struct Pack16 {
         uint lo;
@@ -448,9 +567,25 @@ struct HalfBitsPlaneDecode<3u> {
         uint2 lo;
         uint hi;
     };
+    typedef uint Sel16;
+    struct Sel32 {
+        uint s0;
+        uint s1;
+    };
+    typedef ushort Sel32Row;
+    typedef uint Sel32Idx;
+    typedef const device ushort* SelRow32;
+    typedef const device uchar* SelRow16;
+    struct SelCoopCtx {
+        const device uchar* ms_base;
+        size_t k_chunks16;
+        size_t chunk_off;
+    };
 
     static QS_DEVICE QS_FORCEINLINE Pack16 zero16() { return { 0u, ushort(0u) }; }
     static QS_DEVICE QS_FORCEINLINE Pack32 zero32() { return { uint2(0u), 0u }; }
+    static QS_DEVICE QS_FORCEINLINE Sel32 zero_sel32() { return { 0u, 0u }; }
+    static QS_DEVICE QS_FORCEINLINE Sel32Row zero_sel32_row() { return ushort(0u); }
 
     static QS_DEVICE QS_FORCEINLINE Pack16 load16_at_blk(const device uchar* blk_ptr, uint sub) {
         Pack16 p;
@@ -473,6 +608,43 @@ struct HalfBitsPlaneDecode<3u> {
 
     static QS_DEVICE QS_FORCEINLINE Pack16 sub0_of(Pack32 p) { return { p.lo.x, ushort(p.hi & 0xFFFFu) }; }
     static QS_DEVICE QS_FORCEINLINE Pack16 sub1_of(Pack32 p) { return { p.lo.y, ushort(p.hi >> 16u) }; }
+
+    static QS_DEVICE QS_FORCEINLINE size_t make_sel_row32_stride(uint nb) { return size_t(nb << 3u); }
+    static QS_DEVICE QS_FORCEINLINE SelRow32 make_sel_row32(const device uchar* ms_base, size_t row, size_t stride) {
+        return reinterpret_cast<const device ushort*>(ms_base) + row * stride;
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32Idx make_sel32_idx(uint blk, uint chunk32) {
+        return (blk << 3u) + chunk32;
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32Row load_sel32_row(SelRow32 ms_row, Sel32Idx idx) {
+        return ms_row[idx];
+    }
+    static QS_DEVICE QS_FORCEINLINE size_t make_sel_row16_stride(uint nb) { return size_t(nb << 4u); }
+    static QS_DEVICE QS_FORCEINLINE SelRow16 make_sel_row16(const device uchar* ms_base, size_t row, size_t stride) {
+        return ms_base + row * stride;
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel16 load_sel16_row(SelRow16 ms_row, uint blk, uint sub) {
+        return uint(ms_row[(blk << 4u) + sub]);
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32 load_sel32_blk(const device uchar* ms_base, size_t blk_idx, uint chunk32) {
+        const ushort ms16 = reinterpret_cast<const device ushort*>(ms_base)[blk_idx * 8u + size_t(chunk32)];
+        return { uint(ms16 & 0xFFu), uint(ms16 >> 8u) };
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32 load_sel32_cold_s2(const device uchar* ms_base, size_t row_my, uint sub16) {
+        const ushort ms16 = reinterpret_cast<const device ushort*>(ms_base)[row_my * 16u + size_t(sub16)];
+        return { uint(ms16 & 0xFFu), uint(ms16 >> 8u) };
+    }
+    static QS_DEVICE QS_FORCEINLINE SelCoopCtx make_sel_coop_ctx(const device uchar* ms_base, int k_dim, int blk, uint sub) {
+        return { ms_base, size_t(k_dim >> 4), size_t(blk * 16) + size_t(sub) };
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel16 load_sel16_coop(SelCoopCtx ctx, size_t row) {
+        return uint(ctx.ms_base[row * ctx.k_chunks16 + ctx.chunk_off]);
+    }
+    static QS_DEVICE QS_FORCEINLINE uint widen_sel32_row(Sel32Row s) { return uint(s); }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel0_of(Sel32 s) { return s.s0; }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel1_of(Sel32 s) { return s.s1; }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel0_wide(uint s) { return s & 0xFFu; }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel1_wide(uint s) { return s >> 8u; }
 
     /// Exact formula matching `formula_lut.py:106-138` (`verify_f32_fma`: 0/2048 diffs vs f64 `table()`).
     static QS_DEVICE QS_FORCEINLINE void decode16_raw(
@@ -522,6 +694,12 @@ struct HalfBitsPlaneDecode<3u> {
         wdst[3] = uint4(as_type<uint2>(metal::vec<bfloat, 4>(w2)), as_type<uint2>(metal::vec<bfloat, 4>(w3)));
     }
 
+    static QS_DEVICE QS_FORCEINLINE void decode32_bf16_u4(
+        Pack32 p, Sel32 sel, threadgroup uint4* wdst
+    ) {
+        decode32_bf16_u4(p, sel0_of(sel), sel1_of(sel), wdst);
+    }
+
     static QS_DEVICE QS_FORCEINLINE uint4 unpack16_i8(Pack16 p, uint sel) {
         float s, d;
         Params::decode_sd(sel, s, d);
@@ -560,10 +738,24 @@ struct HalfBitsPlaneDecode<2u> {
         uint sel2;
         uint sel3;
     };
+    typedef Sel32 Sel32Row;
+    struct Sel32Idx {
+        uint blk;
+        uint chunk32;
+    };
+    typedef const device uchar* SelRow32;
+    typedef const device uchar* SelRow16;
+    struct SelCoopCtx {
+        const device uchar* ms_base;
+        size_t ms_row_bytes;
+        uint blk;
+        uint sub;
+    };
 
     static QS_DEVICE QS_FORCEINLINE Pack16 zero16() { return { 0u }; }
     static QS_DEVICE QS_FORCEINLINE Pack32 zero32() { return { uint2(0u) }; }
     static QS_DEVICE QS_FORCEINLINE Sel32 zero_sel32() { return { 0u, 0u, 0u, 0u }; }
+    static QS_DEVICE QS_FORCEINLINE Sel32Row zero_sel32_row() { return zero_sel32(); }
 
     static QS_DEVICE QS_FORCEINLINE Pack16 load16_at_blk(const device uchar* blk_ptr, uint sub) {
         return { reinterpret_cast<const device uint*>(blk_ptr)[sub] };
@@ -613,8 +805,45 @@ struct HalfBitsPlaneDecode<2u> {
         return load_sel32_at_blk(ms_row + size_t(blk) * size_t(kMsBlockBytes), chunk32);
     }
 
+    static QS_DEVICE QS_FORCEINLINE size_t make_sel_row32_stride(uint nb) {
+        return size_t(nb) * size_t(kMsBlockBytes);
+    }
+    static QS_DEVICE QS_FORCEINLINE SelRow32 make_sel_row32(const device uchar* ms_base, size_t row, size_t stride) {
+        return ms_base + row * stride;
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32Idx make_sel32_idx(uint blk, uint chunk32) {
+        return { blk, chunk32 };
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32Row load_sel32_row(SelRow32 ms_row, Sel32Idx idx) {
+        return load_sel32(ms_row, idx.blk, idx.chunk32);
+    }
+    static QS_DEVICE QS_FORCEINLINE size_t make_sel_row16_stride(uint nb) {
+        return size_t(nb) * size_t(kMsBlockBytes);
+    }
+    static QS_DEVICE QS_FORCEINLINE SelRow16 make_sel_row16(const device uchar* ms_base, size_t row, size_t stride) {
+        return ms_base + row * stride;
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel16 load_sel16_row(SelRow16 ms_row, uint blk, uint sub) {
+        return load_sel16(ms_row, blk, sub);
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32 load_sel32_blk(const device uchar* ms_base, size_t blk_idx, uint chunk32) {
+        return load_sel32_at_blk(ms_base + blk_idx * size_t(kMsBlockBytes), chunk32);
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32 load_sel32_cold_s2(const device uchar* ms_base, size_t row_my, uint sub16) {
+        return load_sel32(ms_base + row_my * (2u * size_t(kMsBlockBytes)), sub16 >> 3u, sub16 & 7u);
+    }
+    static QS_DEVICE QS_FORCEINLINE SelCoopCtx make_sel_coop_ctx(const device uchar* ms_base, int k_dim, int blk, uint sub) {
+        return { ms_base, size_t(k_dim >> 8) * size_t(kMsBlockBytes), uint(blk), sub };
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel16 load_sel16_coop(SelCoopCtx ctx, size_t row) {
+        return load_sel16(ctx.ms_base + row * ctx.ms_row_bytes, ctx.blk, ctx.sub);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE Sel32 widen_sel32_row(Sel32Row s) { return s; }
     static QS_DEVICE QS_FORCEINLINE Sel16 sel0_of(Sel32 s) { return { s.sel0, s.sel1 }; }
     static QS_DEVICE QS_FORCEINLINE Sel16 sel1_of(Sel32 s) { return { s.sel2, s.sel3 }; }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel0_wide(Sel32 s) { return sel0_of(s); }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel1_wide(Sel32 s) { return sel1_of(s); }
 
     /// Exact formula matching `formula_lut.py:111-149` (`verify_f32_fma`: 0/128 diffs vs f64 `table()`,
     /// 0 `-0.0` pairs so direct `rint(fma(...))` matches `#301` `decode_packed` int8 levels bit-for-bit).
@@ -634,6 +863,14 @@ struct HalfBitsPlaneDecode<2u> {
         w1 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01 >> 16u))), s0, d0));
         w2 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h23))), s1, d1));
         w3 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h23 >> 16u))), s1, d1));
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void decode16_canonical(
+        Pack16 p, Sel16 sel,
+        thread metal::float4& w0, thread metal::float4& w1,
+        thread metal::float4& w2, thread metal::float4& w3
+    ) {
+        decode16_raw(p, sel, w0, w1, w2, w3);
     }
 
     static QS_DEVICE QS_FORCEINLINE void decode32_bf16_u4(

@@ -292,7 +292,7 @@ const ALL_SERVED_BUNDLES = [_]qs.KernelBundle{
     DECODE_S2_BUNDLES[6],
 };
 
-/// All 19 unified MoE bundles (6 base S1 + 6 fused-router S1 + 1 MidFwht256 + 6 S2)
+/// All 22 unified MoE bundles (7 base S1 + 7 fused-router S1 + 1 MidFwht256 + 7 S2)
 /// for AOT `.metallib` capture (`rt_jit == 0`).
 pub fn allServedBundles() []const qs.KernelBundle {
     return &ALL_SERVED_BUNDLES;
@@ -334,7 +334,7 @@ pub const MoeUnifiedPrewarmEntry = struct {
     pack: ?Pack,
     stage: MoeUnifiedStage,
     /// `0` for M-independent stages (including all 6 Form-1 oQ4e `nax_bf16.moe_decode`
-    /// GateUp/Down PSOs), `1..16` for Form 2 HINT8/HINT4L, `1` for Form 1 oQ4e unified decode.
+    /// GateUp/Down PSOs), `1..16` for Form 2 (HINT8/HINT4L/HINT{2,4,5,6}v2), `1` for Form 1 oQ4e unified decode.
     m_rows: u32,
 };
 
@@ -344,7 +344,7 @@ pub const MoeUnifiedPrewarmSpec = struct {
     inter: u32,
     ns: u32,
     e_dim: u32,
-    /// Maximum `M` width (`1..VERIFY_DISPATCH_MAX_M`) to prewarm for Form-2 packs (HINT8/HINT4L).
+    /// Maximum `M` width (`1..VERIFY_DISPATCH_MAX_M`) to prewarm for Form-2 packs (HINT8/HINT4L/HINT{2,4,5,6}v2).
     /// Form-1 oQ4e warms all 9 pipelines (3 M=1 unified incl. fused-router S1 + 6 M=2..16 GateUp/Down incl. `_m4`)
     /// for any `max_m = 1..16` (matching `maxUnifiedM(.oq4e) == 1`).
     /// Defaults to `VERIFY_DISPATCH_MAX_M` (16); callers can pass e.g. `4` for HINT8 and `16` for HINT4L.
@@ -2561,7 +2561,7 @@ test "nax_int8/moe_unified: comptime ABI slots across all unified graphs and all
     }
 }
 
-test "nax_int8/moe_unified: prewarm list completeness (250 entries) and scratch sizing" {
+test "nax_int8/moe_unified: prewarm list completeness (298 entries) and scratch sizing" {
     // 1 mid_fwht256 + 6 * 48 (Form 2 HINT8/HINT4L/HINT{4,5,6,2}v2 M=1..16 x {s1, s1_router, s2}) + 9 (Form 1 oQ4e) = 298.
     try std.testing.expectEqual(@as(usize, 298), MOE_UNIFIED_PREWARM_LIST.len);
     var mid_cnt: usize = 0;

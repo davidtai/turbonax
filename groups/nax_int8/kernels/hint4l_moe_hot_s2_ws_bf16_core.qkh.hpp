@@ -248,18 +248,13 @@ struct Hint4lMoeHotS2WsBf16Core {
                     wdst0[2] = ::qs_hooks::HalfBitsDecode::decode8_scale_shift_bf16_u4(pw0.z, s1, d1);
                     wdst0[3] = ::qs_hooks::HalfBitsDecode::decode8_scale_shift_bf16_u4(pw0.w, s1, d1);
                 }
-            } else if constexpr (Loader::kBits == 2u) {
-                typedef ::qs_hooks::HalfBitsPlaneDecode<2u> Plane;
-                const typename Plane::Pack32 pw0_2 = Plane::load32(w_row_ptr, 0u, h_w);
-                const typename Plane::Sel32 sel = Plane::load_sel32_at_blk(
-                    reinterpret_cast<const device uchar*>(b.qs__op_ms) + ms_row_base * size_t(Plane::kMsBlockBytes), h_w
-                );
-                Plane::decode32_bf16_u4(pw0_2, sel, wdst0);
             } else {
                 typedef ::qs_hooks::HalfBitsPlaneDecode<Loader::kBits> Plane;
-                const typename Plane::Pack32 pw0 = Plane::load32(w_row_ptr, 0u, h_w);
-                const ushort ms16 = reinterpret_cast<const device ushort*>(b.qs__op_ms)[ms_row_base * 8u + size_t(h_w)];
-                Plane::decode32_bf16_u4(pw0, uint(ms16 & 0xFFu), uint(ms16 >> 8u), wdst0);
+                const typename Plane::Pack32 pw0_p = Plane::load32(w_row_ptr, 0u, h_w);
+                const typename Plane::Sel32 sel = Plane::load_sel32_blk(
+                    reinterpret_cast<const device uchar*>(b.qs__op_ms), ms_row_base, h_w
+                );
+                Plane::decode32_bf16_u4(pw0_p, sel, wdst0);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -368,16 +363,12 @@ struct Hint4lMoeHotS2WsBf16Core {
                         wdst_n[2] = ::qs_hooks::HalfBitsDecode::decode8_scale_shift_bf16_u4(pw_nxt.z, s1, d1);
                         wdst_n[3] = ::qs_hooks::HalfBitsDecode::decode8_scale_shift_bf16_u4(pw_nxt.w, s1, d1);
                     }
-                } else if constexpr (Loader::kBits == 2u) {
-                    typedef ::qs_hooks::HalfBitsPlaneDecode<2u> Plane;
-                    const typename Plane::Sel32 sel = Plane::load_sel32_at_blk(
-                        reinterpret_cast<const device uchar*>(b.qs__op_ms) + (ms_row_base + size_t(sl_n >> 2)) * size_t(Plane::kMsBlockBytes), chunk32_n
-                    );
-                    Plane::decode32_bf16_u4(p_nxt, sel, wdst_n);
                 } else {
                     typedef ::qs_hooks::HalfBitsPlaneDecode<Loader::kBits> Plane;
-                    const ushort ms16 = reinterpret_cast<const device ushort*>(b.qs__op_ms)[(ms_row_base + size_t(sl_n >> 2)) * 8u + size_t(chunk32_n)];
-                    Plane::decode32_bf16_u4(p_nxt, uint(ms16 & 0xFFu), uint(ms16 >> 8u), wdst_n);
+                    const typename Plane::Sel32 sel = Plane::load_sel32_blk(
+                        reinterpret_cast<const device uchar*>(b.qs__op_ms), ms_row_base + size_t(sl_n >> 2), chunk32_n
+                    );
+                    Plane::decode32_bf16_u4(p_nxt, sel, wdst_n);
                 }
             }
 
