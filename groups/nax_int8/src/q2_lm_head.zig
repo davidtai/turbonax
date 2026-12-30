@@ -12,6 +12,8 @@ const qs = @import("quicksilver");
 const fusion = @import("quickgroup_fusion");
 const gen = @import("turbonax_fusion_generated");
 const graphs = @import("graphs.zig");
+const hint_fmt = @import("hint4l_moe_hybrid.zig");
+pub const HintPromptFormat = hint_fmt.HintPromptFormat;
 
 const op_contract = qs.op_contract;
 const Tensor = qs.Tensor;
@@ -74,6 +76,87 @@ pub const q2_rerank_blk_nolse_k16_bf16_bundle: qs.KernelBundle = .{
     .msl_source = gen.nax_int8_q2_top32_rerank_blk_nolse_k16_bf16_metal_msl,
     .math_mode = gen.nax_int8_q2_top32_rerank_blk_nolse_k16_bf16_metal_math_mode,
 };
+
+fn makeGenBundle(comptime rid: []const u8) qs.KernelBundle {
+    return .{
+        .fn_name_z = @field(gen, rid ++ "_metal_fn"),
+        .msl_source = @field(gen, rid ++ "_metal_msl"),
+        .math_mode = @field(gen, rid ++ "_metal_math_mode"),
+    };
+}
+
+pub const hint4v2_to_q2_bundle = makeGenBundle("nax_int8_hint4v2_to_q2_g64");
+pub const hint5v2_to_q2_bundle = makeGenBundle("nax_int8_hint5v2_to_q2_g64");
+pub const hint6v2_to_q2_bundle = makeGenBundle("nax_int8_hint6v2_to_q2_g64");
+
+pub const q2_rerank_blk_hint4v2_lse_f16_bundle = makeGenBundle("nax_int8_q2_top32_rerank_blk_hint4v2_lse_f16");
+pub const q2_rerank_blk_hint4v2_nolse_k16_f16_bundle = makeGenBundle("nax_int8_q2_top32_rerank_blk_hint4v2_nolse_k16_f16");
+pub const q2_rerank_blk_hint4v2_lse_bf16_bundle = makeGenBundle("nax_int8_q2_top32_rerank_blk_hint4v2_lse_bf16");
+pub const q2_rerank_blk_hint4v2_nolse_k16_bf16_bundle = makeGenBundle("nax_int8_q2_top32_rerank_blk_hint4v2_nolse_k16_bf16");
+
+pub const q2_rerank_blk_hint5v2_lse_f16_bundle = makeGenBundle("nax_int8_q2_top32_rerank_blk_hint5v2_lse_f16");
+pub const q2_rerank_blk_hint5v2_nolse_k16_f16_bundle = makeGenBundle("nax_int8_q2_top32_rerank_blk_hint5v2_nolse_k16_f16");
+pub const q2_rerank_blk_hint5v2_lse_bf16_bundle = makeGenBundle("nax_int8_q2_top32_rerank_blk_hint5v2_lse_bf16");
+pub const q2_rerank_blk_hint5v2_nolse_k16_bf16_bundle = makeGenBundle("nax_int8_q2_top32_rerank_blk_hint5v2_nolse_k16_bf16");
+
+pub const q2_rerank_blk_hint6v2_lse_f16_bundle = makeGenBundle("nax_int8_q2_top32_rerank_blk_hint6v2_lse_f16");
+pub const q2_rerank_blk_hint6v2_nolse_k16_f16_bundle = makeGenBundle("nax_int8_q2_top32_rerank_blk_hint6v2_nolse_k16_f16");
+pub const q2_rerank_blk_hint6v2_lse_bf16_bundle = makeGenBundle("nax_int8_q2_top32_rerank_blk_hint6v2_lse_bf16");
+pub const q2_rerank_blk_hint6v2_nolse_k16_bf16_bundle = makeGenBundle("nax_int8_q2_top32_rerank_blk_hint6v2_nolse_k16_bf16");
+
+pub fn hintV2ToQ2BundleFor(fmt: HintPromptFormat) Error!qs.KernelBundle {
+    try hint_fmt.requireServedTrunkDecodeFormat(fmt);
+    return switch (fmt) {
+        .hint4v2_s16d16 => hint4v2_to_q2_bundle,
+        .hint5v2_s16d16 => hint5v2_to_q2_bundle,
+        .hint6v2_s16d16 => hint6v2_to_q2_bundle,
+        .hint4l, .hint3v2_s16d16 => error.InvalidDType,
+    };
+}
+
+pub fn q2RerankBlkHintV2BundleFor(fmt: HintPromptFormat, need_lse: bool, x_dtype: qs.DType) Error!qs.KernelBundle {
+    try hint_fmt.requireServedTrunkDecodeFormat(fmt);
+    return switch (fmt) {
+        .hint4v2_s16d16 => switch (x_dtype) {
+            .float16 => if (need_lse) q2_rerank_blk_hint4v2_lse_f16_bundle else q2_rerank_blk_hint4v2_nolse_k16_f16_bundle,
+            .bfloat16 => if (need_lse) q2_rerank_blk_hint4v2_lse_bf16_bundle else q2_rerank_blk_hint4v2_nolse_k16_bf16_bundle,
+            else => error.UnsupportedDtype,
+        },
+        .hint5v2_s16d16 => switch (x_dtype) {
+            .float16 => if (need_lse) q2_rerank_blk_hint5v2_lse_f16_bundle else q2_rerank_blk_hint5v2_nolse_k16_f16_bundle,
+            .bfloat16 => if (need_lse) q2_rerank_blk_hint5v2_lse_bf16_bundle else q2_rerank_blk_hint5v2_nolse_k16_bf16_bundle,
+            else => error.UnsupportedDtype,
+        },
+        .hint6v2_s16d16 => switch (x_dtype) {
+            .float16 => if (need_lse) q2_rerank_blk_hint6v2_lse_f16_bundle else q2_rerank_blk_hint6v2_nolse_k16_f16_bundle,
+            .bfloat16 => if (need_lse) q2_rerank_blk_hint6v2_lse_bf16_bundle else q2_rerank_blk_hint6v2_nolse_k16_bf16_bundle,
+            else => error.UnsupportedDtype,
+        },
+        .hint4l, .hint3v2_s16d16 => error.InvalidDType,
+    };
+}
+
+/// All 15 served 2D trunk HINT4v2/5v2/6v2 Q2 LM-head bundles (3 quantizers + 12 Pass-2 reranks).
+pub fn allServedHintV2Q2Bundles() []const qs.KernelBundle {
+    const list = [_]qs.KernelBundle{
+        hint4v2_to_q2_bundle,
+        hint5v2_to_q2_bundle,
+        hint6v2_to_q2_bundle,
+        q2_rerank_blk_hint4v2_lse_f16_bundle,
+        q2_rerank_blk_hint4v2_nolse_k16_f16_bundle,
+        q2_rerank_blk_hint4v2_lse_bf16_bundle,
+        q2_rerank_blk_hint4v2_nolse_k16_bf16_bundle,
+        q2_rerank_blk_hint5v2_lse_f16_bundle,
+        q2_rerank_blk_hint5v2_nolse_k16_f16_bundle,
+        q2_rerank_blk_hint5v2_lse_bf16_bundle,
+        q2_rerank_blk_hint5v2_nolse_k16_bf16_bundle,
+        q2_rerank_blk_hint6v2_lse_f16_bundle,
+        q2_rerank_blk_hint6v2_nolse_k16_f16_bundle,
+        q2_rerank_blk_hint6v2_lse_bf16_bundle,
+        q2_rerank_blk_hint6v2_nolse_k16_bf16_bundle,
+    };
+    return &list;
+}
 
 pub fn q2RerankBlkBundleFor(need_lse: bool, x_dtype: qs.DType) Error!qs.KernelBundle {
     return switch (x_dtype) {
@@ -234,8 +317,12 @@ pub const Q2Pass1Spec = struct {
 };
 
 pub const MIN_NUM_TGS: u32 = 8; // v1 `hint8_decode.zig:1887-1897` uses TOP_K_P1=4 strictly when NUM_TGS >= 8
-pub fn numTgsForNaxSmallM(vocab: u32) u32 { return (vocab + 63) / 64; }
-pub fn numTgsForGemv(vocab: u32) u32 { return (vocab + 127) / 128; }
+pub fn numTgsForNaxSmallM(vocab: u32) u32 {
+    return (vocab + 63) / 64;
+}
+pub fn numTgsForGemv(vocab: u32) u32 {
+    return (vocab + 127) / 128;
+}
 
 const Q2P1Lse0Arg = enum { x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i };
 const Q2P1Lse1Arg = enum { x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_max, out_sum };
@@ -270,9 +357,19 @@ const Q2_P1_LSE1_CONTRACT = makeContract(Q2P1Lse1Arg, &.{
 }));
 
 fn validateQ2Pass1Common(
-    spec: Q2Pass1Spec, max_m: u32, max_k: u32, num_tgs: u32,
-    x_rot: Tensor, wq_q2: Tensor, ws_q2: Tensor, wb_q2: Tensor, mask: Tensor,
-    out_v: Tensor, out_i: Tensor, out_max_opt: ?Tensor, out_sum_opt: ?Tensor,
+    spec: Q2Pass1Spec,
+    max_m: u32,
+    max_k: u32,
+    num_tgs: u32,
+    x_rot: Tensor,
+    wq_q2: Tensor,
+    ws_q2: Tensor,
+    wb_q2: Tensor,
+    mask: Tensor,
+    out_v: Tensor,
+    out_i: Tensor,
+    out_max_opt: ?Tensor,
+    out_sum_opt: ?Tensor,
 ) Error!void {
     if (spec.m_rows == 0 or spec.m_rows > max_m) return error.InvalidShape;
     if (spec.k_dim < 256 or spec.k_dim > max_k or spec.k_dim % 256 != 0) return error.InvalidShape;
@@ -442,8 +539,16 @@ const Q2_RERANK_NOLSE_CONTRACT = makeContract(Q2RerankNoLseArg, &.{
 }));
 
 pub fn validateQ2RerankBlk(
-    spec: Q2RerankBlkSpec, x_rot: Tensor, wq: Tensor, ws: Tensor, out_v: Tensor, out_i: Tensor,
-    out_max_opt: ?Tensor, out_sum_opt: ?Tensor, top_ids: Tensor, top_lps_opt: ?Tensor,
+    spec: Q2RerankBlkSpec,
+    x_rot: Tensor,
+    wq: Tensor,
+    ws: Tensor,
+    out_v: Tensor,
+    out_i: Tensor,
+    out_max_opt: ?Tensor,
+    out_sum_opt: ?Tensor,
+    top_ids: Tensor,
+    top_lps_opt: ?Tensor,
 ) Error!void {
     if (spec.m_rows == 0 or spec.k_dim < 256 or spec.k_dim % 256 != 0) return error.InvalidShape;
     if (spec.vocab == 0 or spec.vocab > spec.n_tot or spec.num_tgs < MIN_NUM_TGS) return error.InvalidShape;
@@ -562,9 +667,18 @@ pub fn encodeQ2RerankBlkLseFc(
 }
 
 pub fn encodeQ2RerankBlkWithPso(
-    enc: *qs.Encoder, pso: qs.Pipeline, spec: Q2RerankBlkSpec,
-    x_rot: Tensor, wq: Tensor, ws: Tensor, out_v: Tensor, out_i: Tensor,
-    out_max_opt: ?Tensor, out_sum_opt: ?Tensor, top_ids: Tensor, top_lps_opt: ?Tensor,
+    enc: *qs.Encoder,
+    pso: qs.Pipeline,
+    spec: Q2RerankBlkSpec,
+    x_rot: Tensor,
+    wq: Tensor,
+    ws: Tensor,
+    out_v: Tensor,
+    out_i: Tensor,
+    out_max_opt: ?Tensor,
+    out_sum_opt: ?Tensor,
+    top_ids: Tensor,
+    top_lps_opt: ?Tensor,
 ) Error!void {
     try validateQ2RerankBlk(spec, x_rot, wq, ws, out_v, out_i, out_max_opt, out_sum_opt, top_ids, top_lps_opt);
     const p: graphs.Q2RerankBlkParams = .{ .vocab = spec.vocab, .num_tgs = spec.num_tgs, .n_tot = spec.n_tot, .k_dim = spec.k_dim, .topk = spec.topk };
@@ -604,10 +718,414 @@ pub fn encodeQ2RerankBlkWithPso(
     }
 }
 
+// ── 4. 2D Trunk HINT4v2 / HINT5v2 / HINT6v2 -> Q2-G64 Quantizer & Pass-2 Rerank ──
+
+pub const HintV2ToQ2Spec = struct {
+    format: HintPromptFormat,
+    n_rows: u32,
+    k_dim: u32,
+};
+
+const HintV2ToQ2Arg = enum { wq, w_ms, ws, wq_q2, ws_q2, wb_q2 };
+const HINTV2_TO_Q2_CONTRACT = makeContract(HintV2ToQ2Arg, &.{
+    gen.nax_int8_hint4v2_to_q2_g64_metal_fn,
+    gen.nax_int8_hint5v2_to_q2_g64_metal_fn,
+    gen.nax_int8_hint6v2_to_q2_g64_metal_fn,
+}, .init(.{
+    .wq = roArg(op_contract.DTypeSet.only(.uint8)),
+    .w_ms = roArg(op_contract.DTypeSet.only(.uint8)),
+    .ws = roArg(op_contract.DTypeSet.only(.float32)),
+    .wq_q2 = woArg(.uint8),
+    .ws_q2 = woArg(.float16),
+    .wb_q2 = woArg(.float16),
+}));
+
+fn checkShapeIfRank2(t: Tensor, dim0: usize, dim1: usize) Error!void {
+    if (t.ndim == 2) {
+        if (t.shape[0] != @as(i32, @intCast(dim0)) or t.shape[1] != @as(i32, @intCast(dim1))) {
+            return error.InvalidShape;
+        }
+    }
+}
+
+pub fn validateHintV2ToQ2(
+    spec: HintV2ToQ2Spec,
+    wq: Tensor,
+    w_ms: Tensor,
+    ws: Tensor,
+    wq_q2: Tensor,
+    ws_q2: Tensor,
+    wb_q2: Tensor,
+) Error!void {
+    try hint_fmt.requireServedTrunkDecodeFormat(spec.format);
+    const hf = spec.format.facts();
+    if (spec.n_rows == 0 or spec.k_dim < 256 or spec.k_dim % 256 != 0) return error.InvalidShape;
+    const n: usize = spec.n_rows;
+    const k: usize = spec.k_dim;
+    const w_row_bytes: usize = spec.format.weightBytesPerRow(spec.k_dim);
+    const ms_cols: usize = spec.format.msLastDim(spec.k_dim);
+    const w_bytes = n * w_row_bytes;
+    const ms_bytes = n * ms_cols;
+    const q2_bytes = n * (k / 4);
+    const sb_bytes = n * (k / 64) * 2;
+    try checkBuf(wq, .uint8, w_bytes, hf.w_align_bytes);
+    try checkBuf(w_ms, .uint8, ms_bytes, hf.ms_align_bytes);
+    try checkBuf(ws, .float32, (k / 256) * n * 4, 4);
+    try checkShapeIfRank2(wq, n, w_row_bytes);
+    try checkShapeIfRank2(w_ms, n, ms_cols);
+    try checkShapeIfRank2(ws, k / 256, n);
+    try checkBuf(wq_q2, .uint8, q2_bytes, 16);
+    try checkBuf(ws_q2, .float16, sb_bytes, 2);
+    try checkBuf(wb_q2, .float16, sb_bytes, 2);
+    try checkNoAlias(wq_q2, q2_bytes, &.{ wq, w_ms, ws, ws_q2, wb_q2 });
+    try checkNoAlias(ws_q2, sb_bytes, &.{ wq, w_ms, ws, wq_q2, wb_q2 });
+    try checkNoAlias(wb_q2, sb_bytes, &.{ wq, w_ms, ws, wq_q2, ws_q2 });
+}
+
+pub fn encodeHintV2ToQ2WithPso(
+    enc: *qs.Encoder,
+    pso: qs.Pipeline,
+    spec: HintV2ToQ2Spec,
+    wq: Tensor,
+    w_ms: Tensor,
+    ws: Tensor,
+    wq_q2: Tensor,
+    ws_q2: Tensor,
+    wb_q2: Tensor,
+) Error!void {
+    try validateHintV2ToQ2(spec, wq, w_ms, ws, wq_q2, ws_q2, wb_q2);
+    const bundle = try hintV2ToQ2BundleFor(spec.format);
+    try checkPso(pso, bundle, 256);
+    const facts: op_contract.Facts(HintV2ToQ2Arg) = .init(.{
+        .wq = wq.facts(),
+        .w_ms = w_ms.facts(),
+        .ws = ws.facts(),
+        .wq_q2 = wq_q2.facts(),
+        .ws_q2 = ws_q2.facts(),
+        .wb_q2 = wb_q2.facts(),
+    });
+    const v = try op_contract.validate(&HINTV2_TO_Q2_CONTRACT, .metal, &facts, {});
+    const p: graphs.Hint8ToQ2Params = .{ .n_rows = spec.n_rows, .k_dim = spec.k_dim };
+    const total_g: u64 = @as(u64, spec.n_rows) * @as(u64, spec.k_dim / 64);
+    const gx: u32 = @intCast((total_g + 255) / 256);
+    const root = graphs.graph_nax_int8_hint4v2_to_q2_g64.single;
+    comptime {
+        for ([_]@TypeOf(root){
+            graphs.graph_nax_int8_hint5v2_to_q2_g64.single,
+            graphs.graph_nax_int8_hint6v2_to_q2_g64.single,
+        }) |other| {
+            for ([_][]const u8{ "wq", "w_ms", "ws", "wq_q2", "ws_q2", "wb_q2" }) |nm| {
+                if (bufSlot(root, nm) != bufSlot(other, nm)) @compileError("HintV2ToQ2 buf slot mismatch: " ++ nm);
+            }
+            if (paramsSlot(root) != paramsSlot(other)) @compileError("HintV2ToQ2 params slot mismatch");
+        }
+    }
+    try fusion.params.bindSpecialized(root, enc, v.ticket(), pso, &p);
+    try enc.setTensorReadOnly(wq, comptime bufSlot(root, "wq"));
+    try enc.setTensorReadOnly(w_ms, comptime bufSlot(root, "w_ms"));
+    try enc.setTensorReadOnly(ws, comptime bufSlot(root, "ws"));
+    try enc.setTensor(wq_q2, comptime bufSlot(root, "wq_q2"));
+    try enc.setTensor(ws_q2, comptime bufSlot(root, "ws_q2"));
+    try enc.setTensor(wb_q2, comptime bufSlot(root, "wb_q2"));
+    try enc.launchThreadgroups(v.ticket(), .{ gx, 1, 1 }, .{ 256, 1, 1 });
+}
+
+pub const Q2RerankBlkHintV2Spec = struct {
+    format: HintPromptFormat,
+    m_rows: u32,
+    k_dim: u32,
+    n_tot: u32,
+    vocab: u32,
+    num_tgs: u32,
+    topk: u32,
+    need_lse: bool,
+};
+
+const Q2RerankHintV2LseArg = enum { x_rot, wq, w_ms, ws, out_v, out_i, out_max, out_sum, top_ids, top_lps };
+const Q2RerankHintV2NoLseArg = enum { x_rot, wq, w_ms, ws, out_v, out_i, top_ids };
+
+const Q2_RERANK_HINTV2_LSE_CONTRACT = makeContract(Q2RerankHintV2LseArg, &.{
+    gen.nax_int8_q2_top32_rerank_blk_hint4v2_lse_f16_metal_fn,
+    gen.nax_int8_q2_top32_rerank_blk_hint4v2_lse_bf16_metal_fn,
+    gen.nax_int8_q2_top32_rerank_blk_hint5v2_lse_f16_metal_fn,
+    gen.nax_int8_q2_top32_rerank_blk_hint5v2_lse_bf16_metal_fn,
+    gen.nax_int8_q2_top32_rerank_blk_hint6v2_lse_f16_metal_fn,
+    gen.nax_int8_q2_top32_rerank_blk_hint6v2_lse_bf16_metal_fn,
+}, .init(.{
+    .x_rot = roArg(RERANK_X_DTS),
+    .wq = roArg(op_contract.DTypeSet.only(.uint8)),
+    .w_ms = roArg(op_contract.DTypeSet.only(.uint8)),
+    .ws = roArg(op_contract.DTypeSet.only(.float32)),
+    .out_v = roArg(op_contract.DTypeSet.only(.float32)),
+    .out_i = roArg(op_contract.DTypeSet.only(.int32)),
+    .out_max = roArg(op_contract.DTypeSet.only(.float32)),
+    .out_sum = roArg(op_contract.DTypeSet.only(.float32)),
+    .top_ids = woArg(.int32),
+    .top_lps = woArg(.float32),
+}));
+
+const Q2_RERANK_HINTV2_NOLSE_CONTRACT = makeContract(Q2RerankHintV2NoLseArg, &.{
+    gen.nax_int8_q2_top32_rerank_blk_hint4v2_nolse_k16_f16_metal_fn,
+    gen.nax_int8_q2_top32_rerank_blk_hint4v2_nolse_k16_bf16_metal_fn,
+    gen.nax_int8_q2_top32_rerank_blk_hint5v2_nolse_k16_f16_metal_fn,
+    gen.nax_int8_q2_top32_rerank_blk_hint5v2_nolse_k16_bf16_metal_fn,
+    gen.nax_int8_q2_top32_rerank_blk_hint6v2_nolse_k16_f16_metal_fn,
+    gen.nax_int8_q2_top32_rerank_blk_hint6v2_nolse_k16_bf16_metal_fn,
+}, .init(.{
+    .x_rot = roArg(RERANK_X_DTS),
+    .wq = roArg(op_contract.DTypeSet.only(.uint8)),
+    .w_ms = roArg(op_contract.DTypeSet.only(.uint8)),
+    .ws = roArg(op_contract.DTypeSet.only(.float32)),
+    .out_v = roArg(op_contract.DTypeSet.only(.float32)),
+    .out_i = roArg(op_contract.DTypeSet.only(.int32)),
+    .top_ids = woArg(.int32),
+}));
+
+pub fn validateQ2RerankBlkHintV2(
+    spec: Q2RerankBlkHintV2Spec,
+    x_rot: Tensor,
+    wq: Tensor,
+    w_ms: Tensor,
+    ws: Tensor,
+    out_v: Tensor,
+    out_i: Tensor,
+    out_max_opt: ?Tensor,
+    out_sum_opt: ?Tensor,
+    top_ids: Tensor,
+    top_lps_opt: ?Tensor,
+) Error!void {
+    try hint_fmt.requireServedTrunkDecodeFormat(spec.format);
+    const hf = spec.format.facts();
+    if (spec.m_rows == 0 or spec.k_dim < 256 or spec.k_dim % 256 != 0) return error.InvalidShape;
+    if (spec.vocab == 0 or spec.vocab > spec.n_tot or spec.num_tgs < MIN_NUM_TGS) return error.InvalidShape;
+    if (spec.need_lse) {
+        if (spec.topk == 0 or spec.topk > 32 or spec.topk > spec.vocab) return error.InvalidShape;
+    } else {
+        if (spec.topk != 1) return error.InvalidShape;
+    }
+    const m: usize = spec.m_rows;
+    const k: usize = spec.k_dim;
+    const n_tot: usize = spec.n_tot;
+    const w_row_bytes: usize = spec.format.weightBytesPerRow(spec.k_dim);
+    const ms_cols: usize = spec.format.msLastDim(spec.k_dim);
+    const w_bytes = n_tot * w_row_bytes;
+    const ms_bytes = n_tot * ms_cols;
+    const cand_bytes = m * @as(usize, spec.num_tgs) * graphs.Q2_TOP_K_P1 * 4;
+    const ms_lse_bytes = m * @as(usize, spec.num_tgs) * 4;
+    const out_ids_bytes = m * (if (spec.need_lse) @as(usize, spec.topk) else 1) * 4;
+    if (x_rot.dtype != .float16 and x_rot.dtype != .bfloat16) return error.UnsupportedDtype;
+    try checkBuf(x_rot, x_rot.dtype, m * k * 2, 16);
+    try checkBuf(wq, .uint8, w_bytes, hf.w_align_bytes);
+    try checkBuf(w_ms, .uint8, ms_bytes, hf.ms_align_bytes);
+    try checkBuf(ws, .float32, (k / 256) * n_tot * 4, 4);
+    try checkShapeIfRank2(wq, n_tot, w_row_bytes);
+    try checkShapeIfRank2(w_ms, n_tot, ms_cols);
+    try checkShapeIfRank2(ws, k / 256, n_tot);
+    try checkBuf(out_v, .float32, cand_bytes, 4);
+    try checkBuf(out_i, .int32, cand_bytes, 4);
+    try checkBuf(top_ids, .int32, out_ids_bytes, 4);
+    if (spec.need_lse) {
+        const om = out_max_opt orelse return error.InvalidShape;
+        const os = out_sum_opt orelse return error.InvalidShape;
+        const tl = top_lps_opt orelse return error.InvalidShape;
+        try checkBuf(om, .float32, ms_lse_bytes, 4);
+        try checkBuf(os, .float32, ms_lse_bytes, 4);
+        try checkBuf(tl, .float32, out_ids_bytes, 4);
+        const ins = [_]Tensor{ x_rot, wq, w_ms, ws, out_v, out_i, om, os };
+        try checkNoAlias(top_ids, out_ids_bytes, &ins);
+        try checkNoAlias(top_ids, out_ids_bytes, &.{tl});
+        try checkNoAlias(tl, out_ids_bytes, &ins);
+    } else {
+        try checkNoAlias(top_ids, out_ids_bytes, &.{ x_rot, wq, w_ms, ws, out_v, out_i });
+    }
+}
+
+pub fn buildQ2RerankBlkHintV2LseFnConstants(key: Q2RerankBlkFcKey) qs.Error!qs.FnConstants {
+    const root = graphs.graph_nax_int8_q2_top32_rerank_blk_hint4v2_lse_f16.single;
+    comptime {
+        @setEvalBranchQuota(500_000);
+        for ([_]@TypeOf(root){
+            graphs.graph_nax_int8_q2_top32_rerank_blk_hint4v2_lse_bf16.single,
+            graphs.graph_nax_int8_q2_top32_rerank_blk_hint5v2_lse_f16.single,
+            graphs.graph_nax_int8_q2_top32_rerank_blk_hint5v2_lse_bf16.single,
+            graphs.graph_nax_int8_q2_top32_rerank_blk_hint6v2_lse_f16.single,
+            graphs.graph_nax_int8_q2_top32_rerank_blk_hint6v2_lse_bf16.single,
+        }) |other| {
+            for ([_][]const u8{ "vocab", "num_tgs", "n_tot", "k_dim", "topk" }) |nm| {
+                if (fusion.params.fnConstSlot(root, nm) != fusion.params.fnConstSlot(other, nm)) {
+                    @compileError("Q2RerankBlkHintV2 LSE fn_const_params slot mismatch for " ++ nm);
+                }
+            }
+        }
+    }
+    var fc: qs.FnConstants = .{};
+    try fusion.params.putFnConst(root, "vocab", &fc, key.vocab);
+    try fusion.params.putFnConst(root, "num_tgs", &fc, key.num_tgs);
+    try fusion.params.putFnConst(root, "n_tot", &fc, key.n_tot);
+    try fusion.params.putFnConst(root, "k_dim", &fc, key.k_dim);
+    try fusion.params.putFnConst(root, "topk", &fc, key.topk);
+    return fc;
+}
+
+pub fn prewarmQ2RerankBlkHintV2LseFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    fmt: HintPromptFormat,
+    x_dtype: qs.DType,
+    key: Q2RerankBlkFcKey,
+) Error!qs.Pipeline {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    try hint_fmt.requireServedTrunkDecodeFormat(fmt);
+    if (key.k_dim < 256 or (key.k_dim % 256) != 0) return error.InvalidShape;
+    if (key.vocab == 0 or key.vocab > key.n_tot or key.num_tgs < MIN_NUM_TGS) return error.InvalidShape;
+    if (key.topk == 0 or key.topk > 32 or key.topk > key.vocab) return error.InvalidShape;
+    const bundle = try q2RerankBlkHintV2BundleFor(fmt, true, x_dtype);
+    const fc = try buildQ2RerankBlkHintV2LseFnConstants(key);
+    const pso = try cache.getOrCompileBundleFc(dev, bundle, &fc);
+    try checkPso(pso, bundle, 256);
+    return pso;
+}
+
+pub fn encodeQ2RerankBlkHintV2LseFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Q2RerankBlkHintV2Spec,
+    x_rot: Tensor,
+    wq: Tensor,
+    w_ms: Tensor,
+    ws: Tensor,
+    out_v: Tensor,
+    out_i: Tensor,
+    out_max: Tensor,
+    out_sum: Tensor,
+    top_ids: Tensor,
+    top_lps: Tensor,
+) Error!void {
+    if (!spec.need_lse) return error.InvalidShape;
+    try validateQ2RerankBlkHintV2(spec, x_rot, wq, w_ms, ws, out_v, out_i, out_max, out_sum, top_ids, top_lps);
+    const bundle = try q2RerankBlkHintV2BundleFor(spec.format, true, x_rot.dtype);
+    const fc = try buildQ2RerankBlkHintV2LseFnConstants(.{
+        .vocab = spec.vocab,
+        .num_tgs = spec.num_tgs,
+        .n_tot = spec.n_tot,
+        .k_dim = spec.k_dim,
+        .topk = spec.topk,
+    });
+    const pso = try cache.requireBundleFc(dev, bundle, &fc);
+    return encodeQ2RerankBlkHintV2WithPso(enc, pso, spec, x_rot, wq, w_ms, ws, out_v, out_i, out_max, out_sum, top_ids, top_lps);
+}
+
+pub fn encodeQ2RerankBlkHintV2WithPso(
+    enc: *qs.Encoder,
+    pso: qs.Pipeline,
+    spec: Q2RerankBlkHintV2Spec,
+    x_rot: Tensor,
+    wq: Tensor,
+    w_ms: Tensor,
+    ws: Tensor,
+    out_v: Tensor,
+    out_i: Tensor,
+    out_max_opt: ?Tensor,
+    out_sum_opt: ?Tensor,
+    top_ids: Tensor,
+    top_lps_opt: ?Tensor,
+) Error!void {
+    try validateQ2RerankBlkHintV2(spec, x_rot, wq, w_ms, ws, out_v, out_i, out_max_opt, out_sum_opt, top_ids, top_lps_opt);
+    const p: graphs.Q2RerankBlkParams = .{ .vocab = spec.vocab, .num_tgs = spec.num_tgs, .n_tot = spec.n_tot, .k_dim = spec.k_dim, .topk = spec.topk };
+    const bundle = try q2RerankBlkHintV2BundleFor(spec.format, spec.need_lse, x_rot.dtype);
+    try checkPso(pso, bundle, 256);
+    if (spec.need_lse) {
+        const om = out_max_opt.?;
+        const os = out_sum_opt.?;
+        const tl = top_lps_opt.?;
+        const facts: op_contract.Facts(Q2RerankHintV2LseArg) = .init(.{
+            .x_rot = x_rot.facts(),
+            .wq = wq.facts(),
+            .w_ms = w_ms.facts(),
+            .ws = ws.facts(),
+            .out_v = out_v.facts(),
+            .out_i = out_i.facts(),
+            .out_max = om.facts(),
+            .out_sum = os.facts(),
+            .top_ids = top_ids.facts(),
+            .top_lps = tl.facts(),
+        });
+        const v = try op_contract.validate(&Q2_RERANK_HINTV2_LSE_CONTRACT, .metal, &facts, {});
+        const root = graphs.graph_nax_int8_q2_top32_rerank_blk_hint4v2_lse_f16.single;
+        comptime {
+            for ([_]@TypeOf(root){
+                graphs.graph_nax_int8_q2_top32_rerank_blk_hint4v2_lse_bf16.single,
+                graphs.graph_nax_int8_q2_top32_rerank_blk_hint5v2_lse_f16.single,
+                graphs.graph_nax_int8_q2_top32_rerank_blk_hint5v2_lse_bf16.single,
+                graphs.graph_nax_int8_q2_top32_rerank_blk_hint6v2_lse_f16.single,
+                graphs.graph_nax_int8_q2_top32_rerank_blk_hint6v2_lse_bf16.single,
+            }) |other| {
+                for ([_][]const u8{ "x_rot", "wq", "w_ms", "ws", "out_v", "out_i", "out_max", "out_sum", "top_ids", "top_lps" }) |nm| {
+                    if (bufSlot(root, nm) != bufSlot(other, nm)) @compileError("Q2RerankHintV2 LSE buf slot mismatch: " ++ nm);
+                }
+            }
+        }
+        try fusion.params.bindSpecialized(root, enc, v.ticket(), pso, &p);
+        try enc.setTensorReadOnly(x_rot, comptime bufSlot(root, "x_rot"));
+        try enc.setTensorReadOnly(wq, comptime bufSlot(root, "wq"));
+        try enc.setTensorReadOnly(w_ms, comptime bufSlot(root, "w_ms"));
+        try enc.setTensorReadOnly(ws, comptime bufSlot(root, "ws"));
+        try enc.setTensorReadOnly(out_v, comptime bufSlot(root, "out_v"));
+        try enc.setTensorReadOnly(out_i, comptime bufSlot(root, "out_i"));
+        try enc.setTensorReadOnly(om, comptime bufSlot(root, "out_max"));
+        try enc.setTensorReadOnly(os, comptime bufSlot(root, "out_sum"));
+        try enc.setTensor(top_ids, comptime bufSlot(root, "top_ids"));
+        try enc.setTensor(tl, comptime bufSlot(root, "top_lps"));
+        try enc.launchThreadgroups(v.ticket(), .{ 1, spec.m_rows, 1 }, .{ 256, 1, 1 });
+    } else {
+        const facts: op_contract.Facts(Q2RerankHintV2NoLseArg) = .init(.{
+            .x_rot = x_rot.facts(),
+            .wq = wq.facts(),
+            .w_ms = w_ms.facts(),
+            .ws = ws.facts(),
+            .out_v = out_v.facts(),
+            .out_i = out_i.facts(),
+            .top_ids = top_ids.facts(),
+        });
+        const v = try op_contract.validate(&Q2_RERANK_HINTV2_NOLSE_CONTRACT, .metal, &facts, {});
+        const root = graphs.graph_nax_int8_q2_top32_rerank_blk_hint4v2_nolse_k16_f16.single;
+        comptime {
+            for ([_]@TypeOf(root){
+                graphs.graph_nax_int8_q2_top32_rerank_blk_hint4v2_nolse_k16_bf16.single,
+                graphs.graph_nax_int8_q2_top32_rerank_blk_hint5v2_nolse_k16_f16.single,
+                graphs.graph_nax_int8_q2_top32_rerank_blk_hint5v2_nolse_k16_bf16.single,
+                graphs.graph_nax_int8_q2_top32_rerank_blk_hint6v2_nolse_k16_f16.single,
+                graphs.graph_nax_int8_q2_top32_rerank_blk_hint6v2_nolse_k16_bf16.single,
+            }) |other| {
+                for ([_][]const u8{ "x_rot", "wq", "w_ms", "ws", "out_v", "out_i", "top_ids" }) |nm| {
+                    if (bufSlot(root, nm) != bufSlot(other, nm)) @compileError("Q2RerankHintV2 NoLSE buf slot mismatch: " ++ nm);
+                }
+                if (paramsSlot(root) != paramsSlot(other)) @compileError("Q2RerankHintV2 NoLSE params slot mismatch");
+            }
+        }
+        try enc.bindPipeline(v.ticket(), pso);
+        try enc.setTensorReadOnly(x_rot, comptime bufSlot(root, "x_rot"));
+        try enc.setTensorReadOnly(wq, comptime bufSlot(root, "wq"));
+        try enc.setTensorReadOnly(w_ms, comptime bufSlot(root, "w_ms"));
+        try enc.setTensorReadOnly(ws, comptime bufSlot(root, "ws"));
+        try enc.setTensorReadOnly(out_v, comptime bufSlot(root, "out_v"));
+        try enc.setTensorReadOnly(out_i, comptime bufSlot(root, "out_i"));
+        try enc.setTensor(top_ids, comptime bufSlot(root, "top_ids"));
+        try enc.setValue(graphs.Q2RerankBlkParams, &p, comptime paramsSlot(root));
+        try enc.launchThreadgroups(v.ticket(), .{ 1, spec.m_rows, 1 }, .{ 256, 1, 1 });
+    }
+}
+
 // ── Host Unit Tests ──
 
 fn dummyTensor(buf_id: usize, byte_offset: usize, elems: usize, dtype: qs.DType) Tensor {
     const shape = [_]i32{@intCast(elems)};
+    return Tensor.initContiguous(@ptrFromInt(buf_id * 0x10000), byte_offset, null, &shape, dtype) catch unreachable;
+}
+
+fn dummyTensor2d(buf_id: usize, byte_offset: usize, d0: usize, d1: usize, dtype: qs.DType) Tensor {
+    const shape = [_]i32{ @intCast(d0), @intCast(d1) };
     return Tensor.initContiguous(@ptrFromInt(buf_id * 0x10000), byte_offset, null, &shape, dtype) catch unreachable;
 }
 
@@ -657,4 +1175,29 @@ test "q2_lm_head: fail-closed domain, alignment, and alias checks" {
     try validateQ2RerankBlk(.{ .m_rows = 7, .k_dim = 2048, .n_tot = 512, .vocab = 512, .num_tgs = 8, .topk = 1, .need_lse = false }, x_rot, wq, ws, out_v, out_i, null, null, top_ids, null);
     try std.testing.expectError(error.InvalidShape, validateQ2RerankBlk(.{ .m_rows = 7, .k_dim = 2048, .n_tot = 512, .vocab = 512, .num_tgs = 8, .topk = 33, .need_lse = true }, x_rot, wq, ws, out_v, out_i, out_m, out_s, top_ids, top_lps));
     try std.testing.expectError(error.InvalidShape, validateQ2RerankBlk(.{ .m_rows = 7, .k_dim = 2048, .n_tot = 512, .vocab = 512, .num_tgs = 8, .topk = 16, .need_lse = false }, x_rot, wq, ws, out_v, out_i, null, null, top_ids, null));
+
+    // 2D trunk HINT4/5/6 Q2 quantizer & rerank contracts + fail-closed refusals.
+    try std.testing.expectEqual(@as(usize, 15), allServedHintV2Q2Bundles().len);
+    for ([_]HintPromptFormat{ .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
+        const w_row_b: usize = fmt.weightBytesPerRow(2048);
+        const ms_cols: usize = fmt.msLastDim(2048);
+        const wq_hv2 = dummyTensor(31, 0, 512 * w_row_b, .uint8);
+        const wms_hv2 = dummyTensor(32, 0, 512 * ms_cols, .uint8);
+        try validateHintV2ToQ2(.{ .format = fmt, .n_rows = 512, .k_dim = 2048 }, wq_hv2, wms_hv2, ws, wq_q2, ws_q2, wb_q2);
+        try std.testing.expectError(error.UnalignedBuffer, validateHintV2ToQ2(.{ .format = fmt, .n_rows = 512, .k_dim = 2048 }, wq_hv2, dummyTensor(32, 8, 512 * ms_cols, .uint8), ws, wq_q2, ws_q2, wb_q2));
+        try std.testing.expectError(error.AliasedOutput, validateHintV2ToQ2(.{ .format = fmt, .n_rows = 512, .k_dim = 2048 }, wq_hv2, wms_hv2, ws, dummyTensor(32, 0, 512 * 512, .uint8), ws_q2, wb_q2));
+        try validateQ2RerankBlkHintV2(.{ .format = fmt, .m_rows = 7, .k_dim = 2048, .n_tot = 512, .vocab = 512, .num_tgs = 8, .topk = 16, .need_lse = true }, x_rot, wq_hv2, wms_hv2, ws, out_v, out_i, out_m, out_s, top_ids, top_lps);
+        try validateQ2RerankBlkHintV2(.{ .format = fmt, .m_rows = 7, .k_dim = 2048, .n_tot = 512, .vocab = 512, .num_tgs = 8, .topk = 1, .need_lse = false }, x_rot_bf16, wq_hv2, wms_hv2, ws, out_v, out_i, null, null, top_ids, null);
+        try std.testing.expectError(error.UnalignedBuffer, validateQ2RerankBlkHintV2(.{ .format = fmt, .m_rows = 7, .k_dim = 2048, .n_tot = 512, .vocab = 512, .num_tgs = 8, .topk = 1, .need_lse = false }, x_rot_bf16, wq_hv2, dummyTensor(32, 8, 512 * ms_cols, .uint8), ws, out_v, out_i, null, null, top_ids, null));
+        // Rank-2 `w_ms` must be row-major `[N, K/16]`; transposed `[K/16, N]` (`512 != 128`) fails closed.
+        const wq_2d = dummyTensor2d(31, 0, 512, w_row_b, .uint8);
+        const wms_rm = dummyTensor2d(32, 0, 512, ms_cols, .uint8);
+        const wms_bm = dummyTensor2d(32, 0, ms_cols, 512, .uint8);
+        try validateHintV2ToQ2(.{ .format = fmt, .n_rows = 512, .k_dim = 2048 }, wq_2d, wms_rm, ws, wq_q2, ws_q2, wb_q2);
+        try std.testing.expectError(error.InvalidShape, validateHintV2ToQ2(.{ .format = fmt, .n_rows = 512, .k_dim = 2048 }, wq_2d, wms_bm, ws, wq_q2, ws_q2, wb_q2));
+        try validateQ2RerankBlkHintV2(.{ .format = fmt, .m_rows = 7, .k_dim = 2048, .n_tot = 512, .vocab = 512, .num_tgs = 8, .topk = 1, .need_lse = false }, x_rot_bf16, wq_2d, wms_rm, ws, out_v, out_i, null, null, top_ids, null);
+        try std.testing.expectError(error.InvalidShape, validateQ2RerankBlkHintV2(.{ .format = fmt, .m_rows = 7, .k_dim = 2048, .n_tot = 512, .vocab = 512, .num_tgs = 8, .topk = 1, .need_lse = false }, x_rot_bf16, wq_2d, wms_bm, ws, out_v, out_i, null, null, top_ids, null));
+    }
+    try std.testing.expectError(error.InvalidDType, validateHintV2ToQ2(.{ .format = .hint4l, .n_rows = 512, .k_dim = 2048 }, dummyTensor(31, 0, 512 * 1024, .uint8), dummyTensor(32, 0, 512 * 128, .uint8), ws, wq_q2, ws_q2, wb_q2));
+    try std.testing.expectError(error.InvalidDType, validateQ2RerankBlkHintV2(.{ .format = .hint4l, .m_rows = 7, .k_dim = 2048, .n_tot = 512, .vocab = 512, .num_tgs = 8, .topk = 1, .need_lse = false }, x_rot_bf16, dummyTensor(31, 0, 512 * 1024, .uint8), dummyTensor(32, 0, 512 * 128, .uint8), ws, out_v, out_i, null, null, top_ids, null));
 }

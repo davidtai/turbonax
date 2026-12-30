@@ -428,6 +428,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
             .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
             .{ .name = "quant_decoder_hooks", .module = quant_decoder_hooks_mod },
+            .{ .name = "nax_int8", .module = nax_int8_mod },
         },
     });
     const dense_rf_rules_mod = b.createModule(.{
@@ -2254,6 +2255,53 @@ pub fn build(b: *std.Build) void {
     const run_moe_unified_parity = b.addRunArtifact(moe_unified_parity_test);
     run_moe_unified_parity.has_side_effects = true;
     gpu_moe_unified_parity_step.dependOn(&run_moe_unified_parity.step);
+
+    // 2D Trunk HINT4v2 / HINT5v2 / HINT6v2 Decode (GEMV + Q2 LM-head + Unified SharedDecoder) 0-ULP Parity & Mutant Gate
+    const hint_trunk_decode_parity_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_hint_trunk_decode_parity_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+        },
+    });
+    const hint_trunk_decode_parity_test = addStrictTest(b, .{
+        .name = "turbonax-hint-trunk-decode-parity",
+        .root_module = hint_trunk_decode_parity_mod,
+        .filters = &.{"hint trunk decode parity:"},
+    });
+    const gpu_hint_trunk_decode_compile_step = b.step("gpu-hint-trunk-decode-compile", "Compile 2D Trunk HINT4/5/6v2 Decode 0-ULP parity gate without touching GPU");
+    gpu_hint_trunk_decode_compile_step.dependOn(&b.addInstallArtifact(hint_trunk_decode_parity_test, .{}).step);
+
+    const gpu_hint_trunk_decode_parity_step = b.step("gpu-hint-trunk-decode-parity", "Run 2D Trunk HINT4/5/6v2 Decode (GEMV, Q2 LM-head, Unified SharedDecoder) 0-ULP parity & mutant gate");
+    const run_hint_trunk_decode_parity = b.addRunArtifact(hint_trunk_decode_parity_test);
+    run_hint_trunk_decode_parity.has_side_effects = true;
+    gpu_hint_trunk_decode_parity_step.dependOn(&run_hint_trunk_decode_parity.step);
+
+    // 2D Trunk HINT4v2/HINT5v2/HINT6v2 Unified HC (`HcL1UnifiedCore` + `HcL2UnifiedCore`, M=1..16) 0-ULP Parity & Mutant Gate
+    const hint_trunk_hc_parity_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_hint_trunk_hc_parity_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_hc", .module = hc_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+        },
+    });
+    const hint_trunk_hc_parity_test = addStrictTest(b, .{
+        .name = "turbonax-hint-trunk-hc-parity",
+        .root_module = hint_trunk_hc_parity_mod,
+        .filters = &.{"hint trunk hc parity:"},
+    });
+    const gpu_hint_trunk_hc_compile_step = b.step("gpu-hint-trunk-hc-compile", "Compile 2D Trunk HINT4/5/6v2 Unified HC 0-ULP parity gate without touching GPU");
+    gpu_hint_trunk_hc_compile_step.dependOn(&b.addInstallArtifact(hint_trunk_hc_parity_test, .{}).step);
+
+    const gpu_hint_trunk_hc_parity_step = b.step("gpu-hint-trunk-hc-parity", "Run 2D Trunk HINT4/5/6v2 Unified HC (L1 + L2, M=1..16) 0-ULP parity, row-invariance & mutant gate");
+    const run_hint_trunk_hc_parity = b.addRunArtifact(hint_trunk_hc_parity_test);
+    run_hint_trunk_hc_parity.has_side_effects = true;
+    gpu_hint_trunk_hc_parity_step.dependOn(&run_hint_trunk_hc_parity.step);
 
     // HINT4v2 (16s x 16d) Prompt Expert Kernels (M=17..18432) 0-ULP Parity, Exact Level Pin & Mutant Gate
     const hint4v2_prompt_parity_mod = b.createModule(.{
