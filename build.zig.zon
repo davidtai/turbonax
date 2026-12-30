@@ -27,10 +27,10 @@
         },
         // Pinned Quicksilver runtime, op_contract (CBC + alignment checks #2017), quickgroup_fusion
         // DAG compiler, quickgroup-catalog (#1905), single-owner `qs_nonfinite.h` / `qs_nonfinite_lint`
-        // (#1749), CUDA Graph runtime + Linux NVIDIA quickdevice probe (f829ba8393).
+        // (#1749), CUDA Graph runtime + quickstream GPU VRAM streaming & CUDA DMA primitives (5922d572e3).
         .quicksilver = .{
-            .url = "https://github.com/quicksilver-ai/quicksilver/archive/f829ba83932f5f0bfac76992e8ffe78a764231b7.tar.gz",
-            .hash = "quicksilver-0.1.0-v3PSM1QVJwORq8RlMJyrjKKssnjR8IsUi2qYtPDfD75Z",
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/5922d572e313bf664ec61fa16a682c10389d50e0.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSM0TaJwMdHlnjh5BM7vFZY9hszDU1yA5O2X04HB1B",
         },
     },
 }
