@@ -15,7 +15,8 @@ Single graph `gdn_decode_1disp_tl1_fwht256_rot_bf16` in `groups/gdn/src/unified_
 | Threadgroup memory | `1,040 B` (`q[128]`, `k[128]`, `v[256]`, `g[2]`, `b[2]`), 2 barriers |
 | Intermediate `y_out` | None (`y` hands off in `smem.v_smem[256]`) |
 | Route policy | `gdn_unified.selectDecodeRoute(tl, epilogue)`: `TL == 1` + `.fwht256_rot` -> `.decode_1disp_tl1_fwht256_rot` (`needs_y_scratch = false`); `TL >= 2` or `.bf16` -> `.step_split4_2disp` |
-| Fail-closed FC | `encodeDecode1DispTl1Fc` binds via `fusion.params.requireAndBindSpecialized` (`error.PipelineNotPrepared` on miss; zero JIT) |
+| Fail-closed FC | `encodeDecode1DispTl1Fc` / `encodeDecodeRouteFc` look up via `cache.requireBundleFc` (`error.PipelineNotPrepared` on miss; zero JIT) and validate kernel ID + occupancy floor inside `fc_pipeline.bindChecked` before binding |
+| Shared math | Calls `GdnStepSplit4Core::{conv_silu_qk_elem, conv_silu_elem, compute_gate<false>, step_row<false>}` and `GdnNormGateUnifiedCore::fwht256_block_norm_gate_sign<false>` directly (zero duplicated arithmetic) |
 | In-place safety | `state_out == state_in` allowed (disjoint per-SG `(hv_idx, dv_row)`); `conv_out` and `x_rot` non-aliasing |
 | Exactness | 0-ULP identical to `GdnStepSplit4Core(TL=1)` + `GdnNormGateUnifiedCore(.fwht256_rot)` under `.mlx_safe`, including non-finite inputs |
 

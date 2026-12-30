@@ -101,13 +101,22 @@ pub const DecodeRoutePolicy = struct {
 };
 
 /// Single-owner GDN BF16 decode route policy read by dispatch, prewarm, and scratch planning.
-/// Fails closed with `error.InvalidShape` for any unserved `tl` (never falls back silently).
-pub fn selectDecodeRoute(tl: u32, epilogue: OutEpilogue) op_contract.Error!DecodeRoutePolicy {
-    if (!isServedDecodeTl(tl)) return error.InvalidShape;
+/// Fails closed with `error.UnsupportedDecodeTl` for any unserved `tl` (never falls back silently).
+pub fn selectDecodeRoute(tl: u32, epilogue: OutEpilogue) error{UnsupportedDecodeTl}!DecodeRoutePolicy {
+    if (!isServedDecodeTl(tl)) return error.UnsupportedDecodeTl;
     if (tl == 1 and epilogue == .fwht256_rot) {
         return .{ .route = .decode_1disp_tl1_fwht256_rot, .needs_y_scratch = false };
     }
     return .{ .route = .step_split4_2disp, .needs_y_scratch = true };
+}
+
+/// Fail-closed check asserting `(tl, epilogue)` selects `GdnDecode1DispCore`, returning distinct
+/// named errors for unserved/wrong TL (`error.UnsupportedDecodeTl`) vs wrong epilogue
+/// (`error.UnsupportedDecodeEpilogue`).
+pub fn requireDecode1DispTl1(tl: u32, epilogue: OutEpilogue) error{ UnsupportedDecodeTl, UnsupportedDecodeEpilogue }!void {
+    const policy = try selectDecodeRoute(tl, epilogue);
+    if (tl != 1) return error.UnsupportedDecodeTl;
+    if (policy.route != .decode_1disp_tl1_fwht256_rot) return error.UnsupportedDecodeEpilogue;
 }
 
 fn isServedQsStride(qs_stride: u32) bool {
@@ -2345,8 +2354,9 @@ fn validateDecode1DispTl1Dims(
 
     const qkv_rc = try extract2dOr3d(qkv);
     const tl = try op_contract.checkedPosDimU32(qkv_rc.rows);
-    const policy = try selectDecodeRoute(tl, .fwht256_rot);
-    if (policy.route != .decode_1disp_tl1_fwht256_rot) return error.InvalidShape;
+    // `op_contract.Error` backstop; public encoders call `requireDecode1DispTl1` upfront to return
+    // distinct `error.UnsupportedDecodeTl` / `error.UnsupportedDecodeEpilogue`.
+    requireDecode1DispTl1(tl, .fwht256_rot) catch return error.InvalidShape;
     const qs_stride = try op_contract.checkedPosDimU32(qkv_rc.cols);
     if (!isServedQsStride(qs_stride)) return error.InvalidShape;
 
@@ -2482,6 +2492,24 @@ pub const Decode1DispTl1FcKey = struct {
     eps_bits: u32,
 };
 
+fn decode1DispFcKeyFromDims(dims: Decode1DispTl1Dims) Decode1DispTl1FcKey {
+    return .{
+        .qs_stride = dims.qs_stride,
+        .ab_stride = dims.ab_stride,
+        .a_off = dims.a_off,
+        .b_off = dims.b_off,
+        .z_off = dims.z_off,
+        .z_stride = dims.z_stride,
+        .eps_bits = dims.eps_bits,
+    };
+}
+
+fn requireDecode1DispTl1SpecTl(qkv: qs.Tensor) common.DispatchError!void {
+    const qkv_rc = extract2dOr3d(qkv.facts()) catch return error.InvalidShape;
+    const tl = op_contract.checkedPosDimU32(qkv_rc.rows) catch return error.InvalidShape;
+    try requireDecode1DispTl1(tl, .fwht256_rot);
+}
+
 pub fn buildDecode1DispTl1FnConstants(key: Decode1DispTl1FcKey) qs.Error!qs.FnConstants {
     const root = unified.graph_gdn_decode_1disp_tl1_fwht256_rot_bf16.single;
     var fc: qs.FnConstants = .none;
@@ -2589,6 +2617,7 @@ pub fn encodeDecode1DispTl1WithPso(
     use_fc: bool,
     spec: Decode1DispTl1Spec,
 ) common.DispatchError!common.DispatchResult {
+    try requireDecode1DispTl1SpecTl(spec.qkv);
     const facts = decode1DispTl1Facts(spec);
     const v = try op_contract.validate(&DECODE_1DISP_TL1_CONTRACT, .metal, &facts, .{
         .a_off = spec.a_off,
@@ -2596,15 +2625,7 @@ pub fn encodeDecode1DispTl1WithPso(
         .z_off = spec.z_off,
         .eps = spec.eps,
     });
-    const fc = if (use_fc) try buildDecode1DispTl1FnConstants(.{
-        .qs_stride = v.dims.qs_stride,
-        .ab_stride = v.dims.ab_stride,
-        .a_off = v.dims.a_off,
-        .b_off = v.dims.b_off,
-        .z_off = v.dims.z_off,
-        .z_stride = v.dims.z_stride,
-        .eps_bits = v.dims.eps_bits,
-    }) else qs.FnConstants.none;
+    const fc = if (use_fc) try buildDecode1DispTl1FnConstants(decode1DispFcKeyFromDims(v.dims)) else qs.FnConstants.none;
     return dispatchDecode1DispTl1(enc, pso, &fc, v, spec);
 }
 
@@ -2615,6 +2636,7 @@ pub fn encodeDecode1DispTl1(
     spec: Decode1DispTl1Spec,
 ) common.DispatchError!common.DispatchResult {
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    try requireDecode1DispTl1SpecTl(spec.qkv);
     const facts = decode1DispTl1Facts(spec);
     const v = try op_contract.validate(&DECODE_1DISP_TL1_CONTRACT, .metal, &facts, .{
         .a_off = spec.a_off,
@@ -2627,8 +2649,8 @@ pub fn encodeDecode1DispTl1(
 }
 
 /// Fail-closed request-path dispatch for prewarmed FC-specialized `GdnDecode1DispCore(TL == 1)`.
-/// Returns `error.PipelineNotPrepared` if `prewarmDecode1DispTl1Fc` was not called for this key;
-/// never JIT-compiles or falls back silently.
+/// Looks up the prewarmed pipeline via `cache.requireBundleFc` (`error.PipelineNotPrepared` on miss;
+/// zero JIT) and checks kernel ID + occupancy floor inside `fc_pipeline.bindChecked` BEFORE binding.
 pub fn encodeDecode1DispTl1Fc(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -2636,8 +2658,7 @@ pub fn encodeDecode1DispTl1Fc(
     spec: Decode1DispTl1Spec,
 ) common.DispatchError!common.DispatchResult {
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
-    const bundle = decode1DispTl1Bundle();
-    const root = unified.graph_gdn_decode_1disp_tl1_fwht256_rot_bf16.single;
+    try requireDecode1DispTl1SpecTl(spec.qkv);
     const facts = decode1DispTl1Facts(spec);
     const v = try op_contract.validate(&DECODE_1DISP_TL1_CONTRACT, .metal, &facts, .{
         .a_off = spec.a_off,
@@ -2645,56 +2666,242 @@ pub fn encodeDecode1DispTl1Fc(
         .z_off = spec.z_off,
         .eps = spec.eps,
     });
-    const fc = try buildDecode1DispTl1FnConstants(.{
-        .qs_stride = v.dims.qs_stride,
-        .ab_stride = v.dims.ab_stride,
-        .a_off = v.dims.a_off,
-        .b_off = v.dims.b_off,
-        .z_off = v.dims.z_off,
-        .z_stride = v.dims.z_stride,
-        .eps_bits = v.dims.eps_bits,
-    });
-    const p: unified.Decode1DispTl1Params = .{
-        .qs_stride = v.dims.qs_stride,
-        .ab_stride = v.dims.ab_stride,
-        .a_off = v.dims.a_off,
-        .b_off = v.dims.b_off,
-        .z_off = v.dims.z_off,
-        .z_stride = v.dims.z_stride,
-        .eps_bits = v.dims.eps_bits,
-    };
-    const pso = try fusion.params.requireAndBindSpecialized(root, dev, cache, enc, v.ticket(), bundle, &fc, &p);
-    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < DECODE_1DISP_TL1_TG_THREADS) {
-        return error.OccupancyFloorFailed;
-    }
-    const grid: [3]u32 = .{ 1, SUPPORTED_HV / 2, v.dims.batch };
-    const tg: [3]u32 = .{ SIMD_WIDTH, 32, 1 };
-    try enc.setTensorReadOnly(spec.qkv, comptime common.bufSlot(root, "qkv"));
-    try enc.setTensorReadOnly(spec.a_in, comptime common.bufSlot(root, "a_in"));
-    try enc.setTensorReadOnly(spec.b_in, comptime common.bufSlot(root, "b_in"));
-    try enc.setTensorReadOnly(spec.conv_state, comptime common.bufSlot(root, "conv_state"));
-    try enc.setTensorReadOnly(spec.state_in, comptime common.bufSlot(root, "state_in"));
-    try enc.setTensorReadOnly(spec.conv_w, comptime common.bufSlot(root, "conv_w"));
-    try enc.setTensorReadOnly(spec.a_log, comptime common.bufSlot(root, "a_log"));
-    try enc.setTensorReadOnly(spec.dt_bias, comptime common.bufSlot(root, "dt_bias"));
-    try enc.setTensorReadOnly(spec.q_scale, comptime common.bufSlot(root, "q_scale"));
-    try enc.setTensorReadOnly(spec.k_scale, comptime common.bufSlot(root, "k_scale"));
-    try enc.setTensorReadOnly(spec.z_buf, comptime common.bufSlot(root, "z_buf"));
-    try enc.setTensorReadOnly(spec.norm_w, comptime common.bufSlot(root, "norm_w"));
-    try enc.setTensor(spec.x_rot, comptime common.bufSlot(root, "x_rot"));
-    try enc.setTensor(spec.conv_out, comptime common.bufSlot(root, "conv_out"));
-    try enc.setTensor(spec.state_out, comptime common.bufSlot(root, "state_out"));
-    try enc.launchThreadgroups(v.ticket(), grid, tg);
-    return .{
-        .graph_name = common.graphNameFromBundle(bundle),
-        .grid = grid,
-        .tg = tg,
-        .metrics = .{
-            .max_total_threads_per_threadgroup = pso.max_tg_threads,
-            .thread_execution_width = pso.simd_width,
-            .static_tg_memory_bytes = unified.DECODE_1DISP_TL1_SMEM_BYTES,
+    const fc = try buildDecode1DispTl1FnConstants(decode1DispFcKeyFromDims(v.dims));
+    const pso = try cache.requireBundleFc(dev, decode1DispTl1Bundle(), &fc);
+    return dispatchDecode1DispTl1(enc, pso, &fc, v, spec);
+}
+
+pub const DecodeRoutePrewarmKey = struct {
+    tl: u32,
+    epilogue: OutEpilogue,
+    qs_stride: u32,
+    ab_stride: u32,
+    a_off: u32 = 0,
+    b_off: u32 = 0,
+    z_off: u32 = 0,
+    z_stride: u32,
+    eps_bits: u32 = @bitCast(@as(f32, 1e-6)),
+};
+
+/// Single-owner route-level prewarm driven directly by `selectDecodeRoute(key.tl, key.epilogue)`.
+pub fn prewarmDecodeRouteFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    key: DecodeRoutePrewarmKey,
+) common.DispatchError!DecodeRoutePolicy {
+    const policy = try selectDecodeRoute(key.tl, key.epilogue);
+    switch (policy.route) {
+        .decode_1disp_tl1_fwht256_rot => {
+            _ = try prewarmDecode1DispTl1Fc(dev, cache, .{
+                .qs_stride = key.qs_stride,
+                .ab_stride = key.ab_stride,
+                .a_off = key.a_off,
+                .b_off = key.b_off,
+                .z_off = key.z_off,
+                .z_stride = key.z_stride,
+                .eps_bits = key.eps_bits,
+            });
         },
-    };
+        .step_split4_2disp => {
+            _ = try prewarmStepSplit4DecFc(dev, cache, .{
+                .state_dtype = .bfloat16,
+                .tl = key.tl,
+                .qs_stride = key.qs_stride,
+                .ab_stride = key.ab_stride,
+                .a_off = key.a_off,
+                .b_off = key.b_off,
+            });
+            switch (key.epilogue) {
+                .bf16 => _ = try prewarmNormGateUnifiedBf16Fc(dev, cache, .{
+                    .hv = SUPPORTED_HV,
+                    .head_dim = SUPPORTED_DV,
+                    .z_off = key.z_off,
+                    .z_stride = key.z_stride,
+                    .eps_bits = key.eps_bits,
+                }),
+                .fwht256_rot => _ = try prewarmNormGateUnifiedRotFc(dev, cache, .{
+                    .hv = SUPPORTED_HV,
+                    .z_off = key.z_off,
+                    .z_stride = key.z_stride,
+                    .eps_bits = key.eps_bits,
+                }),
+            }
+        },
+    }
+    return policy;
+}
+
+pub const DecodeRouteSpec = struct {
+    qkv: qs.Tensor,
+    a_in: qs.Tensor,
+    b_in: qs.Tensor,
+    conv_state: qs.Tensor,
+    state_in: qs.Tensor,
+    conv_w: qs.Tensor,
+    a_log: qs.Tensor,
+    dt_bias: qs.Tensor,
+    q_scale: qs.Tensor,
+    k_scale: qs.Tensor,
+    z_buf: qs.Tensor,
+    norm_w: qs.Tensor,
+    out: qs.Tensor,
+    conv_out: qs.Tensor,
+    state_out: qs.Tensor,
+    /// Required iff `selectDecodeRoute(tl, epilogue).needs_y_scratch == true`; ignored (`null` allowed) for 1-disp.
+    y_scratch: ?qs.Tensor = null,
+    epilogue: OutEpilogue,
+    a_off: u32 = 0,
+    b_off: u32 = 0,
+    z_off: u32 = 0,
+    eps: f32 = 1e-6,
+};
+
+/// Single-owner route-level fail-closed FC decode encoder driven by `selectDecodeRoute(tl, spec.epilogue)`.
+pub fn encodeDecodeRouteFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: DecodeRouteSpec,
+) common.DispatchError!common.DispatchResult {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const qkv_rc = extract2dOr3d(spec.qkv.facts()) catch return error.InvalidShape;
+    const tl = op_contract.checkedPosDimU32(qkv_rc.rows) catch return error.InvalidShape;
+    const policy = try selectDecodeRoute(tl, spec.epilogue);
+    switch (policy.route) {
+        .decode_1disp_tl1_fwht256_rot => return encodeDecode1DispTl1Fc(dev, cache, enc, .{
+            .qkv = spec.qkv,
+            .a_in = spec.a_in,
+            .b_in = spec.b_in,
+            .conv_state = spec.conv_state,
+            .state_in = spec.state_in,
+            .conv_w = spec.conv_w,
+            .a_log = spec.a_log,
+            .dt_bias = spec.dt_bias,
+            .q_scale = spec.q_scale,
+            .k_scale = spec.k_scale,
+            .z_buf = spec.z_buf,
+            .norm_w = spec.norm_w,
+            .x_rot = spec.out,
+            .conv_out = spec.conv_out,
+            .state_out = spec.state_out,
+            .a_off = spec.a_off,
+            .b_off = spec.b_off,
+            .z_off = spec.z_off,
+            .eps = spec.eps,
+        }),
+        .step_split4_2disp => {
+            const y_out = spec.y_scratch orelse return error.InvalidShape;
+            const step_spec: StepSplit4DecodeSpec = .{
+                .qkv = spec.qkv,
+                .a_in = spec.a_in,
+                .b_in = spec.b_in,
+                .conv_state = spec.conv_state,
+                .state_in = spec.state_in,
+                .conv_w = spec.conv_w,
+                .a_log = spec.a_log,
+                .dt_bias = spec.dt_bias,
+                .q_scale = spec.q_scale,
+                .k_scale = spec.k_scale,
+                .y_out = y_out,
+                .conv_out = spec.conv_out,
+                .state_out = spec.state_out,
+                .a_off = spec.a_off,
+                .b_off = spec.b_off,
+            };
+            const f1: op_contract.Facts(StepSplit4DecArg) = .init(.{
+                .qkv = step_spec.qkv.facts(),
+                .a_in = step_spec.a_in.facts(),
+                .b_in = step_spec.b_in.facts(),
+                .conv_state = step_spec.conv_state.facts(),
+                .state_in = step_spec.state_in.facts(),
+                .conv_w = step_spec.conv_w.facts(),
+                .a_log = step_spec.a_log.facts(),
+                .dt_bias = step_spec.dt_bias.facts(),
+                .q_scale = step_spec.q_scale.facts(),
+                .k_scale = step_spec.k_scale.facts(),
+                .y_out = step_spec.y_out.facts(),
+                .conv_out = step_spec.conv_out.facts(),
+                .state_out = step_spec.state_out.facts(),
+            });
+            const v1 = try op_contract.validate(&STEP_SPLIT4_DEC_CONTRACT, .metal, &f1, .{
+                .a_off = step_spec.a_off,
+                .b_off = step_spec.b_off,
+            });
+            const b1 = try stepDecBundle(v1.dims.state_dtype, v1.dims.tl);
+            const fc1 = try buildStepSplit4DecFnConstants(.{
+                .state_dtype = v1.dims.state_dtype,
+                .tl = v1.dims.tl,
+                .qs_stride = v1.dims.qs_stride,
+                .ab_stride = v1.dims.ab_stride,
+                .a_off = v1.dims.a_off,
+                .b_off = v1.dims.b_off,
+            });
+            const pso1 = try cache.requireBundleFc(dev, b1, &fc1);
+            switch (spec.epilogue) {
+                .bf16 => {
+                    const f2: op_contract.Facts(NormGateUnifiedBf16Arg) = .init(.{
+                        .y_in = y_out.facts(),
+                        .z_buf = spec.z_buf.facts(),
+                        .norm_w = spec.norm_w.facts(),
+                        .y_out = spec.out.facts(),
+                    });
+                    const v2 = try op_contract.validate(&NORM_GATE_UNIFIED_BF16_CONTRACT, .metal, &f2, .{
+                        .z_off = spec.z_off,
+                        .eps = spec.eps,
+                    });
+                    const fc2 = try buildNormGateUnifiedBf16FnConstants(.{
+                        .hv = v2.dims.hv,
+                        .head_dim = v2.dims.head_dim,
+                        .z_off = v2.dims.z_off,
+                        .z_stride = v2.dims.z_stride,
+                        .eps_bits = v2.dims.eps_bits,
+                    });
+                    const pso2 = try cache.requireBundleFc(dev, normGateUnifiedBf16Bundle(), &fc2);
+                    const res1 = try dispatchStepSplit4Dec(enc, pso1, &fc1, v1, step_spec);
+                    enc.memoryBarrierBuffers();
+                    _ = try dispatchNormGateUnifiedBf16(enc, pso2, &fc2, v2, .{
+                        .y_in = y_out,
+                        .z_buf = spec.z_buf,
+                        .norm_w = spec.norm_w,
+                        .y_out = spec.out,
+                        .z_off = spec.z_off,
+                        .eps = spec.eps,
+                    });
+                    return res1;
+                },
+                .fwht256_rot => {
+                    const f2: op_contract.Facts(NormGateUnifiedRotArg) = .init(.{
+                        .y_in = y_out.facts(),
+                        .z_buf = spec.z_buf.facts(),
+                        .norm_w = spec.norm_w.facts(),
+                        .x_rot = spec.out.facts(),
+                    });
+                    const v2 = try op_contract.validate(&NORM_GATE_UNIFIED_ROT_CONTRACT, .metal, &f2, .{
+                        .z_off = spec.z_off,
+                        .eps = spec.eps,
+                    });
+                    const fc2 = try buildNormGateUnifiedRotFnConstants(.{
+                        .hv = v2.dims.hv,
+                        .z_off = v2.dims.z_off,
+                        .z_stride = v2.dims.z_stride,
+                        .eps_bits = v2.dims.eps_bits,
+                    });
+                    const pso2 = try cache.requireBundleFc(dev, normGateUnifiedRotBundle(), &fc2);
+                    const res1 = try dispatchStepSplit4Dec(enc, pso1, &fc1, v1, step_spec);
+                    enc.memoryBarrierBuffers();
+                    _ = try dispatchNormGateUnifiedRot(enc, pso2, &fc2, v2, .{
+                        .y_in = y_out,
+                        .z_buf = spec.z_buf,
+                        .norm_w = spec.norm_w,
+                        .x_rot_out = spec.out,
+                        .z_off = spec.z_off,
+                        .eps = spec.eps,
+                    });
+                    return res1;
+                },
+            }
+        },
+    }
 }
 
 // ============================================================================
@@ -2880,36 +3087,52 @@ test "gdn/unified_step_split4: comptime ABI slots, Rule 2 TL=1..8 bounds, and al
 }
 
 test "gdn/decode_1disp_tl1: single-owner route policy, ABI slots, and fail-closed contracts" {
-    // Single-owner policy pins TL=1 .fwht256_rot to 1-dispatch (0 y_out scratch), TL>=2 and .bf16 to split4 2-disp.
-    const p_tl1_rot = try selectDecodeRoute(1, .fwht256_rot);
-    try std.testing.expectEqual(DecodeDispatchRoute.decode_1disp_tl1_fwht256_rot, p_tl1_rot.route);
-    try std.testing.expect(!p_tl1_rot.needs_y_scratch);
+    // Exhaustive TL = 0..16 route policy + distinct named refusal errors (`UnsupportedDecodeTl` vs `UnsupportedDecodeEpilogue`).
+    var tl_i: u32 = 0;
+    while (tl_i <= 16) : (tl_i += 1) {
+        if (tl_i == 1) {
+            const p_rot = try selectDecodeRoute(tl_i, .fwht256_rot);
+            try std.testing.expectEqual(DecodeDispatchRoute.decode_1disp_tl1_fwht256_rot, p_rot.route);
+            try std.testing.expect(!p_rot.needs_y_scratch);
+            try requireDecode1DispTl1(tl_i, .fwht256_rot);
 
-    const p_tl8_rot = try selectDecodeRoute(8, .fwht256_rot);
-    try std.testing.expectEqual(DecodeDispatchRoute.step_split4_2disp, p_tl8_rot.route);
-    try std.testing.expect(p_tl8_rot.needs_y_scratch);
+            const p_bf16 = try selectDecodeRoute(tl_i, .bf16);
+            try std.testing.expectEqual(DecodeDispatchRoute.step_split4_2disp, p_bf16.route);
+            try std.testing.expect(p_bf16.needs_y_scratch);
+            try std.testing.expectError(error.UnsupportedDecodeEpilogue, requireDecode1DispTl1(tl_i, .bf16));
+        } else if (tl_i == 8) {
+            const p_rot = try selectDecodeRoute(tl_i, .fwht256_rot);
+            try std.testing.expectEqual(DecodeDispatchRoute.step_split4_2disp, p_rot.route);
+            try std.testing.expect(p_rot.needs_y_scratch);
+            try std.testing.expectError(error.UnsupportedDecodeTl, requireDecode1DispTl1(tl_i, .fwht256_rot));
 
-    const p_tl1_bf16 = try selectDecodeRoute(1, .bf16);
-    try std.testing.expectEqual(DecodeDispatchRoute.step_split4_2disp, p_tl1_bf16.route);
-    try std.testing.expect(p_tl1_bf16.needs_y_scratch);
-
-    const p_tl8_bf16 = try selectDecodeRoute(8, .bf16);
-    try std.testing.expectEqual(DecodeDispatchRoute.step_split4_2disp, p_tl8_bf16.route);
-    try std.testing.expect(p_tl8_bf16.needs_y_scratch);
-
-    for ([_]u32{ 0, 2, 3, 7, 9, 16 }) |bad_tl| {
-        try std.testing.expectError(error.InvalidShape, selectDecodeRoute(bad_tl, .fwht256_rot));
-        try std.testing.expectError(error.InvalidShape, selectDecodeRoute(bad_tl, .bf16));
+            const p_bf16 = try selectDecodeRoute(tl_i, .bf16);
+            try std.testing.expectEqual(DecodeDispatchRoute.step_split4_2disp, p_bf16.route);
+            try std.testing.expect(p_bf16.needs_y_scratch);
+            try std.testing.expectError(error.UnsupportedDecodeTl, requireDecode1DispTl1(tl_i, .bf16));
+        } else {
+            try std.testing.expectError(error.UnsupportedDecodeTl, selectDecodeRoute(tl_i, .fwht256_rot));
+            try std.testing.expectError(error.UnsupportedDecodeTl, selectDecodeRoute(tl_i, .bf16));
+            try std.testing.expectError(error.UnsupportedDecodeTl, requireDecode1DispTl1(tl_i, .fwht256_rot));
+            try std.testing.expectError(error.UnsupportedDecodeTl, requireDecode1DispTl1(tl_i, .bf16));
+        }
     }
 
-    // AOT served-bundle list coverage (all 20 unified GDN graphs).
+    // AOT served-bundle list coverage: verify EVERY unified GDN graph is present (not just count).
     const served = allServedBundles();
     try std.testing.expectEqual(@as(usize, unified.GRAPHS.len), served.len);
-    var found_d1d = false;
-    for (served) |b| {
-        if (std.mem.eql(u8, b.fn_name_z, decode1DispTl1Bundle().fn_name_z)) found_d1d = true;
+    inline for (unified.GRAPHS) |entry| {
+        const expected_id = comptime entry.graph.single.id();
+        const expected_fn = "qs_fus__" ++ expected_id;
+        var found = false;
+        for (served) |b| {
+            if (std.mem.eql(u8, b.fn_name_z, expected_fn)) {
+                found = true;
+                break;
+            }
+        }
+        try std.testing.expect(found);
     }
-    try std.testing.expect(found_d1d);
 
     // Comptime ABI slot pins.
     const r = unified.graph_gdn_decode_1disp_tl1_fwht256_rot_bf16.single;

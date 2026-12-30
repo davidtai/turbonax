@@ -2847,12 +2847,20 @@ test "gpu-gdn-unified-parity: decode_1disp_tl1 0-ULP vs step_split4_2disp (serve
     k_sc.hostSlice(u16).?[0] = f32ToBf16Bits(1.0 / @sqrt(@as(f32, 128.0)));
     fillBf16Rand(norm_w.hostSlice(u16).?, 10106, 0.8);
 
-    // 10A. Exact served qwen4 form: joined qkvz (12288, z_off=8192) + separate a/b (32, 0, 0),
-    //      prewarmDecode1DispTl1Fc -> rt_jit == 0, RT & FC & in-place state_out == state_in.
+    // 11A. Exact served qwen4 form: joined qkvz (12288, z_off=8192) + separate a/b (32, 0, 0),
+    //      prewarmDecodeRouteFc -> rt_jit == 0, RT & FC & route-level & in-place state_out == state_in,
+    //      plus Test-9B-style canceling fills across conv_w, conv_st, state_in, and qkvz so
+    //      `kv_mem` and `out` `simd_sum` reductions exercise real cancellation.
     {
+        const cw_can = try arena.allocTensor(&.{ @intCast(C_DIM), 4 }, .bfloat16);
+        const cs_can = try arena.allocTensor(&.{ 1, 3, @intCast(C_DIM) }, .bfloat16);
+        const st_can = try arena.allocTensor(&.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16);
         const qkvz = try arena.allocTensor(&.{ 1, 1, @intCast(gdn.graphs.SUPPORTED_QKV_STRIDE) }, .bfloat16);
         const a_in = try arena.allocTensor(&.{ 1, 1, @intCast(HV) }, .bfloat16);
         const b_in = try arena.allocTensor(&.{ 1, 1, @intCast(HV) }, .bfloat16);
+        fillBf16Canceling(cw_can.hostSlice(u16).?, 10200, 2.0, 0.02);
+        fillBf16Canceling(cs_can.hostSlice(u16).?, 10204, 4.0, 0.02);
+        fillBf16Canceling(st_can.hostSlice(u16).?, 10205, 4.0, 0.02);
         fillBf16Canceling(qkvz.hostSlice(u16).?, 10201, 8.0, 0.02);
         fillBf16Rand(a_in.hostSlice(u16).?, 10202, 3.0);
         fillBf16Rand(b_in.hostSlice(u16).?, 10203, 2.0);
@@ -2873,29 +2881,30 @@ test "gpu-gdn-unified-parity: decode_1disp_tl1 0-ULP vs step_split4_2disp (serve
         const xr_fc = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(ROW_DIM) }, .bfloat16, true);
         const co_fc = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(C_DIM) }, .bfloat16, true);
         const so_fc = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16, true);
-        @memcpy(so_fc.view.hostSlice(u16).?, state_in.hostSlice(u16).?);
+        @memcpy(so_fc.view.hostSlice(u16).?, st_can.hostSlice(u16).?);
 
         // Fail-closed: FC encoder MUST refuse with PipelineNotPrepared before prewarm (0 compiles).
         {
             const jit_before_un = ctx.dev.runtimeCompileCount();
             var cb_un = try ctx.beginCommandBuffer(false);
             var enc_un = try cb_un.beginCompute();
-            try std.testing.expectError(error.PipelineNotPrepared, gdn.encodeDecode1DispTl1Fc(ctx.dev, &ctx.pipelines, &enc_un, .{
+            try std.testing.expectError(error.PipelineNotPrepared, gdn.encodeDecodeRouteFc(ctx.dev, &ctx.pipelines, &enc_un, .{
                 .qkv = qkvz,
                 .a_in = a_in,
                 .b_in = b_in,
-                .conv_state = conv_st,
+                .conv_state = cs_can,
                 .state_in = so_fc.view,
-                .conv_w = conv_w,
+                .conv_w = cw_can,
                 .a_log = a_log,
                 .dt_bias = dt_bias,
                 .q_scale = q_sc,
                 .k_scale = k_sc,
                 .z_buf = qkvz,
                 .norm_w = norm_w,
-                .x_rot = xr_fc.view,
+                .out = xr_fc.view,
                 .conv_out = co_fc.view,
                 .state_out = so_fc.view,
+                .epilogue = .fwht256_rot,
                 .z_off = gdn.graphs.SUPPORTED_Z_OFF,
                 .eps = 1e-6,
             }));
@@ -2904,7 +2913,9 @@ test "gpu-gdn-unified-parity: decode_1disp_tl1 0-ULP vs step_split4_2disp (serve
             try std.testing.expectEqual(jit_before_un, ctx.dev.runtimeCompileCount());
         }
 
-        _ = try gdn.prewarmDecode1DispTl1Fc(ctx.dev, &ctx.pipelines, .{
+        const route_policy = try gdn.prewarmDecodeRouteFc(ctx.dev, &ctx.pipelines, .{
+            .tl = 1,
+            .epilogue = .fwht256_rot,
             .qs_stride = gdn.graphs.SUPPORTED_QKV_STRIDE,
             .ab_stride = @intCast(HV),
             .a_off = 0,
@@ -2913,26 +2924,29 @@ test "gpu-gdn-unified-parity: decode_1disp_tl1 0-ULP vs step_split4_2disp (serve
             .z_stride = gdn.graphs.SUPPORTED_Z_STRIDE,
             .eps_bits = @bitCast(@as(f32, 1e-6)),
         });
+        try std.testing.expectEqual(gdn.DecodeDispatchRoute.decode_1disp_tl1_fwht256_rot, route_policy.route);
+        try std.testing.expect(!route_policy.needs_y_scratch);
         const rt_before = ctx.dev.runtimeCompileCount();
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        const res_fc = try gdn.encodeDecode1DispTl1Fc(ctx.dev, &ctx.pipelines, &enc, .{
+        const res_fc = try gdn.encodeDecodeRouteFc(ctx.dev, &ctx.pipelines, &enc, .{
             .qkv = qkvz,
             .a_in = a_in,
             .b_in = b_in,
-            .conv_state = conv_st,
+            .conv_state = cs_can,
             .state_in = so_fc.view, // in-place state_out == state_in
-            .conv_w = conv_w,
+            .conv_w = cw_can,
             .a_log = a_log,
             .dt_bias = dt_bias,
             .q_scale = q_sc,
             .k_scale = k_sc,
             .z_buf = qkvz,
             .norm_w = norm_w,
-            .x_rot = xr_fc.view,
+            .out = xr_fc.view,
             .conv_out = co_fc.view,
             .state_out = so_fc.view,
+            .epilogue = .fwht256_rot,
             .z_off = gdn.graphs.SUPPORTED_Z_OFF,
             .eps = 1e-6,
         });
@@ -2944,9 +2958,9 @@ test "gpu-gdn-unified-parity: decode_1disp_tl1 0-ULP vs step_split4_2disp (serve
             .qkv = qkvz,
             .a_in = a_in,
             .b_in = b_in,
-            .conv_state = conv_st,
-            .state_in = state_in,
-            .conv_w = conv_w,
+            .conv_state = cs_can,
+            .state_in = st_can,
+            .conv_w = cw_can,
             .a_log = a_log,
             .dt_bias = dt_bias,
             .q_scale = q_sc,
@@ -2964,9 +2978,9 @@ test "gpu-gdn-unified-parity: decode_1disp_tl1 0-ULP vs step_split4_2disp (serve
                 .qkv = qkvz,
                 .a_in = a_in,
                 .b_in = b_in,
-                .conv_state = conv_st,
-                .state_in = state_in,
-                .conv_w = conv_w,
+                .conv_state = cs_can,
+                .state_in = st_can,
+                .conv_w = cw_can,
                 .a_log = a_log,
                 .dt_bias = dt_bias,
                 .q_scale = q_sc,
@@ -2999,7 +3013,7 @@ test "gpu-gdn-unified-parity: decode_1disp_tl1 0-ULP vs step_split4_2disp (serve
         try harness.verifyAllOutputsExact(&pairs_fc, "decode_1disp_tl1_served_fc_inplace");
     }
 
-    // 10B. Standalone qkv (8192) + standalone z (4096) + joined ab (64, 0, 32).
+    // 11B. Standalone qkv (8192) + standalone z (4096) + joined ab (64, 0, 32).
     {
         const qkv_sa = try arena.allocTensor(&.{ 1, 1, @intCast(C_DIM) }, .bfloat16);
         const z_sa = try arena.allocTensor(&.{ 1, 1, @intCast(ROW_DIM) }, .bfloat16);
@@ -3119,7 +3133,7 @@ test "gpu-gdn-unified-parity: decode_1disp_tl1 0-ULP vs step_split4_2disp (serve
         try harness.verifyAllOutputsExact(&pairs, "decode_1disp_tl1_standalone_joined_ab");
     }
 
-    // 10C. Non-finite inputs (NaN, +Inf, -Inf in state_in, conv_state, and z) vs today's served split4 + NormGate.
+    // 11C. Non-finite inputs (NaN, +Inf, -Inf in state_in, conv_state, and z) vs today's served split4 + NormGate.
     {
         const qkvz_nf = try arena.allocTensor(&.{ 1, 1, @intCast(gdn.graphs.SUPPORTED_QKV_STRIDE) }, .bfloat16);
         const cs_nf = try arena.allocTensor(&.{ 1, 3, @intCast(C_DIM) }, .bfloat16);
@@ -3218,7 +3232,7 @@ test "gpu-gdn-unified-parity: decode_1disp_tl1 0-ULP vs step_split4_2disp (serve
         try harness.verifyAllOutputsExact(&pairs, "decode_1disp_tl1_nonfinite");
     }
 
-    // 10D. Rule-1 row invariance: 8 sequential M=1 encodeDecode1DispTl1Fc == TL=8 encodeStepSplit4Decode2Disp.
+    // 11D. Rule-1 row invariance: 8 sequential M=1 encodeDecode1DispTl1Fc == TL=8 encodeStepSplit4Decode2Disp.
     {
         const tl: usize = 8;
         const tl_i: i32 = 8;

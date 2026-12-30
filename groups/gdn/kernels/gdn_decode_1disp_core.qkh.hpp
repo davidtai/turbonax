@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Composable Apple Metal 4.0 Single-Dispatch M=1 Linear GDN Decode Core (`GdnDecode1DispCore`).
 //
-// Restored verbatim for `TL == 1` from `db72ef09^` (`turbonax#183` measured 2-dispatch
+// Restored for `TL == 1` from `db72ef09^` (`turbonax#183` measured 2-dispatch
 // `split4_tl1` `+11.3%` slower than 1-dispatch `GdnDecode1DispCore` at `TL == 1` on M5 Ultra;
-// `db72ef09` removed it in the bulk legacy cleanup rather than for a defect).
+// `db72ef09` removed it in the bulk legacy cleanup rather than for a defect) with Stage 2 (a/b
+// gate) overlapped onto idle simdgroups `sgid == 4, 5` alongside Stage 1 (conv+SiLU+RMSNorm).
+// Shares all served math directly with `GdnStepSplit4Core` and `GdnNormGateUnifiedCore`.
 //
 // Fuses `GdnStepSplit4Core (TL=1)` + `GdnNormGateUnifiedCore (.fwht256_rot)` into ONE launch:
 //   conv1d(k=4) + SiLU + Q/K L2-RMSNorm + a/b HINT gate + linear BF16 state recurrence
@@ -19,6 +21,8 @@
 #define QS_GDN_DECODE_1DISP_CORE_QKH_HPP
 
 #include "quant/quant_decoder_hooks.qkh.hpp"
+#include "gdn/gdn_step_unified_core.qkh.hpp"
+#include "gdn/gdn_norm_gate_unified_core.qkh.hpp"
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 #include <metal_stdlib>
@@ -71,15 +75,6 @@ struct GdnDecode1DispBf16Tl1Loader {
     }
 
     template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE metal::vec<bfloat, 4> loadConvW4(
-        QS_CONST_REF(Bindings) b,
-        uint ch
-    ) {
-        const device bfloat* cw = reinterpret_cast<const device bfloat*>(b.qs__op_conv_w);
-        return *reinterpret_cast<const device metal::vec<bfloat, 4>*>(cw + size_t(ch) * 4u);
-    }
-
-    template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE bfloat loadQScale(QS_CONST_REF(Bindings) b) {
         return reinterpret_cast<const device bfloat*>(b.qs__op_q_scale)[0];
     }
@@ -116,13 +111,13 @@ struct GdnDecode1DispBf16Tl1Loader {
     }
 
     template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE float loadALog(QS_CONST_REF(Bindings) b, uint h_ab) {
-        return float(reinterpret_cast<const device bfloat*>(b.qs__op_a_log)[h_ab]);
+    static QS_DEVICE QS_FORCEINLINE bfloat loadALog(QS_CONST_REF(Bindings) b, uint h_ab) {
+        return reinterpret_cast<const device bfloat*>(b.qs__op_a_log)[h_ab];
     }
 
     template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE float loadDtBias(QS_CONST_REF(Bindings) b, uint h_ab) {
-        return float(reinterpret_cast<const device bfloat*>(b.qs__op_dt_bias)[h_ab]);
+    static QS_DEVICE QS_FORCEINLINE bfloat loadDtBias(QS_CONST_REF(Bindings) b, uint h_ab) {
+        return reinterpret_cast<const device bfloat*>(b.qs__op_dt_bias)[h_ab];
     }
 
     template <typename Bindings>
@@ -248,10 +243,27 @@ struct GdnDecode1DispCore {
     QS_STATIC_CONSTEXPR ::qs_hooks::QsReductionOrder kReductionOrder =
         ::qs_hooks::QsReductionOrder::kGdn32LaneFloat4SimdSum;
 
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    struct Decode1DispSmem {
+        bfloat q_smem[TNX_GDN_DK];
+        bfloat k_smem[TNX_GDN_DK];
+        bfloat v_smem[TNX_GDN_DV * 2];
+        float g_smem[2];
+        float b_smem[2];
+    };
+#else
+    struct Decode1DispSmem {
+        qs_u16 q_smem[TNX_GDN_DK];
+        qs_u16 k_smem[TNX_GDN_DK];
+        qs_u16 v_smem[TNX_GDN_DV * 2];
+        float g_smem[2];
+        float b_smem[2];
+    };
+#endif
+
     template <typename Binding>
     static constexpr qs_u32 smem_bytes() {
-        // q[128] (256 B) + k[128] (256 B) + v[256] (512 B) + g[2] (8 B) + b[2] (8 B) == 1040 B.
-        return qs_u32(TNX_GDN_DK) * 2u + qs_u32(TNX_GDN_DK) * 2u + qs_u32(TNX_GDN_DV) * 4u + 16u;
+        return qs_u32(sizeof(Decode1DispSmem));
     }
 
     template <typename Binding, typename Bindings, typename Params>
@@ -292,14 +304,6 @@ struct GdnDecode1DispCore {
         const uint hv_idx = hv0 + h_local;
         const uint dv_base = (sgid & 15u) << 3u;
 
-        struct Decode1DispSmem {
-            bfloat q_smem[128];
-            bfloat k_smem[128];
-            bfloat v_smem[256];
-            float g_smem[2];
-            float b_smem[2];
-        };
-        static_assert(sizeof(Decode1DispSmem) == smem_bytes<Binding>(), "Decode1DispSmem must match 1040 B");
         threadgroup Decode1DispSmem& smem = *reinterpret_cast<threadgroup Decode1DispSmem*>(qs__tg_smem);
 
         // Stage 1: Conv1d(k=4) + SiLU + Q/K RMSNorm + trailing conv_out write (sgid < 4).
@@ -321,29 +325,13 @@ struct GdnDecode1DispCore {
             Store::storeConvOut4(b, b_idx, 1u, ch_base, tap2);
             Store::storeConvOut4(b, b_idx, 2u, ch_base, tap3);
 
-            float sumsq = 0.0f;
-            auto conv_silu_lane = [&](uint i) __attribute__((always_inline)) -> bfloat {
-                const metal::vec<bfloat, 4> cw = InLoader::loadConvW4(b, ch_base + i);
-                float acc = 0.0f;
-                acc += float(tap0[i]) * float(cw[0]);
-                acc += float(tap1[i]) * float(cw[1]);
-                acc += float(tap2[i]) * float(cw[2]);
-                acc += float(tap3[i]) * float(cw[3]);
-                const bfloat conv = bfloat(acc);
-                const bfloat ac = bfloat(metal::fabs(float(conv)));
-                const bfloat sy = bfloat(1) / (bfloat(1) + bfloat(metal::exp(float(ac))));
-                const bfloat sig = (conv < bfloat(0)) ? sy : (bfloat(1) - sy);
-                const bfloat act_v = conv * sig;
-                const float vf = float(act_v);
-                sumsq += vf * vf;
-                return act_v;
-            };
-            const bfloat act0 = conv_silu_lane(0u);
-            const bfloat act1 = conv_silu_lane(1u);
-            const bfloat act2 = conv_silu_lane(2u);
-            const bfloat act3 = conv_silu_lane(3u);
-
+            const device bfloat* conv_w = reinterpret_cast<const device bfloat*>(b.qs__op_conv_w);
             if (comp < 2u) {
+                float sumsq = 0.0f;
+                const bfloat act0 = GdnStepSplit4Core::conv_silu_qk_elem(conv_w, ch_base, 0u, tap0, tap1, tap2, tap3, sumsq);
+                const bfloat act1 = GdnStepSplit4Core::conv_silu_qk_elem(conv_w, ch_base, 1u, tap0, tap1, tap2, tap3, sumsq);
+                const bfloat act2 = GdnStepSplit4Core::conv_silu_qk_elem(conv_w, ch_base, 2u, tap0, tap1, tap2, tap3, sumsq);
+                const bfloat act3 = GdnStepSplit4Core::conv_silu_qk_elem(conv_w, ch_base, 3u, tap0, tap1, tap2, tap3, sumsq);
                 sumsq = metal::simd_sum(sumsq);
                 const float inv = metal::precise::rsqrt(sumsq / 128.0f + 1e-6f);
                 const bfloat scale = (comp == 0u) ? InLoader::loadQScale(b) : InLoader::loadKScale(b);
@@ -355,6 +343,10 @@ struct GdnDecode1DispCore {
                 threadgroup bfloat* sm = (comp == 0u) ? smem.q_smem : smem.k_smem;
                 *reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(sm + (lane << 2u)) = qkv_v;
             } else {
+                const bfloat act0 = GdnStepSplit4Core::conv_silu_elem(conv_w, ch_base, 0u, tap0, tap1, tap2, tap3);
+                const bfloat act1 = GdnStepSplit4Core::conv_silu_elem(conv_w, ch_base, 1u, tap0, tap1, tap2, tap3);
+                const bfloat act2 = GdnStepSplit4Core::conv_silu_elem(conv_w, ch_base, 2u, tap0, tap1, tap2, tap3);
+                const bfloat act3 = GdnStepSplit4Core::conv_silu_elem(conv_w, ch_base, 3u, tap0, tap1, tap2, tap3);
                 threadgroup bfloat* vm = smem.v_smem + (size_t(slot) << 7u);
                 *reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(vm + (lane << 2u)) =
                     metal::vec<bfloat, 4>(act0, act1, act2, act3);
@@ -362,32 +354,18 @@ struct GdnDecode1DispCore {
         }
 
         // Stage 2: A/B decay + beta overlapped with Stage 1 on idle simdgroups (sgid == 4, 5).
-        // Timed in turbonax-hintopt-gdn-1disp-r1 (+2.38% vs +6.18% verbatim) and promoted via
-        // whole-layer chain-r3/chain-r4 (-12.55%, ctrl +0.02%, ~-2% whole-layer win from 1-disp).
         if (lane == 0u && (sgid == 4u || sgid == 5u)) {
             const uint h_loc = sgid - 4u;
             const uint h_ab = hv0 + h_loc;
             const bfloat av = InLoader::loadAIn(b, b_idx, ab_stride, a_off, h_ab);
             const bfloat bv = InLoader::loadBIn(b, b_idx, ab_stride, b_off, h_ab);
-            const float ea = metal::precise::exp(InLoader::loadALog(b, h_ab));
-            const bfloat abv = bfloat(metal::fabs(float(bv)));
-            const bfloat by = bfloat(1) / (bfloat(1) + bfloat(metal::exp(float(abv))));
-            const bfloat bsig = (bv < bfloat(0)) ? by : (bfloat(1) - by);
-            const float apd = float(av) + InLoader::loadDtBias(b, h_ab);
-            float sp;
-            if (apd > 20.0f) {
-                sp = apd;
-            } else {
-                const float ex = metal::precise::exp(apd);
-                const float xp1 = 1.0f + ex;
-                if (xp1 == 1.0f) {
-                    sp = ex;
-                } else {
-                    sp = ex * (metal::log(xp1) / (xp1 - 1.0f));
-                }
-            }
-            smem.g_smem[h_loc] = metal::precise::exp(-(ea * sp));
-            smem.b_smem[h_loc] = float(bsig);
+            float g_out = 0.0f;
+            float b_out = 0.0f;
+            GdnStepSplit4Core::compute_gate<false>(
+                av, bv, InLoader::loadALog(b, h_ab), InLoader::loadDtBias(b, h_ab), g_out, b_out
+            );
+            smem.g_smem[h_loc] = g_out;
+            smem.b_smem[h_loc] = b_out;
         }
 
         // Stage 3: Prefetch 8 state rows into SSA float4 registers, barrier, linear recurrence, immediate store.
@@ -413,20 +391,8 @@ struct GdnDecode1DispCore {
             const metal::vec<bfloat, 4> vn1 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(smem.v_smem + (h_local << 7u) + dv_base + 4u);
 
             auto step_row_and_store = [&](thread float4& st, float vt_r, uint r_off) __attribute__((always_inline)) {
-                float kv_mem = 0.0f;
-                st.x = st.x * g; kv_mem += st.x * kk.x;
-                st.y = st.y * g; kv_mem += st.y * kk.y;
-                st.z = st.z * g; kv_mem += st.z * kk.z;
-                st.w = st.w * g; kv_mem += st.w * kk.w;
-                kv_mem = metal::simd_sum(kv_mem);
-                const float delta = (vt_r - kv_mem) * beta;
-                float out = 0.0f;
-                st.x = st.x + kk.x * delta; out += st.x * qq.x;
-                st.y = st.y + kk.y * delta; out += st.y * qq.y;
-                st.z = st.z + kk.z * delta; out += st.z * qq.z;
-                st.w = st.w + kk.w * delta; out += st.w * qq.w;
-                out = metal::simd_sum(out);
-                if (lane == 0u) smem.v_smem[(h_local << 7u) + dv_base + r_off] = bfloat(out);
+                const bfloat out = GdnStepSplit4Core::step_row<false>(st, vt_r, kk, qq, g, beta);
+                if (lane == 0u) smem.v_smem[(h_local << 7u) + dv_base + r_off] = out;
                 Store::storeState4(b, b_idx, hv_idx, dv_base + r_off, lane, st);
             };
 
@@ -455,45 +421,13 @@ struct GdnDecode1DispCore {
             metal::vec<bfloat, 4> z0, z1, nw0, nw1;
             InLoader::loadZNorm8(b, b_idx, h, z_off, z_stride, d_base, z0, z1, nw0, nw1);
 
-            const float yf0 = float(y0[0]); const float yf4 = float(y1[0]);
-            const float yf1 = float(y0[1]); const float yf5 = float(y1[1]);
-            const float yf2 = float(y0[2]); const float yf6 = float(y1[2]);
-            const float yf3 = float(y0[3]); const float yf7 = float(y1[3]);
-
-            float sum_sq = 0.0f;
-            sum_sq = metal::fma(yf0, yf0, sum_sq);
-            sum_sq = metal::fma(yf4, yf4, sum_sq);
-            sum_sq = metal::fma(yf1, yf1, sum_sq);
-            sum_sq = metal::fma(yf5, yf5, sum_sq);
-            sum_sq = metal::fma(yf2, yf2, sum_sq);
-            sum_sq = metal::fma(yf6, yf6, sum_sq);
-            sum_sq = metal::fma(yf3, yf3, sum_sq);
-            sum_sq = metal::fma(yf7, yf7, sum_sq);
-
-            sum_sq += metal::simd_shuffle_xor(sum_sq, ushort(1));
-            sum_sq += metal::simd_shuffle_xor(sum_sq, ushort(2));
-            sum_sq += metal::simd_shuffle_xor(sum_sq, ushort(4));
-            sum_sq += metal::simd_shuffle_xor(sum_sq, ushort(8));
-
-            const float inv_rms = metal::rsqrt(sum_sq / 128.0f + eps);
             const size_t k_blk = (size_t(blk) << 8u) + (size_t(lane) << 3u);
             const uint smask = tnx_sign_mask8_lut(k_blk);
 
-            auto lane_val = [&](float yv, bfloat nwv, bfloat zv, uint bit) __attribute__((always_inline)) -> float {
-                const float n = float(bfloat(yv * inv_rms)) * float(nwv);
-                const float g_sig = 1.0f / (1.0f + metal::exp(-float(zv)));
-                const float prod = float(bfloat(n * g_sig));
-                return (((smask >> bit) & 1u) != 0u) ? -prod : prod;
-            };
-
-            float v0 = lane_val(yf0, nw0[0], z0[0], 0u);
-            float v4 = lane_val(yf4, nw1[0], z1[0], 4u);
-            float v1 = lane_val(yf1, nw0[1], z0[1], 1u);
-            float v5 = lane_val(yf5, nw1[1], z1[1], 5u);
-            float v2 = lane_val(yf2, nw0[2], z0[2], 2u);
-            float v6 = lane_val(yf6, nw1[2], z1[2], 6u);
-            float v3 = lane_val(yf3, nw0[3], z0[3], 3u);
-            float v7 = lane_val(yf7, nw1[3], z1[3], 7u);
+            float v0, v1, v2, v3, v4, v5, v6, v7;
+            GdnNormGateUnifiedCore::fwht256_block_norm_gate_sign<false>(
+                y0, y1, z0, z1, nw0, nw1, eps, smask, v0, v1, v2, v3, v4, v5, v6, v7
+            );
 
             ::qs_fwht::butterfly_unscaled<8, 256>(v0, v1, v2, v3, v4, v5, v6, v7, lane);
             ::qs_fwht::scale_vec8(v0, v1, v2, v3, v4, v5, v6, v7, as_type<float>(0x3D800000u));
