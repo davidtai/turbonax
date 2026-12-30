@@ -219,6 +219,15 @@ All quantizer code lives in [`tools/quantize/`](../../tools/quantize/README.md):
 - `tools/quantize/quantize_ple_ngram.py`: `Fmt`, `fmt_of("hint4v2")`, `convert`, `table`, `expand`, and `assemble` for `L4G16M8-B128F-V2`.
 - `tools/quantize/tests/hint4_v2_test.py`: f32-vs-f64 exactness over all `4,096` `(row, code)` pairs using the literal hex-float constants, canonical `parse` refusal tests, `HINT4L` baseline round-trip, hand-built non-circular 8-bit single-selector layout verification, and planted-fault checks.
 
-## Scope
+## Scope and HINT v2 family extension
 
-Like HINT4, HINT4 v2 covers routed expert banks (`B256F`, `K` multiple of 256 on disk; served unified Stage-1 / fused-router decode & verify in `groups/nax_int8/src/moe_unified.zig` require `K % 1024 == 0`) and 128-value PLE n-gram rows. Dense 2-D trunk tensors remain `HINT8`.
+Like HINT4, locked `HINT4 v2` covers routed expert banks (`B256F`, `K` multiple of 256 on disk; served unified Stage-1
+/ fused-router decode & verify in `groups/nax_int8/src/moe_unified.zig` require `K % 1024 == 0`) and 128-value PLE
+n-gram rows with a `HINT8` dense trunk.
+
+The same table-free half-bits formula and single-tensor `b256-plane` layout extend across **`HINT2–HINT6 v2`** (`HINT2`
+at `G8 4s × 8d`, `2.750 bpw`; `HINT3–HINT6` at `G16 16s × 16d`, `3.625–6.625 bpw`, plus one-pass mixed-width packs such
+as `HINT4/2`, `HINT5+HINT3`, and `HINT6+HINT4` across both experts and 2D trunk linears, keeping PLE n-gram tables at
+`HINT4 v2`). See [HINT v2 family (`hint-v2.md`)](hint-v2.md) for the complete family specification, SSD-streaming
+alignment table, post-`H256` synthetic SQNR shootouts, `G8` vs. `G16` crossover analysis, and Apple M5 Ultra 12-arm
+cold-DRAM speed charts.
