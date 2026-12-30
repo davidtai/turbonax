@@ -187,3 +187,37 @@ pub fn fillAndDecodeRowMajor(
     rnd.bytes(ms_rm);
     decodePackedRowMajorToI8(fmt, w_pack, ms_rm, rows, k_dim, dst_i8);
 }
+
+/// Fill every element of a row-major `[rows, k_dim]` matrix with one exact positive `#301`
+/// constant level (`>= 16`) so `±2^20` cancelling-sum tests truly cancel to exact `0` before
+/// adding small residuals.
+pub fn fillUniformNonZeroRowMajor(
+    fmt: HintPromptFormat,
+    w_pack: []u8,
+    ms_rm: []u8,
+    rows: usize,
+    k_dim: usize,
+    dst_i8: []i8,
+) i8 {
+    const nc = numCodes(fmt);
+    var pick_code: u8 = 0;
+    var pick_val: i8 = 0;
+    for (0..nc) |c| {
+        const v = cpuHintLevelI8(fmt, 0, c);
+        if (v >= 16) {
+            pick_code = @intCast(c);
+            pick_val = v;
+            break;
+        }
+    }
+    std.debug.assert(pick_val >= 16);
+    @memset(w_pack, 0);
+    @memset(ms_rm, 0);
+    const row_bytes: usize = fmt.weightBytesPerRow(@intCast(k_dim));
+    for (0..rows) |r| {
+        const w_row = w_pack[r * row_bytes ..][0..row_bytes];
+        for (0..k_dim) |k| writePackedCode(fmt, w_row, k, pick_code);
+    }
+    decodePackedRowMajorToI8(fmt, w_pack, ms_rm, rows, k_dim, dst_i8);
+    return pick_val;
+}
