@@ -1,6 +1,6 @@
 # TurboNAX documentation
 
-[Repository](../README.md) · [Kernel catalog](kernels/README.md) · [Mode reference](kernels/modes.md) · [Formats](#the-formats) · [Scale layouts](#scale-layouts) · [Integer math](integer-math.md) · [Research report](paper/README.md)
+[Repository](../README.md) · [Kernel catalog](kernels/README.md) · [Mode reference](kernels/modes.md) · [Formats](#the-formats) · [Quantizer](../tools/quantize/README.md) · [Scale layouts](#scale-layouts) · [Integer math](integer-math.md) · [Research report](paper/README.md)
 
 ## Start here
 
@@ -221,5 +221,5 @@ The old specification path [int8-formats.md](int8-formats.md) now points to the 
 | `groups/` | Composable Metal 4.0 kernel-group DAGs, contracts, and dispatchers (`nax_int8`, `nax_bf16`, `dense_int8`, `qsa`, `gdn`, `hc`, `quant`, `dflash2`, `gemm_gather`, `attn`) | [kernels/README.md](kernels/README.md) |
 | `groups/dense_int8/src/tune.zig` | The tuning tables, their choice rule and the candidate configs | repository [README](../README.md#the-tuning-table) |
 | `tests/mlx_attribution_test.zig`, `tests/v1_reference_test.zig` | Single-owner MLX attribution guard and frozen v1 reference integrity checks | repository [README](../README.md#tests) |
-| `tools/quantize/` | The HINT4 quantizer, which also writes the HINT8 trunk and HINT8 expert banks | [tools/quantize/README.md](../tools/quantize/README.md), [formats/hint4.md](formats/hint4.md#the-quantizer) |
+| `tools/quantize/` | Quantizer suite for `HINT8`, `HINT4`, `HINT2–HINT6 v2` (uniform & mixed-width), PLE n-gram tables, Hessian collection, verification, and CPU SQNR shootout | [tools/quantize/README.md](../tools/quantize/README.md), [formats/hint-v2.md](formats/hint-v2.md), [formats/hint4.md](formats/hint4.md#the-quantizer) |
 | `tests/ref/` | Pure-Zig float64 format oracles and refusal helpers (legacy v1 `src/` lives on tag `v1.0.0`) | repository [README](../README.md#tests) |

@@ -105,7 +105,10 @@ def is_gpu_available() -> bool:
 
 def _require_gpu():
     if not is_gpu_available():
-        raise RuntimeError("MLX Metal GPU is not available (run under a Python with MLX on Apple silicon)")
+        raise RuntimeError(
+            "MLX Metal GPU is not available. GPU quantization requires macOS on Apple Silicon "
+            "with MLX installed (pip install -r tools/quantize/requirements.txt)."
+        )
     check_f32_matmul()
 
 
@@ -384,7 +387,7 @@ def _hint8_gptq_sweep_gpu(Wp, R: np.ndarray, blk: np.ndarray, s_t, inv_t, chunk:
     later outer block when that block starts (left-looking: one [outer, rows] update per earlier block). Every buffer
     is [outer, rows] or smaller and the same sizes recur in every outer block, so MLX's cache reuses them: a shrinking
     buffer per chunk (the form before) left a new size each time and held about 965 GiB of freed buffers on a
-    262,144-row head (the m2 panic, 2026-12-20). Returns the codes [n, rows] int8 in processing order (an MLX array)."""
+    262,144-row head. Returns the codes [n, rows] int8 in processing order (an MLX array)."""
     n = Wp.shape[0]
     Rf = R.astype(mx.float32) if isinstance(R, mx.array) else mx.array(np.asarray(R, dtype=np.float32))
     lo, hi = mx.array(-127.0, dtype=mx.float32), mx.array(127.0, dtype=mx.float32)
@@ -1636,7 +1639,7 @@ def gpu_gptq_sweep(
             c0, c1 = c * outer_blk, (c + 1) * outer_blk
             # GPTQ's lazy batch, left-looking: chunk c's targets take each earlier chunk's errors through R in one
             # f32 matmul each, every buffer [rows, 256] (a shrinking trailing buffer per chunk left MLX's cache a new
-            # size each time: the m2 panic's pattern)
+            # size each time, exhausting Metal buffer cache)
             t_c = W3[:, :, c0:c1]
             for j, e_j in enumerate(errs):
                 t_c = t_c - mx.matmul(e_j, R[:, j * outer_blk:(j + 1) * outer_blk, c0:c1])
