@@ -47,6 +47,9 @@ pub const N_ATTN_LAYERS: usize = 6;
 pub const N_KV_BANKS: usize = 4;
 pub const N_VERIFY_LAYERS: usize = 6;
 pub const N_MOE_BANKS: usize = 2;
+pub const MAX_FULL_LAYERS: usize = 40;
+pub const SERVED_FULL_ATTN_INTERVAL: u32 = 4;
+pub const N_CB_SLOTS: usize = 32;
 pub const ALONE_REPS: usize = 4;
 pub const EXTRA_COLD_SLOTS: usize = 128;
 pub const SUPPORTED_EXTRA_ROWS = [_]u32{ 2, 4, 8, 16 };
@@ -55,6 +58,7 @@ pub const SUPPORTED_VERIFY_ROWS = [_]u32{ 2, 4, 8 };
 pub const LayerMode = enum {
     gdn,
     attn,
+    full,
     verify,
     prompt,
 
@@ -65,6 +69,7 @@ pub const LayerMode = enum {
     pub fn parse(s: []const u8) !LayerMode {
         if (std.mem.eql(u8, s, "gdn")) return .gdn;
         if (std.mem.eql(u8, s, "attn")) return .attn;
+        if (std.mem.eql(u8, s, "full")) return .full;
         if (std.mem.eql(u8, s, "verify")) return .verify;
         if (std.mem.eql(u8, s, "prompt")) return .prompt;
         return error.InvalidJudgeMode;
@@ -170,6 +175,26 @@ pub const Role = enum(u5) {
     pub const ATTN_ALL = [_]Role{
         .hc_l1,
         .hc_l2,
+        .attn_rot,
+        .qkvi,
+        .qsa_prep,
+        .qsa_score,
+        .qsa_select,
+        .qsa_parts,
+        .qsa_merge,
+        .o_proj,
+        .router,
+        .moe_s1,
+        .moe_mid,
+        .moe_s2,
+    };
+    pub const FULL_ALL = [_]Role{
+        .hc_l1,
+        .hc_l2,
+        .gdn_ab,
+        .gdn_in,
+        .gdn_step,
+        .gdn_out,
         .attn_rot,
         .qkvi,
         .qsa_prep,
@@ -294,8 +319,8 @@ pub const JudgeConfig = struct {
         const per_role = envFlag("JUDGE_PER_ROLE");
         const allow_ident = envFlag("JUDGE_ALLOW_IDENTICAL");
 
-        const use_gdn_1disp = (mode == .gdn) and !gdn_2disp;
-        const use_mid_in_s2 = (mode == .gdn or mode == .attn) and (pack == .hint8) and !mid_unfused;
+        const use_gdn_1disp = (mode == .gdn or mode == .full) and !gdn_2disp;
+        const use_mid_in_s2 = (mode == .gdn or mode == .attn or mode == .full) and (pack == .hint8) and !mid_unfused;
 
         var extra_rows: ExtraRowSet = .{};
         if (std.c.getenv("JUDGE_EXTRA_ROWS")) |raw_rows| {
@@ -312,6 +337,7 @@ pub const JudgeConfig = struct {
         const active_roles: []const Role = switch (mode) {
             .gdn => &Role.ALL,
             .attn => &Role.ATTN_ALL,
+            .full => &Role.FULL_ALL,
             .verify => &Role.VERIFY_ALL,
             .prompt => &.{},
         };
@@ -372,6 +398,7 @@ pub const JudgeConfig = struct {
         const list: []const Role = switch (self.mode) {
             .gdn => &Role.ALL,
             .attn => &Role.ATTN_ALL,
+            .full => &Role.FULL_ALL,
             .verify => &Role.VERIFY_ALL,
             .prompt => &.{},
         };
@@ -641,3 +668,208 @@ pub fn expectFiniteNonZeroBf16(raw: []const u8) !void {
     }
     if (nonzero == 0) return error.AllZeroOutput;
 }
+
+fn splitmix64(x: u64) u64 {
+    var z = x +% 0x9E3779B97F4A7C15;
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+    return z ^ (z >> 31);
+}
+
+/// Populates a `[1, 256]` BF16 router-logits vector with 8 strictly distinct, well-separated
+/// top-8 experts (zero BF16 tie ambiguity) and writes matching `inds` and normalized `scores`.
+pub fn fillDistinctTop8Logits(
+    logits_bf16: []u16,
+    inds_out: []u32,
+    scores_bf16: []u16,
+    seed: u64,
+) void {
+    var st = splitmix64(seed);
+    for (logits_bf16) |*dst| {
+        st = splitmix64(st);
+        const frac: f32 = @as(f32, @floatFromInt((st >> 40) & 0xFFFF)) / 65536.0;
+        dst.* = f32ToBf16(-4.0 + 3.0 * frac);
+    }
+    var picked: [TOPK]u32 = undefined;
+    var sum_exp: f32 = 0.0;
+    var exps: [TOPK]f32 = undefined;
+    for (0..TOPK) |k| {
+        var ex: u32 = 0;
+        while (true) {
+            st = splitmix64(st);
+            ex = @intCast((st >> 32) % E_DIM);
+            var dup = false;
+            for (0..k) |j| if (picked[j] == ex) {
+                dup = true;
+                break;
+            };
+            if (!dup) break;
+        }
+        picked[k] = ex;
+        const val: f32 = 6.5 - 0.35 * @as(f32, @floatFromInt(k));
+        logits_bf16[ex] = f32ToBf16(val);
+        inds_out[k] = ex;
+        exps[k] = @exp(val - 6.5);
+        sum_exp += exps[k];
+    }
+    for (0..TOPK) |k| {
+        scores_bf16[k] = f32ToBf16(exps[k] / sum_exp);
+    }
+}
+
+pub const PlanSource = enum {
+    default_served_40,
+    config_json,
+};
+
+/// Served multi-layer execution plan (`qwen4/src/config.zig`: `num_hidden_layers = 40`,
+/// `full_attention_interval = 4`, `isFullAttn(li) = ((li + 1) % 4) == 0`), optionally loaded
+/// from a model's `config.json` via `JUDGE_CONFIG_JSON`, and bounded by available host RAM.
+pub const ServedLayerPlan = struct {
+    n_layers: usize,
+    n_gdn: usize,
+    n_attn: usize,
+    is_full_attn: [MAX_FULL_LAYERS]bool,
+    host_ram_bytes: u64,
+    gdn_arena_bytes: usize,
+    attn_arena_bytes: usize,
+    source: PlanSource,
+
+    pub fn hostPhysicalRamBytes() u64 {
+        var mem: u64 = 0;
+        var len: usize = @sizeOf(u64);
+        if (std.c.sysctlbyname("hw.memsize", &mem, &len, null, 0) == 0 and mem >= 4 * 1024 * 1024 * 1024) {
+            return mem;
+        }
+        return 32 * 1024 * 1024 * 1024;
+    }
+
+    /// Exact per-layer arena capacity (with alignment headroom) for one dedicated MoE bank + dense weights + state/KV.
+    pub fn layerArenaBytes(pack: PackId, is_attn: bool) usize {
+        const moe_mib: usize = switch (pack) {
+            .hint8, .hint6 => 464,
+            .hint8e5 => 560,
+            .hint8e6 => 664,
+            .hint5 => 368,
+            .hint4 => 272,
+        };
+        const dense_mib: usize = if (is_attn) 96 else 64;
+        return (moe_mib + dense_mib) * 1024 * 1024;
+    }
+
+    pub fn totalArenaBytes(self: ServedLayerPlan) u64 {
+        return @as(u64, self.n_gdn) * @as(u64, self.gdn_arena_bytes) +
+            @as(u64, self.n_attn) * @as(u64, self.attn_arena_bytes);
+    }
+
+    pub fn load(allocator: std.mem.Allocator, io: std.Io, pack: PackId) !ServedLayerPlan {
+        var raw_n: usize = MAX_FULL_LAYERS;
+        var full_mask: [MAX_FULL_LAYERS]bool = @splat(false);
+        var src: PlanSource = .default_served_40;
+
+        if (std.c.getenv("JUDGE_CONFIG_JSON")) |path_z| {
+            const path = std.mem.span(path_z);
+            if (path.len > 0) {
+                src = .config_json;
+                const data = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(2 * 1024 * 1024));
+                defer allocator.free(data);
+                const parsed = try std.json.parseFromSlice(std.json.Value, allocator, data, .{});
+                defer parsed.deinit();
+                const root = switch (parsed.value) {
+                    .object => |o| o,
+                    else => return error.InvalidServedConfigJson,
+                };
+                const cfg_obj = if (root.get("text_config")) |tc| switch (tc) {
+                    .object => |o| o,
+                    else => root,
+                } else root;
+                const nhl_val = cfg_obj.get("num_hidden_layers") orelse return error.MissingNumHiddenLayers;
+                const nhl_i = switch (nhl_val) {
+                    .integer => |v| v,
+                    else => return error.InvalidNumHiddenLayers,
+                };
+                if (nhl_i <= 0 or nhl_i > MAX_FULL_LAYERS) return error.UnsupportedNumHiddenLayers;
+                raw_n = @intCast(nhl_i);
+                const interval: usize = if (cfg_obj.get("full_attention_interval")) |iv| switch (iv) {
+                    .integer => |v| if (v > 0) @intCast(v) else return error.InvalidFullAttnInterval,
+                    else => return error.InvalidFullAttnInterval,
+                } else SERVED_FULL_ATTN_INTERVAL;
+                if (cfg_obj.get("layer_types")) |lt_val| {
+                    const arr = switch (lt_val) {
+                        .array => |a| a.items,
+                        else => return error.InvalidLayerTypes,
+                    };
+                    if (arr.len < raw_n) return error.LayerTypesTooShort;
+                    for (0..raw_n) |li| {
+                        const s = switch (arr[li]) {
+                            .string => |st| st,
+                            else => return error.InvalidLayerTypeEntry,
+                        };
+                        if (std.mem.eql(u8, s, "full_attention")) {
+                            full_mask[li] = true;
+                        } else if (std.mem.eql(u8, s, "linear_attention")) {
+                            full_mask[li] = false;
+                        } else {
+                            return error.UnknownLayerType;
+                        }
+                    }
+                } else {
+                    for (0..raw_n) |li| {
+                        full_mask[li] = ((li + 1) % interval) == 0;
+                    }
+                }
+            }
+        }
+        if (src == .default_served_40) {
+            for (0..raw_n) |li| {
+                full_mask[li] = ((li + 1) % SERVED_FULL_ATTN_INTERVAL) == 0;
+            }
+        }
+
+        if (std.c.getenv("JUDGE_MAX_LAYERS")) |ml_z| {
+            const ml_s = std.mem.span(ml_z);
+            if (ml_s.len > 0) {
+                const ml = try std.fmt.parseInt(usize, ml_s, 10);
+                if (ml == 0 or ml > MAX_FULL_LAYERS) return error.InvalidMaxLayers;
+                if (ml < raw_n) raw_n = ml;
+            }
+        }
+
+        const ram = hostPhysicalRamBytes();
+        const budget: u64 = ram / 2;
+        const gdn_bytes = layerArenaBytes(pack, false);
+        const attn_bytes = layerArenaBytes(pack, true);
+
+        var fit_n: usize = 0;
+        var used: u64 = 128 * 1024 * 1024;
+        for (0..raw_n) |li| {
+            const need: u64 = if (full_mask[li]) attn_bytes else gdn_bytes;
+            if (used + need > budget) break;
+            used += need;
+            fit_n = li + 1;
+        }
+        if (fit_n < 4) return error.InsufficientHostRamForServedPlan;
+        // Keep a whole number of 4-layer served cycles whenever trimmed by RAM.
+        if (fit_n < raw_n and fit_n >= SERVED_FULL_ATTN_INTERVAL) {
+            fit_n = (fit_n / SERVED_FULL_ATTN_INTERVAL) * SERVED_FULL_ATTN_INTERVAL;
+        }
+
+        var n_gdn: usize = 0;
+        var n_attn: usize = 0;
+        for (0..fit_n) |li| {
+            if (full_mask[li]) n_attn += 1 else n_gdn += 1;
+        }
+        if (n_gdn == 0 or n_attn == 0) return error.ServedPlanRequiresBothGdnAndAttn;
+
+        return .{
+            .n_layers = fit_n,
+            .n_gdn = n_gdn,
+            .n_attn = n_attn,
+            .is_full_attn = full_mask,
+            .host_ram_bytes = ram,
+            .gdn_arena_bytes = gdn_bytes,
+            .attn_arena_bytes = attn_bytes,
+            .source = src,
+        };
+    }
+};
