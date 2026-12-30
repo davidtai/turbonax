@@ -904,17 +904,23 @@ QS_DEFINE_HINT4_DECODER(MoeHint5v2S16D16Decoder, HintV2PlaneLevels<5u>)
 QS_DEFINE_HINT4_DECODER(MoeHint6v2S16D16Decoder, HintV2PlaneLevels<6u>)
 QS_DEFINE_HINT4_DECODER(MoeHint3v2S16D16Decoder, HintV2PlaneLevels<3u>)
 
-struct MoeHint4v2S16D16MidFusedDecoder {
-    typedef MoeHint4G16Decoder<Hint4HalfBitsS16D16Levels> Impl;
-    typedef Hint4HalfBitsS16D16Levels Levels;
-    QS_STATIC_CONSTEXPR qs_u32 kPack = Impl::kPack;
-    QS_STATIC_CONSTEXPR QsReductionOrder kReductionOrder = Impl::kReductionOrder;
-    QS_STATIC_CONSTEXPR bool kFuseMidFwht = true;
-    QS_STATIC_CONSTEXPR qs_u32 kDecodeS1SmemBytes = 0u;
-    QS_STATIC_CONSTEXPR qs_u32 kDecodeS2SmemBytes = 64u + 9216u;
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
+// The same decoders with `MidFwht256` inside S2 (64 B of routes + 9,216 B of rotated activations).
+#define QS_DEFINE_HINT4_MID_FUSED_DECODER(NAME, LEVELS) \
+struct NAME { \
+    typedef MoeHint4G16Decoder<LEVELS> Impl; \
+    typedef LEVELS Levels; \
+    QS_STATIC_CONSTEXPR qs_u32 kPack = Impl::kPack; \
+    QS_STATIC_CONSTEXPR QsReductionOrder kReductionOrder = Impl::kReductionOrder; \
+    QS_STATIC_CONSTEXPR bool kFuseMidFwht = true; \
+    QS_STATIC_CONSTEXPR qs_u32 kDecodeS1SmemBytes = 0u; \
+    QS_STATIC_CONSTEXPR qs_u32 kDecodeS2SmemBytes = 64u + 9216u; \
+    template <typename CtxT> \
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } \
 };
+
+QS_DEFINE_HINT4_MID_FUSED_DECODER(MoeHint4v2S16D16MidFusedDecoder, Hint4HalfBitsS16D16Levels)
+QS_DEFINE_HINT4_MID_FUSED_DECODER(MoeHint3v2S16D16MidFusedDecoder, HintV2PlaneLevels<3u>)
+QS_DEFINE_HINT4_MID_FUSED_DECODER(MoeHint2v2G8M5MidFusedDecoder, HintV2PlaneLevels<2u>)
 
 /// oQ4e Affine Q4-G64 Routed Expert Decoder (`[E, N, K/8] u32`, `[E, N, K/64] bf16` scales & biases).
 struct MoeAffineQ4G64Decoder {
@@ -1430,9 +1436,9 @@ struct NAME { \
         QS_CONST_REF(Bindings) b, uint col, uint ns, uint k_dim, const device bfloat* x_row, \
         uint lane, thread float& out_g, thread float& out_u \
     ) { Impl::s1_gate_up_1tok(b, col, ns, k_dim, x_row, lane, out_g, out_u); } \
-    template <typename Bindings> \
+    template <typename Bindings, typename ActPtr> \
     static QS_DEVICE QS_FORCEINLINE float s2_shared_tot( \
-        QS_CONST_REF(Bindings) b, uint col, uint h_dim, uint ns, const device bfloat* act_row, \
+        QS_CONST_REF(Bindings) b, uint col, uint h_dim, uint ns, ActPtr act_row, \
         uint half_sg, uint sub \
     ) { return Impl::s2_shared_tot(b, col, h_dim, ns, act_row, half_sg, sub); } \
 };

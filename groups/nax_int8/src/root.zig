@@ -334,11 +334,11 @@ test "nax_int8: HINTv2 s16d16 exact spec hex literals, safe math mode, format fa
             }
         }
         const expected_unified: usize = switch (tc.fmt) {
-            .hint4v2_s16d16 => 7, // 4 (HINT8 shared incl. s2_mid) + 3 (served sh_hint6v2 for HINT6-E4-P4)
+            .hint4v2_s16d16 => 8, // 4 (HINT8 shared incl. s2_mid) + 4 (served sh_hint6v2 for HINT6-E4-P4 incl. s2_mid)
             .hint5v2_s16d16 => 3, // 3 (HINT8 shared)
             .hint6v2_s16d16 => 3, // 3 (HINT8 shared)
-            .hint3v2_s16d16 => 6, // 3 (HINT8 shared) + 3 (served sh_hint5v2 for HINT5-E3-P4)
-            .hint2v2_g8m5 => 6, // 3 (HINT8 shared) + 3 (served sh_hint4v2 for HINT4-E2-P4)
+            .hint3v2_s16d16 => 7, // 3 (HINT8 shared) + 4 (served sh_hint5v2 for HINT5-E3-P4 incl. s2_mid)
+            .hint2v2_g8m5 => 7, // 3 (HINT8 shared) + 4 (served sh_hint4v2 for HINT4-E2-P4 incl. s2_mid)
             .hint4l => unreachable,
         };
         try std.testing.expectEqual(expected_unified, unified_count);

@@ -8871,6 +8871,46 @@ test "moe unified parity: M=1 S2-fused MidFwht256 (HINT8-E4-P4) 0-ULP vs unfused
             enc_m5.end();
             _ = try cb_m5.commitAndWait();
         }
+
+        // INT8 shared weights have no selectors: a stray `ms_sdn` is refused at every row count, with Mid
+        // inside S2 (`M = 2, 4`) and without (`M = 5`).
+        const stray_ms_sdn = try sub.allocTensor(&.{ H_DIM, @divExact(V_NS, 16) }, .uint8);
+        for ([_]u32{ 2, 4, 5 }) |m_rows| {
+            for ([_]bool{ true, false }) |use_router| {
+                var cb_ms = try ctx.beginCommandBuffer(true);
+                var enc_ms = try cb_ms.beginCompute();
+                try std.testing.expectError(error.InvalidShape, moe_u.encodeMoeUnifiedVerify(ctx.dev, &pc, &enc_ms, .{
+                    .pack = .hint4v2_s16d16,
+                    .m_rows = m_rows,
+                    .k_dim = K_DIM,
+                    .h_dim = H_DIM,
+                    .inter = @intCast(V_INTER),
+                    .ns = @intCast(V_NS),
+                    .e_dim = E_TEST,
+                    .x_in = x_in,
+                    .r_logits = if (use_router) r_logits else null,
+                    .inds = inds_ver,
+                    .scores = scores_ver,
+                    .gate = gate_in,
+                    .w_gu_q = w_gu,
+                    .w_gu_ms = ms_gu,
+                    .w_gu_s = ws_gu,
+                    .w_sgu = w_sgu,
+                    .ws_sgu = ws_sgu,
+                    .w_dn_q = w_dn,
+                    .w_dn_ms = ms_dn,
+                    .w_dn_s = ws_dn,
+                    .w_sdn = w_sdn,
+                    .ms_sdn = stray_ms_sdn,
+                    .ws_sdn = ws_sdn,
+                    .sw_scratch_f32 = sw_ver,
+                    .act_scratch = act_ver,
+                    .out = out_ver,
+                }));
+                enc_ms.end();
+                _ = try cb_ms.commitAndWait();
+            }
+        }
         try std.testing.expectEqual(rt_after_prewarm, ctx.dev.runtimeCompileCount());
     }
 }
