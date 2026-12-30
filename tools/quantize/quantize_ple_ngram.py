@@ -234,6 +234,9 @@ def gptq_rows_gpu(w: np.ndarray, gram: np.ndarray, fmt: Fmt) -> np.ndarray:
     return fmt.pack(idx, sel, sc)
 
 
+_DEFAULT_GPTQ_ROWS_GPU = gptq_rows_gpu
+
+
 def row_objective(w: np.ndarray, v: np.ndarray, gram: np.ndarray) -> np.ndarray:
     d = np.asarray(v, dtype=np.float64) - np.asarray(w, dtype=np.float64)
     return np.einsum("rk,rk->r", d @ gram, d)
@@ -631,7 +634,7 @@ def _convert_spec(args, src: Source, fmt: Fmt, n_heads: int, grams: List[np.ndar
 
 
 def cmd_convert(args) -> int:
-    if not is_gpu_available():
+    if gptq_rows_gpu is _DEFAULT_GPTQ_ROWS_GPU and not is_gpu_available():
         raise SystemExit(
             "convert requires an Apple Silicon Metal GPU with MLX installed "
             "(pip install -r tools/quantize/requirements.txt). "
