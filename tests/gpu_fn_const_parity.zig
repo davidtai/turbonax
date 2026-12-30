@@ -6,7 +6,8 @@
 //!
 //!   Tier 1:
 //!   - Rank 1:  `NaxInt8GemvCore` (`encodeGemvFc` / `prewarmGemvFc`) at M=1, M=4, M=8
-//!   - Rank 3a: `RowExactAffineQmvCore` single Q8-G64 (`encodeQ8G64Fc` / `prewarmQ8G64Fc`) at M=1, M=8
+//!   - Rank 3a: `RowExactAffineQmvCore` single Q8-G64 (`encodeQ8G64Fc` / `prewarmQ8G64Fc`) at M=1, M=8;
+//!     after a prewarm of `Q8G64_KERNEL_ROWS`, M=1..16 at N=2048 and N=512 without a compile
 //!   - Rank 3b: `RowExactAffineQmvCore` Group4 Q8-G64 M=1 only (`encodeGroup4Q8G64Fc` / `prewarmGroup4Q8G64M1Fc`)
 //!   - Rank 6:  `GdnDecode1DispCore` `tl=1` (`encodeDecode1DispStridedFc` / `prewarmDecode1DispTl1Fc`)
 //!
