@@ -166,42 +166,63 @@ fn cpuFwht256BlockF64(v: *[256]f64) void {
     for (v) |*e| e.* *= 0.0625; // 1 / sqrt(256) = 1/16
 }
 
-// Embedded `#301` (`35d5dd3dabb5dcc3001371d6df5c957e33297681`) `unpack_lut_moe` golden level tables.
-// Regenerable verbatim on `main` (`35d5dd3dabb5dcc3001371d6df5c957e33297681`) via:
+// Embedded `#301` (`35d5dd3dabb5dcc3001371d6df5c957e33297681` / `101c56a3` HINT2) `unpack_lut_moe` golden level tables.
+// Regenerable verbatim on `main` (`35d5dd3dabb5dcc3001371d6df5c957e33297681`) for b in (3,4,5,6) via:
 //   python3 -c 'import numpy as np; from tools.quantize.formats.formula_lut import HINT_V2_TABLES;
 //   from tools.quantize.formats.block_lut import pack_codes_b256_plane, unpack_lut_moe;
 //   for b in (3,4,5,6):
 //     nc=1<<b; c=np.zeros((1,256,256),np.uint8); c[0,:,:nc]=np.arange(nc);
 //     q,_=unpack_lut_moe(pack_codes_b256_plane(c,b),np.repeat(np.arange(256,dtype=np.uint8)[:,None],16,1)[None],np.ones((1,256,1),np.float32),16,HINT_V2_TABLES[b].table(),b);
 //     open(f"tests/testdata/hint{b}v2_301_decode_packed.bin","wb").write(q[0,:,:nc].astype(np.int8).tobytes())'
+// and for HINT2 (`b=2, G8, 4s x 8d`, `101c56a3`) via `HINT2V2_TABLE.table().astype(np.int8).tobytes()`.
+const DECODER_301_HINT2_BYTES = @embedFile("testdata/hint2v2_301_decode_packed.bin");
 const DECODER_301_HINT4_BYTES = @embedFile("testdata/hint4v2_301_decode_packed.bin");
 const DECODER_301_HINT5_BYTES = @embedFile("testdata/hint5v2_301_decode_packed.bin");
 const DECODER_301_HINT6_BYTES = @embedFile("testdata/hint6v2_301_decode_packed.bin");
 
+// Real `#301` (`101c56a3`, merged in `main e0f2f941`) packed bytes golden for HINT2 (`E=1, N=2, K=512`,
+// 4 blocks = 128 G8 groups, all 128 `(sel, code)` pairs, odd 20B block & 40B row strides):
+//   `[0..256)` = `pack_codes_b256_plane`, `[256..336)` = `pack_mscales_g8_m5`, `[336..1360)` = `decode_packed` int8.
+// Feeds raw `#301` bytes to the GPU without using the test packer. Regenerable verbatim at `101c56a3` / `main` via:
+//   python3 -c 'import numpy as np; from tools.quantize.formats.formula_lut import HINT_V2_TABLES;
+//   from tools.quantize.formats.block_lut import pack_codes_b256_plane, pack_mscales_g8_m5;
+//   from tools.quantize.hint_v2 import decode_packed;
+//   g=np.arange(64,dtype=np.uint8); r=np.arange(2,dtype=np.uint8)[:,None]; s=((r*19+g*7+3)&31)[None];
+//   c=(((np.arange(8,dtype=np.uint8)+g[:,None]+r[:,None,0:1]*3)&3).reshape(2,512))[None];
+//   w=pack_codes_b256_plane(c,2); m=pack_mscales_g8_m5(s);
+//   q=decode_packed(w,m,HINT_V2_TABLES[2].table(),2,stacked=True);
+//   open("tests/testdata/hint2v2_301_packed_golden.bin","wb").write(w.tobytes()+m.tobytes()+q.astype(np.int8).tobytes())'
+const PACKED_301_HINT2_BYTES = @embedFile("testdata/hint2v2_301_packed_golden.bin");
+const PACKED_301_HINT2_SHA256 = "e945d5985989ac1e873aed97edcf3a9f7968a003e1bbfaeafc091343bc3cd7e3";
+
+const DECODER_301_HINT2_SHA256 = "e69cecb6748a8ff712b2b0082796c9d27fe0e279f5e1baf8e787066a50cac90f";
 const DECODER_301_HINT4_SHA256 = "0e7a84528fea7ce9a4a66a2f9001367d61b5b54fcf74aed8bb216321232f629e";
 const DECODER_301_HINT5_SHA256 = "a50643c4eff5a3370f5ec71e71a6bb5d84c75056feb6d39565285c9edb389c49";
 const DECODER_301_HINT6_SHA256 = "f1d4fe8d38b5f297f87ab8d6604bcb7e40060e5a5776946ec65fb16e0a86b8b5";
 
+const DECODER_301_HINT2_I8: *const [128]i8 = @ptrCast(DECODER_301_HINT2_BYTES);
 const DECODER_301_HINT4_I8: *const [4096]i8 = @ptrCast(DECODER_301_HINT4_BYTES);
 const DECODER_301_HINT5_I8: *const [8192]i8 = @ptrCast(DECODER_301_HINT5_BYTES);
 const DECODER_301_HINT6_I8: *const [16384]i8 = @ptrCast(DECODER_301_HINT6_BYTES);
 
 const ALL_HINTV2_PACKS = [_]moe_u.Pack{
+    .hint2v2_g8m5,
     .hint4v2_s16d16,
     .hint5v2_s16d16,
     .hint6v2_s16d16,
 };
 
 fn isHint4(pack: moe_u.Pack) bool {
-    return pack == .hint4l or pack == .hint4v2_s16d16 or pack == .hint5v2_s16d16 or pack == .hint6v2_s16d16;
+    return pack == .hint4l or pack == .hint2v2_g8m5 or pack == .hint4v2_s16d16 or pack == .hint5v2_s16d16 or pack == .hint6v2_s16d16;
 }
 
 fn isHint4M8(pack: moe_u.Pack) bool {
-    return pack == .hint4v2_s16d16 or pack == .hint5v2_s16d16 or pack == .hint6v2_s16d16;
+    return pack == .hint2v2_g8m5 or pack == .hint4v2_s16d16 or pack == .hint5v2_s16d16 or pack == .hint6v2_s16d16;
 }
 
 fn packBits(pack: moe_u.Pack) usize {
     return switch (pack) {
+        .hint2v2_g8m5 => 2,
         .hint4l, .hint4v2_s16d16 => 4,
         .hint5v2_s16d16 => 5,
         .hint6v2_s16d16 => 6,
@@ -213,6 +234,15 @@ fn packNumCodes(pack: moe_u.Pack) usize {
     return @as(usize, 1) << @intCast(packBits(pack));
 }
 
+fn packNumSels(pack: moe_u.Pack) usize {
+    return switch (pack) {
+        .hint2v2_g8m5 => 32,
+        .hint4l => 16,
+        .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => 256,
+        else => unreachable,
+    };
+}
+
 fn packBlockBytes(pack: moe_u.Pack) usize {
     return 32 * packBits(pack);
 }
@@ -221,10 +251,73 @@ fn packWeightBytesPerRow(pack: moe_u.Pack, dim: usize) usize {
     return (dim * packBits(pack)) / 8;
 }
 
+fn packMsLastDim(pack: moe_u.Pack, dim: usize) usize {
+    return switch (pack) {
+        .hint2v2_g8m5 => (dim / 256) * 20,
+        .hint4l => dim / 256,
+        .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => dim / 16,
+        else => unreachable,
+    };
+}
+
+fn writePackedMScale(pack: moe_u.Pack, ms_row: []u8, k: usize, sel: u8) void {
+    switch (pack) {
+        .hint2v2_g8m5 => {
+            const blk = k / 256;
+            const g8 = (k % 256) / 8; // 0..31
+            const blk_off = blk * 20;
+            const sub = g8 >> 1; // 0..15
+            const lo_nib: u8 = sel & 0xF;
+            if ((g8 & 1) == 0) {
+                ms_row[blk_off + sub] = (ms_row[blk_off + sub] & 0xF0) | lo_nib;
+            } else {
+                ms_row[blk_off + sub] = (ms_row[blk_off + sub] & 0x0F) | (lo_nib << 4);
+            }
+            const hi_byte_idx = blk_off + 16 + (g8 >> 3);
+            const bit_mask: u8 = @as(u8, 1) << @intCast(g8 & 7);
+            if (((sel >> 4) & 1) != 0) {
+                ms_row[hi_byte_idx] |= bit_mask;
+            } else {
+                ms_row[hi_byte_idx] &= ~bit_mask;
+            }
+        },
+        .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => {
+            ms_row[k / 16] = sel;
+        },
+        else => unreachable,
+    }
+}
+
+fn readPackedMScale(pack: moe_u.Pack, ms_row: []const u8, k: usize) usize {
+    return switch (pack) {
+        .hint2v2_g8m5 => blk2: {
+            const blk = k / 256;
+            const g8 = (k % 256) / 8;
+            const blk_off = blk * 20;
+            const sub = g8 >> 1;
+            const lo_byte = ms_row[blk_off + sub];
+            const lo_nib: u8 = if ((g8 & 1) == 0) (lo_byte & 0xF) else (lo_byte >> 4);
+            const hi_bit: u8 = (ms_row[blk_off + 16 + (g8 >> 3)] >> @intCast(g8 & 7)) & 1;
+            break :blk2 @as(usize, lo_nib | (hi_bit << 4));
+        },
+        .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => ms_row[k / 16],
+        else => unreachable,
+    };
+}
+
 fn writePackedCode(pack: moe_u.Pack, w_row: []u8, k: usize, code: u8) void {
     const blk = k / 256;
     const j = k % 256;
     const blk_off = blk * packBlockBytes(pack);
+    if (pack == .hint2v2_g8m5) {
+        const sub = j >> 4;
+        const l = j & 15;
+        const byte_off = ((l >> 3) & 1) | (((l >> 2) & 1) << 1);
+        const sh: u3 = @intCast((l & 3) * 2);
+        const idx = blk_off + sub * 4 + byte_off;
+        w_row[idx] = (w_row[idx] & ~(@as(u8, 3) << sh)) | ((code & 3) << sh);
+        return;
+    }
     const lo_idx = blk_off + (j >> 1);
     const lo_nib: u8 = code & 0xF;
     if ((j & 1) == 0) {
@@ -259,6 +352,13 @@ fn readPackedCode(pack: moe_u.Pack, w_row: []const u8, k: usize) u8 {
     const blk = k / 256;
     const j = k % 256;
     const blk_off = blk * packBlockBytes(pack);
+    if (pack == .hint2v2_g8m5) {
+        const sub = j >> 4;
+        const l = j & 15;
+        const byte_off = ((l >> 3) & 1) | (((l >> 2) & 1) << 1);
+        const sh: u3 = @intCast((l & 3) * 2);
+        return (w_row[blk_off + sub * 4 + byte_off] >> sh) & 3;
+    }
     const lo_byte = w_row[blk_off + (j >> 1)];
     const lo_nib: u8 = if ((j & 1) == 0) (lo_byte & 0xF) else (lo_byte >> 4);
     return switch (pack) {
@@ -279,6 +379,7 @@ fn readPackedCode(pack: moe_u.Pack, w_row: []const u8, k: usize) u8 {
 fn cpuHint4Level(pack: moe_u.Pack, sel: usize, code: usize) f64 {
     return switch (pack) {
         .hint4l => @floatFromInt(HINT4_LUT_G16_CPU[(sel & 0xF) * 16 + (code & 0xF)]),
+        .hint2v2_g8m5 => @floatFromInt(DECODER_301_HINT2_I8[(sel & 0x1F) * 4 + (code & 0x3)]),
         .hint4v2_s16d16 => @floatFromInt(DECODER_301_HINT4_I8[(sel & 0xFF) * 16 + (code & 0xF)]),
         .hint5v2_s16d16 => @floatFromInt(DECODER_301_HINT5_I8[(sel & 0xFF) * 32 + (code & 0x1F)]),
         .hint6v2_s16d16 => @floatFromInt(DECODER_301_HINT6_I8[(sel & 0xFF) * 64 + (code & 0x3F)]),
@@ -295,9 +396,11 @@ fn verifySha256Hex(bytes: []const u8, expected: []const u8) !void {
     try std.testing.expectEqualStrings(expected, &got);
 }
 
-const cpuHalfBitsShiftTableF64 = @import("hint_v2_oracle_f64.zig").cpuHalfBitsShiftTableF64;
+const cpuHalfBitsShiftTableF64 = @import("hint_v2_oracle_f64.zig").cpuHalfBitsShiftTableGridF64;
 
-test "moe unified parity: HINT4/5/6 s16d16 f64 table() + f32 FMA == #301 decode_packed int8 levels + signed-zero counts" {
+test "moe unified parity: HINT2/4/5/6 f64 table() + f32 FMA == #301 decode_packed int8 levels + signed-zero counts" {
+    try verifySha256Hex(DECODER_301_HINT2_BYTES, DECODER_301_HINT2_SHA256);
+    try verifySha256Hex(PACKED_301_HINT2_BYTES, PACKED_301_HINT2_SHA256);
     try verifySha256Hex(DECODER_301_HINT4_BYTES, DECODER_301_HINT4_SHA256);
     try verifySha256Hex(DECODER_301_HINT5_BYTES, DECODER_301_HINT5_SHA256);
     try verifySha256Hex(DECODER_301_HINT6_BYTES, DECODER_301_HINT6_SHA256);
@@ -307,6 +410,8 @@ test "moe unified parity: HINT4/5/6 s16d16 f64 table() + f32 FMA == #301 decode_
         bits: u32,
         step: u16,
         off: u16,
+        n_scale: usize,
+        n_shift: usize,
         b_off: usize,
         dm_bp: usize,
         k_scale: f32,
@@ -314,31 +419,53 @@ test "moe unified parity: HINT4/5/6 s16d16 f64 table() + f32 FMA == #301 decode_
         expected_neg_zeros: usize,
     };
     const specs = [_]WidthSpec{
-        .{ .pack = .hint4v2_s16d16, .bits = 4, .step = 384, .off = 192, .b_off = 13, .dm_bp = 18, .k_scale = 0x1.0f06b0p+14, .k_shift = 0x1.4a1c1ep+0, .expected_neg_zeros = 16 },
-        .{ .pack = .hint5v2_s16d16, .bits = 5, .step = 212, .off = 80, .b_off = 17, .dm_bp = 12, .k_scale = 0x1.7e9caap+13, .k_shift = 0x1.cfb9c8p-1, .expected_neg_zeros = 36 },
-        .{ .pack = .hint6v2_s16d16, .bits = 6, .step = 104, .off = 40, .b_off = 18, .dm_bp = 8, .k_scale = 0x1.7f7e50p+13, .k_shift = 0x1.4099bap-1, .expected_neg_zeros = 75 },
+        .{ .pack = .hint2v2_g8m5, .bits = 2, .step = 1792, .off = 1536, .n_scale = 4, .n_shift = 8, .b_off = 3, .dm_bp = 44, .k_scale = 0x1.77b426p+15, .k_shift = 0x1.623c24p+2, .expected_neg_zeros = 0 },
+        .{ .pack = .hint4v2_s16d16, .bits = 4, .step = 384, .off = 192, .n_scale = 16, .n_shift = 16, .b_off = 13, .dm_bp = 18, .k_scale = 0x1.0f06b0p+14, .k_shift = 0x1.4a1c1ep+0, .expected_neg_zeros = 16 },
+        .{ .pack = .hint5v2_s16d16, .bits = 5, .step = 212, .off = 80, .n_scale = 16, .n_shift = 16, .b_off = 17, .dm_bp = 12, .k_scale = 0x1.7e9caap+13, .k_shift = 0x1.cfb9c8p-1, .expected_neg_zeros = 36 },
+        .{ .pack = .hint6v2_s16d16, .bits = 6, .step = 104, .off = 40, .n_scale = 16, .n_shift = 16, .b_off = 18, .dm_bp = 8, .k_scale = 0x1.7f7e50p+13, .k_shift = 0x1.4099bap-1, .expected_neg_zeros = 75 },
     };
     for (specs) |sp| {
         const nc = packNumCodes(sp.pack);
         const hnc = nc / 2;
+        const n_sel = sp.n_scale * sp.n_shift;
+        const nd_m1_f: f32 = @floatFromInt(sp.n_shift - 1);
         var neg_zero_cnt: usize = 0;
-        for (0..256) |sel| for (0..nc) |code| {
-            const f64_lvl = try cpuHalfBitsShiftTableF64(sp.bits, sp.step, sp.off, sp.b_off, sp.dm_bp, sel, code);
+        for (0..n_sel) |sel| for (0..nc) |code| {
+            const f64_lvl = try cpuHalfBitsShiftTableF64(sp.bits, sp.step, sp.off, sp.n_scale, sp.n_shift, sp.b_off, sp.dm_bp, sel, code);
             const golden_f64 = cpuHint4Level(sp.pack, sel, code);
             try std.testing.expectEqual(@as(f64, @floatFromInt(f64_lvl)), golden_f64);
 
             const bits: u16 = @intCast(((code & (hnc - 1)) * sp.step + sp.off) | (if ((code & hnc) != 0) @as(usize, 0x8000) else 0));
             const h: f32 = @as(f16, @bitCast(bits));
-            const s: f32 = @as(f32, @floatFromInt((sel & 0xF) + sp.b_off)) * sp.k_scale;
-            const d: f32 = @mulAdd(f32, @floatFromInt(sel >> 4), 2.0 * sp.k_shift, -15.0 * sp.k_shift);
+            const s: f32 = @as(f32, @floatFromInt((sel % sp.n_scale) + sp.b_off)) * sp.k_scale;
+            const d: f32 = @mulAdd(f32, @floatFromInt(sel / sp.n_scale), 2.0 * sp.k_shift, -nd_m1_f * sp.k_shift);
             const v: f32 = @mulAdd(f32, h, s, d);
             const raw: f32 = @round(v);
             if (@as(u32, @bitCast(raw)) == 0x8000_0000) neg_zero_cnt += 1;
             const canon: f32 = raw + 0.0;
             const want: f32 = @floatCast(golden_f64);
             try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(canon)));
+            if (sp.expected_neg_zeros == 0) {
+                try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(raw)));
+            }
         };
         try std.testing.expectEqual(sp.expected_neg_zeros, neg_zero_cnt);
+    }
+
+    // Cross-check `#301` (`101c56a3`) real packed bytes (`E=1, N=2, K=512`, 4 blocks = 128 G8 groups,
+    // odd 20B block & 40B row strides) against our host reader so test packers cannot drift from `#301`.
+    const g_w = PACKED_301_HINT2_BYTES[0..256];
+    const g_m = PACKED_301_HINT2_BYTES[256..336];
+    const g_q: *const [1024]i8 = @ptrCast(PACKED_301_HINT2_BYTES[336..1360]);
+    for (0..2) |n| {
+        const w_row = g_w[n * 128 ..][0..128];
+        const m_row = g_m[n * 40 ..][0..40];
+        for (0..512) |k| {
+            const sel = readPackedMScale(.hint2v2_g8m5, m_row, k);
+            const code = readPackedCode(.hint2v2_g8m5, w_row, k);
+            const got: i8 = DECODER_301_HINT2_I8[sel * 4 + code];
+            try std.testing.expectEqual(g_q[n * 512 + k], got);
+        }
     }
 }
 
@@ -360,18 +487,33 @@ fn cpuDotHint4lG16F64(
     for (0..nb) |blk| {
         const scale: f64 = @floatCast(ws_row[blk]);
         var blk_sum: f64 = 0.0;
-        for (0..16) |sub| {
-            const sel: usize = switch (ms_row) {
-                .u64_packed => |s| @intCast((s[blk] >> @as(u6, @intCast(sub * 4))) & 0xF),
-                .u8_bytes => |s| s[blk * 16 + sub],
-            };
-            const k0 = blk * 256 + sub * 16;
-            for (0..16) |j| {
-                const k = k0 + j;
-                const code: usize = readPackedCode(pack, w_row, k);
-                const w_val = cpuHint4Level(pack, sel, code);
-                const x_val: f64 = @floatCast(qs.bf16ToF32(x_bf16[k]));
-                blk_sum += w_val * x_val;
+        if (pack == .hint2v2_g8m5) {
+            const ms_b = ms_row.u8_bytes;
+            for (0..32) |g8| {
+                const k0 = blk * 256 + g8 * 8;
+                const sel = readPackedMScale(.hint2v2_g8m5, ms_b, k0);
+                for (0..8) |j| {
+                    const k = k0 + j;
+                    const code: usize = readPackedCode(pack, w_row, k);
+                    const w_val = cpuHint4Level(pack, sel, code);
+                    const x_val: f64 = @floatCast(qs.bf16ToF32(x_bf16[k]));
+                    blk_sum += w_val * x_val;
+                }
+            }
+        } else {
+            for (0..16) |sub| {
+                const sel: usize = switch (ms_row) {
+                    .u64_packed => |s| @intCast((s[blk] >> @as(u6, @intCast(sub * 4))) & 0xF),
+                    .u8_bytes => |s| s[blk * 16 + sub],
+                };
+                const k0 = blk * 256 + sub * 16;
+                for (0..16) |j| {
+                    const k = k0 + j;
+                    const code: usize = readPackedCode(pack, w_row, k);
+                    const w_val = cpuHint4Level(pack, sel, code);
+                    const x_val: f64 = @floatCast(qs.bf16ToF32(x_bf16[k]));
+                    blk_sum += w_val * x_val;
+                }
             }
         }
         total += blk_sum * scale;
@@ -455,9 +597,10 @@ fn cpuHint4lMoeS2RowRef(
             if (exp_id >= E_TEST) continue;
             const sc: f64 = @floatCast(qs.bf16ToF32(scores[t]));
             const row = @as(usize, exp_id) * H_DIM + col;
+            const ms_d_stride = packMsLastDim(pack, inter);
             const ms_d: Hint4MsSlice = switch (ms_dn) {
                 .u64_packed => |sl| .{ .u64_packed = sl[row * nb_i ..][0..nb_i] },
-                .u8_bytes => |sl| .{ .u8_bytes = sl[row * (inter / 16) ..][0 .. inter / 16] },
+                .u8_bytes => |sl| .{ .u8_bytes = sl[row * ms_d_stride ..][0..ms_d_stride] },
             };
             const d = cpuDotHint4lG16F64(
                 pack,
@@ -518,13 +661,14 @@ fn cpuHint4lMoe1RowRef(
         for (0..inter) |col| {
             const row_g = @as(usize, exp_id) * gu_n_tot + col;
             const row_u = row_g + inter;
+            const ms_g_stride = packMsLastDim(pack, K_DIM);
             const ms_g: Hint4MsSlice = switch (ms_gu) {
                 .u64_packed => |sl| .{ .u64_packed = sl[row_g * NB_K ..][0..NB_K] },
-                .u8_bytes => |sl| .{ .u8_bytes = sl[row_g * (K_DIM / 16) ..][0 .. K_DIM / 16] },
+                .u8_bytes => |sl| .{ .u8_bytes = sl[row_g * ms_g_stride ..][0..ms_g_stride] },
             };
             const ms_u: Hint4MsSlice = switch (ms_gu) {
                 .u64_packed => |sl| .{ .u64_packed = sl[row_u * NB_K ..][0..NB_K] },
-                .u8_bytes => |sl| .{ .u8_bytes = sl[row_u * (K_DIM / 16) ..][0 .. K_DIM / 16] },
+                .u8_bytes => |sl| .{ .u8_bytes = sl[row_u * ms_g_stride ..][0..ms_g_stride] },
             };
             const g_val = cpuDotHint4lG16F64(
                 pack,
@@ -1288,6 +1432,10 @@ test "moe unified parity: HINT8 shared expert 0-ULP vs encodeGemv under cancelin
     }
 }
 
+test "moe unified parity: HINT2v2 g8m5 M=1 == #301 CPU decode + M=2..16 verify Form-2 0-ULP + fail-closed M" {
+    try expectHint4PackParity(.hint2v2_g8m5);
+}
+
 test "moe unified parity: HINT4L M=1 == served Hint4lDecode + M=2..16 verify Form-2 0-ULP + fail-closed M" {
     try expectHint4PackParity(.hint4l);
 }
@@ -1328,8 +1476,9 @@ fn expectHint4PackParity(pack: moe_u.Pack) !void {
 
     const w_gu_rb = packWeightBytesPerRow(pack, K_DIM);
     const w_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER, @intCast(w_gu_rb) }, .uint8);
+    const ms_gu_d = packMsLastDim(pack, K_DIM);
     const ms_gu = if (isHint4M8(pack))
-        try arena.allocTensor(&.{ E_TEST, 2 * INTER, K_DIM / 16 }, .uint8)
+        try arena.allocTensor(&.{ E_TEST, 2 * INTER, @intCast(ms_gu_d) }, .uint8)
     else
         try arena.allocTensor(&.{ E_TEST, 2 * INTER, NB_K }, .uint64);
     const ws_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER, NB_K }, .float32);
@@ -1338,8 +1487,9 @@ fn expectHint4PackParity(pack: moe_u.Pack) !void {
 
     const w_dn_rb = packWeightBytesPerRow(pack, INTER);
     const w_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, @intCast(w_dn_rb) }, .uint8);
+    const ms_dn_d = packMsLastDim(pack, INTER);
     const ms_dn = if (isHint4M8(pack))
-        try arena.allocTensor(&.{ E_TEST, H_DIM, INTER / 16 }, .uint8)
+        try arena.allocTensor(&.{ E_TEST, H_DIM, @intCast(ms_dn_d) }, .uint8)
     else
         try arena.allocTensor(&.{ E_TEST, H_DIM, NB_I }, .uint64);
     const ws_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, NB_I }, .float32);
@@ -1424,6 +1574,52 @@ fn expectHint4PackParity(pack: moe_u.Pack) !void {
         @memcpy(ref_routed_act[r * TOPK * INTER ..][0 .. TOPK * INTER], act_s[0 .. TOPK * INTER]);
         @memcpy(ref_shared_act[r * NS_DIM ..][0..NS_DIM], act_s[TOPK * INTER ..][0..NS_DIM]);
         @memcpy(ref_out[r * H_DIM ..][0..H_DIM], dec.out.payload());
+
+        if (r < 2 and isHint4M8(pack)) {
+            var row: HintV2M1Row = .{
+                .pack = pack,
+                .inter = INTER,
+                .ns = NS_DIM,
+                .x = x_all.hostSlice(u16).?[r * K_DIM ..][0..K_DIM],
+                .inds = inds_all.hostSlice(u32).?[r * TOPK ..][0..TOPK],
+                .scores = scores_all.hostSlice(u16).?[r * TOPK ..][0..TOPK],
+                .gate = gate_all.hostSlice(u16).?[r],
+                .w_gu = w_gu.hostSlice(u8).?,
+                .ms_gu = ms_gu.hostSlice(u8).?,
+                .ws_gu = ws_gu.hostSlice(f32).?,
+                .w_sgu = w_sgu.hostSlice(i8).?,
+                .ws_sgu = ws_sgu.hostSlice(f32).?,
+                .w_dn = w_dn.hostSlice(u8).?,
+                .ms_dn = ms_dn.hostSlice(u8).?,
+                .ws_dn = ws_dn.hostSlice(f32).?,
+                .w_sdn = w_sdn.hostSlice(i8).?,
+                .ws_sdn = ws_sdn.hostSlice(f32).?,
+                .sw = dec.sw_view.hostSlice(f32).?,
+                .act = act_s,
+                .out = dec.out.payload(),
+            };
+            try expectHintV2M1Exact(row, "decode");
+            if (r == 0) {
+                // Each step must see one wrong value.
+                const bad_sw = try std.testing.allocator.dupe(f32, row.sw);
+                defer std.testing.allocator.free(bad_sw);
+                bad_sw[std.sort.argMax(f32, bad_sw[0 .. TOPK * INTER], {}, std.sort.asc(f32)).?] *= 1.0 + 1.0 / 256.0;
+                row.sw = bad_sw;
+                try std.testing.expectError(error.HintV2SwigluMismatch, expectHintV2M1Exact(row, "planted SwiGLU error"));
+                row.sw = dec.sw_view.hostSlice(f32).?;
+                const bad_act = try std.testing.allocator.dupe(u16, act_s);
+                defer std.testing.allocator.free(bad_act);
+                bad_act[7] ^= 1;
+                row.act = bad_act;
+                try std.testing.expectError(error.HintV2RotationMismatch, expectHintV2M1Exact(row, "planted rotation error"));
+                row.act = act_s;
+                const bad_out = try std.testing.allocator.dupe(u16, dec.out.payload());
+                defer std.testing.allocator.free(bad_out);
+                bad_out[7] ^= 1;
+                row.out = bad_out;
+                try std.testing.expectError(error.HintV2Stage2Mismatch, expectHintV2M1Exact(row, "planted output error"));
+            }
+        }
     }
     if (pack == .hint4l) { // the recorded hashes of the served HINT4L outputs
         try n4.expectSliceKey(u16, "moe_h4_main_routed_act", ref_routed_act);
@@ -1473,49 +1669,24 @@ fn expectHint4PackParity(pack: moe_u.Pack) !void {
                 cpu_shared,
                 cpu_out,
             );
-            try verifyBf16AgainstF64Oracle(
-                ref_routed_act[r * TOPK * INTER ..][0 .. TOPK * INTER],
-                cpu_routed,
-                1,
-                1e-3,
-                1e-4,
-                "hint4l_m1_cpu_s1_routed",
-            );
-            try verifyBf16AgainstF64Oracle(
-                ref_shared_act[r * NS_DIM ..][0..NS_DIM],
-                cpu_shared,
-                1,
-                1e-3,
-                1e-4,
-                "hint4l_m1_cpu_s1_shared",
-            );
-            if (isHint4M8(pack)) {
-                // Feed GPU's exact S1 output bits into exact-order f32 S2 reference (0 ULP),
-                // avoiding S1 1-ULP amplification in nearly cancelling S2 sums.
-                var differ: usize = 0;
-                for (ref_out[r * H_DIM ..][0..H_DIM], 0..) |got, col| {
-                    const want = cpuHint4v2S2ExactOrderBf16(
-                        pack,
-                        INTER,
-                        NS_DIM,
-                        ref_routed_act[r * TOPK * INTER ..][0 .. TOPK * INTER],
-                        ref_shared_act[r * NS_DIM ..][0..NS_DIM],
-                        inds_all.hostSlice(u32).?[r * TOPK ..][0..TOPK],
-                        scores_all.hostSlice(u16).?[r * TOPK ..][0..TOPK],
-                        gate_all.hostSlice(u16).?[r],
-                        w_dn.hostSlice(u8).?,
-                        ms_dn.hostSlice(u8).?,
-                        ws_dn.hostSlice(f32).?,
-                        w_sdn.hostSlice(i8).?,
-                        ws_sdn.hostSlice(f32).?,
-                        col,
-                        .kernel,
-                    );
-                    differ += @intFromBool(got != want);
-                }
-                if (differ > 0) std.debug.print("  [S2 EXACT {t}] row {d}: {d} of {d} values differ\n", .{ pack, r, differ, H_DIM });
-                try std.testing.expectEqual(@as(usize, 0), differ);
-            } else {
+            // The HINTv2 formats are checked step by step in the loop above (`expectHintV2M1Exact`).
+            if (!isHint4M8(pack)) {
+                try verifyBf16AgainstF64Oracle(
+                    ref_routed_act[r * TOPK * INTER ..][0 .. TOPK * INTER],
+                    cpu_routed,
+                    1,
+                    1e-3,
+                    1e-4,
+                    "hint4l_m1_cpu_s1_routed",
+                );
+                try verifyBf16AgainstF64Oracle(
+                    ref_shared_act[r * NS_DIM ..][0..NS_DIM],
+                    cpu_shared,
+                    1,
+                    1e-3,
+                    1e-4,
+                    "hint4l_m1_cpu_s1_shared",
+                );
                 try verifyBf16AgainstF64Oracle(
                     ref_out[r * H_DIM ..][0..H_DIM],
                     cpu_out,
@@ -2560,7 +2731,7 @@ fn fillCancelingSumHintPlane(comptime bits: u32, w_gu: []u8, w_dn: []u8, seed: u
     }
 }
 
-test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HINT4L, HINT4v2, HINT5v2, HINT6v2, oQ4e (N8)" {
+test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HINT4L, HINT2v2, HINT4v2, HINT5v2, HINT6v2, oQ4e (N8)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (!isNaxMetal(&ctx)) return error.SkipZigTest;
@@ -2569,7 +2740,7 @@ test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HI
     const NS_T: usize = 256;
     const NB_S_T: usize = NS_T / 256;
     const M_MAX_T: usize = 12;
-    const packs = [_]moe_u.Pack{ .hint8, .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16, .oq4e };
+    const packs = [_]moe_u.Pack{ .hint8, .hint4l, .hint2v2_g8m5, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16, .oq4e };
 
     var arena = try ctx.createArena(wholeStepTestArenaBytes(&packs, E_TEST, INTER_T, H_DIM, K_DIM));
     defer arena.deinit();
@@ -2591,6 +2762,10 @@ test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HI
     const h4_ms_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, NB_I }, .uint64);
     const h4_m8_ms_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, INTER_T / 16 }, .uint8);
     const h4_ws_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, NB_I }, .float32);
+    const h2_w_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER_T, K_DIM / 4 }, .uint8);
+    const h2_ms_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER_T, NB_K * 20 }, .uint8);
+    const h2_w_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, INTER_T / 4 }, .uint8);
+    const h2_ms_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, NB_I * 20 }, .uint8);
 
     const h8_w_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER_T, K_DIM }, .int8);
     const h8_ws_gu = try arena.allocTensor(&.{ E_TEST, NB_K, 2 * INTER_T }, .float32);
@@ -2634,6 +2809,10 @@ test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HI
     fillU64(h4_ms_dn.hostSlice(u64).?, 0xF107);
     fillU8(h4_m8_ms_dn.hostSlice(u8).?, 0xF124);
     fillF32(h4_ws_dn.hostSlice(f32).?, 0xF108, 0.01);
+    fillU8(h2_w_gu.hostSlice(u8).?, 0xF125);
+    fillU8(h2_ms_gu.hostSlice(u8).?, 0xF126);
+    fillU8(h2_w_dn.hostSlice(u8).?, 0xF127);
+    fillU8(h2_ms_dn.hostSlice(u8).?, 0xF128);
     fillI8(h8_w_gu.hostSlice(i8).?, 0xF109);
     fillF32(h8_ws_gu.hostSlice(f32).?, 0xF10A, 0.01);
     fillI8(h8_w_dn.hostSlice(i8).?, 0xF10B);
@@ -2734,14 +2913,20 @@ test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HI
                 .inds = try inds_all.sliceDim0(r * TOPK, TOPK),
                 .w_q = switch (pk) {
                     .hint4l, .hint4v2_s16d16 => h4_w_gu,
+                    .hint2v2_g8m5 => h2_w_gu,
                     .hint5v2_s16d16 => h5_w_gu,
                     .hint6v2_s16d16 => h6_w_gu,
                     .hint8 => h8_w_gu,
                     .oq4e => oq_w_gu_q,
                 },
-                .w_ms = if (isHint4(pk)) (if (isHint4M8(pk)) h4_m8_ms_gu else h4_ms_gu) else null,
+                .w_ms = switch (pk) {
+                    .hint4l => h4_ms_gu,
+                    .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => h4_m8_ms_gu,
+                    .hint2v2_g8m5 => h2_ms_gu,
+                    else => null,
+                },
                 .w_s = switch (pk) {
-                    .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => h4_ws_gu,
+                    .hint4l, .hint2v2_g8m5, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => h4_ws_gu,
                     .hint8 => h8_ws_gu,
                     .oq4e => null,
                 },
@@ -2775,14 +2960,20 @@ test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HI
                 .gate = dec.gate_view,
                 .w_q = switch (pk) {
                     .hint4l, .hint4v2_s16d16 => h4_w_dn,
+                    .hint2v2_g8m5 => h2_w_dn,
                     .hint5v2_s16d16 => h5_w_dn,
                     .hint6v2_s16d16 => h6_w_dn,
                     .hint8 => h8_w_dn,
                     .oq4e => oq_w_dn_q,
                 },
-                .w_ms = if (isHint4(pk)) (if (isHint4M8(pk)) h4_m8_ms_dn else h4_ms_dn) else null,
+                .w_ms = switch (pk) {
+                    .hint4l => h4_ms_dn,
+                    .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => h4_m8_ms_dn,
+                    .hint2v2_g8m5 => h2_ms_dn,
+                    else => null,
+                },
                 .w_s = switch (pk) {
-                    .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => h4_ws_dn,
+                    .hint4l, .hint2v2_g8m5, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => h4_ws_dn,
                     .hint8 => h8_ws_dn,
                     .oq4e => null,
                 },
@@ -2823,100 +3014,44 @@ test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HI
             try n4.expectHexKey("moe_h4_ns256", h4_ns_stream.finalHex());
         } else if (isHint4M8(pk)) {
             const w_gu_ref = switch (pk) {
+                .hint2v2_g8m5 => h2_w_gu.hostSlice(u8).?,
                 .hint4v2_s16d16 => h4_w_gu.hostSlice(u8).?,
                 .hint5v2_s16d16 => h5_w_gu.hostSlice(u8).?,
                 .hint6v2_s16d16 => h6_w_gu.hostSlice(u8).?,
                 else => unreachable,
             };
+            const ms_gu_ref = if (pk == .hint2v2_g8m5) h2_ms_gu.hostSlice(u8).? else h4_m8_ms_gu.hostSlice(u8).?;
             const w_dn_ref = switch (pk) {
+                .hint2v2_g8m5 => h2_w_dn.hostSlice(u8).?,
                 .hint4v2_s16d16 => h4_w_dn.hostSlice(u8).?,
                 .hint5v2_s16d16 => h5_w_dn.hostSlice(u8).?,
                 .hint6v2_s16d16 => h6_w_dn.hostSlice(u8).?,
                 else => unreachable,
             };
+            const ms_dn_ref = if (pk == .hint2v2_g8m5) h2_ms_dn.hostSlice(u8).? else h4_m8_ms_dn.hostSlice(u8).?;
             for ([_]usize{ 0, 1 }) |r| {
-                const sw_row = ref_sw_r01[r * (TOPK * INTER_T + NS_T) ..][0 .. TOPK * INTER_T + NS_T];
-                const sw_routed = sw_row[0 .. TOPK * INTER_T];
-                const sw_shared = sw_row[TOPK * INTER_T ..][0..NS_T];
-                const act_row = ref_act_r01[r * (TOPK * INTER_T + NS_T) ..][0 .. TOPK * INTER_T + NS_T];
-                const act_routed = act_row[0 .. TOPK * INTER_T];
-                const act_shared = act_row[TOPK * INTER_T ..][0..NS_T];
-                const x_row = x_all.hostSlice(u16).?[r * K_DIM ..][0..K_DIM];
-                const inds_row = inds_all.hostSlice(u32).?[r * TOPK ..][0..TOPK];
-                const scores_row = scores_all.hostSlice(u16).?[r * TOPK ..][0..TOPK];
-
-                // Step 1a: S1 SwiGLU f32 in exact kernel dot/reduction order (routed + shared).
-                for (0..TOPK) |t| {
-                    const ex: usize = inds_row[t];
-                    for (0..INTER_T) |col| {
-                        const got_v = sw_routed[t * INTER_T + col];
-                        const want_v: f32 = if (ex >= E_TEST) 0.0 else cpuHint4v2S1SwigluExactOrderF32(
-                            pk,
-                            x_row,
-                            w_gu_ref,
-                            h4_m8_ms_gu.hostSlice(u8).?,
-                            h4_ws_gu.hostSlice(f32).?,
-                            ex,
-                            col,
-                            INTER_T,
-                            K_DIM,
-                        );
-                        if (!std.math.isFinite(got_v) or @abs(got_v - want_v) > @max(@as(f32, 1e-4), @abs(want_v) * 1e-5)) {
-                            std.debug.print("  [S1 EXACT {t}] ns_ne_inter routed row={d} t={d} col={d} got={d} want={d}\n", .{ pk, r, t, col, got_v, want_v });
-                            return error.CpuOracleMismatch;
-                        }
-                    }
-                }
-                for (0..NS_T) |col| {
-                    const got_v = sw_shared[col];
-                    const want_v = cpuHint4SharedS1SwigluExactOrderF32(x_row, w_sgu.hostSlice(i8).?, ws_sgu.hostSlice(f32).?, col, NS_T, K_DIM);
-                    if (!std.math.isFinite(got_v) or @abs(got_v - want_v) > @max(@as(f32, 1e-4), @abs(want_v) * 1e-5)) {
-                        std.debug.print("  [S1 EXACT {t}] ns_ne_inter shared row={d} col={d} got={d} want={d}\n", .{ pk, r, col, got_v, want_v });
-                        return error.CpuOracleMismatch;
-                    }
-                }
-
-                // Step 1b: Mid FWHT-256 bf16 from GPU's exact S1 f32 bits -> 0 differing values allowed.
-                var want_act_r: [TOPK * INTER_T]u16 = undefined;
-                for (0..TOPK) |t| {
-                    cpuFwht256RowExactBf16(sw_routed[t * INTER_T ..][0..INTER_T], want_act_r[t * INTER_T ..][0..INTER_T]);
-                }
-                var want_act_s: [NS_T]u16 = undefined;
-                cpuFwht256RowExactBf16(sw_shared, &want_act_s);
-                var rot_r_diff: usize = 0;
-                for (want_act_r, act_routed) |w, g| rot_r_diff += @intFromBool(w != g);
-                var rot_s_diff: usize = 0;
-                for (want_act_s, act_shared) |w, g| rot_s_diff += @intFromBool(w != g);
-                if (rot_r_diff > 0 or rot_s_diff > 0) {
-                    std.debug.print("  [MID EXACT {t}] ns_ne_inter row={d}: routed_diff={d} shared_diff={d}\n", .{ pk, r, rot_r_diff, rot_s_diff });
-                    try std.testing.expectEqual(@as(usize, 0), rot_r_diff);
-                    try std.testing.expectEqual(@as(usize, 0), rot_s_diff);
-                }
-
-                // Step 2: S2 bf16 from GPU's exact Mid bf16 bits -> 0 differing values allowed.
-                var s2_diff: usize = 0;
-                for (0..H_DIM) |col| {
-                    const want_bf = cpuHint4v2S2ExactOrderBf16(
-                        pk,
-                        INTER_T,
-                        NS_T,
-                        act_routed,
-                        act_shared,
-                        inds_row,
-                        scores_row,
-                        gate_all.hostSlice(u16).?[r],
-                        w_dn_ref,
-                        h4_m8_ms_dn.hostSlice(u8).?,
-                        h4_ws_dn.hostSlice(f32).?,
-                        w_sdn.hostSlice(i8).?,
-                        ws_sdn.hostSlice(f32).?,
-                        col,
-                        .kernel,
-                    );
-                    s2_diff += @intFromBool(want_bf != ref_out[r * H_DIM + col]);
-                }
-                if (s2_diff > 0) std.debug.print("  [S2 EXACT {t}] ns_ne_inter row={d}: {d} of {d} values differ\n", .{ pk, r, s2_diff, H_DIM });
-                try std.testing.expectEqual(@as(usize, 0), s2_diff);
+                try expectHintV2M1Exact(.{
+                    .pack = pk,
+                    .inter = INTER_T,
+                    .ns = NS_T,
+                    .x = x_all.hostSlice(u16).?[r * K_DIM ..][0..K_DIM],
+                    .inds = inds_all.hostSlice(u32).?[r * TOPK ..][0..TOPK],
+                    .scores = scores_all.hostSlice(u16).?[r * TOPK ..][0..TOPK],
+                    .gate = gate_all.hostSlice(u16).?[r],
+                    .w_gu = w_gu_ref,
+                    .ms_gu = ms_gu_ref,
+                    .ws_gu = h4_ws_gu.hostSlice(f32).?,
+                    .w_sgu = w_sgu.hostSlice(i8).?,
+                    .ws_sgu = ws_sgu.hostSlice(f32).?,
+                    .w_dn = w_dn_ref,
+                    .ms_dn = ms_dn_ref,
+                    .ws_dn = h4_ws_dn.hostSlice(f32).?,
+                    .w_sdn = w_sdn.hostSlice(i8).?,
+                    .ws_sdn = ws_sdn.hostSlice(f32).?,
+                    .sw = ref_sw_r01[r * (TOPK * INTER_T + NS_T) ..][0 .. TOPK * INTER_T + NS_T],
+                    .act = ref_act_r01[r * (TOPK * INTER_T + NS_T) ..][0 .. TOPK * INTER_T + NS_T],
+                    .out = ref_out[r * H_DIM ..][0..H_DIM],
+                }, "ns != inter");
             }
         }
 
@@ -2942,14 +3077,20 @@ test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HI
                 .gate = if (pk == .oq4e) null else try gate_all.sliceDim0(0, m),
                 .w_gu_q = switch (pk) {
                     .hint4l, .hint4v2_s16d16 => h4_w_gu,
+                    .hint2v2_g8m5 => h2_w_gu,
                     .hint5v2_s16d16 => h5_w_gu,
                     .hint6v2_s16d16 => h6_w_gu,
                     .hint8 => h8_w_gu,
                     .oq4e => oq_w_gu_q,
                 },
-                .w_gu_ms = if (isHint4(pk)) (if (isHint4M8(pk)) h4_m8_ms_gu else h4_ms_gu) else null,
+                .w_gu_ms = switch (pk) {
+                    .hint4l => h4_ms_gu,
+                    .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => h4_m8_ms_gu,
+                    .hint2v2_g8m5 => h2_ms_gu,
+                    else => null,
+                },
                 .w_gu_s = switch (pk) {
-                    .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => h4_ws_gu,
+                    .hint4l, .hint2v2_g8m5, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => h4_ws_gu,
                     .hint8 => h8_ws_gu,
                     .oq4e => null,
                 },
@@ -2968,14 +3109,20 @@ test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HI
                 .g_w_biases = if (pk == .oq4e) oq_g_b else null,
                 .w_dn_q = switch (pk) {
                     .hint4l, .hint4v2_s16d16 => h4_w_dn,
+                    .hint2v2_g8m5 => h2_w_dn,
                     .hint5v2_s16d16 => h5_w_dn,
                     .hint6v2_s16d16 => h6_w_dn,
                     .hint8 => h8_w_dn,
                     .oq4e => oq_w_dn_q,
                 },
-                .w_dn_ms = if (isHint4(pk)) (if (isHint4M8(pk)) h4_m8_ms_dn else h4_ms_dn) else null,
+                .w_dn_ms = switch (pk) {
+                    .hint4l => h4_ms_dn,
+                    .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => h4_m8_ms_dn,
+                    .hint2v2_g8m5 => h2_ms_dn,
+                    else => null,
+                },
                 .w_dn_s = switch (pk) {
-                    .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => h4_ws_dn,
+                    .hint4l, .hint2v2_g8m5, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => h4_ws_dn,
                     .hint8 => h8_ws_dn,
                     .oq4e => null,
                 },
@@ -3346,12 +3493,72 @@ fn fillCancelingSumHint4M8Ms(h4_m8_ms_gu: []u8, h4_m8_ms_dn: []u8) void {
     }
 }
 
-test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, HINT4v2, HINT5v2, HINT6v2, oQ4e (M=1, 2..8, 9, 16) (B4)" {
+fn fillCancelingSumHint2(h2_w_gu: []u8, h2_ms_gu: []u8, h2_w_dn: []u8, h2_ms_dn: []u8) void {
+    var st: u64 = 0xB4_C41C_5522 ^ 0x2085;
+    for (0..E_TEST) |e| {
+        for (0..2) |half| {
+            for (0..256) |n| {
+                const idx0 = e * 2 * INTER + half * INTER + n;
+                const idx1 = e * 2 * INTER + half * INTER + 256 + n;
+                for (0..NB_K) |b| {
+                    var wpat: [16]u8 = undefined;
+                    for (&wpat) |*p| p.* = @truncate(splitmix64(&st));
+                    const w0 = (idx0 * NB_K + b) * 64;
+                    const w1 = (idx1 * NB_K + b) * 64;
+                    for (0..4) |rep| {
+                        @memcpy(h2_w_gu[w0 + rep * 16 ..][0..16], &wpat);
+                        @memcpy(h2_w_gu[w1 + rep * 16 ..][0..16], &wpat);
+                    }
+                    var sel8: [8]u8 = undefined;
+                    for (&sel8) |*p| p.* = @truncate(splitmix64(&st) & 0x1F);
+                    const m0 = (idx0 * NB_K + b) * 20;
+                    const m1 = (idx1 * NB_K + b) * 20;
+                    for (0..32) |g| {
+                        const sel: u8 = sel8[g & 7];
+                        const bidx = g >> 1;
+                        if ((g & 1) == 0) {
+                            h2_ms_gu[m0 + bidx] = sel & 0xF;
+                            h2_ms_gu[m1 + bidx] = sel & 0xF;
+                        } else {
+                            h2_ms_gu[m0 + bidx] |= (sel & 0xF) << 4;
+                            h2_ms_gu[m1 + bidx] |= (sel & 0xF) << 4;
+                        }
+                    }
+                    var hi: u32 = 0;
+                    for (0..32) |g| {
+                        if ((sel8[g & 7] & 0x10) != 0) hi |= (@as(u32, 1) << @intCast(g));
+                    }
+                    std.mem.writeInt(u32, h2_ms_gu[m0 + 16 ..][0..4], hi, .little);
+                    std.mem.writeInt(u32, h2_ms_gu[m1 + 16 ..][0..4], hi, .little);
+                }
+            }
+        }
+        for (0..H_DIM) |r| {
+            const wbase = (e * H_DIM + r) * (INTER / 4);
+            const mbase = (e * H_DIM + r) * (NB_I * 20);
+            for (0..64) |bi| {
+                const byte_v: u8 = @truncate(splitmix64(&st));
+                h2_w_dn[wbase + bi] = byte_v;
+                // Mirror sub-lanes 0..7 (first 32 B of each 64 B block) across blk0/blk1 so +sc/-sc
+                // cancels strongly while sub-lanes 8..15 stay distinct (matches HINT4's S2 canceling fill).
+                h2_w_dn[wbase + 64 + bi] = if (bi < 32) byte_v else @truncate(splitmix64(&st));
+            }
+            for (0..NB_I) |b| {
+                // High selector (31) on g=0..15 vs low selector (0) on g=16..31 so S2 lanes cancel strongly.
+                @memset(h2_ms_dn[mbase + b * 20 ..][0..8], 0xFF);
+                @memset(h2_ms_dn[mbase + b * 20 + 8 ..][0..8], 0x00);
+                std.mem.writeInt(u32, h2_ms_dn[mbase + b * 20 + 16 ..][0..4], 0x0000_FFFF, .little);
+            }
+        }
+    }
+}
+
+test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, HINT2v2, HINT4v2, HINT5v2, HINT6v2, oQ4e (M=1, 2..8, 9, 16) (B4)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (!isNaxMetal(&ctx)) return error.SkipZigTest;
 
-    const packs = [_]moe_u.Pack{ .hint8, .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16, .oq4e };
+    const packs = [_]moe_u.Pack{ .hint8, .hint4l, .hint2v2_g8m5, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16, .oq4e };
     var arena = try ctx.createArena(wholeStepTestArenaBytes(&packs, E_TEST, INTER, H_DIM, K_DIM));
     defer arena.deinit();
 
@@ -3372,6 +3579,10 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, HINT4v2, HI
     const h4_ms_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, NB_I }, .uint64);
     const h4_m8_ms_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, INTER / 16 }, .uint8);
     const h4_ws_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, NB_I }, .float32);
+    const h2_w_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER, K_DIM / 4 }, .uint8);
+    const h2_ms_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER, NB_K * 20 }, .uint8);
+    const h2_w_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, INTER / 4 }, .uint8);
+    const h2_ms_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, NB_I * 20 }, .uint8);
 
     const h8_w_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER, K_DIM }, .int8);
     const h8_ws_gu = try arena.allocTensor(&.{ E_TEST, NB_K, 2 * INTER }, .float32);
@@ -3442,6 +3653,12 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, HINT4v2, HI
     fillCancelingSumHint4M8Ms(h4_m8_ms_gu.hostSlice(u8).?, h4_m8_ms_dn.hostSlice(u8).?);
     fillCancelingSumHintPlane(5, h5_w_gu.hostSlice(u8).?, h5_w_dn.hostSlice(u8).?, 0xB451);
     fillCancelingSumHintPlane(6, h6_w_gu.hostSlice(u8).?, h6_w_dn.hostSlice(u8).?, 0xB461);
+    fillCancelingSumHint2(
+        h2_w_gu.hostSlice(u8).?,
+        h2_ms_gu.hostSlice(u8).?,
+        h2_w_dn.hostSlice(u8).?,
+        h2_ms_dn.hostSlice(u8).?,
+    );
 
     const x_one = try arena.allocTensor(&.{ 1, K_DIM }, .bfloat16);
     const inds_one = try arena.allocTensor(&.{TOPK}, .uint32);
@@ -3522,14 +3739,20 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, HINT4v2, HI
                 .inds = inds_one,
                 .w_q = switch (pk) {
                     .hint4l, .hint4v2_s16d16 => h4_w_gu,
+                    .hint2v2_g8m5 => h2_w_gu,
                     .hint5v2_s16d16 => h5_w_gu,
                     .hint6v2_s16d16 => h6_w_gu,
                     .hint8 => h8_w_gu,
                     .oq4e => oq_w_gu_q,
                 },
-                .w_ms = if (isHint4(pk)) (if (isHint4M8(pk)) h4_m8_ms_gu else h4_ms_gu) else null,
+                .w_ms = switch (pk) {
+                    .hint4l => h4_ms_gu,
+                    .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => h4_m8_ms_gu,
+                    .hint2v2_g8m5 => h2_ms_gu,
+                    else => null,
+                },
                 .w_s = switch (pk) {
-                    .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => h4_ws_gu,
+                    .hint4l, .hint2v2_g8m5, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => h4_ws_gu,
                     .hint8 => h8_ws_gu,
                     .oq4e => null,
                 },
@@ -3563,14 +3786,20 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, HINT4v2, HI
                 .gate = dec.gate_view,
                 .w_q = switch (pk) {
                     .hint4l, .hint4v2_s16d16 => h4_w_dn,
+                    .hint2v2_g8m5 => h2_w_dn,
                     .hint5v2_s16d16 => h5_w_dn,
                     .hint6v2_s16d16 => h6_w_dn,
                     .hint8 => h8_w_dn,
                     .oq4e => oq_w_dn_q,
                 },
-                .w_ms = if (isHint4(pk)) (if (isHint4M8(pk)) h4_m8_ms_dn else h4_ms_dn) else null,
+                .w_ms = switch (pk) {
+                    .hint4l => h4_ms_dn,
+                    .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => h4_m8_ms_dn,
+                    .hint2v2_g8m5 => h2_ms_dn,
+                    else => null,
+                },
                 .w_s = switch (pk) {
-                    .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => h4_ws_dn,
+                    .hint4l, .hint2v2_g8m5, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => h4_ws_dn,
                     .hint8 => h8_ws_dn,
                     .oq4e => null,
                 },
@@ -3628,19 +3857,22 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, HINT4v2, HI
                 const x_row = x_one.hostSlice(u16).?;
                 const inds_row = inds_one.hostSlice(u32).?;
                 const w_gu_s = switch (pk) {
+                    .hint2v2_g8m5 => h2_w_gu.hostSlice(u8).?,
                     .hint4v2_s16d16 => h4_w_gu.hostSlice(u8).?,
                     .hint5v2_s16d16 => h5_w_gu.hostSlice(u8).?,
                     .hint6v2_s16d16 => h6_w_gu.hostSlice(u8).?,
                     else => unreachable,
                 };
+                const ms_gu_s = if (pk == .hint2v2_g8m5) h2_ms_gu.hostSlice(u8).? else h4_m8_ms_gu.hostSlice(u8).?;
+                const ws_gu_s = h4_ws_gu.hostSlice(f32).?;
                 const w_dn_s = switch (pk) {
+                    .hint2v2_g8m5 => h2_w_dn.hostSlice(u8).?,
                     .hint4v2_s16d16 => h4_w_dn.hostSlice(u8).?,
                     .hint5v2_s16d16 => h5_w_dn.hostSlice(u8).?,
                     .hint6v2_s16d16 => h6_w_dn.hostSlice(u8).?,
                     else => unreachable,
                 };
-                const ms_gu_s = h4_m8_ms_gu.hostSlice(u8).?;
-                const ws_gu_s = h4_ws_gu.hostSlice(f32).?;
+                const ms_dn_s = if (pk == .hint2v2_g8m5) h2_ms_dn.hostSlice(u8).? else h4_m8_ms_dn.hostSlice(u8).?;
                 for (0..TOPK) |slot| {
                     const ex: usize = inds_row[slot];
                     for (0..INTER) |col| {
@@ -3674,7 +3906,7 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, HINT4v2, HI
                             scores_one.hostSlice(u16).?,
                             gate_all.hostSlice(u16).?[r],
                             w_dn_s,
-                            h4_m8_ms_dn.hostSlice(u8).?,
+                            ms_dn_s,
                             h4_ws_dn.hostSlice(f32).?,
                             w_sdn.hostSlice(i8).?,
                             ws_sdn.hostSlice(f32).?,
@@ -3693,7 +3925,7 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, HINT4v2, HI
         }
         switch (pk) {
             .hint4l => try n4.expectHexKey("moe_h4_cancel", cancel_stream.finalHex()),
-            .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => {}, // verified per-row against exact host S1 sum-order + S2 exact-order CPU oracle above
+            .hint2v2_g8m5, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => {}, // verified per-row against exact host S1 sum-order + S2 exact-order CPU oracle above
             .hint8 => try n4.expectHexKey("moe_h8_cancel", cancel_stream.finalHex()),
             .oq4e => {},
         }
@@ -3721,14 +3953,20 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, HINT4v2, HI
                 .gate = if (pk == .oq4e) null else try gate_all.sliceDim0(0, m),
                 .w_gu_q = switch (pk) {
                     .hint4l, .hint4v2_s16d16 => h4_w_gu,
+                    .hint2v2_g8m5 => h2_w_gu,
                     .hint5v2_s16d16 => h5_w_gu,
                     .hint6v2_s16d16 => h6_w_gu,
                     .hint8 => h8_w_gu,
                     .oq4e => oq_w_gu_q,
                 },
-                .w_gu_ms = if (isHint4(pk)) (if (isHint4M8(pk)) h4_m8_ms_gu else h4_ms_gu) else null,
+                .w_gu_ms = switch (pk) {
+                    .hint4l => h4_ms_gu,
+                    .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => h4_m8_ms_gu,
+                    .hint2v2_g8m5 => h2_ms_gu,
+                    else => null,
+                },
                 .w_gu_s = switch (pk) {
-                    .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => h4_ws_gu,
+                    .hint4l, .hint2v2_g8m5, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => h4_ws_gu,
                     .hint8 => h8_ws_gu,
                     .oq4e => null,
                 },
@@ -3747,14 +3985,20 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, HINT4v2, HI
                 .g_w_biases = if (pk == .oq4e) oq_g_b else null,
                 .w_dn_q = switch (pk) {
                     .hint4l, .hint4v2_s16d16 => h4_w_dn,
+                    .hint2v2_g8m5 => h2_w_dn,
                     .hint5v2_s16d16 => h5_w_dn,
                     .hint6v2_s16d16 => h6_w_dn,
                     .hint8 => h8_w_dn,
                     .oq4e => oq_w_dn_q,
                 },
-                .w_dn_ms = if (isHint4(pk)) (if (isHint4M8(pk)) h4_m8_ms_dn else h4_ms_dn) else null,
+                .w_dn_ms = switch (pk) {
+                    .hint4l => h4_ms_dn,
+                    .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => h4_m8_ms_dn,
+                    .hint2v2_g8m5 => h2_ms_dn,
+                    else => null,
+                },
                 .w_dn_s = switch (pk) {
-                    .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => h4_ws_dn,
+                    .hint4l, .hint2v2_g8m5, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => h4_ws_dn,
                     .hint8 => h8_ws_dn,
                     .oq4e => null,
                 },
@@ -5777,14 +6021,14 @@ test "moe unified parity: HINT4/5/6v2 s16d16 INTER=768 general stage-2 loop (M=1
 
         const w_gu_rb = packWeightBytesPerRow(pack, K_DIM);
         const w_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER_G, @intCast(w_gu_rb) }, .uint8);
-        const ms_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER_G, K_DIM / 16 }, .uint8);
+        const ms_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER_G, @intCast(packMsLastDim(pack, K_DIM)) }, .uint8);
         const ws_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER_G, NB_K }, .float32);
         const w_sgu = try arena.allocTensor(&.{ 2 * NS_G, K_DIM }, .int8);
         const ws_sgu = try arena.allocTensor(&.{ NB_K, 2 * NS_G }, .float32);
 
         const w_dn_rb = packWeightBytesPerRow(pack, INTER_G);
         const w_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, @intCast(w_dn_rb) }, .uint8);
-        const ms_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, INTER_G / 16 }, .uint8);
+        const ms_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, @intCast(packMsLastDim(pack, INTER_G)) }, .uint8);
         const ws_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, NB_IG }, .float32);
         const w_sdn = try arena.allocTensor(&.{ H_DIM, NS_G }, .int8);
         const ws_sdn = try arena.allocTensor(&.{ NS_G / 256, H_DIM }, .float32);
@@ -6029,12 +6273,13 @@ fn cpuHint4v2Dot16PairedF32(
     pack: moe_u.Pack,
     x_bf16: []const u16,
     w_row: []const u8,
-    sel: usize,
+    ms_row: []const u8,
     k0: usize,
 ) f32 {
     var d4: [4]f32 = undefined;
     for (0..4) |q| {
         const base = k0 + q * 4;
+        const sel = readPackedMScale(pack, ms_row, base);
         var sum: f32 = 0.0;
         for (0..4) |j| {
             const k = base + j;
@@ -6061,17 +6306,13 @@ fn cpuHint4v2S1DotExactOrderF32(
     for (0..32) |lane| {
         const blk4 = lane >> 3;
         const chunk32 = lane & 7;
-        const sub0 = chunk32 * 2;
-        const sub1 = sub0 + 1;
         var acc: f32 = 0.0;
         var g0: usize = 0;
         while (g0 < nb) : (g0 += 4) {
             const g = g0 + blk4;
             const k_base = g * 256 + chunk32 * 32;
-            const sel0: usize = ms_row[g * 16 + sub0];
-            const sel1: usize = ms_row[g * 16 + sub1];
-            const d0 = cpuHint4v2Dot16PairedF32(pack, x_bf16, w_row, sel0, k_base);
-            const d1 = cpuHint4v2Dot16PairedF32(pack, x_bf16, w_row, sel1, k_base + 16);
+            const d0 = cpuHint4v2Dot16PairedF32(pack, x_bf16, w_row, ms_row, k_base);
+            const d1 = cpuHint4v2Dot16PairedF32(pack, x_bf16, w_row, ms_row, k_base + 16);
             acc = @mulAdd(f32, d0 + d1, ws_row[g], acc);
         }
         lane_acc[lane] = acc;
@@ -6098,13 +6339,14 @@ fn cpuHint4v2S1SwigluExactOrderF32(
 ) f32 {
     const nb = k_dim / 256;
     const rb = packWeightBytesPerRow(pack, k_dim);
+    const ms_d = packMsLastDim(pack, k_dim);
     const row_g = ex * (2 * inter) + col;
     const row_u = row_g + inter;
     const g_f32 = cpuHint4v2S1DotExactOrderF32(
         pack,
         x_bf16,
         w_gu[row_g * rb ..][0..rb],
-        ms_gu[row_g * (k_dim / 16) ..][0 .. k_dim / 16],
+        ms_gu[row_g * ms_d ..][0..ms_d],
         ws_gu[row_g * nb ..][0..nb],
         k_dim,
     );
@@ -6112,7 +6354,7 @@ fn cpuHint4v2S1SwigluExactOrderF32(
         pack,
         x_bf16,
         w_gu[row_u * rb ..][0..rb],
-        ms_gu[row_u * (k_dim / 16) ..][0 .. k_dim / 16],
+        ms_gu[row_u * ms_d ..][0..ms_d],
         ws_gu[row_u * nb ..][0..nb],
         k_dim,
     );
@@ -6215,7 +6457,7 @@ fn cpuHint4v2S2Dot16LtrF32(
     pack: moe_u.Pack,
     act_row: []const u16,
     w_row: []const u8,
-    sel: usize,
+    ms_row: []const u8,
     k0: usize,
     order: S2SumOrder,
 ) f32 {
@@ -6225,6 +6467,7 @@ fn cpuHint4v2S2Dot16LtrF32(
         var sum: f32 = 0.0;
         for (0..4) |j| {
             const k = base + j;
+            const sel: usize = readPackedMScale(pack, ms_row, k);
             const code: usize = readPackedCode(pack, w_row, k);
             const wv: f32 = @floatCast(cpuHint4Level(pack, sel, code));
             const xv: f32 = qs.bf16ToF32(act_row[k]);
@@ -6258,6 +6501,7 @@ fn cpuHint4v2S2ExactOrderBf16(
     const nb_i = inter / 256;
     const nb_s = ns / 256;
     const rb = packWeightBytesPerRow(pack, inter);
+    const ms_d = packMsLastDim(pack, inter);
     var lane_acc: [32]f32 = @splat(0.0);
     var sh_lane: [32]f32 = @splat(0.0);
     for (0..32) |lane| {
@@ -6291,12 +6535,11 @@ fn cpuHint4v2S2ExactOrderBf16(
             var g_i = half_sg;
             while (g_i < nb_i) : (g_i += 2) {
                 const k0_i = g_i * 256 + sub * 16;
-                const sel: usize = ms_dn[row * (inter / 16) + g_i * 16 + sub];
                 const d16 = cpuHint4v2S2Dot16LtrF32(
                     pack,
                     act_routed[t * inter ..][0..inter],
                     w_dn[row * rb ..][0..rb],
-                    sel,
+                    ms_dn[row * ms_d ..][0..ms_d],
                     k0_i,
                     order,
                 );
@@ -6322,6 +6565,71 @@ fn cpuHint4v2S2ExactOrderBf16(
     return qs.f32ToBf16(@mulAdd(f32, sh_bf, sg_w, lane_acc[0]));
 }
 
+const HintV2M1Row = struct {
+    pack: moe_u.Pack,
+    inter: usize,
+    ns: usize,
+    x: []const u16,
+    inds: []const u32,
+    scores: []const u16,
+    gate: u16,
+    w_gu: []const u8,
+    ms_gu: []const u8,
+    ws_gu: []const f32,
+    w_sgu: []const i8,
+    ws_sgu: []const f32,
+    w_dn: []const u8,
+    ms_dn: []const u8,
+    ws_dn: []const f32,
+    w_sdn: []const i8,
+    ws_sdn: []const f32,
+    /// SwiGLU, its rotation (both routed `[TOPK, inter]`, then shared `[ns]`) and the output.
+    sw: []const f32,
+    act: []const u16,
+    out: []const u16,
+};
+
+/// Checks every step of the row against the CPU in the kernel's own f32 order, each step fed with the GPU's bits of the
+/// step before: an f64 reference that runs through all steps turns 1 ULP of one step into several in a sum that nearly
+/// cancels. SwiGLU may differ by a few f32 ULP, because `metal::exp` is not the host's; the rotation and stage 2 must
+/// match bit for bit.
+fn expectHintV2M1Exact(row: HintV2M1Row, label: []const u8) !void {
+    const routed = TOPK * row.inter;
+    for (row.sw[0 .. routed + row.ns], 0..) |got, i| {
+        const want: f32 = if (i >= routed)
+            cpuHint4SharedS1SwigluExactOrderF32(row.x, row.w_sgu, row.ws_sgu, i - routed, row.ns, K_DIM)
+        else if (row.inds[i / row.inter] >= E_TEST)
+            0.0
+        else
+            cpuHint4v2S1SwigluExactOrderF32(row.pack, row.x, row.w_gu, row.ms_gu, row.ws_gu, row.inds[i / row.inter], i % row.inter, row.inter, K_DIM);
+        // 1e-6 is 8 to 16 f32 ULP; one bf16 step of gate or up is at least 3.9e-3. The GPU flushes subnormals to 0.
+        if (!(@abs(got - want) <= @max(std.math.floatMin(f32), @abs(want) * 1e-6))) {
+            std.debug.print("  [S1 SWIGLU {t} {s}] {s} idx={d}: got {e}, want {e}\n", .{ row.pack, label, if (i < routed) "routed" else "shared", i, got, want });
+            return error.HintV2SwigluMismatch;
+        }
+    }
+
+    const want_act = try std.testing.allocator.alloc(u16, routed + row.ns);
+    defer std.testing.allocator.free(want_act);
+    for (0..TOPK) |t| cpuFwht256RowExactBf16(row.sw[t * row.inter ..][0..row.inter], want_act[t * row.inter ..][0..row.inter]);
+    cpuFwht256RowExactBf16(row.sw[routed..][0..row.ns], want_act[routed..][0..row.ns]);
+    var differ: usize = 0;
+    for (want_act, row.act[0 .. routed + row.ns]) |want, got| differ += @intFromBool(want != got);
+    if (differ > 0) {
+        std.debug.print("  [MID EXACT {t} {s}] {d} of {d} values differ\n", .{ row.pack, label, differ, want_act.len });
+        return error.HintV2RotationMismatch;
+    }
+
+    for (row.out[0..H_DIM], 0..) |got, col| {
+        const want = cpuHint4v2S2ExactOrderBf16(row.pack, row.inter, row.ns, row.act[0..routed], row.act[routed..][0..row.ns], row.inds, row.scores, row.gate, row.w_dn, row.ms_dn, row.ws_dn, row.w_sdn, row.ws_sdn, col, .kernel);
+        differ += @intFromBool(got != want);
+    }
+    if (differ > 0) {
+        std.debug.print("  [S2 EXACT {t} {s}] {d} of {d} values differ\n", .{ row.pack, label, differ, H_DIM });
+        return error.HintV2Stage2Mismatch;
+    }
+}
+
 fn findServedUnifiedBundle(fn_name: []const u8) !qs.KernelBundle {
     var found: ?qs.KernelBundle = null;
     for (moe_u.allServedBundles()) |b| {
@@ -6333,11 +6641,11 @@ fn findServedUnifiedBundle(fn_name: []const u8) !qs.KernelBundle {
     return found orelse error.BundleNotFound;
 }
 
-const UnifiedMutantKind = enum { one_level, selector_swap };
+const UnifiedMutantKind = enum { one_level, selector_swap, g8_pair_swap, ms_hi_drop };
 
 /// Replaces the single cached PSO matching `bundle.fn_name_z` inside a private `PipelineCache`
-/// with either a 1-level mutant (`sel=255, code={7,15,31}: +127 -> +126`) or a selector-swap
-/// mutant, preserving the exact `FnConstants` populated by `moe_unified`.
+/// with either a 1-level mutant (`sel={31,255}, code={1,7,15,31}: +127 -> +126`), a selector-swap
+/// mutant, or (for HINT2 G8M5) a G8 pair-swap / `ms_hi` drop mutant, preserving exact `FnConstants`.
 fn injectHintV2MutantInCache(
     alloc: std.mem.Allocator,
     dev: qs.Device,
@@ -6347,92 +6655,137 @@ fn injectHintV2MutantInCache(
     kind: UnifiedMutantKind,
 ) !void {
     const src = bundle.msl_source orelse return error.MissingMslSource;
-    const spec: struct { needle: []const u8, replacement: []const u8 } = switch (kind) {
-        .one_level => switch (pack) {
-            .hint4v2_s16d16 => .{
-                .needle = "wa = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h))), s, d));",
-                .replacement = "wa = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h))), s, d));\n" ++
-                    "        if (s > 477000.0f && d > 18.0f && (w & 0xFu) == 7u) wa.x -= 1.0f;",
+    const mut_src: []u8 = blk_mut: {
+        if (kind == .ms_hi_drop) {
+            try std.testing.expectEqual(moe_u.Pack.hint2v2_g8m5, pack);
+            const needle = "const uint hi32 = *reinterpret_cast<const device uint*>(ms_blk_ptr + 16u);";
+            const rep = "const uint hi32 = 0u;";
+            try std.testing.expect(std.mem.indexOf(u8, src, needle) != null);
+            break :blk_mut try std.mem.replaceOwned(u8, alloc, src, needle, rep);
+        }
+        const spec: struct { needle: []const u8, replacement: []const u8 } = switch (kind) {
+            .one_level => switch (pack) {
+                .hint2v2_g8m5 => .{
+                    .needle =
+                    \\        const uint4 h01 = ((u01 & 0x00010001u) * Params::kStep + Params::kOffPair) | ((u01 & 0x00020002u) << 14u);
+                    \\        const uint4 h23 = ((u23 & 0x00010001u) * Params::kStep + Params::kOffPair) | ((u23 & 0x00020002u) << 14u);
+                    \\        w0 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01))), s0, d0));
+                    ,
+                    .replacement =
+                    \\        const uint4 h01 = ((u01 & 0x00010001u) * Params::kStep + Params::kOffPair) | ((u01 & 0x00020002u) << 14u);
+                    \\        const uint4 h23 = ((u23 & 0x00010001u) * Params::kStep + Params::kOffPair) | ((u23 & 0x00020002u) << 14u);
+                    \\        w0 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01))), s0, d0));
+                    \\        if (s0 > 280000.0f && d0 > 35.0f && (p.lo & 3u) == 1u) w0.x -= 1.0f;
+                    ,
+                },
+                .hint4v2_s16d16 => .{
+                    .needle = "wa = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h))), s, d));",
+                    .replacement = "wa = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h))), s, d));\n" ++
+                        "        if (s > 477000.0f && d > 18.0f && (w & 0xFu) == 7u) wa.x -= 1.0f;",
+                },
+                .hint5v2_s16d16 => .{
+                    .needle =
+                    \\        const uint4 t01 = (uint4(p.lo.x) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu;
+                    \\        const uint4 t23 = (uint4(p.lo.y) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu;
+                    \\        const uint su = uint(p.hi);
+                    \\        const uint s01 = su | (su << 12u);
+                    \\        const uint s23 = (su >> 8u) | (su << 4u);
+                    \\        const uint4 sg01 = (uint4(s01) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+                    \\        const uint4 sg23 = (uint4(s23) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+                    \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
+                    \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
+                    \\        w0 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01))), s, d));
+                    ,
+                    .replacement =
+                    \\        const uint4 t01 = (uint4(p.lo.x) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu;
+                    \\        const uint4 t23 = (uint4(p.lo.y) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu;
+                    \\        const uint su = uint(p.hi);
+                    \\        const uint s01 = su | (su << 12u);
+                    \\        const uint s23 = (su >> 8u) | (su << 4u);
+                    \\        const uint4 sg01 = (uint4(s01) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+                    \\        const uint4 sg23 = (uint4(s23) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+                    \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
+                    \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
+                    \\        w0 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01))), s, d));
+                    \\        if (s > 385000.0f && d > 12.5f && (p.lo.x & 0xFu) == 15u && (p.hi & 1u) == 0u) w0.x -= 1.0f;
+                    ,
+                },
+                .hint6v2_s16d16 => .{
+                    .needle =
+                    \\        const uint4 sg23 = (hi23 & 0x00020002u) << 14u;
+                    \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
+                    \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
+                    \\        w0 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01))), s, d));
+                    ,
+                    .replacement =
+                    \\        const uint4 sg23 = (hi23 & 0x00020002u) << 14u;
+                    \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
+                    \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
+                    \\        w0 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01))), s, d));
+                    \\        if (s > 398000.0f && d > 8.7f && (p.lo.x & 0xFu) == 15u && (p.hi & 3u) == 1u) w0.x -= 1.0f;
+                    ,
+                },
+                else => unreachable,
             },
-            .hint5v2_s16d16 => .{
+            .selector_swap => switch (pack) {
+                .hint2v2_g8m5 => .{
+                    .needle =
+                    \\        constexpr float kScale = 0x1.77b426p+15f;
+                    \\        constexpr float kShift = 0x1.623c24p+2f;
+                    \\        s = float((sel & 3u) + kBOff) * kScale;
+                    ,
+                    .replacement =
+                    \\        constexpr float kScale = 0x1.77b426p+15f;
+                    \\        constexpr float kShift = 0x1.623c24p+2f;
+                    \\        s = float(((sel >> 2u) & 3u) + kBOff) * kScale;
+                    ,
+                },
+                .hint4v2_s16d16 => .{
+                    .needle = "s = float((sel & 0xFu) + 13u) * kScale;",
+                    .replacement = "s = float(((sel >> 4u) & 0xFu) + 13u) * kScale;",
+                },
+                .hint5v2_s16d16 => .{
+                    .needle =
+                    \\        constexpr float kScale = 0x1.7e9caap+13f;
+                    \\        constexpr float kShift = 0x1.cfb9c8p-1f;
+                    \\        s = float((sel & 0xFu) + kBOff) * kScale;
+                    ,
+                    .replacement =
+                    \\        constexpr float kScale = 0x1.7e9caap+13f;
+                    \\        constexpr float kShift = 0x1.cfb9c8p-1f;
+                    \\        s = float(((sel >> 4u) & 0xFu) + kBOff) * kScale;
+                    ,
+                },
+                .hint6v2_s16d16 => .{
+                    .needle =
+                    \\        constexpr float kScale = 0x1.7f7e50p+13f;
+                    \\        constexpr float kShift = 0x1.4099bap-1f;
+                    \\        s = float((sel & 0xFu) + kBOff) * kScale;
+                    ,
+                    .replacement =
+                    \\        constexpr float kScale = 0x1.7f7e50p+13f;
+                    \\        constexpr float kShift = 0x1.4099bap-1f;
+                    \\        s = float(((sel >> 4u) & 0xFu) + kBOff) * kScale;
+                    ,
+                },
+                else => unreachable,
+            },
+            .g8_pair_swap => .{
                 .needle =
-                \\        const uint4 t01 = (uint4(p.lo.x) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu;
-                \\        const uint4 t23 = (uint4(p.lo.y) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu;
-                \\        const uint su = uint(p.hi);
-                \\        const uint s01 = su | (su << 12u);
-                \\        const uint s23 = (su >> 8u) | (su << 4u);
-                \\        const uint4 sg01 = (uint4(s01) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
-                \\        const uint4 sg23 = (uint4(s23) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
-                \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
-                \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
-                \\        w0 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01))), s, d));
+                \\        Params::decode_sd(sel.sel0, s0, d0);
+                \\        Params::decode_sd(sel.sel1, s1, d1);
                 ,
                 .replacement =
-                \\        const uint4 t01 = (uint4(p.lo.x) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu;
-                \\        const uint4 t23 = (uint4(p.lo.y) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu;
-                \\        const uint su = uint(p.hi);
-                \\        const uint s01 = su | (su << 12u);
-                \\        const uint s23 = (su >> 8u) | (su << 4u);
-                \\        const uint4 sg01 = (uint4(s01) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
-                \\        const uint4 sg23 = (uint4(s23) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
-                \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
-                \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
-                \\        w0 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01))), s, d));
-                \\        if (s > 385000.0f && d > 12.5f && (p.lo.x & 0xFu) == 15u && (p.hi & 1u) == 0u) w0.x -= 1.0f;
+                \\        Params::decode_sd(sel.sel1, s0, d0);
+                \\        Params::decode_sd(sel.sel0, s1, d1);
                 ,
             },
-            .hint6v2_s16d16 => .{
-                .needle =
-                \\        const uint4 sg23 = (hi23 & 0x00020002u) << 14u;
-                \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
-                \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
-                \\        w0 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01))), s, d));
-                ,
-                .replacement =
-                \\        const uint4 sg23 = (hi23 & 0x00020002u) << 14u;
-                \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
-                \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
-                \\        w0 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01))), s, d));
-                \\        if (s > 398000.0f && d > 8.7f && (p.lo.x & 0xFu) == 15u && (p.hi & 3u) == 1u) w0.x -= 1.0f;
-                ,
-            },
-            else => unreachable,
-        },
-        .selector_swap => switch (pack) {
-            .hint4v2_s16d16 => .{
-                .needle = "s = float((sel & 0xFu) + 13u) * kScale;",
-                .replacement = "s = float(((sel >> 4u) & 0xFu) + 13u) * kScale;",
-            },
-            .hint5v2_s16d16 => .{
-                .needle =
-                \\        constexpr float kScale = 0x1.7e9caap+13f;
-                \\        constexpr float kShift = 0x1.cfb9c8p-1f;
-                \\        s = float((sel & 0xFu) + kBOff) * kScale;
-                ,
-                .replacement =
-                \\        constexpr float kScale = 0x1.7e9caap+13f;
-                \\        constexpr float kShift = 0x1.cfb9c8p-1f;
-                \\        s = float(((sel >> 4u) & 0xFu) + kBOff) * kScale;
-                ,
-            },
-            .hint6v2_s16d16 => .{
-                .needle =
-                \\        constexpr float kScale = 0x1.7f7e50p+13f;
-                \\        constexpr float kShift = 0x1.4099bap-1f;
-                \\        s = float((sel & 0xFu) + kBOff) * kScale;
-                ,
-                .replacement =
-                \\        constexpr float kScale = 0x1.7f7e50p+13f;
-                \\        constexpr float kShift = 0x1.4099bap-1f;
-                \\        s = float(((sel >> 4u) & 0xFu) + kBOff) * kScale;
-                ,
-            },
-            else => unreachable,
-        },
+            .ms_hi_drop => unreachable,
+        };
+        const pos = std.mem.indexOf(u8, src, spec.needle) orelse return error.MutantNeedleNotFound;
+        if (std.mem.indexOfPos(u8, src, pos + spec.needle.len, spec.needle) != null) return error.MutantNeedleNotUnique;
+        break :blk_mut try std.fmt.allocPrint(alloc, "{s}{s}{s}", .{ src[0..pos], spec.replacement, src[pos + spec.needle.len ..] });
     };
-    const pos = std.mem.indexOf(u8, src, spec.needle) orelse return error.MutantNeedleNotFound;
-    if (std.mem.indexOfPos(u8, src, pos + spec.needle.len, spec.needle) != null) return error.MutantNeedleNotUnique;
-    const mut_src = try std.fmt.allocPrint(alloc, "{s}{s}{s}", .{ src[0..pos], spec.replacement, src[pos + spec.needle.len ..] });
     defer alloc.free(mut_src);
 
     const target_kid = qs.op_contract.kernelId(bundle.fn_name_z);
@@ -6451,7 +6804,7 @@ fn injectHintV2MutantInCache(
     try std.testing.expectEqual(@as(usize, 1), mutated);
 }
 
-test "moe unified parity: HINT4/5/6v2 s16d16 GPU exact 4096/8192/16384-pair #301 level pin + live 1-level & selector-swap mutants (s1, s1_router, s2)" {
+test "moe unified parity: HINT2/4/5/6v2 GPU exact 128/4096/8192/16384-pair #301 level pin + live mutants (s1, s1_router, s2)" {
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
@@ -6464,19 +6817,32 @@ test "moe unified parity: HINT4/5/6v2 s16d16 GPU exact 4096/8192/16384-pair #301
         pack: moe_u.Pack,
         sel64: u8,
         code64: u8,
-        sel4: u8,
-        code4: u8,
+        sel_up: u8,
+        code_up: u8,
+        up_val: f64,
         s1_name: []const u8,
         s1r_name: []const u8,
         s2_name: []const u8,
     };
     const cfgs = [_]PinCfg{
         .{
+            .pack = .hint2v2_g8m5,
+            .sel64 = 17,
+            .code64 = 1,
+            .sel_up = 12,
+            .code_up = 0,
+            .up_val = 8.0,
+            .s1_name = "nax_int8_moe_unified_decode_s1_hint2v2_g8m5_bf16",
+            .s1r_name = "nax_int8_moe_unified_decode_s1_router_hint2v2_g8m5_bf16",
+            .s2_name = "nax_int8_moe_unified_decode_s2_hint2v2_g8m5_bf16",
+        },
+        .{
             .pack = .hint4v2_s16d16,
             .sel64 = 24,
             .code64 = 7,
-            .sel4 = 24,
-            .code4 = 2,
+            .sel_up = 24,
+            .code_up = 2,
+            .up_val = 4.0,
             .s1_name = "nax_int8_moe_unified_decode_s1_hint4v2_s16d16_bf16",
             .s1r_name = "nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_bf16",
             .s2_name = "nax_int8_moe_unified_decode_s2_hint4v2_s16d16_bf16",
@@ -6485,8 +6851,9 @@ test "moe unified parity: HINT4/5/6v2 s16d16 GPU exact 4096/8192/16384-pair #301
             .pack = .hint5v2_s16d16,
             .sel64 = 5,
             .code64 = 15,
-            .sel4 = 1,
-            .code4 = 6,
+            .sel_up = 1,
+            .code_up = 6,
+            .up_val = 4.0,
             .s1_name = "nax_int8_moe_unified_decode_s1_hint5v2_s16d16_bf16",
             .s1r_name = "nax_int8_moe_unified_decode_s1_router_hint5v2_s16d16_bf16",
             .s2_name = "nax_int8_moe_unified_decode_s2_hint5v2_s16d16_bf16",
@@ -6495,8 +6862,9 @@ test "moe unified parity: HINT4/5/6v2 s16d16 GPU exact 4096/8192/16384-pair #301
             .pack = .hint6v2_s16d16,
             .sel64 = 46,
             .code64 = 24,
-            .sel4 = 46,
-            .code4 = 4,
+            .sel_up = 46,
+            .code_up = 4,
+            .up_val = 4.0,
             .s1_name = "nax_int8_moe_unified_decode_s1_hint6v2_s16d16_bf16",
             .s1r_name = "nax_int8_moe_unified_decode_s1_router_hint6v2_s16d16_bf16",
             .s2_name = "nax_int8_moe_unified_decode_s2_hint6v2_s16d16_bf16",
@@ -6506,13 +6874,17 @@ test "moe unified parity: HINT4/5/6v2 s16d16 GPU exact 4096/8192/16384-pair #301
     for (cfgs) |cfg| {
         const pack = cfg.pack;
         const nc = packNumCodes(pack);
-        const n_pairs = 256 * nc; // 4096 / 8192 / 16384
-        const n_ex_s1 = n_pairs / INTER; // 8 / 16 / 32
-        const n_ex_s2 = n_pairs / H_DIM; // 2 / 4 / 8
-        const s1_batches = n_ex_s1 / TOPK; // 1 / 2 / 4
+        const n_sel = packNumSels(pack);
+        const n_pairs = n_sel * nc; // 128 / 4096 / 8192 / 16384
+        const n_ex_s1 = @max(n_pairs / INTER, 1); // 1 / 8 / 16 / 32
+        const n_ex_s2 = @max(n_pairs / H_DIM, 1); // 1 / 2 / 4 / 8
+        const s1_batches = @max(n_ex_s1 / TOPK, 1); // 1 / 1 / 2 / 4
+        const ms_gu_d = packMsLastDim(pack, K_DIM);
+        const ms_dn_d = packMsLastDim(pack, INTER);
+        const swap_min_diffs: usize = if (pack == .hint2v2_g8m5) 20 else 100;
 
         try std.testing.expectEqual(@as(f64, 64.0), cpuHint4Level(pack, cfg.sel64, cfg.code64));
-        try std.testing.expectEqual(@as(f64, 4.0), cpuHint4Level(pack, cfg.sel4, cfg.code4));
+        try std.testing.expectEqual(cfg.up_val, cpuHint4Level(pack, cfg.sel_up, cfg.code_up));
 
         const b_s1 = try findServedUnifiedBundle(cfg.s1_name);
         const b_s1r = try findServedUnifiedBundle(cfg.s1r_name);
@@ -6531,14 +6903,14 @@ test "moe unified parity: HINT4/5/6v2 s16d16 GPU exact 4096/8192/16384-pair #301
 
         const w_gu_rb = packWeightBytesPerRow(pack, K_DIM);
         const w_gu = try arena.allocTensor(&.{ E_PIN, 2 * INTER, @intCast(w_gu_rb) }, .uint8);
-        const ms_gu = try arena.allocTensor(&.{ E_PIN, 2 * INTER, K_DIM / 16 }, .uint8);
+        const ms_gu = try arena.allocTensor(&.{ E_PIN, 2 * INTER, @intCast(ms_gu_d) }, .uint8);
         const ws_gu = try arena.allocTensor(&.{ E_PIN, 2 * INTER, NB_K }, .float32);
         const w_sgu = try arena.allocTensor(&.{ 2 * NS_DIM, K_DIM }, .int8);
         const ws_sgu = try arena.allocTensor(&.{ NB_K, 2 * NS_DIM }, .float32);
 
         const w_dn_rb = packWeightBytesPerRow(pack, INTER);
         const w_dn = try arena.allocTensor(&.{ E_PIN, H_DIM, @intCast(w_dn_rb) }, .uint8);
-        const ms_dn = try arena.allocTensor(&.{ E_PIN, H_DIM, INTER / 16 }, .uint8);
+        const ms_dn = try arena.allocTensor(&.{ E_PIN, H_DIM, @intCast(ms_dn_d) }, .uint8);
         const ws_dn = try arena.allocTensor(&.{ E_PIN, H_DIM, NB_I }, .float32);
         const w_sdn = try arena.allocTensor(&.{ H_DIM, NS_DIM }, .int8);
         const ws_sdn = try arena.allocTensor(&.{ NB_I, H_DIM }, .float32);
@@ -6555,7 +6927,7 @@ test "moe unified parity: HINT4/5/6v2 s16d16 GPU exact 4096/8192/16384-pair #301
         @memset(w_sdn.hostSlice(i8).?, 0);
         @memset(ws_sdn.hostSlice(f32).?, 0.0);
 
-        // ── A. S1 & S1_router all-4096/8192/16384 (sel, code) pin (M=1 c2 and M=2 c4) ──
+        // ── A. S1 & S1_router all-128/4096/8192/16384 (sel, code) pin (M=1 c2 and M=2 c4) ──
         @memset(w_gu.hostSlice(u8).?, 0);
         @memset(ms_gu.hostSlice(u8).?, 0);
         @memset(ws_gu.hostSlice(f32).?, 0.0);
@@ -6570,13 +6942,16 @@ test "moe unified parity: HINT4/5/6v2 s16d16 GPU exact 4096/8192/16384-pair #301
             const row_g = ex * (2 * INTER) + col;
             const row_u = row_g + INTER;
             writePackedCode(pack, w_gu.hostSlice(u8).?[row_g * w_gu_rb ..][0..w_gu_rb], 0, cfg.code64);
-            ms_gu.hostSlice(u8).?[row_g * (K_DIM / 16) + 0] = cfg.sel64;
+            writePackedMScale(pack, ms_gu.hostSlice(u8).?[row_g * ms_gu_d ..][0..ms_gu_d], 0, cfg.sel64);
             ws_gu.hostSlice(f32).?[row_g * NB_K + 0] = 1.0;
 
             writePackedCode(pack, w_gu.hostSlice(u8).?[row_u * w_gu_rb ..][0..w_gu_rb], 0, code);
-            ms_gu.hostSlice(u8).?[row_u * (K_DIM / 16) + 0] = sel;
+            writePackedMScale(pack, ms_gu.hostSlice(u8).?[row_u * ms_gu_d ..][0..ms_gu_d], 0, sel);
             ws_gu.hostSlice(f32).?[row_u * NB_K + 0] = 1.0;
         }
+
+        const s1_muts_v2 = [_]?UnifiedMutantKind{ null, .one_level, .selector_swap, .ms_hi_drop };
+        const s1_muts_slice: []const ?UnifiedMutantKind = if (pack == .hint2v2_g8m5) &s1_muts_v2 else s1_muts_v2[0..3];
 
         for ([_]bool{ false, true }) |use_router| {
             const target_bundle = if (use_router) b_s1r else b_s1;
@@ -6592,8 +6967,8 @@ test "moe unified parity: HINT4/5/6v2 s16d16 GPU exact 4096/8192/16384-pair #301
                 const act_m = try act_buf.sliceDim0(0, m * (TOPK * INTER + NS_DIM));
                 const out_m = try out_buf.sliceDim0(0, m);
 
-                // Clean pass + 1-level mutant + selector-swap mutant (each in a fresh private cache after clean)
-                for ([_]?UnifiedMutantKind{ null, .one_level, .selector_swap }) |mut_opt| {
+                // Clean pass + 1-level mutant + selector-swap (+ ms_hi_drop for HINT2)
+                for (s1_muts_slice) |mut_opt| {
                     var priv_cache = qs.PipelineCache.init(alloc);
                     defer priv_cache.deinit();
                     var total_diffs: usize = 0;
@@ -6773,7 +7148,9 @@ test "moe unified parity: HINT4/5/6v2 s16d16 GPU exact 4096/8192/16384-pair #301
                         for (0..m) |tok| {
                             for (0..TOPK) |slot| {
                                 const ex: usize = if (tok == 0) (ex_base + slot) else (ex_base + TOPK - 1 - slot);
-                                for (0..INTER) |col| {
+                                if (ex >= n_ex_s1) continue;
+                                const col_lim = @min(INTER, n_pairs - ex * INTER);
+                                for (0..col_lim) |col| {
                                     const idx = ex * INTER + col;
                                     const want_f: f32 = 64.0 * @as(f32, @floatCast(cpuHint4Level(pack, idx / nc, idx % nc)));
                                     const got_f = sw_s[(tok * TOPK + slot) * INTER + col];
@@ -6788,13 +7165,13 @@ test "moe unified parity: HINT4/5/6v2 s16d16 GPU exact 4096/8192/16384-pair #301
                     } else if (mut_opt.? == .one_level) {
                         try std.testing.expectEqual(m, total_diffs);
                     } else {
-                        try std.testing.expect(total_diffs > 100);
+                        try std.testing.expect(total_diffs > swap_min_diffs);
                     }
                 }
             }
         }
 
-        // ── B. S2 all-4096/8192/16384 (sel, code) pin across n_ex_s2 experts x 2048 cols (M=1 and M=2) ──
+        // ── B. S2 all-128/4096/8192/16384 (sel, code) pin across n_ex_s2 experts x 2048 cols (M=1 and M=2) ──
         @memset(w_dn.hostSlice(u8).?, 0);
         @memset(ms_dn.hostSlice(u8).?, 0);
         @memset(ws_dn.hostSlice(f32).?, 0.0);
@@ -6805,11 +7182,11 @@ test "moe unified parity: HINT4/5/6v2 s16d16 GPU exact 4096/8192/16384-pair #301
             const code: u8 = @intCast(idx % nc);
             const row = ex * H_DIM + col;
             writePackedCode(pack, w_dn.hostSlice(u8).?[row * w_dn_rb ..][0..w_dn_rb], 0, code);
-            ms_dn.hostSlice(u8).?[row * (INTER / 16) + 0] = sel;
+            writePackedMScale(pack, ms_dn.hostSlice(u8).?[row * ms_dn_d ..][0..ms_dn_d], 0, sel);
             ws_dn.hostSlice(f32).?[row * NB_I + 0] = 1.0;
         }
 
-        // B1. S2 M=1 decode + 1-level & selector-swap mutants
+        // B1. S2 M=1 decode + 1-level & selector-swap (+ ms_hi_drop for HINT2) mutants
         {
             @memset(act_buf.hostSlice(u16).?, 0);
             act_buf.hostSlice(u16).?[0] = qs.f32ToBf16(1.0);
@@ -6820,7 +7197,7 @@ test "moe unified parity: HINT4/5/6v2 s16d16 GPU exact 4096/8192/16384-pair #301
             const out_1 = try out_buf.sliceDim0(0, 1);
             for (0..TOPK) |slot| scores_in.hostSlice(u16).?[slot] = qs.f32ToBf16(if (slot == 0) 1.0 else 0.0);
 
-            for ([_]?UnifiedMutantKind{ null, .one_level, .selector_swap }) |mut_opt| {
+            for (s1_muts_slice) |mut_opt| {
                 var priv_cache = qs.PipelineCache.init(alloc);
                 defer priv_cache.deinit();
                 var diffs: usize = 0;
@@ -6877,7 +7254,8 @@ test "moe unified parity: HINT4/5/6v2 s16d16 GPU exact 4096/8192/16384-pair #301
                     _ = try cb.commitAndWait();
 
                     const got = out_buf.hostSlice(u16).?[0..H_DIM];
-                    for (0..H_DIM) |col| {
+                    const col_lim = @min(H_DIM, n_pairs - ex * H_DIM);
+                    for (0..col_lim) |col| {
                         const idx = ex * H_DIM + col;
                         const want = qs.f32ToBf16(@floatCast(cpuHint4Level(pack, idx / nc, idx % nc)));
                         if (got[col] != want) diffs += 1;
@@ -6888,7 +7266,7 @@ test "moe unified parity: HINT4/5/6v2 s16d16 GPU exact 4096/8192/16384-pair #301
                 } else if (mut_opt.? == .one_level) {
                     try std.testing.expectEqual(@as(usize, 1), diffs);
                 } else {
-                    try std.testing.expect(diffs > 100);
+                    try std.testing.expect(diffs > swap_min_diffs);
                 }
             }
         }
@@ -6898,28 +7276,30 @@ test "moe unified parity: HINT4/5/6v2 s16d16 GPU exact 4096/8192/16384-pair #301
             @memset(w_gu.hostSlice(u8).?, 0);
             @memset(ms_gu.hostSlice(u8).?, 0);
             @memset(ws_gu.hostSlice(f32).?, 0.0);
+            const fwht_denom: f64 = 64.0 * cfg.up_val * 16.0; // 64*4*16 = 4096 (HINT4/5/6), 64*8*16 = 8192 (HINT2)
             for (0..n_ex_s2) |ex| {
                 for (0..256) |col| {
                     const row_g = ex * (2 * INTER) + col;
                     const row_u = row_g + INTER;
                     writePackedCode(pack, w_gu.hostSlice(u8).?[row_g * w_gu_rb ..][0..w_gu_rb], 0, cfg.code64);
-                    ms_gu.hostSlice(u8).?[row_g * (K_DIM / 16) + 0] = cfg.sel64;
+                    writePackedMScale(pack, ms_gu.hostSlice(u8).?[row_g * ms_gu_d ..][0..ms_gu_d], 0, cfg.sel64);
                     ws_gu.hostSlice(f32).?[row_g * NB_K + 0] = 1.0;
 
-                    writePackedCode(pack, w_gu.hostSlice(u8).?[row_u * w_gu_rb ..][0..w_gu_rb], 0, cfg.code4);
-                    ms_gu.hostSlice(u8).?[row_u * (K_DIM / 16) + 0] = cfg.sel4;
-                    ws_gu.hostSlice(f32).?[row_u * NB_K + 0] = @as(f32, @floatCast(splitmixSignF64(col))) / 4096.0;
+                    writePackedCode(pack, w_gu.hostSlice(u8).?[row_u * w_gu_rb ..][0..w_gu_rb], 0, cfg.code_up);
+                    writePackedMScale(pack, ms_gu.hostSlice(u8).?[row_u * ms_gu_d ..][0..ms_gu_d], 0, cfg.sel_up);
+                    ws_gu.hostSlice(f32).?[row_u * NB_K + 0] = @as(f32, @floatCast(splitmixSignF64(col) / fwht_denom));
                 }
             }
 
-            for ([_]?UnifiedMutantKind{ null, .one_level, .selector_swap }) |mut_opt| {
+            const n_b2_iters = @max(n_ex_s2 / 2, 1);
+            for (s1_muts_slice) |mut_opt| {
                 var priv_cache = qs.PipelineCache.init(alloc);
                 defer priv_cache.deinit();
                 var diffs: usize = 0;
 
-                for (0..n_ex_s2 / 2) |pair_b| {
-                    const ex0: u32 = @intCast(pair_b * 2);
-                    const ex1: u32 = @intCast(pair_b * 2 + 1);
+                for (0..n_b2_iters) |pair_b| {
+                    const ex0: u32 = @intCast(if (n_ex_s2 >= 2) pair_b * 2 else 0);
+                    const ex1: u32 = @intCast(if (n_ex_s2 >= 2) pair_b * 2 + 1 else 0);
                     const ex_zero: u32 = @intCast(n_ex_s2);
                     for (0..TOPK) |slot| {
                         inds_in.hostSlice(u32).?[slot] = if (slot == 0) ex0 else ex_zero;
@@ -6996,23 +7376,35 @@ test "moe unified parity: HINT4/5/6v2 s16d16 GPU exact 4096/8192/16384-pair #301
                     _ = try cb.commitAndWait();
 
                     const got = out_buf.hostSlice(u16).?;
-                    for (0..2 * H_DIM) |off| {
-                        const idx = pair_b * 2 * H_DIM + off;
-                        const want = qs.f32ToBf16(@floatCast(cpuHint4Level(pack, idx / nc, idx % nc)));
-                        if (got[off] != want) diffs += 1;
+                    if (n_ex_s2 >= 2) {
+                        for (0..2 * H_DIM) |off| {
+                            const idx = pair_b * 2 * H_DIM + off;
+                            const want = qs.f32ToBf16(@floatCast(cpuHint4Level(pack, idx / nc, idx % nc)));
+                            if (got[off] != want) diffs += 1;
+                        }
+                    } else {
+                        for (0..2) |tok| {
+                            for (0..n_pairs) |idx| {
+                                const want = qs.f32ToBf16(@floatCast(cpuHint4Level(pack, idx / nc, idx % nc)));
+                                if (got[tok * H_DIM + idx] != want) diffs += 1;
+                            }
+                        }
                     }
                 }
                 if (mut_opt == null) {
                     try std.testing.expectEqual(@as(usize, 0), diffs);
                 } else if (mut_opt.? == .one_level) {
-                    try std.testing.expectEqual(@as(usize, 1), diffs);
+                    const want_1l: usize = if (n_ex_s2 >= 2) 1 else 2;
+                    try std.testing.expectEqual(want_1l, diffs);
                 } else {
-                    try std.testing.expect(diffs > 100);
+                    try std.testing.expect(diffs > swap_min_diffs);
                 }
             }
         }
 
-        // C. Lanes k = 1..15 hi-plane & lo-nibble extraction pin on S1 & S2 (every sub-group lane 1..15 across all nc codes).
+        // C. Lanes k = 1..15 hi-plane & lo-nibble extraction pin on S1 & S2 (every sub-group lane 1..15 across all nc codes),
+        //    plus for HINT2 G8M5: odd 20B block (`blk = 1`, `k = 256..271`) with distinct `sel0 != sel1` across G8 halves
+        //    AND live `g8_pair_swap` mutant proof!
         {
             @memset(w_gu.hostSlice(u8).?, 0);
             @memset(ms_gu.hostSlice(u8).?, 0);
@@ -7020,21 +7412,31 @@ test "moe unified parity: HINT4/5/6v2 s16d16 GPU exact 4096/8192/16384-pair #301
             @memset(w_dn.hostSlice(u8).?, 0);
             @memset(ms_dn.hostSlice(u8).?, 0);
             @memset(ws_dn.hostSlice(f32).?, 0.0);
-            for (0..nc) |col| {
-                const sel: u8 = @intCast((col * 17 + 5) & 0xFF);
-                const row_g = col;
-                const row_u = INTER + col;
-                ms_gu.hostSlice(u8).?[row_g * (K_DIM / 16) + 0] = cfg.sel64;
-                ws_gu.hostSlice(f32).?[row_g * NB_K + 0] = 1.0;
-                ms_gu.hostSlice(u8).?[row_u * (K_DIM / 16) + 0] = sel;
-                ws_gu.hostSlice(f32).?[row_u * NB_K + 0] = 1.0;
-                ms_dn.hostSlice(u8).?[col * (INTER / 16) + 0] = sel;
-                ws_dn.hostSlice(f32).?[col * NB_I + 0] = 1.0;
-                for (1..16) |lane| {
-                    const code: u8 = @intCast((col + lane * 3) % nc);
-                    writePackedCode(pack, w_gu.hostSlice(u8).?[row_g * w_gu_rb ..][0..w_gu_rb], lane, cfg.code64);
-                    writePackedCode(pack, w_gu.hostSlice(u8).?[row_u * w_gu_rb ..][0..w_gu_rb], lane, code);
-                    writePackedCode(pack, w_dn.hostSlice(u8).?[col * w_dn_rb ..][0..w_dn_rb], lane, code);
+            const k_bases_all = [_]usize{ 0, 256 };
+            const k_bases: []const usize = if (pack == .hint2v2_g8m5) &k_bases_all else k_bases_all[0..1];
+            const n_cols_lane: usize = if (pack == .hint2v2_g8m5) 32 else nc;
+            for (k_bases) |k_blk_base| {
+                const blk_idx = k_blk_base / 256;
+                for (0..n_cols_lane) |col| {
+                    const sel0: u8 = @intCast((col * 17 + 5 + blk_idx * 3) % n_sel);
+                    const sel1: u8 = if (pack == .hint2v2_g8m5) @intCast((sel0 + 13) % n_sel) else sel0;
+                    const row_g = col;
+                    const row_u = INTER + col;
+                    writePackedMScale(pack, ms_gu.hostSlice(u8).?[row_g * ms_gu_d ..][0..ms_gu_d], k_blk_base + 0, cfg.sel64);
+                    writePackedMScale(pack, ms_gu.hostSlice(u8).?[row_g * ms_gu_d ..][0..ms_gu_d], k_blk_base + 8, cfg.sel64);
+                    ws_gu.hostSlice(f32).?[row_g * NB_K + blk_idx] = 1.0;
+                    writePackedMScale(pack, ms_gu.hostSlice(u8).?[row_u * ms_gu_d ..][0..ms_gu_d], k_blk_base + 0, sel0);
+                    writePackedMScale(pack, ms_gu.hostSlice(u8).?[row_u * ms_gu_d ..][0..ms_gu_d], k_blk_base + 8, sel1);
+                    ws_gu.hostSlice(f32).?[row_u * NB_K + blk_idx] = 1.0;
+                    writePackedMScale(pack, ms_dn.hostSlice(u8).?[col * ms_dn_d ..][0..ms_dn_d], k_blk_base + 0, sel0);
+                    writePackedMScale(pack, ms_dn.hostSlice(u8).?[col * ms_dn_d ..][0..ms_dn_d], k_blk_base + 8, sel1);
+                    ws_dn.hostSlice(f32).?[col * NB_I + blk_idx] = 1.0;
+                    for (1..16) |lane| {
+                        const code: u8 = @intCast((col + lane * 3 + blk_idx) % nc);
+                        writePackedCode(pack, w_gu.hostSlice(u8).?[row_g * w_gu_rb ..][0..w_gu_rb], k_blk_base + lane, cfg.code64);
+                        writePackedCode(pack, w_gu.hostSlice(u8).?[row_u * w_gu_rb ..][0..w_gu_rb], k_blk_base + lane, code);
+                        writePackedCode(pack, w_dn.hostSlice(u8).?[col * w_dn_rb ..][0..w_dn_rb], k_blk_base + lane, code);
+                    }
                 }
             }
             const x1 = try x_all.sliceDim0(0, 1);
@@ -7048,13 +7450,132 @@ test "moe unified parity: HINT4/5/6v2 s16d16 GPU exact 4096/8192/16384-pair #301
                 inds_in.hostSlice(u32).?[slot] = 0;
                 scores_in.hostSlice(u16).?[slot] = qs.f32ToBf16(if (slot == 0) 1.0 else 0.0);
             }
-            for (1..16) |lane| {
+            for (k_bases) |k_blk_base| {
+                const blk_idx = k_blk_base / 256;
+                for (1..16) |lane| {
+                    @memset(x_all.hostSlice(u16).?[0..K_DIM], 0);
+                    x_all.hostSlice(u16).?[k_blk_base + lane] = qs.f32ToBf16(1.0);
+                    {
+                        var cb = try ctx.beginCommandBuffer(true);
+                        var enc = try cb.beginCompute();
+                        _ = try moe_u.encodeMoeUnifiedDecodeS1(ctx.dev, &ctx.pipelines, &enc, .{
+                            .pack = pack,
+                            .k_dim = K_DIM,
+                            .inter = INTER,
+                            .ns = NS_DIM,
+                            .e_dim = E_PIN,
+                            .x_in = x1,
+                            .inds = inds1,
+                            .w_q = w_gu,
+                            .w_ms = ms_gu,
+                            .w_s = ws_gu,
+                            .w_sgu = w_sgu,
+                            .ws_sgu = ws_sgu,
+                            .sw_scratch_f32 = sw1,
+                            .act_out = act1,
+                        });
+                        enc.end();
+                        _ = try cb.commitAndWait();
+                    }
+                    for (0..n_cols_lane) |col| {
+                        const sel0: usize = (col * 17 + 5 + blk_idx * 3) % n_sel;
+                        const sel1: usize = if (pack == .hint2v2_g8m5) (sel0 + 13) % n_sel else sel0;
+                        const sel = if (lane < 8) sel0 else sel1;
+                        const code: usize = (col + lane * 3 + blk_idx) % nc;
+                        const want_f: f32 = 64.0 * @as(f32, @floatCast(cpuHint4Level(pack, sel, code)));
+                        try std.testing.expectEqual(@as(u32, @bitCast(want_f)), @as(u32, @bitCast(sw_buf.hostSlice(f32).?[col])));
+                    }
+
+                    @memset(act_buf.hostSlice(u16).?, 0);
+                    act_buf.hostSlice(u16).?[k_blk_base + lane] = qs.f32ToBf16(1.0);
+                    {
+                        var cb = try ctx.beginCommandBuffer(true);
+                        var enc = try cb.beginCompute();
+                        _ = try moe_u.encodeMoeUnifiedDecodeS2(ctx.dev, &ctx.pipelines, &enc, .{
+                            .pack = pack,
+                            .h_dim = H_DIM,
+                            .inter = INTER,
+                            .ns = NS_DIM,
+                            .e_dim = E_PIN,
+                            .act_in = act1,
+                            .inds = inds1,
+                            .scores = scores1,
+                            .gate = gate1,
+                            .w_q = w_dn,
+                            .w_ms = ms_dn,
+                            .w_s = ws_dn,
+                            .w_sdn = w_sdn,
+                            .ws_sdn = ws_sdn,
+                            .out = out1,
+                        });
+                        enc.end();
+                        _ = try cb.commitAndWait();
+                    }
+                    for (0..n_cols_lane) |col| {
+                        const sel0: usize = (col * 17 + 5 + blk_idx * 3) % n_sel;
+                        const sel1: usize = if (pack == .hint2v2_g8m5) (sel0 + 13) % n_sel else sel0;
+                        const sel = if (lane < 8) sel0 else sel1;
+                        const code: usize = (col + lane * 3 + blk_idx) % nc;
+                        const want = qs.f32ToBf16(@floatCast(cpuHint4Level(pack, sel, code)));
+                        try std.testing.expectEqual(want, out_buf.hostSlice(u16).?[col]);
+                    }
+                }
+            }
+
+            // Live G8-pair-swap mutant check on odd block (`k = 264`, lane 8 of blk 1) for HINT2 S1 & S2.
+            if (pack == .hint2v2_g8m5) {
+                var priv_cache = qs.PipelineCache.init(alloc);
+                defer priv_cache.deinit();
                 @memset(x_all.hostSlice(u16).?[0..K_DIM], 0);
-                x_all.hostSlice(u16).?[lane] = qs.f32ToBf16(1.0);
+                x_all.hostSlice(u16).?[264] = qs.f32ToBf16(1.0);
+                @memset(act_buf.hostSlice(u16).?, 0);
+                act_buf.hostSlice(u16).?[264] = qs.f32ToBf16(1.0);
+                // Prime + inject `g8_pair_swap` on S1 and S2.
+                {
+                    var cb0 = try ctx.beginCommandBuffer(true);
+                    var enc0 = try cb0.beginCompute();
+                    _ = try moe_u.encodeMoeUnifiedDecodeS1(ctx.dev, &priv_cache, &enc0, .{
+                        .pack = pack,
+                        .k_dim = K_DIM,
+                        .inter = INTER,
+                        .ns = NS_DIM,
+                        .e_dim = E_PIN,
+                        .x_in = x1,
+                        .inds = inds1,
+                        .w_q = w_gu,
+                        .w_ms = ms_gu,
+                        .w_s = ws_gu,
+                        .w_sgu = w_sgu,
+                        .ws_sgu = ws_sgu,
+                        .sw_scratch_f32 = sw1,
+                        .act_out = act1,
+                    });
+                    _ = try moe_u.encodeMoeUnifiedDecodeS2(ctx.dev, &priv_cache, &enc0, .{
+                        .pack = pack,
+                        .h_dim = H_DIM,
+                        .inter = INTER,
+                        .ns = NS_DIM,
+                        .e_dim = E_PIN,
+                        .act_in = act1,
+                        .inds = inds1,
+                        .scores = scores1,
+                        .gate = gate1,
+                        .w_q = w_dn,
+                        .w_ms = ms_dn,
+                        .w_s = ws_dn,
+                        .w_sdn = w_sdn,
+                        .ws_sdn = ws_sdn,
+                        .out = out1,
+                    });
+                    enc0.end();
+                    _ = try cb0.commitAndWait();
+                    try injectHintV2MutantInCache(alloc, ctx.dev, &priv_cache, b_s1, pack, .g8_pair_swap);
+                    try injectHintV2MutantInCache(alloc, ctx.dev, &priv_cache, b_s2, pack, .g8_pair_swap);
+                }
                 {
                     var cb = try ctx.beginCommandBuffer(true);
                     var enc = try cb.beginCompute();
-                    _ = try moe_u.encodeMoeUnifiedDecodeS1(ctx.dev, &ctx.pipelines, &enc, .{
+                    _ = try moe_u.encodeMoeUnifiedDecodeS1(ctx.dev, &priv_cache, &enc, .{
                         .pack = pack,
                         .k_dim = K_DIM,
                         .inter = INTER,
@@ -7073,19 +7594,22 @@ test "moe unified parity: HINT4/5/6v2 s16d16 GPU exact 4096/8192/16384-pair #301
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
-                for (0..nc) |col| {
-                    const sel: usize = (col * 17 + 5) & 0xFF;
-                    const code: usize = (col + lane * 3) % nc;
-                    const want_f: f32 = 64.0 * @as(f32, @floatCast(cpuHint4Level(pack, sel, code)));
-                    try std.testing.expectEqual(@as(u32, @bitCast(want_f)), @as(u32, @bitCast(sw_buf.hostSlice(f32).?[col])));
+                var s1_swap_diffs: usize = 0;
+                for (0..n_cols_lane) |col| {
+                    const sel0: usize = (col * 17 + 8) % n_sel;
+                    const sel1: usize = (sel0 + 13) % n_sel;
+                    const code: usize = (col + 8 * 3 + 1) % nc;
+                    const want_f: f32 = 64.0 * @as(f32, @floatCast(cpuHint4Level(pack, sel1, code)));
+                    if (@as(u32, @bitCast(sw_buf.hostSlice(f32).?[col])) != @as(u32, @bitCast(want_f))) s1_swap_diffs += 1;
                 }
+                try std.testing.expect(s1_swap_diffs > 16);
 
                 @memset(act_buf.hostSlice(u16).?, 0);
-                act_buf.hostSlice(u16).?[lane] = qs.f32ToBf16(1.0);
+                act_buf.hostSlice(u16).?[264] = qs.f32ToBf16(1.0);
                 {
                     var cb = try ctx.beginCommandBuffer(true);
                     var enc = try cb.beginCompute();
-                    _ = try moe_u.encodeMoeUnifiedDecodeS2(ctx.dev, &ctx.pipelines, &enc, .{
+                    _ = try moe_u.encodeMoeUnifiedDecodeS2(ctx.dev, &priv_cache, &enc, .{
                         .pack = pack,
                         .h_dim = H_DIM,
                         .inter = INTER,
@@ -7105,37 +7629,59 @@ test "moe unified parity: HINT4/5/6v2 s16d16 GPU exact 4096/8192/16384-pair #301
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
-                for (0..nc) |col| {
-                    const sel: usize = (col * 17 + 5) & 0xFF;
-                    const code: usize = (col + lane * 3) % nc;
-                    const want = qs.f32ToBf16(@floatCast(cpuHint4Level(pack, sel, code)));
-                    try std.testing.expectEqual(want, out_buf.hostSlice(u16).?[col]);
+                var s2_swap_diffs: usize = 0;
+                for (0..n_cols_lane) |col| {
+                    const sel0: usize = (col * 17 + 8) % n_sel;
+                    const sel1: usize = (sel0 + 13) % n_sel;
+                    const code: usize = (col + 8 * 3 + 1) % nc;
+                    const want = qs.f32ToBf16(@floatCast(cpuHint4Level(pack, sel1, code)));
+                    if (out_buf.hostSlice(u16).?[col] != want) s2_swap_diffs += 1;
                 }
+                try std.testing.expect(s2_swap_diffs > 16);
             }
         }
     }
 }
 
-test "moe unified parity: HINT4/5/6v2 stage-1 exact paired dot16 + all -0.0 row + half-cancel (M=1 c2 and M=2 c4, s1, s1_router, s2)" {
+test "moe unified parity: HINT2/4/5/6v2 stage-1 exact paired dot16 + all -0.0 row + half-cancel (M=1 c2 and M=2 c4, s1, s1_router, s2)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (!isNaxMetal(&ctx)) return error.SkipZigTest;
 
     const E_ORD: usize = 256;
     const M_ORD: usize = 2;
-    const OrdCfg = struct { pack: moe_u.Pack, sel: u8, pos4: u8, neg4: u8, sel64: u8, pos64: u8, neg0_sel: u8, neg0_code: u8 };
+    const OrdCfg = struct {
+        pack: moe_u.Pack,
+        sel: u8,
+        pos_w: u8,
+        neg_w: u8,
+        w_mag: f32,
+        neg_via_x: bool,
+        sel64: u8,
+        pos64: u8,
+        has_neg0: bool,
+        neg0_sel: u8,
+        neg0_code: u8,
+    };
     const ord_cfgs = [_]OrdCfg{
-        .{ .pack = .hint4v2_s16d16, .sel = 24, .pos4 = 2, .neg4 = 1, .sel64 = 24, .pos64 = 7, .neg0_sel = 6, .neg0_code = 2 },
-        .{ .pack = .hint5v2_s16d16, .sel = 1, .pos4 = 6, .neg4 = 3, .sel64 = 5, .pos64 = 15, .neg0_sel = 3, .neg0_code = 4 },
-        .{ .pack = .hint6v2_s16d16, .sel = 46, .pos4 = 4, .neg4 = 1, .sel64 = 46, .pos64 = 24, .neg0_sel = 1, .neg0_code = 6 },
+        .{ .pack = .hint2v2_g8m5, .sel = 14, .pos_w = 0, .neg_w = 0, .w_mag = 16.0, .neg_via_x = true, .sel64 = 17, .pos64 = 1, .has_neg0 = false, .neg0_sel = 0, .neg0_code = 0 },
+        .{ .pack = .hint4v2_s16d16, .sel = 24, .pos_w = 2, .neg_w = 1, .w_mag = 4.0, .neg_via_x = false, .sel64 = 24, .pos64 = 7, .has_neg0 = true, .neg0_sel = 6, .neg0_code = 2 },
+        .{ .pack = .hint5v2_s16d16, .sel = 1, .pos_w = 6, .neg_w = 3, .w_mag = 4.0, .neg_via_x = false, .sel64 = 5, .pos64 = 15, .has_neg0 = true, .neg0_sel = 3, .neg0_code = 4 },
+        .{ .pack = .hint6v2_s16d16, .sel = 46, .pos_w = 4, .neg_w = 1, .w_mag = 4.0, .neg_via_x = false, .sel64 = 46, .pos64 = 24, .has_neg0 = true, .neg0_sel = 1, .neg0_code = 6 },
     };
 
     for (ord_cfgs) |ocfg| {
         const pack = ocfg.pack;
-        try std.testing.expectEqual(@as(f64, 4.0), cpuHint4Level(pack, ocfg.sel, ocfg.pos4));
-        try std.testing.expectEqual(@as(f64, -4.0), cpuHint4Level(pack, ocfg.sel, ocfg.neg4));
+        const ms_gu_d = packMsLastDim(pack, K_DIM);
+        const ms_dn_d = packMsLastDim(pack, INTER);
+        try std.testing.expectEqual(@as(f64, ocfg.w_mag), cpuHint4Level(pack, ocfg.sel, ocfg.pos_w));
+        if (!ocfg.neg_via_x) {
+            try std.testing.expectEqual(@as(f64, -ocfg.w_mag), cpuHint4Level(pack, ocfg.sel, ocfg.neg_w));
+        }
         try std.testing.expectEqual(@as(f64, 64.0), cpuHint4Level(pack, ocfg.sel64, ocfg.pos64));
-        try std.testing.expectEqual(@as(f64, 0.0), cpuHint4Level(pack, ocfg.neg0_sel, ocfg.neg0_code));
+        if (ocfg.has_neg0) {
+            try std.testing.expectEqual(@as(f64, 0.0), cpuHint4Level(pack, ocfg.neg0_sel, ocfg.neg0_code));
+        }
 
         var arena = try ctx.createArena(768 * 1024 * 1024);
         defer arena.deinit();
@@ -7150,13 +7696,13 @@ test "moe unified parity: HINT4/5/6v2 stage-1 exact paired dot16 + all -0.0 row 
 
         const w_gu_rb = packWeightBytesPerRow(pack, K_DIM);
         const w_gu = try arena.allocTensor(&.{ E_ORD, 2 * INTER, @intCast(w_gu_rb) }, .uint8);
-        const ms_gu = try arena.allocTensor(&.{ E_ORD, 2 * INTER, K_DIM / 16 }, .uint8);
+        const ms_gu = try arena.allocTensor(&.{ E_ORD, 2 * INTER, @intCast(ms_gu_d) }, .uint8);
         const ws_gu = try arena.allocTensor(&.{ E_ORD, 2 * INTER, NB_K }, .float32);
         const w_sgu = try arena.allocTensor(&.{ 2 * NS_DIM, K_DIM }, .int8);
         const ws_sgu = try arena.allocTensor(&.{ NB_K, 2 * NS_DIM }, .float32);
         const w_dn_rb = packWeightBytesPerRow(pack, INTER);
         const w_dn = try arena.allocTensor(&.{ E_ORD, H_DIM, @intCast(w_dn_rb) }, .uint8);
-        const ms_dn = try arena.allocTensor(&.{ E_ORD, H_DIM, INTER / 16 }, .uint8);
+        const ms_dn = try arena.allocTensor(&.{ E_ORD, H_DIM, @intCast(ms_dn_d) }, .uint8);
         const ws_dn = try arena.allocTensor(&.{ E_ORD, H_DIM, NB_I }, .float32);
         const w_sdn = try arena.allocTensor(&.{ H_DIM, NS_DIM }, .int8);
         const ws_sdn = try arena.allocTensor(&.{ NB_I, H_DIM }, .float32);
@@ -7187,42 +7733,46 @@ test "moe unified parity: HINT4/5/6v2 stage-1 exact paired dot16 + all -0.0 row 
             }
         }
 
+        const x_big: f32 = 16777216.0 / ocfg.w_mag; // w_mag * x_big == 2^24
+        const x_unit: f32 = 1.0 / ocfg.w_mag; // w_mag * x_unit == 1.0
+        const x_neg_big: f32 = if (ocfg.neg_via_x) -x_big else x_big;
         {
             const xr0 = x_all.hostSlice(u16).?[0..K_DIM];
-            xr0[0] = qs.f32ToBf16(4194304.0);
-            xr0[4] = qs.f32ToBf16(0.25);
-            xr0[8] = qs.f32ToBf16(0.25);
-            xr0[12] = qs.f32ToBf16(4194304.0);
-            xr0[1024] = qs.f32ToBf16(0.25);
+            xr0[0] = qs.f32ToBf16(x_big);
+            xr0[4] = qs.f32ToBf16(x_unit);
+            xr0[8] = qs.f32ToBf16(x_unit);
+            xr0[12] = qs.f32ToBf16(x_neg_big);
+            xr0[1024] = qs.f32ToBf16(x_unit);
             xr0[256] = qs.f32ToBf16(1.0);
 
             const xr1 = x_all.hostSlice(u16).?[K_DIM .. 2 * K_DIM];
-            xr1[0] = qs.f32ToBf16(4194304.0);
-            xr1[16] = qs.f32ToBf16(4194304.0);
-            xr1[1024] = qs.f32ToBf16(0.25);
+            xr1[0] = qs.f32ToBf16(x_big);
+            xr1[16] = qs.f32ToBf16(x_neg_big);
+            xr1[1024] = qs.f32ToBf16(x_unit);
             xr1[256] = qs.f32ToBf16(1.0);
         }
 
         const n_check: usize = 16;
         var expected_sw: [M_ORD][n_check]f32 = undefined;
         for (0..n_check) |col| {
-            const flip = (col & 4) != 0;
+            const flip = (!ocfg.neg_via_x) and ((col & 4) != 0);
             const add_blk4 = (col & 8) != 0;
-            const c_pos = if (flip) ocfg.neg4 else ocfg.pos4;
-            const c_neg = if (flip) ocfg.pos4 else ocfg.neg4;
+            const c_pos = if (flip) ocfg.neg_w else ocfg.pos_w;
+            const c_neg = if (flip) ocfg.pos_w else ocfg.neg_w;
 
             const row_g = col;
             writePackedCode(pack, w_gu.hostSlice(u8).?[row_g * w_gu_rb ..][0..w_gu_rb], 256, ocfg.pos64);
-            ms_gu.hostSlice(u8).?[row_g * (K_DIM / 16) + 16] = ocfg.sel64;
+            writePackedMScale(pack, ms_gu.hostSlice(u8).?[row_g * ms_gu_d ..][0..ms_gu_d], 256, ocfg.sel64);
             ws_gu.hostSlice(f32).?[row_g * NB_K + 1] = 1.0;
 
             const row_u = INTER + col;
             const w_row = w_gu.hostSlice(u8).?[row_u * w_gu_rb ..][0..w_gu_rb];
-            const ms_row = ms_gu.hostSlice(u8).?[row_u * (K_DIM / 16) ..][0 .. K_DIM / 16];
+            const ms_row = ms_gu.hostSlice(u8).?[row_u * ms_gu_d ..][0..ms_gu_d];
             const ws_row = ws_gu.hostSlice(f32).?[row_u * NB_K ..][0..NB_K];
-            ms_row[0] = ocfg.sel;
-            ms_row[1] = ocfg.sel;
-            ms_row[64] = ocfg.sel;
+            writePackedMScale(pack, ms_row, 0, ocfg.sel);
+            writePackedMScale(pack, ms_row, 8, ocfg.sel);
+            writePackedMScale(pack, ms_row, 16, ocfg.sel);
+            writePackedMScale(pack, ms_row, 1024, ocfg.sel);
             ws_row[0] = 1.0;
             ws_row[4] = if (add_blk4) 1.0 else 0.0;
 
@@ -7231,12 +7781,12 @@ test "moe unified parity: HINT4/5/6v2 stage-1 exact paired dot16 + all -0.0 row 
             writePackedCode(pack, w_row, 8, c_pos);
             writePackedCode(pack, w_row, 12, c_neg);
             writePackedCode(pack, w_row, 16, c_neg);
-            writePackedCode(pack, w_row, 1024, ocfg.pos4);
+            writePackedCode(pack, w_row, 1024, ocfg.pos_w);
 
-            const d0: f32 = @as(f32, @floatCast(cpuHint4Level(pack, ocfg.sel, c_pos))) * 4194304.0;
-            const d1: f32 = @as(f32, @floatCast(cpuHint4Level(pack, ocfg.sel, c_pos))) * 0.25;
-            const d2: f32 = @as(f32, @floatCast(cpuHint4Level(pack, ocfg.sel, c_pos))) * 0.25;
-            const d3: f32 = @as(f32, @floatCast(cpuHint4Level(pack, ocfg.sel, c_neg))) * 4194304.0;
+            const d0: f32 = @as(f32, @floatCast(cpuHint4Level(pack, ocfg.sel, c_pos))) * x_big;
+            const d1: f32 = @as(f32, @floatCast(cpuHint4Level(pack, ocfg.sel, c_pos))) * x_unit;
+            const d2: f32 = @as(f32, @floatCast(cpuHint4Level(pack, ocfg.sel, c_pos))) * x_unit;
+            const d3: f32 = @as(f32, @floatCast(cpuHint4Level(pack, ocfg.sel, c_neg))) * x_neg_big;
             const paired: f32 = (d0 + d1) + (d2 + d3);
             const ltr: f32 = ((d0 + d1) + d2) + d3;
             try std.testing.expect(paired != ltr);
@@ -7361,8 +7911,8 @@ test "moe unified parity: HINT4/5/6v2 stage-1 exact paired dot16 + all -0.0 row 
             }
         }
 
-        // All-`-0.0` row check (`x = +1.0` -> exact `+0.0` 0x0000_0000 / 0x0000) + half-cancel
-        // (`second half = -first half` -> exact 0.0) across S1 and S2!
+        // All-`-0.0` row check (`x = +1.0` -> exact `+0.0` 0x0000_0000 / 0x0000, skipped for HINT2 which has 0 zero levels)
+        // + large-magnitude `2^20` cancelling-sum across S1 and S2!
         {
             @memset(w_gu.hostSlice(u8).?, 0);
             @memset(ms_gu.hostSlice(u8).?, 0);
@@ -7371,50 +7921,48 @@ test "moe unified parity: HINT4/5/6v2 stage-1 exact paired dot16 + all -0.0 row 
             @memset(ms_dn.hostSlice(u8).?, 0);
             @memset(ws_dn.hostSlice(f32).?, 1.0);
 
-            for (0..16) |col| {
-                // Expert 0 cols 0..15: all `-0.0` pairs
-                const rg = w_gu.hostSlice(u8).?[col * w_gu_rb ..][0..w_gu_rb];
-                const ru = w_gu.hostSlice(u8).?[(INTER + col) * w_gu_rb ..][0..w_gu_rb];
-                for (0..K_DIM) |k| {
-                    writePackedCode(pack, rg, k, ocfg.neg0_code);
-                    writePackedCode(pack, ru, k, ocfg.neg0_code);
-                }
-                @memset(ms_gu.hostSlice(u8).?[col * (K_DIM / 16) ..][0 .. K_DIM / 16], ocfg.neg0_sel);
-                @memset(ms_gu.hostSlice(u8).?[(INTER + col) * (K_DIM / 16) ..][0 .. K_DIM / 16], ocfg.neg0_sel);
+            if (ocfg.has_neg0) {
+                for (0..16) |col| {
+                    const rg = w_gu.hostSlice(u8).?[col * w_gu_rb ..][0..w_gu_rb];
+                    const ru = w_gu.hostSlice(u8).?[(INTER + col) * w_gu_rb ..][0..w_gu_rb];
+                    for (0..K_DIM) |k| {
+                        writePackedCode(pack, rg, k, ocfg.neg0_code);
+                        writePackedCode(pack, ru, k, ocfg.neg0_code);
+                    }
+                    @memset(ms_gu.hostSlice(u8).?[col * ms_gu_d ..][0..ms_gu_d], ocfg.neg0_sel);
+                    @memset(ms_gu.hostSlice(u8).?[(INTER + col) * ms_gu_d ..][0..ms_gu_d], ocfg.neg0_sel);
 
-                const rd = w_dn.hostSlice(u8).?[col * w_dn_rb ..][0..w_dn_rb];
-                for (0..INTER) |k| writePackedCode(pack, rd, k, ocfg.neg0_code);
-                @memset(ms_dn.hostSlice(u8).?[col * (INTER / 16) ..][0 .. INTER / 16], ocfg.neg0_sel);
+                    const rd = w_dn.hostSlice(u8).?[col * w_dn_rb ..][0..w_dn_rb];
+                    for (0..INTER) |k| writePackedCode(pack, rd, k, ocfg.neg0_code);
+                    @memset(ms_dn.hostSlice(u8).?[col * ms_dn_d ..][0..ms_dn_d], ocfg.neg0_sel);
+                }
             }
             for (16..32) |col| {
-                // Expert 0 cols 16..31: symmetric `+64` weights for half-cancel
+                // Expert 0 cols 16..31: symmetric `+64` weights for `2^20` cancelling-sum
                 const rg = w_gu.hostSlice(u8).?[col * w_gu_rb ..][0..w_gu_rb];
                 const ru = w_gu.hostSlice(u8).?[(INTER + col) * w_gu_rb ..][0..w_gu_rb];
+                const mg = ms_gu.hostSlice(u8).?[col * ms_gu_d ..][0..ms_gu_d];
+                const mu = ms_gu.hostSlice(u8).?[(INTER + col) * ms_gu_d ..][0..ms_gu_d];
                 for (0..K_DIM) |k| {
                     writePackedCode(pack, rg, k, ocfg.pos64);
                     writePackedCode(pack, ru, k, ocfg.pos64);
+                    if ((k & 7) == 0) {
+                        writePackedMScale(pack, mg, k, ocfg.sel64);
+                        writePackedMScale(pack, mu, k, ocfg.sel64);
+                    }
                 }
-                @memset(ms_gu.hostSlice(u8).?[col * (K_DIM / 16) ..][0 .. K_DIM / 16], ocfg.sel64);
-                @memset(ms_gu.hostSlice(u8).?[(INTER + col) * (K_DIM / 16) ..][0 .. K_DIM / 16], ocfg.sel64);
 
                 const rd = w_dn.hostSlice(u8).?[col * w_dn_rb ..][0..w_dn_rb];
-                for (0..INTER) |k| writePackedCode(pack, rd, k, ocfg.pos64);
-                @memset(ms_dn.hostSlice(u8).?[col * (INTER / 16) ..][0 .. INTER / 16], ocfg.sel64);
+                const md = ms_dn.hostSlice(u8).?[col * ms_dn_d ..][0..ms_dn_d];
+                for (0..INTER) |k| {
+                    writePackedCode(pack, rd, k, ocfg.pos64);
+                    if ((k & 7) == 0) writePackedMScale(pack, md, k, ocfg.sel64);
+                }
             }
 
-            // Pass 1: strictly positive inputs (`+1.0`) -> cols 0..15 (`-0.0`) must yield `+0.0` (0x0000_0000 / 0x0000)
-            // Pass 2: large-magnitude `2^20` cancelling-sum (exact f64 sum == 0.0, order-sensitive in f32):
-            //   - S1 (`K=2048`, 8 blks of 256, `blk4 = lane >> 3`, `g0 = 0, 4`):
-            //     Within `g=0` (`k=0..31`) and `g=4` (`k=1024..1055`): `x[k+0]=+2^20`, `x[k+4]=+1/64`,
-            //     `x[k+8]=-2^20`, `x[k+16]=-1/64` (exact f64 == 0.0). Inside `h4_s1_dot16_wregs_f32`:
-            //     `d0 = dot(w0,x0) + dot(w1,x1) = +2^26 + 1.0f = +2^26` (swallows `+1.0f`), `d1 = -2^26`,
-            //     `dg0 = d0 + d1 = 0.0f`, `dg1 = -1.0f`, `dg0 + dg1 = -1.0f` per block -> `-2.0f` across `g0=0,4`!
-            //     Plus `g=1` (`x[256]=+2^20`) vs `g=5` (`x[1280]=-2^20`) cancelling across `g0=0,4` in `lane 8`.
-            //     Exact f64 sum == 0.0, while exact GPU S1 order yields `gate = up = -2.0f` -> `silu(-2)*(-2) != 0`!
-            //   - S2 (`INTER=512`, top-8 LTR slot combine `col_reduce_topk8_bf16`):
-            //     `slot 0 = +2^20`, `slot 1..3 = +1/64`, `slot 4 = -2^20`, `slot 5..7 = -1/64`
-            //     (`second half = -first half`, exact f64 == 0, LTR top-8 combine == `-3.0f` != 0).
-            for ([_]bool{ true, false }) |is_neg0| {
+            const passes = [_]bool{ true, false };
+            const pass_slice: []const bool = if (ocfg.has_neg0) &passes else passes[1..];
+            for (pass_slice) |is_neg0| {
                 const xr = x_all.hostSlice(u16).?[0..K_DIM];
                 @memset(xr, 0);
                 @memset(act_buf.hostSlice(u16).?, 0);

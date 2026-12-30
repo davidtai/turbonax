@@ -75,6 +75,18 @@ struct Hint4v2S16D16HotS2Bf16Loader {
     }
 };
 
+struct Hint2v2G8M5HotS2Bf16Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 2u;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = 2u;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_act_rot[(size_t)ctx.row_idx * (size_t)TNX_H4_DECODE_S2_INTER + (size_t)ctx.col_idx];
+    }
+};
+
 struct Hint5v2S16D16HotS2Bf16Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
@@ -238,9 +250,11 @@ struct Hint4lMoeHotS2WsBf16Core {
                 }
             } else {
                 typedef ::qs_hooks::HalfBitsPlaneDecode<Loader::kBits> Plane;
-                const typename Plane::Pack32 pw0 = Plane::load32(w_row_ptr, 0u, h_w);
-                const ushort ms16 = reinterpret_cast<const device ushort*>(b.qs__op_ms)[ms_row_base * 8u + size_t(h_w)];
-                Plane::decode32_bf16_u4(pw0, uint(ms16 & 0xFFu), uint(ms16 >> 8u), wdst0);
+                const typename Plane::Pack32 pw0_p = Plane::load32(w_row_ptr, 0u, h_w);
+                const typename Plane::Sel32 sel = Plane::load_sel32_blk(
+                    reinterpret_cast<const device uchar*>(b.qs__op_ms), ms_row_base, h_w
+                );
+                Plane::decode32_bf16_u4(pw0_p, sel, wdst0);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -351,8 +365,10 @@ struct Hint4lMoeHotS2WsBf16Core {
                     }
                 } else {
                     typedef ::qs_hooks::HalfBitsPlaneDecode<Loader::kBits> Plane;
-                    const ushort ms16 = reinterpret_cast<const device ushort*>(b.qs__op_ms)[(ms_row_base + size_t(sl_n >> 2)) * 8u + size_t(chunk32_n)];
-                    Plane::decode32_bf16_u4(p_nxt, uint(ms16 & 0xFFu), uint(ms16 >> 8u), wdst_n);
+                    const typename Plane::Sel32 sel = Plane::load_sel32_blk(
+                        reinterpret_cast<const device uchar*>(b.qs__op_ms), ms_row_base + size_t(sl_n >> 2), chunk32_n
+                    );
+                    Plane::decode32_bf16_u4(p_nxt, sel, wdst_n);
                 }
             }
 

@@ -230,6 +230,14 @@ test "nax_int8: HINTv2 s16d16 exact spec hex literals, safe math mode, format fa
         kshift: []const u8,
     }{
         .{
+            .fmt = .hint2v2_g8m5,
+            .tag = "hint2v2_g8m5",
+            .hook_tag = "Hint2v2",
+            .param_spec = "struct HintV2Params<2u> {",
+            .kscale = "0x1.77b426p+15f",
+            .kshift = "0x1.623c24p+2f",
+        },
+        .{
             .fmt = .hint4v2_s16d16,
             .tag = "hint4v2_s16d16",
             .hook_tag = "Hint4v2",
@@ -286,6 +294,18 @@ test "nax_int8: HINTv2 s16d16 exact spec hex literals, safe math mode, format fa
     }
 
     // Single-owner format facts match docs/formats/hint-v2.md (#301) and moe_unified Pack mapping.
+    try std.testing.expectEqual(@as(u16, 64), hintFormatFacts(.hint2v2_g8m5).block_bytes);
+    try std.testing.expectEqual(@as(u16, 20), hintFormatFacts(.hint2v2_g8m5).m_bytes_per_256);
+    try std.testing.expectEqual(@as(usize, 16), hintFormatFacts(.hint2v2_g8m5).w_align_bytes);
+    try std.testing.expectEqual(@as(usize, 16), hintFormatFacts(.hint2v2_g8m5).s2_w_align_bytes);
+    try std.testing.expectEqual(@as(usize, 4), hintFormatFacts(.hint2v2_g8m5).ms_align_bytes);
+    try std.testing.expectEqual(@as(u32, 160), HintPromptFormat.hint2v2_g8m5.msLastDim(2048));
+    try std.testing.expectEqual(@as(u32, 40), HintPromptFormat.hint2v2_g8m5.msLastDim(512));
+    try std.testing.expect(hintFormatFacts(.hint2v2_g8m5).served_expert_decode);
+    try std.testing.expect(hintFormatFacts(.hint2v2_g8m5).served_expert_prompt);
+    try std.testing.expectEqualStrings("hint2v2-g8-m5", hintFormatFacts(.hint2v2_g8m5).format_name);
+    try std.testing.expectEqualStrings("L2G8M5-H256-B256F-V2", hintFormatFacts(.hint2v2_g8m5).layout_name);
+    try std.testing.expectEqual(HintPromptFormat.hint2v2_g8m5, moe_unified.packHintFormat(.hint2v2_g8m5).?);
     try std.testing.expectEqual(@as(u16, 128), hintFormatFacts(.hint4v2_s16d16).block_bytes);
     try std.testing.expectEqual(@as(u16, 160), hintFormatFacts(.hint5v2_s16d16).block_bytes);
     try std.testing.expectEqual(@as(u16, 192), hintFormatFacts(.hint6v2_s16d16).block_bytes);
@@ -307,9 +327,9 @@ test "nax_int8: HINTv2 s16d16 exact spec hex literals, safe math mode, format fa
     try std.testing.expectEqual(HintPromptFormat.hint6v2_s16d16, moe_unified.packHintFormat(.hint6v2_s16d16).?);
 
     // Single-owner picker agrees with EVERY encoder's domain and variant selector at EVERY border
-    // (HINT5v2 and HINT6v2 currently share HINT4v2's borders as starting values, not measured yet).
+    // (HINT2v2, HINT5v2, and HINT6v2 currently share HINT4v2's borders as starting values, not measured yet).
     const hdom = hint4l_moe_hybrid.HINT4L_HYBRID_DOMAIN;
-    for ([_]HintPromptFormat{ .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
+    for ([_]HintPromptFormat{ .hint4l, .hint2v2_g8m5, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
         // 1. Hybrid domain (17..511) for both stages.
         try std.testing.expectError(error.InvalidShape, selectHintPromptPath(fmt, .stage1, hdom.min_m - 1));
         try std.testing.expectError(error.InvalidShape, selectHintPromptPath(fmt, .stage2, hdom.min_m - 1));
@@ -358,9 +378,11 @@ test "nax_int8: HINTv2 s16d16 exact spec hex literals, safe math mode, format fa
     }
 
     // Formats without a proven prompt route (`served_expert_prompt = false`) fail closed with `UnservedPromptWidth`.
-    var unserved = hintFormatFacts(.hint5v2_s16d16);
-    unserved.served_expert_prompt = false;
-    for ([_]HintPromptStage{ .stage1, .stage2 }) |st| {
-        try std.testing.expectError(error.UnservedPromptWidth, hint4l_moe_hybrid.selectHintPromptPathForFacts(unserved, st, 512));
+    for ([_]HintPromptFormat{ .hint2v2_g8m5, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
+        var unserved = hintFormatFacts(fmt);
+        unserved.served_expert_prompt = false;
+        for ([_]HintPromptStage{ .stage1, .stage2 }) |st| {
+            try std.testing.expectError(error.UnservedPromptWidth, hint4l_moe_hybrid.selectHintPromptPathForFacts(unserved, st, 512));
+        }
     }
 }
