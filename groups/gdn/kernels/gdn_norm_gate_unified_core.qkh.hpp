@@ -408,14 +408,43 @@ struct GdnNormGateUnifiedCore {
             return (((smask >> bit) & 1u) != 0u) ? -prod : prod;
         };
 
-        v0 = lane_val(yf0, nw0[0], z0[0], 0u);
-        v4 = lane_val(yf4, nw1[0], z1[0], 4u);
-        v1 = lane_val(yf1, nw0[1], z0[1], 1u);
-        v5 = lane_val(yf5, nw1[1], z1[1], 5u);
-        v2 = lane_val(yf2, nw0[2], z0[2], 2u);
-        v6 = lane_val(yf6, nw1[2], z1[2], 6u);
-        v3 = lane_val(yf3, nw0[3], z0[3], 3u);
-        v7 = lane_val(yf7, nw1[3], z1[3], 7u);
+        if constexpr (!kUseFastRsqrtExp) {
+            // Decode/verify Mode 1 (`GdnOutFwht256RotStore`) & `GdnDecode1DispCore`: roll 8x
+            // `metal::exp` into a loop to shrink AGX code size with 0 allocas and 0-ULP parity.
+            v0 = 0.0f; v1 = 0.0f; v2 = 0.0f; v3 = 0.0f;
+            v4 = 0.0f; v5 = 0.0f; v6 = 0.0f; v7 = 0.0f;
+#pragma clang loop unroll(disable)
+            for (uint bi = 0u; bi < 8u; ++bi) {
+                const float yv = (bi < 4u)
+                    ? ((bi < 2u) ? ((bi == 0u) ? yf0 : yf1) : ((bi == 2u) ? yf2 : yf3))
+                    : ((bi < 6u) ? ((bi == 4u) ? yf4 : yf5) : ((bi == 6u) ? yf6 : yf7));
+                const bfloat nwv = (bi < 4u)
+                    ? ((bi < 2u) ? ((bi == 0u) ? nw0[0] : nw0[1]) : ((bi == 2u) ? nw0[2] : nw0[3]))
+                    : ((bi < 6u) ? ((bi == 4u) ? nw1[0] : nw1[1]) : ((bi == 6u) ? nw1[2] : nw1[3]));
+                const bfloat zv = (bi < 4u)
+                    ? ((bi < 2u) ? ((bi == 0u) ? z0[0] : z0[1]) : ((bi == 2u) ? z0[2] : z0[3]))
+                    : ((bi < 6u) ? ((bi == 4u) ? z1[0] : z1[1]) : ((bi == 6u) ? z1[2] : z1[3]));
+                const float val = lane_val(yv, nwv, zv, bi);
+                if (bi == 0u) v0 = val;
+                else if (bi == 1u) v1 = val;
+                else if (bi == 2u) v2 = val;
+                else if (bi == 3u) v3 = val;
+                else if (bi == 4u) v4 = val;
+                else if (bi == 5u) v5 = val;
+                else if (bi == 6u) v6 = val;
+                else v7 = val;
+            }
+        } else {
+            // Prefill Mode 2 (`GdnOutFwht256QuantI8Store`): preserve byte-for-byte unrolled fast path.
+            v0 = lane_val(yf0, nw0[0], z0[0], 0u);
+            v4 = lane_val(yf4, nw1[0], z1[0], 4u);
+            v1 = lane_val(yf1, nw0[1], z0[1], 1u);
+            v5 = lane_val(yf5, nw1[1], z1[1], 5u);
+            v2 = lane_val(yf2, nw0[2], z0[2], 2u);
+            v6 = lane_val(yf6, nw1[2], z1[2], 6u);
+            v3 = lane_val(yf3, nw0[3], z0[3], 3u);
+            v7 = lane_val(yf7, nw1[3], z1[3], 7u);
+        }
     }
 #endif
 
@@ -547,7 +576,7 @@ struct GdnNormGateUnifiedCore {
                 y0, y1, z0, z1, nw0, nw1, eps, smask,
                 v0, v1, v2, v3, v4, v5, v6, v7
             );
-            ::qs_fwht::butterfly_unscaled<8, 256>(v0, v1, v2, v3, v4, v5, v6, v7, lane);
+            ::qs_fwht::butterfly_unscaled<8, 256, true>(v0, v1, v2, v3, v4, v5, v6, v7, lane);
             ::qs_fwht::scale_vec8(v0, v1, v2, v3, v4, v5, v6, v7, as_type<float>(0x3D800000u));
             Store::storeFwhtOut8(b, p, m, 0u, blk, hv, col_off, lane, v0, v1, v2, v3, v4, v5, v6, v7);
         } else {

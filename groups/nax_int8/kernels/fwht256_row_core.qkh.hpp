@@ -79,6 +79,7 @@ struct Fwht256TransformHook {
         }
     }
 
+    template <bool kRollShuf = false>
     static QS_DEVICE QS_FORCEINLINE void fwht256_scaled(
         thread float& v0,
         thread float& v1,
@@ -90,7 +91,7 @@ struct Fwht256TransformHook {
         thread float& v7,
         qs_u32 lane
     ) {
-        ::qs_fwht::butterfly_unscaled<8, 256>(v0, v1, v2, v3, v4, v5, v6, v7, lane);
+        ::qs_fwht::butterfly_unscaled<8, 256, kRollShuf>(v0, v1, v2, v3, v4, v5, v6, v7, lane);
 
         // Exact 1 / sqrt(256) = 0.0625f (`0x3D800000u`)
         const float inv_s256 = as_type<float>(0x3D800000u);

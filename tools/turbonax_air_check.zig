@@ -3821,23 +3821,11 @@ fn buildVerbatimMainMetal(allocator: std.mem.Allocator, prefix: []const u8, ref_
     return std.mem.concat(allocator, u8, &.{ prefix, ref_body });
 }
 
-// Permanent 0-byte verbatim-main (e0f2f941) Metal 4.0 AIR identity guards (one per served GDN core
-// header included by `gdn_decode_1disp_core.qkh.hpp`: `gdn_norm_gate_unified_core.qkh.hpp` and
-// `gdn_step_unified_core.qkh.hpp`; neither served header is edited by this PR). Captured from
-// unmodified origin/main e0f2f941 via `zig build gpu-gdn-unified-compile -Dprecompile-metal=false`.
+// Permanent 0-byte verbatim-main (e0f2f941) Metal 4.0 AIR identity guard for the untouched
+// `gdn_step_unified_core.qkh.hpp` header included by `gdn_decode_1disp_core.qkh.hpp`.
+// (`gdn_norm_gate_unified_fwht256_rot_bf16` was intentionally shrunk in place via the rolled
+// `qs_fwht::butterfly_unscaled<8, 256, true>` and `fwht256_block_norm_gate_sign<false>` loops.)
 const GDN_UNIFIED_VERBATIM_MAIN_PROOFS = [_]VerbatimMainAirProof{
-    .{
-        .name = "main_e0f2f941_verbatim_gdn_norm_gate_unified_fwht256_rot_bf16",
-        .filename = "gdn_norm_gate_unified_fwht256_rot_bf16_metal.metal",
-        .fn_name = "qs_fus__gdn_norm_gate_unified_fwht256_rot_bf16",
-        .ref_body = @embedFile("air_refs/main_e0f2f941_gdn_norm_gate_unified_fwht256_rot_bf16.metal.inc"),
-        .expected_full_sha256 = "6308a39bfe7f79befcf4f839f6c43bf5e775ec92c682610754722855466af844".*,
-        .mut_needle = "Store::storeFwhtOut8(b, p, m, 0u, blk, hv, col_off, lane, v0, v1, v2, v3, v4, v5, v6, v7);",
-        .mut_replacement = "Store::storeFwhtOut8(b, p, m, 0u, blk, hv, col_off, lane, v0 + 1.0f, v1, v2, v3, v4, v5, v6, v7);",
-        .file_gen = "air_gdn_gdn_norm_gate_unified_fwht256_rot_bf16_gen.metal",
-        .file_ref = "air_gdn_gdn_norm_gate_unified_fwht256_rot_bf16_ref.metal",
-        .file_mut = "air_gdn_gdn_norm_gate_unified_fwht256_rot_bf16_mut.metal",
-    },
     .{
         .name = "main_e0f2f941_verbatim_gdn_step_split4_dec_bf16_tl1",
         .filename = "gdn_step_split4_dec_bf16_tl1_metal.metal",

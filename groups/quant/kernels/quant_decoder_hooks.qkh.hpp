@@ -183,7 +183,7 @@ struct Fwht256RotEpilogue {
     typedef bfloat OutElemT;
 
     /// Contract-bounded `col_off <= 16384` LUT path (S20: avoids inlining the 64-bit SplitMix64 fallback).
-    template <typename DstPtr>
+    template <bool kRollShuf = false, typename DstPtr>
     static QS_DEVICE QS_FORCEINLINE void apply_and_store8_lut(
         DstPtr dst,
         size_t row_off,
@@ -194,7 +194,7 @@ struct Fwht256RotEpilogue {
     ) {
         const uint mask8 = tnx_sign_mask8_lut((size_t)col_off);
         ::qs_fwht::apply_sign_mask8(mask8, v0, v1, v2, v3, v4, v5, v6, v7);
-        ::qs_fwht::butterfly_unscaled<8, 256>(v0, v1, v2, v3, v4, v5, v6, v7, lane);
+        ::qs_fwht::butterfly_unscaled<8, 256, kRollShuf>(v0, v1, v2, v3, v4, v5, v6, v7, lane);
         ::qs_fwht::scale_vec8(v0, v1, v2, v3, v4, v5, v6, v7, as_type<float>(0x3D800000u));
         Bf16IdentityEpilogue::store8(dst + row_off + (size_t)col_off, v0, v1, v2, v3, v4, v5, v6, v7);
     }

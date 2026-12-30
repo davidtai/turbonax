@@ -109,7 +109,7 @@ struct MoeRotRouterGateEkCore {
             float v0 = float(x0[0]), v1 = float(x0[1]), v2 = float(x0[2]), v3 = float(x0[3]);
             float v4 = float(x1[0]), v5 = float(x1[1]), v6 = float(x1[2]), v7 = float(x1[3]);
             FwhtHook::template apply_sign_mask8<(int)K>((int)k_local, v0, v1, v2, v3, v4, v5, v6, v7);
-            FwhtHook::fwht256_scaled(v0, v1, v2, v3, v4, v5, v6, v7, lane);
+            FwhtHook::template fwht256_scaled<true>(v0, v1, v2, v3, v4, v5, v6, v7, lane);
             XRotStore::store_xrot_8(b, m * K, k_local, v0, v1, v2, v3, v4, v5, v6, v7);
             return;
         }

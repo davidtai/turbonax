@@ -53,7 +53,10 @@ QS_DEVICE QS_FORCEINLINE void apply_sign_mask8(
 }
 
 /// Single-owner radix-2 FWHT butterfly (`H in {32, 64, 128, 256}`, `RR = H / 32`, zero allocas).
-template <int RR, int kFixedH = 0>
+/// Set `kRollShuf = true` only on latency-critical 1-row decode kernels to fold the 5 shuffle
+/// stages into a non-unrolled loop (~670 B AGX code-size reduction, 0-ULP bit-identical);
+/// `kRollShuf = false` (default) preserves byte-for-byte identical AIR for prefill/shared callers.
+template <int RR, int kFixedH = 0, bool kRollShuf = false>
 static QS_DEVICE QS_FORCEINLINE void butterfly_unscaled(
     thread float& v0,
     thread float& v1,
@@ -124,11 +127,28 @@ static QS_DEVICE QS_FORCEINLINE void butterfly_unscaled(
             { const float o7 = metal::simd_shuffle_xor(v7, lb); v7 = hi ? (o7 - v7) : (v7 + o7); }
         }
     };
-    if ((kFixedH >= RR * 2)  || (RR * 1  < H)) shuf(1u);
-    if ((kFixedH >= RR * 4)  || (RR * 2  < H)) shuf(2u);
-    if ((kFixedH >= RR * 8)  || (RR * 4  < H)) shuf(4u);
-    if ((kFixedH >= RR * 16) || (RR * 8  < H)) shuf(8u);
-    if ((kFixedH >= RR * 32) || (RR * 16 < H)) shuf(16u);
+    if constexpr (kRollShuf) {
+        if constexpr (kFixedH >= RR * 32) {
+#pragma clang loop unroll(disable)
+            for (ushort lb = 1u; lb <= 16u; lb <<= 1u) {
+                shuf(lb);
+            }
+        } else {
+            const int max_h = (kFixedH > 0) ? kFixedH : H;
+#pragma clang loop unroll(disable)
+            for (ushort lb = 1u; lb <= 16u; lb <<= 1u) {
+                if (RR * int(lb) < max_h) {
+                    shuf(lb);
+                }
+            }
+        }
+    } else {
+        if ((kFixedH >= RR * 2)  || (RR * 1  < H)) shuf(1u);
+        if ((kFixedH >= RR * 4)  || (RR * 2  < H)) shuf(2u);
+        if ((kFixedH >= RR * 8)  || (RR * 4  < H)) shuf(4u);
+        if ((kFixedH >= RR * 16) || (RR * 8  < H)) shuf(8u);
+        if ((kFixedH >= RR * 32) || (RR * 16 < H)) shuf(16u);
+    }
 }
 
 template <int kFixedH>

@@ -2082,7 +2082,7 @@ struct MoeUnifiedDecodeS2WsumCore {
             const device float* src = sw_in + src_row_off + size_t(k0);
             const metal::float4 a0 = *reinterpret_cast<const device metal::float4*>(src);
             const metal::float4 a1 = *reinterpret_cast<const device metal::float4*>(src + 4u);
-            ::qs_hooks::Fwht256RotEpilogue::apply_and_store8_lut(
+            ::qs_hooks::Fwht256RotEpilogue::apply_and_store8_lut<true>(
                 act_tg, dst_row_off, k0, lane,
                 a0.x, a0.y, a0.z, a0.w,
                 a1.x, a1.y, a1.z, a1.w

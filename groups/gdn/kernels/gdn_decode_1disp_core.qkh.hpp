@@ -394,20 +394,20 @@ struct GdnDecode1DispCore {
             const metal::vec<bfloat, 4> vn0 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(smem.v_smem + (h_local << 7u) + dv_base);
             const metal::vec<bfloat, 4> vn1 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(smem.v_smem + (h_local << 7u) + dv_base + 4u);
 
-            auto step_row_and_store = [&](thread float4& st, float vt_r, uint r_off) __attribute__((always_inline)) {
+            // Rolled 8-row recurrence+store loop preserving all 8 pre-barrier `loadState4` prefetches
+            // with 0 stack allocas while collapsing 8x inlined `step_row` code bloat.
+#pragma clang loop unroll(disable)
+            for (uint r_off = 0u; r_off < 8u; ++r_off) {
+                float4 st = (r_off < 4u)
+                    ? ((r_off < 2u) ? ((r_off == 0u) ? st0 : st1) : ((r_off == 2u) ? st2 : st3))
+                    : ((r_off < 6u) ? ((r_off == 4u) ? st4 : st5) : ((r_off == 6u) ? st6 : st7));
+                const float vt_r = float((r_off < 4u)
+                    ? ((r_off < 2u) ? ((r_off == 0u) ? vn0[0] : vn0[1]) : ((r_off == 2u) ? vn0[2] : vn0[3]))
+                    : ((r_off < 6u) ? ((r_off == 4u) ? vn1[0] : vn1[1]) : ((r_off == 6u) ? vn1[2] : vn1[3])));
                 const bfloat out = GdnStepSplit4Core::step_row<false>(st, vt_r, kk, qq, g, beta);
                 if (lane == 0u) smem.v_smem[(h_local << 7u) + dv_base + r_off] = out;
                 Store::storeState4(b, b_idx, hv_idx, dv_base + r_off, lane, st);
-            };
-
-            step_row_and_store(st0, float(vn0[0]), 0u);
-            step_row_and_store(st1, float(vn0[1]), 1u);
-            step_row_and_store(st2, float(vn0[2]), 2u);
-            step_row_and_store(st3, float(vn0[3]), 3u);
-            step_row_and_store(st4, float(vn1[0]), 4u);
-            step_row_and_store(st5, float(vn1[1]), 5u);
-            step_row_and_store(st6, float(vn1[2]), 6u);
-            step_row_and_store(st7, float(vn1[3]), 7u);
+            }
         }
 
         // Stage 4: Barrier + fused per-head RMSNorm(128) * norm_w * sigmoid(z) + SplitMix64 LUT + FWHT-256 -> x_rot
@@ -433,7 +433,7 @@ struct GdnDecode1DispCore {
                 y0, y1, z0, z1, nw0, nw1, eps, smask, v0, v1, v2, v3, v4, v5, v6, v7
             );
 
-            ::qs_fwht::butterfly_unscaled<8, 256>(v0, v1, v2, v3, v4, v5, v6, v7, lane);
+            ::qs_fwht::butterfly_unscaled<8, 256, true>(v0, v1, v2, v3, v4, v5, v6, v7, lane);
             ::qs_fwht::scale_vec8(v0, v1, v2, v3, v4, v5, v6, v7, as_type<float>(0x3D800000u));
             Store::storeXRot8(b, b_idx, k_blk, v0, v1, v2, v3, v4, v5, v6, v7);
         }
