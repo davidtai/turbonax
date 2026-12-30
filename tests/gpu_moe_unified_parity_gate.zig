@@ -25,6 +25,7 @@ const nax_bf16 = @import("turbonax_nax_bf16");
 const n4 = @import("n4_sha256_fixture.zig");
 
 const moe_u = nax_int8.moe_unified;
+const moe_u_g = nax_int8.moe_unified_graphs;
 const bf16_md = nax_bf16.moe_decode;
 
 const K_DIM: usize = 2048;
@@ -1498,7 +1499,8 @@ fn expectHint4PackParity(pack: moe_u.Pack) !void {
         .ns = NS_DIM,
         .e_dim = E_TEST,
     });
-    try std.testing.expectEqual(@as(u32, 49), warmed);
+    const expected_warmed: u32 = if (moe_u.useFusedMidS2(pack, null, 1, INTER, NS_DIM)) 50 else 49;
+    try std.testing.expectEqual(expected_warmed, warmed);
 
     var arena = try ctx.createArena(256 * 1024 * 1024);
     defer arena.deinit();
@@ -8177,6 +8179,426 @@ test "moe unified parity: HINT2/4/5/6v2 stage-1 exact paired dot16 + all -0.0 ro
                         try std.testing.expectEqual(want_s2, out_buf.hostSlice(u16).?[col]);
                     }
                 }
+            }
+        }
+    }
+}
+
+test "moe unified parity: M=1 S2-fused MidFwht256 (HINT8-E4-P4) 0-ULP vs unfused, prewarm rt_jit=0, negative contracts, and live mutants" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!isNaxMetal(&ctx)) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    const shapes = [_]struct { inter: i32, ns: i32 }{
+        .{ .inter = 512, .ns = 512 },
+        .{ .inter = 256, .ns = 256 },
+        .{ .inter = 512, .ns = 256 },
+        .{ .inter = 256, .ns = 512 },
+    };
+
+    // 1. Prewarm completeness (max_m=1 warms 5 PSOs incl. decode_s2_mid_fused) + 0-ULP parity across all 4 (inter, ns) shapes
+    //    and 3 input regimes (normal, wide +-2^20 canceling sums, -0/NaN/Inf).
+    for (shapes, 0..) |sh, si| {
+        const inter = sh.inter;
+        const ns = sh.ns;
+        const inter_u32: u32 = @intCast(inter);
+        const ns_u32: u32 = @intCast(ns);
+        const act_len: i32 = @as(i32, TOPK) * inter + ns;
+
+        var pc: qs.PipelineCache = .init(alloc);
+        defer pc.deinit();
+
+        var sub = try ctx.createArena(96 * 1024 * 1024);
+        defer sub.deinit();
+
+        const x_in = try sub.allocTensor(&.{ 1, K_DIM }, .bfloat16);
+        const r_logits = try sub.allocTensor(&.{ 1, E_TEST }, .bfloat16);
+        const inds_ref = try sub.allocTensor(&.{TOPK}, .uint32);
+        const scores_ref = try sub.allocTensor(&.{TOPK}, .bfloat16);
+        const inds_fus = try sub.allocTensor(&.{TOPK}, .uint32);
+        const scores_fus = try sub.allocTensor(&.{TOPK}, .bfloat16);
+        const gate_in = try sub.allocTensor(&.{1}, .bfloat16);
+        const w_gu = try sub.allocTensor(&.{ E_TEST, 2 * inter, K_DIM / 2 }, .uint8);
+        const ms_gu = try sub.allocTensor(&.{ E_TEST, 2 * inter, K_DIM / 16 }, .uint8);
+        const ws_gu = try sub.allocTensor(&.{ E_TEST, 2 * inter, K_DIM / 256 }, .float32);
+        const w_sgu = try sub.allocTensor(&.{ 2 * ns, K_DIM }, .int8);
+        const ws_sgu = try sub.allocTensor(&.{ K_DIM / 256, 2 * ns }, .float32);
+        const w_dn = try sub.allocTensor(&.{ E_TEST, H_DIM, @divExact(inter, 2) }, .uint8);
+        const ms_dn = try sub.allocTensor(&.{ E_TEST, H_DIM, @divExact(inter, 16) }, .uint8);
+        const ws_dn = try sub.allocTensor(&.{ E_TEST, H_DIM, @divExact(inter, 256) }, .float32);
+        const w_sdn = try sub.allocTensor(&.{ H_DIM, ns }, .int8);
+        const ws_sdn = try sub.allocTensor(&.{ @divExact(ns, 256), H_DIM }, .float32);
+        const sw_ref = try sub.allocTensor(&.{act_len}, .float32);
+        const sw_fus = try sub.allocTensor(&.{act_len}, .float32);
+        const act_ref = try sub.allocTensor(&.{act_len}, .bfloat16);
+        const out_ref = try sub.allocTensor(&.{ 1, H_DIM }, .bfloat16);
+        const out_fus = try sub.allocTensor(&.{ 1, H_DIM }, .bfloat16);
+
+        // Fail-closed C1 check: encodeMoeUnifiedDecodeS2MidFused MUST refuse before prewarm with 0 compiles.
+        if (si == 0) {
+            const rt_before = ctx.dev.runtimeCompileCount();
+            var cb_unprewarmed = try ctx.beginCommandBuffer(true);
+            var enc_unprewarmed = try cb_unprewarmed.beginCompute();
+            try std.testing.expectError(error.PipelineNotPrepared, moe_u.encodeMoeUnifiedDecodeS2MidFused(ctx.dev, &pc, &enc_unprewarmed, .{
+                .pack = .hint4v2_s16d16,
+                .h_dim = H_DIM,
+                .inter = inter_u32,
+                .ns = ns_u32,
+                .e_dim = E_TEST,
+                .sw_in = sw_fus,
+                .inds = inds_fus,
+                .scores = scores_fus,
+                .gate = gate_in,
+                .w_q = w_dn,
+                .w_ms = ms_dn,
+                .w_s = ws_dn,
+                .w_sdn = w_sdn,
+                .ws_sdn = ws_sdn,
+                .out = out_fus,
+            }));
+            enc_unprewarmed.end();
+            try std.testing.expectEqual(rt_before, ctx.dev.runtimeCompileCount());
+        }
+
+        const warmed = try moe_u.prewarmMoeUnifiedPack(ctx.dev, &pc, .hint4v2_s16d16, .{
+            .k_dim = K_DIM,
+            .h_dim = H_DIM,
+            .inter = inter_u32,
+            .ns = ns_u32,
+            .e_dim = E_TEST,
+            .max_m = 1,
+        });
+        try std.testing.expectEqual(@as(u32, 5), warmed);
+        const rt_after_prewarm = ctx.dev.runtimeCompileCount();
+
+        fillU8(w_gu.hostSlice(u8).?, 0xF100 + si * 19);
+        fillU8(ms_gu.hostSlice(u8).?, 0xF101 + si * 19);
+        fillF32(ws_gu.hostSlice(f32).?, 0xF102 + si * 19, 0.02);
+        fillI8(w_sgu.hostSlice(i8).?, 0xF103 + si * 19);
+        fillF32(ws_sgu.hostSlice(f32).?, 0xF104 + si * 19, 0.02);
+        fillU8(w_dn.hostSlice(u8).?, 0xF105 + si * 19);
+        fillU8(ms_dn.hostSlice(u8).?, 0xF106 + si * 19);
+        fillF32(ws_dn.hostSlice(f32).?, 0xF107 + si * 19, 0.02);
+        fillI8(w_sdn.hostSlice(i8).?, 0xF108 + si * 19);
+        fillF32(ws_sdn.hostSlice(f32).?, 0xF109 + si * 19, 0.02);
+        fillBf16(r_logits.hostSlice(u16).?, 0xF10A + si * 19, 2.5);
+        gate_in.hostSlice(u16).?[0] = qs.f32ToBf16(0.375);
+
+        for (0..3) |regime| {
+            const xs = x_in.hostSlice(u16).?;
+            if (regime == 0) {
+                fillBf16(xs, 0xF200 + si * 11, 0.75);
+            } else if (regime == 1) {
+                // Wide +-2^20 dynamic range + canceling pairs.
+                for (0..K_DIM) |k| {
+                    const v: f32 = if ((k & 3) == 0) 1048576.0 else if ((k & 3) == 1) -1048576.0 else if ((k & 3) == 2) 0.125 else -0.0625;
+                    xs[k] = qs.f32ToBf16(v);
+                }
+            } else {
+                // Edge values: -0.0, finite, and NaN/Inf in distinct blocks.
+                fillBf16(xs, 0xF202 + si * 11, 0.5);
+                xs[0] = 0x8000; // -0.0
+                xs[1] = 0x7FC0; // qNaN
+                xs[256] = 0x7F80; // +Inf
+                xs[512] = 0xFF80; // -Inf
+            }
+
+            @memset(out_ref.hostSlice(u16).?, 0xA5A5);
+            @memset(out_fus.hostSlice(u16).?, 0x5A5A);
+
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            _ = try moe_u.encodeMoeUnifiedDecodeS1FusedRouter(ctx.dev, &pc, &enc, .{
+                .pack = .hint4v2_s16d16,
+                .k_dim = K_DIM,
+                .inter = inter_u32,
+                .ns = ns_u32,
+                .e_dim = E_TEST,
+                .x_in = x_in,
+                .r_logits = r_logits,
+                .inds = inds_ref,
+                .scores = scores_ref,
+                .w_q = w_gu,
+                .w_ms = ms_gu,
+                .w_s = ws_gu,
+                .w_sgu = w_sgu,
+                .ws_sgu = ws_sgu,
+                .sw_scratch_f32 = sw_ref,
+                .act_out = act_ref,
+            });
+            enc.memoryBarrierBuffers();
+            _ = try moe_u.encodeMoeUnifiedDecodeS2(ctx.dev, &pc, &enc, .{
+                .pack = .hint4v2_s16d16,
+                .h_dim = H_DIM,
+                .inter = inter_u32,
+                .ns = ns_u32,
+                .e_dim = E_TEST,
+                .act_in = act_ref,
+                .inds = inds_ref,
+                .scores = scores_ref,
+                .gate = gate_in,
+                .w_q = w_dn,
+                .w_ms = ms_dn,
+                .w_s = ws_dn,
+                .w_sdn = w_sdn,
+                .ws_sdn = ws_sdn,
+                .out = out_ref,
+            });
+            enc.memoryBarrierBuffers();
+            _ = try moe_u.encodeMoeUnifiedDecodeS1FusedRouterNoMid(ctx.dev, &pc, &enc, .{
+                .pack = .hint4v2_s16d16,
+                .k_dim = K_DIM,
+                .inter = inter_u32,
+                .ns = ns_u32,
+                .e_dim = E_TEST,
+                .x_in = x_in,
+                .r_logits = r_logits,
+                .inds = inds_fus,
+                .scores = scores_fus,
+                .w_q = w_gu,
+                .w_ms = ms_gu,
+                .w_s = ws_gu,
+                .w_sgu = w_sgu,
+                .ws_sgu = ws_sgu,
+                .sw_scratch_f32 = sw_fus,
+                .act_out = null,
+            });
+            enc.memoryBarrierBuffers();
+            const res = try moe_u.encodeMoeUnifiedDecodeS2MidFused(ctx.dev, &pc, &enc, .{
+                .pack = .hint4v2_s16d16,
+                .h_dim = H_DIM,
+                .inter = inter_u32,
+                .ns = ns_u32,
+                .e_dim = E_TEST,
+                .sw_in = sw_fus,
+                .inds = inds_fus,
+                .scores = scores_fus,
+                .gate = gate_in,
+                .w_q = w_dn,
+                .w_ms = ms_dn,
+                .w_s = ws_dn,
+                .w_sdn = w_sdn,
+                .ws_sdn = ws_sdn,
+                .out = out_fus,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            try std.testing.expectEqual(moe_u_g.SMEM_DECODE_S2_MID_FUSED, res.metrics.static_tg_memory_bytes);
+            try std.testing.expectEqualSlices(u32, inds_ref.hostSlice(u32).?, inds_fus.hostSlice(u32).?);
+            try std.testing.expectEqualSlices(u16, scores_ref.hostSlice(u16).?, scores_fus.hostSlice(u16).?);
+            try std.testing.expectEqual(@as(usize, 0), countDiffsU16(out_ref.hostSlice(u16).?, out_fus.hostSlice(u16).?, "s2_mid_fused"));
+        }
+
+        try std.testing.expectEqual(rt_after_prewarm, ctx.dev.runtimeCompileCount());
+
+        // 2. Negative contract checks + 2 live GPU mutants on served (512, 512) shape.
+        if (si == 0) {
+            var cb_neg = try ctx.beginCommandBuffer(true);
+            var enc_neg = try cb_neg.beginCompute();
+            try std.testing.expectError(error.InvalidDType, moe_u.encodeMoeUnifiedDecodeS2MidFused(ctx.dev, &pc, &enc_neg, .{
+                .pack = .hint5v2_s16d16,
+                .h_dim = H_DIM,
+                .inter = 512,
+                .ns = 512,
+                .e_dim = E_TEST,
+                .sw_in = sw_fus,
+                .inds = inds_fus,
+                .scores = scores_fus,
+                .gate = gate_in,
+                .w_q = w_dn,
+                .w_ms = ms_dn,
+                .w_s = ws_dn,
+                .w_sdn = w_sdn,
+                .ws_sdn = ws_sdn,
+                .out = out_fus,
+            }));
+            try std.testing.expectError(error.InvalidDType, moe_u.encodeMoeUnifiedDecodeS2MidFused(ctx.dev, &pc, &enc_neg, .{
+                .pack = .hint4v2_s16d16,
+                .shared_format = .hint6v2_s16d16,
+                .h_dim = H_DIM,
+                .inter = 512,
+                .ns = 512,
+                .e_dim = E_TEST,
+                .sw_in = sw_fus,
+                .inds = inds_fus,
+                .scores = scores_fus,
+                .gate = gate_in,
+                .w_q = w_dn,
+                .w_ms = ms_dn,
+                .w_s = ws_dn,
+                .w_sdn = w_sdn,
+                .ws_sdn = ws_sdn,
+                .out = out_fus,
+            }));
+            try std.testing.expectError(error.InvalidShape, moe_u.encodeMoeUnifiedDecodeS2MidFused(ctx.dev, &pc, &enc_neg, .{
+                .pack = .hint4v2_s16d16,
+                .h_dim = H_DIM,
+                .inter = 1024,
+                .ns = 512,
+                .e_dim = E_TEST,
+                .sw_in = sw_fus,
+                .inds = inds_fus,
+                .scores = scores_fus,
+                .gate = gate_in,
+                .w_q = w_dn,
+                .w_ms = ms_dn,
+                .w_s = ws_dn,
+                .w_sdn = w_sdn,
+                .ws_sdn = ws_sdn,
+                .out = out_fus,
+            }));
+            try std.testing.expectError(error.InvalidDType, moe_u.encodeMoeUnifiedDecodeS2MidFused(ctx.dev, &pc, &enc_neg, .{
+                .pack = .hint4v2_s16d16,
+                .h_dim = H_DIM,
+                .inter = 512,
+                .ns = 512,
+                .e_dim = E_TEST,
+                .sw_in = act_ref, // BF16 instead of F32 -> must refuse!
+                .inds = inds_fus,
+                .scores = scores_fus,
+                .gate = gate_in,
+                .w_q = w_dn,
+                .w_ms = ms_dn,
+                .w_s = ws_dn,
+                .w_sdn = w_sdn,
+                .ws_sdn = ws_sdn,
+                .out = out_fus,
+            }));
+            try std.testing.expectError(error.InvalidDType, moe_u.encodeMoeUnifiedDecodeS1FusedRouterNoMid(ctx.dev, &pc, &enc_neg, .{
+                .pack = .hint8,
+                .k_dim = K_DIM,
+                .inter = 512,
+                .ns = 512,
+                .e_dim = E_TEST,
+                .x_in = x_in,
+                .r_logits = r_logits,
+                .inds = inds_fus,
+                .scores = scores_fus,
+                .w_q = w_gu,
+                .w_s = ws_gu,
+                .w_sgu = w_sgu,
+                .ws_sgu = ws_sgu,
+                .sw_scratch_f32 = sw_fus,
+                .act_out = null,
+            }));
+            enc_neg.end();
+
+            // Set identical expert + sw_fus across all 8 slots with canceling +-2^25 scores so
+            // forward top-8 order yields `1.5 * expert_acc` while reversed order swamps `1.5` into `+-2^25` -> `0.0`.
+            {
+                const sws = sw_fus.hostSlice(f32).?;
+                const score_vals = [_]f32{ 33554432.0, 0.0, 0.0, 0.0, -33554432.0, 0.5, 0.5, 0.5 };
+                for (0..TOPK) |slot| {
+                    inds_fus.hostSlice(u32).?[slot] = 0;
+                    scores_fus.hostSlice(u16).?[slot] = qs.f32ToBf16(score_vals[slot]);
+                    for (0..512) |k| sws[slot * 512 + k] = if ((k & 1) == 0) 1.0 else -0.5;
+                }
+                for (0..512) |k| sws[TOPK * 512 + k] = 0.5;
+                gate_in.hostSlice(u16).?[0] = qs.f32ToBf16(-80.0);
+            }
+            {
+                var cb_ref = try ctx.beginCommandBuffer(true);
+                var enc_ref = try cb_ref.beginCompute();
+                _ = try moe_u.encodeMoeUnifiedDecodeS2MidFused(ctx.dev, &pc, &enc_ref, .{
+                    .pack = .hint4v2_s16d16,
+                    .h_dim = H_DIM,
+                    .inter = 512,
+                    .ns = 512,
+                    .e_dim = E_TEST,
+                    .sw_in = sw_fus,
+                    .inds = inds_fus,
+                    .scores = scores_fus,
+                    .gate = gate_in,
+                    .w_q = w_dn,
+                    .w_ms = ms_dn,
+                    .w_s = ws_dn,
+                    .w_sdn = w_sdn,
+                    .ws_sdn = ws_sdn,
+                    .out = out_ref,
+                });
+                enc_ref.end();
+                _ = try cb_ref.commitAndWait();
+            }
+
+            // Locate the fused bundle MSL and compile 2 live mutants (reversed top-8 order + zeroed sign mask).
+            const orig_b = blk: {
+                for (moe_u.allServedBundles()) |b| {
+                    if (std.mem.indexOf(u8, b.fn_name_z, "decode_s2_mid_hint4v2_s16d16_bf16") != null) break :blk b;
+                }
+                return error.TestUnexpectedResult;
+            };
+            const orig_msl = orig_b.msl_source.?;
+            const MutSpec = struct { tag: []const u8, needle: []const u8, repl: []const u8 };
+            const muts = [_]MutSpec{
+                .{
+                    .tag = "reversed_topk_order",
+                    .needle = "                sh_tot = SharedDecoder::s2_shared_tot(\n                    b, col, h_dim, ns, act_tg + size_t(TOPK) * size_t(inter), half_sg, sub\n                );\n                for (uint t = 0u; t < TOPK; ++t) {\n                    const uint exp_id = ex_tg[t];",
+                    .repl = "                sh_tot = SharedDecoder::s2_shared_tot(\n                    b, col, h_dim, ns, act_tg + size_t(TOPK) * size_t(inter), half_sg, sub\n                );\n                for (uint t_r = 0u; t_r < TOPK; ++t_r) {\n                    const uint t = (TOPK - 1u) - t_r;\n                    const uint exp_id = ex_tg[t];",
+                },
+                .{
+                    .tag = "zeroed_fwht_sign_mask",
+                    .needle = "return (TNX_SIGN_BITS[k_aligned8 >> 5] >> uint(k_aligned8 & 31u)) & 0xFFu;",
+                    .repl = "return 0u;",
+                },
+            };
+            for (muts) |m| {
+                const pos = std.mem.indexOf(u8, orig_msl, m.needle) orelse return error.TestUnexpectedResult;
+                try std.testing.expect(std.mem.indexOfPos(u8, orig_msl, pos + m.needle.len, m.needle) == null);
+                const patched = try std.fmt.allocPrint(alloc, "{s}{s}{s}", .{ orig_msl[0..pos], m.repl, orig_msl[pos + m.needle.len ..] });
+                defer alloc.free(patched);
+
+                var mut_pc: qs.PipelineCache = .init(alloc);
+                defer mut_pc.deinit();
+                _ = try moe_u.prewarmMoeUnifiedPack(ctx.dev, &mut_pc, .hint4v2_s16d16, .{
+                    .k_dim = K_DIM,
+                    .h_dim = H_DIM,
+                    .inter = 512,
+                    .ns = 512,
+                    .e_dim = E_TEST,
+                    .max_m = 1,
+                });
+                const target_kid = qs.op_contract.kernelId(orig_b.fn_name_z);
+                var mutated: usize = 0;
+                var it = mut_pc.map.valueIterator();
+                while (it.next()) |entry_ptr| {
+                    const entry = entry_ptr.*;
+                    if (entry.pipe.kernel_id != target_kid) continue;
+                    var mut_pso = try ctx.dev.compileKernelFc(.msl, patched, orig_b.fn_name_z, orig_b.math_mode, &entry.fn_consts_owned);
+                    if (entry.fn_consts_owned.len > 0) mut_pso.fn_consts = &entry.fn_consts_owned;
+                    if (entry.verify_name_owned) |nm| mut_pso.verify_name = nm;
+                    entry.pipe.deinit();
+                    entry.pipe = mut_pso;
+                    mutated += 1;
+                }
+                try std.testing.expectEqual(@as(usize, 1), mutated);
+
+                @memset(out_fus.hostSlice(u16).?, 0x5A5A);
+                var cb_m = try ctx.beginCommandBuffer(true);
+                var enc_m = try cb_m.beginCompute();
+                _ = try moe_u.encodeMoeUnifiedDecodeS2MidFused(ctx.dev, &mut_pc, &enc_m, .{
+                    .pack = .hint4v2_s16d16,
+                    .h_dim = H_DIM,
+                    .inter = 512,
+                    .ns = 512,
+                    .e_dim = E_TEST,
+                    .sw_in = sw_fus,
+                    .inds = inds_fus,
+                    .scores = scores_fus,
+                    .gate = gate_in,
+                    .w_q = w_dn,
+                    .w_ms = ms_dn,
+                    .w_s = ws_dn,
+                    .w_sdn = w_sdn,
+                    .ws_sdn = ws_sdn,
+                    .out = out_fus,
+                });
+                enc_m.end();
+                _ = try cb_m.commitAndWait();
+
+                const diffs = countDiffsU16(out_ref.hostSlice(u16).?, out_fus.hostSlice(u16).?, m.tag);
+                try std.testing.expect(diffs > 0);
             }
         }
     }

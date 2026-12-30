@@ -75,6 +75,8 @@ pub const SMEM_MID_FWHT: u32 = 0;
 pub const SMEM_DECODE_S2_HINT8: u32 = 64;
 pub const SMEM_DECODE_S2_HINT4L: u32 = 1088;
 pub const SMEM_DECODE_S2_HINT4V2: u32 = 64;
+pub const SMEM_DECODE_S2_MID_FUSED: u32 = 64 + 9216;
+pub const FUSED_MID_S2_MAX_DIM: u32 = 512;
 pub const SMEM_DECODE_S2_OQ4E: u32 = 800;
 
 pub const FC_S1_K: u32 = 0;
@@ -280,6 +282,12 @@ const OPS_ROUTER_PROLOGUE = [_]c.OperandDecl{
 };
 const OPS_CORE_DECODE_S2 = [_]c.OperandDecl{
     roBuf("act_in", VT_BF16, .row),
+    roBuf("inds", VT_U32, .indexed_list),
+    roBuf("scores", VT_BF16, .row),
+    roBuf("gate", VT_BF16, .row),
+};
+const OPS_CORE_DECODE_S2_MID_FUSED = [_]c.OperandDecl{
+    roBuf("act_in", VT_F32, .row),
     roBuf("inds", VT_U32, .indexed_list),
     roBuf("scores", VT_BF16, .row),
     roBuf("gate", VT_BF16, .row),
@@ -618,12 +626,13 @@ fn makeUnifiedS1FusedRouterGraph(
     };
 }
 
-fn makeUnifiedS2Graph(
+fn makeUnifiedS2GraphImpl(
     comptime id: []const u8,
     comptime routed_sym: []const u8,
     comptime routed_ops: []const c.OperandDecl,
     comptime shared_sym: []const u8,
     comptime shared_ops: []const c.OperandDecl,
+    comptime core_ops: []const c.OperandDecl,
     comptime smem: u32,
 ) tree.Graph {
     const Chain = struct {
@@ -742,7 +751,7 @@ fn makeUnifiedS2Graph(
                     .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
                     .width_ratio = RATIO_1_1,
                     .output_transform = .none,
-                    .operands = &OPS_CORE_DECODE_S2,
+                    .operands = core_ops,
                     .needs_context = c.ContextMask.empty,
                     .load_schedule = .default,
                     .block_m = 1,
@@ -759,6 +768,27 @@ fn makeUnifiedS2Graph(
             ),
         },
     };
+}
+
+fn makeUnifiedS2Graph(
+    comptime id: []const u8,
+    comptime routed_sym: []const u8,
+    comptime routed_ops: []const c.OperandDecl,
+    comptime shared_sym: []const u8,
+    comptime shared_ops: []const c.OperandDecl,
+    comptime smem: u32,
+) tree.Graph {
+    return makeUnifiedS2GraphImpl(id, routed_sym, routed_ops, shared_sym, shared_ops, &OPS_CORE_DECODE_S2, smem);
+}
+
+fn makeUnifiedS2MidFusedGraph(
+    comptime id: []const u8,
+    comptime routed_sym: []const u8,
+    comptime routed_ops: []const c.OperandDecl,
+    comptime shared_sym: []const u8,
+    comptime shared_ops: []const c.OperandDecl,
+) tree.Graph {
+    return makeUnifiedS2GraphImpl(id, routed_sym, routed_ops, shared_sym, shared_ops, &OPS_CORE_DECODE_S2_MID_FUSED, SMEM_DECODE_S2_MID_FUSED);
 }
 
 fn makeMidFwht256Graph(comptime id: []const u8) tree.Graph {
@@ -1187,6 +1217,15 @@ pub const graph_decode_s2_h2_sh4 = makeUnifiedS2Graph(
     SMEM_DECODE_S2_HINT4V2,
 );
 
+// Served M=1 S2-fused MidFwht256 graph for HINT8-E4-P4 (reads f32 sw_out directly, 9,280 B SMEM).
+pub const graph_decode_s2_mid_hint4v2_s16d16 = makeUnifiedS2MidFusedGraph(
+    "nax_int8_moe_unified_decode_s2_mid_hint4v2_s16d16_bf16",
+    "MoeHint4v2S16D16MidFusedDecoder",
+    &OPS_ROUTED_HINT4V2_M8,
+    "MoeHint4lSharedI8Decoder",
+    &OPS_SHARED_S2_I8,
+);
+
 pub const MoeUnifiedMidFwhtParams = params.HostParamsType(graph_mid_fwht256.single);
 
 pub const GRAPHS = [_]GraphEntry{
@@ -1224,8 +1263,9 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_decode_s1_h2_sh4, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_decode_s1_router_h2_sh4, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_decode_s2_h2_sh4, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_decode_s2_mid_hint4v2_s16d16, .unserved_math_mode = "mlx_safe" },
 };
 
 comptime {
-    if (GRAPHS.len != 34) @compileError("moe_unified_graphs must register exactly 34 graphs");
+    if (GRAPHS.len != 35) @compileError("moe_unified_graphs must register exactly 35 graphs");
 }

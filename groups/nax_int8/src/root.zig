@@ -209,11 +209,18 @@ pub const MOE_UNIFIED_PREWARM_LIST = moe_unified.MOE_UNIFIED_PREWARM_LIST;
 pub const moeUnifiedAllServedBundles = moe_unified.allServedBundles;
 pub const encodeMoeUnifiedDecodeS1 = moe_unified.encodeMoeUnifiedDecodeS1;
 pub const encodeMoeUnifiedDecodeS1FusedRouter = moe_unified.encodeMoeUnifiedDecodeS1FusedRouter;
+pub const encodeMoeUnifiedDecodeS1FusedRouterNoMid = moe_unified.encodeMoeUnifiedDecodeS1FusedRouterNoMid;
 pub const encodeMoeUnifiedDecodeS2 = moe_unified.encodeMoeUnifiedDecodeS2;
+pub const MoeUnifiedS2MidFusedSpec = moe_unified.MoeUnifiedS2MidFusedSpec;
+pub const encodeMoeUnifiedDecodeS2MidFused = moe_unified.encodeMoeUnifiedDecodeS2MidFused;
 pub const encodeMoeUnifiedVerify = moe_unified.encodeMoeUnifiedVerify;
 pub const prewarmMoeUnifiedPack = moe_unified.prewarmMoeUnifiedPack;
 pub const prewarmMoeUnifiedAll = moe_unified.prewarmMoeUnifiedAll;
+pub const FUSED_MID_S2_MAX_DIM = moe_unified.FUSED_MID_S2_MAX_DIM;
+pub const validateS2MidFusedShape = moe_unified.validateS2MidFusedShape;
+pub const useFusedMidS2 = moe_unified.useFusedMidS2;
 pub const verifyActScratchElems = moe_unified.verifyActScratchElems;
+pub const verifyActScratchElemsForPack = moe_unified.verifyActScratchElemsForPack;
 pub const verifySwScratchElems = moe_unified.verifySwScratchElems;
 pub const DispatchResult = dispatch.DispatchResult;
 pub const DispatchError = dispatch.DispatchError;
@@ -326,7 +333,7 @@ test "nax_int8: HINTv2 s16d16 exact spec hex literals, safe math mode, format fa
             }
         }
         const expected_unified: usize = switch (tc.fmt) {
-            .hint4v2_s16d16 => 6, // 3 (HINT8 shared) + 3 (served sh_hint6v2 for HINT6-E4-P4)
+            .hint4v2_s16d16 => 7, // 4 (HINT8 shared incl. s2_mid) + 3 (served sh_hint6v2 for HINT6-E4-P4)
             .hint5v2_s16d16 => 3, // 3 (HINT8 shared)
             .hint6v2_s16d16 => 3, // 3 (HINT8 shared)
             .hint3v2_s16d16 => 6, // 3 (HINT8 shared) + 3 (served sh_hint5v2 for HINT5-E3-P4)
