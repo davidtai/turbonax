@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Fail-closed `op_contract` dispatcher for HINTv2 (16s x 16d: HINT4/HINT5/HINT6) G16 -> INT8 Unpack
-//! (paired with `encodeMoeCoopStage1DirectB256` / `encodeMoeCoopStage2Det5B256`).
+//! (HINT4v2 `S1: 5121..63488`, `S2: 7169..63488`, capped by `graphs.COOP_B256_MAX_M`, paired with
+//! `encodeMoeCoopStage1DirectB256` / `encodeMoeCoopStage2Det5B256`).
 //!
 //! Ported from `Hint4lUnpackG16U64Core` (`UNPACK_V4=3`) with `0 B` SMEM, `0` barriers,
 //! `0` private allocas, and optional `grid_blocks` persistent stride for co-scheduled overlap.
@@ -355,6 +356,33 @@ test "hint4v2_unpack: s16d16 contract accepts valid shapes and refuses mismatche
     var bad_alias = f_s16;
     bad_alias.set(.q_out, fakeFacts(&.{ 256, 1024, k }, .int8, 1, 0));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &bad_alias, .{ .format = .hint4v2_s16d16, .total_rows = rows, .k_dim = k }));
+
+    // Valid 2D and 1D flattened shapes accepted; mismatched 2D/3D shapes with identical element counts refused.
+    const f_2d = op_contract.Facts(Hint4v2UnpackArg).init(.{
+        .w_pack = fakeFacts(&.{ rows, k / 2 }, .uint8, 1, 0),
+        .m_scales = fakeFacts(&.{ rows, k / 16 }, .uint8, 2, 0),
+        .q_out = fakeFacts(&.{ rows, k }, .int8, 3, 0),
+    });
+    _ = try op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f_2d, .{ .format = .hint4v2_s16d16, .total_rows = rows, .k_dim = k });
+
+    const f_1d = op_contract.Facts(Hint4v2UnpackArg).init(.{
+        .w_pack = fakeFacts(&.{rows * (k / 2)}, .uint8, 1, 0),
+        .m_scales = fakeFacts(&.{rows * (k / 16)}, .uint8, 2, 0),
+        .q_out = fakeFacts(&.{rows * k}, .int8, 3, 0),
+    });
+    _ = try op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f_1d, .{ .format = .hint4v2_s16d16, .total_rows = rows, .k_dim = k });
+
+    var bad_w_shape = f_s16;
+    bad_w_shape.set(.w_pack, fakeFacts(&.{ 256, 2048, k / 4 }, .uint8, 1, 0));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &bad_w_shape, .{ .format = .hint4v2_s16d16, .total_rows = rows, .k_dim = k }));
+
+    var bad_m_shape = f_s16;
+    bad_m_shape.set(.m_scales, fakeFacts(&.{ 256, 2048, k / 32 }, .uint8, 2, 0));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &bad_m_shape, .{ .format = .hint4v2_s16d16, .total_rows = rows, .k_dim = k }));
+
+    var bad_q_shape = f_2d;
+    bad_q_shape.set(.q_out, fakeFacts(&.{ rows * 2, k / 2 }, .int8, 3, 0));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &bad_q_shape, .{ .format = .hint4v2_s16d16, .total_rows = rows, .k_dim = k }));
 
     // Same element count, wrong row-major layout (e.g., transposed [K/16, rows] vs [rows, K/16]) must be refused.
     const f_2d_bad_m = op_contract.Facts(Hint4v2UnpackArg).init(.{
