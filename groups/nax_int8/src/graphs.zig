@@ -1683,6 +1683,41 @@ pub const node_bf16_act_loader: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+const TILES_GEMV_INLROT_M1 = [_]c.TileShape{
+    .{ .m = 1, .n = 16, .k = 256 },
+};
+
+pub const node_bf16_inline_fwht256_act_loader: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_bf16_inline_fwht256_act_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILES_GEMV_INLROT_M1,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{
+                .name = "x_in",
+                .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } },
+                .required = true,
+            },
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 256,
+        .cpp_symbol = "Bf16InlineFwht256ActLoader",
+        .cpp_header = "nax_int8/nax_int8_inline_fwht_act.qkh.hpp",
+    },
+    refActLoader,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
 pub const node_int8_weight_loader: tree.KernelNode = tree.KernelNode.init(
     "nax_int8_tile_weight_loader",
     .{
@@ -1908,10 +1943,11 @@ const GEMV_SLOTS_BF16: tree.GemvSlotContracts = .{
     },
 };
 
-fn makeGemvGraphWithWeight(
+fn makeGemvGraphWithActAndWeight(
     comptime id: []const u8,
     comptime bm: u32,
     comptime bn: u32,
+    comptime act_node: *const tree.KernelNode,
     comptime weight_node: *const tree.KernelNode,
     comptime store_node: *const tree.KernelNode,
 ) tree.Graph {
@@ -1945,7 +1981,7 @@ fn makeGemvGraphWithWeight(
                 METAL_ONLY_BACKEND,
                 .{
                     .act_prepass = null,
-                    .act = &node_bf16_act_loader,
+                    .act = act_node,
                     .weight = weight_node,
                     .k_fold = &node_w8a16_b256f_fold,
                     .store = store_node,
@@ -1955,6 +1991,26 @@ fn makeGemvGraphWithWeight(
         },
     };
 }
+
+fn makeGemvGraphWithWeight(
+    comptime id: []const u8,
+    comptime bm: u32,
+    comptime bn: u32,
+    comptime weight_node: *const tree.KernelNode,
+    comptime store_node: *const tree.KernelNode,
+) tree.Graph {
+    return makeGemvGraphWithActAndWeight(id, bm, bn, &node_bf16_act_loader, weight_node, store_node);
+}
+
+pub const graph_nax_int8_gemv_inlrot_i8_b256f_fast1_m1_bf16: tree.Graph =
+    makeGemvGraphWithActAndWeight(
+        "nax_int8_gemv_inlrot_i8_b256f_fast1_m1_bf16",
+        1,
+        16,
+        &node_bf16_inline_fwht256_act_loader,
+        &node_int8_weight_loader,
+        &node_nax_store_bf16,
+    );
 
 fn makeGemvGraph(
     comptime id: []const u8,
@@ -5232,9 +5288,17 @@ const EXTRA_GRAPHS = [_]ExtraGraphSpec{
     .{ .graph = graph_nax_int8_q2_top32_rerank_blk_hint6v2_nolse_k16_bf16, .unserved_math_mode = "mlx_safe" },
 };
 
-pub const GRAPHS: [TOTAL_GEMV_GRAPHS + TOTAL_HINTV2_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.len + w8a16_graphs.GRAPHS.len + legacy_moe_graphs.GRAPHS.len + f5a_graphs.GRAPHS.len + f5b_graphs.GRAPHS.len + moe_unified_graphs.GRAPHS.len]GraphEntry = blk: {
+const INLROT_GEMV_GRAPHS = [_]GraphEntry{
+    .{
+        .graph = graph_nax_int8_gemv_inlrot_i8_b256f_fast1_m1_bf16,
+        .gemv_tile = .{ .bm = 1, .bn = 16, .fg = 256, .nsg = 4, .rpt = 2, .pair = false, .out_f32 = false },
+        .unserved_math_mode = "mlx_safe",
+    },
+};
+
+pub const GRAPHS: [TOTAL_GEMV_GRAPHS + TOTAL_HINTV2_GEMV_GRAPHS + INLROT_GEMV_GRAPHS.len + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.len + w8a16_graphs.GRAPHS.len + legacy_moe_graphs.GRAPHS.len + f5a_graphs.GRAPHS.len + f5b_graphs.GRAPHS.len + moe_unified_graphs.GRAPHS.len]GraphEntry = blk: {
     @setEvalBranchQuota(200_000);
-    var entries: [TOTAL_GEMV_GRAPHS + TOTAL_HINTV2_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.len + w8a16_graphs.GRAPHS.len + legacy_moe_graphs.GRAPHS.len + f5a_graphs.GRAPHS.len + f5b_graphs.GRAPHS.len + moe_unified_graphs.GRAPHS.len]GraphEntry = undefined;
+    var entries: [TOTAL_GEMV_GRAPHS + TOTAL_HINTV2_GEMV_GRAPHS + INLROT_GEMV_GRAPHS.len + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.len + w8a16_graphs.GRAPHS.len + legacy_moe_graphs.GRAPHS.len + f5a_graphs.GRAPHS.len + f5b_graphs.GRAPHS.len + moe_unified_graphs.GRAPHS.len]GraphEntry = undefined;
     var idx: usize = 0;
     // 1..12: small/medium-N BF16 (`BM=1` fast3 PAIR=true, `BM=2..12` nsg4 RPT=1)
     for (0..MAX_COMPILED_BM) |i| {
@@ -5325,6 +5389,10 @@ pub const GRAPHS: [TOTAL_GEMV_GRAPHS + TOTAL_HINTV2_GEMV_GRAPHS + EXTRA_GRAPHS.l
             };
             idx += 1;
         }
+    }
+    for (INLROT_GEMV_GRAPHS) |ig| {
+        entries[idx] = ig;
+        idx += 1;
     }
     for (EXTRA_GRAPHS) |eg| {
         entries[idx] = .{
