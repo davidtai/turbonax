@@ -1445,9 +1445,11 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
             const n_dim = shape.n_dim;
             const k_dim = shape.k_dim;
             const tgs_x = shape.grid[0] / shape.tg[0];
-            const v2_expected_grid: [3]u32 = .{ tgs_x, shape.grid[1], shape.grid[2] };
-            const v2_expected_tg: [3]u32 = .{ 32, g.gemv_nsg, 1 };
-            try std.testing.expectEqual(shape.tg[0], v2_expected_tg[0] * v2_expected_tg[1] * v2_expected_tg[2]);
+            try std.testing.expectEqual(shape.tg[0], 32 * g.gemv_nsg);
+            // At one BF16 row v2 runs one simdgroup (two output rows) a group where v1 ran four.
+            const small_groups = std.mem.eql(u8, v2_id, "nax_int8_gemv_i8_b256f_m1_bf16");
+            const v2_expected_grid: [3]u32 = .{ if (small_groups) (n_dim + 1) / 2 else tgs_x, shape.grid[1], shape.grid[2] };
+            const v2_expected_tg: [3]u32 = .{ 32, if (small_groups) 1 else g.gemv_nsg, 1 };
 
             try arena.reset();
             const m_dim = g.bm;

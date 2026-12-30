@@ -1109,7 +1109,8 @@ test "turbonax-nax-int8 generic_dispatch: every fusion_gen symbol comes from its
         const root = owned.entry.graph.single;
         try std.testing.expectEqualStrings("NaxInt8GemvCore", root.contract().cpp_symbol);
         try std.testing.expectEqual(spec.bm, owned.entry.gemv_tile.?.bm);
-        try std.testing.expectEqual(@as(u32, 8), owned.entry.gemv_tile.?.bn);
+        try std.testing.expectEqual(@as(u32, if (spec.bm == 1) 2 else 8), owned.entry.gemv_tile.?.bn);
+        try std.testing.expectEqual(@as(u32, if (spec.bm == 1) 1 else 4), owned.entry.gemv_tile.?.nsg);
         try std.testing.expectEqual(@as(u32, 0), comptime bufSlot(root, "x_in"));
         try std.testing.expectEqual(@as(u32, 1), comptime bufSlot(root, "w_q"));
         try std.testing.expectEqual(@as(u32, 2), comptime bufSlot(root, "w_s"));

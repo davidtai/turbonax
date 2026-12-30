@@ -22,6 +22,8 @@
 //
 // Grid: `(ceil(N / BN), 1, 1)`, Threadgroup: `(32, NSG, 1)` where `BN = NSG * (32 / (FG / 16)) * RPT`
 // (`NSG = 4, FG = 256 -> LPR = 16, BASE_ROWS_SG = 2, RPT = 1 -> BN = 8; RPT = 2 -> BN = 16`).
+// `BM = 1, RPT = 1` runs with `NSG = 1 -> BN = 2`: simdgroups share nothing, so the group size only
+// changes the scheduling, never a bit.
 // Requires `qs_kernel.h` to be concatenated/included before this unit.
 
 #ifndef QS_NAX_INT8_GEMV_CORE_QKH_HPP
@@ -343,7 +345,8 @@ struct NaxInt8GemvCore {
         constexpr qs_u32 ROWS_SG = BASE_ROWS_SG * RPT;
         constexpr qs_u32 BN = NSG * ROWS_SG;
 
-        QS_STATIC_ASSERT(NSG == 4u, "NaxInt8GemvCore requires NSG == 4");
+        QS_STATIC_ASSERT(NSG == 4u || (NSG == 1u && BM == 1u && RPT == 1u),
+                         "NaxInt8GemvCore requires NSG == 4, or NSG == 1 at BM == 1 and RPT == 1");
         QS_STATIC_ASSERT(RPT == 1u || RPT == 2u, "NaxInt8GemvCore requires RPT in {1, 2}");
         QS_STATIC_ASSERT(BM >= 1u && BM <= 12u, "NaxInt8GemvCore requires BM in 1..12");
         QS_STATIC_ASSERT(!PAIR || (BM == 1u && RPT == 1u), "NaxInt8GemvCore PAIR path requires BM == 1 and RPT == 1");

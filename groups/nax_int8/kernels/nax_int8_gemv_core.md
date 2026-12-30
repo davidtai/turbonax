@@ -64,7 +64,7 @@ The six rules check each slot at compile time. `makeGemvGraph` builds each of th
 - Template arguments: the generated `Binding` carries `struct Tile` with `BM`, `BN`, `FG = 256`, `NSG = 4`, `RPT` and `PAIR`. The generator injects `Tile` from the graph's `GemvTileSpec` (`injectGemvTile` in `tools/turbonax_fusion_gen.zig`).
 - Chips: Metal 4.0 (`__METAL_VERSION__ >= 400`); SIMD dot products and shuffles, not NAX matrix units. `encodeGemv` refuses a non-Metal device and checks SIMD width 32 and at least 128 threads per threadgroup.
 - Zig dispatcher: `encodeGemv` in `groups/nax_int8/src/dispatch.zig`. `selectGemv` picks the graph from `M`, `N` and output dtype, and `GEMV_CONTRACT` validates shapes and alignment first.
-- Layout inside a threadgroup: `NSG = 4` simdgroups of 32 lanes; `FG = 256`, so `LPR = FG / 16 = 16` lanes per row and `BASE_ROWS_SG = 2`. With `RPT = 1`, `BN = 8`; with `RPT = 2`, `BN = 16`. Each lane holds 16 K elements and the lanes of a row add with `simd_shuffle_xor`; lane 0 checks `n_row < N` before it stores.
+- Layout inside a threadgroup: `NSG = 4` simdgroups of 32 lanes; `FG = 256`, so `LPR = FG / 16 = 16` lanes per row and `BASE_ROWS_SG = 2`. With `RPT = 1`, `BN = 8`; with `RPT = 2`, `BN = 16`. The one-row BF16 graphs (`m1_bf16`, INT8 and packed) run `NSG = 1`, so `BN = 2` and the threadgroup is `(32, 1, 1)` (`gemvNsg` in `src/graphs.zig`). Each lane holds 16 K elements and the lanes of a row add with `simd_shuffle_xor`; lane 0 checks `n_row < N` before it stores.
 
 ## Exactness
 
@@ -86,6 +86,6 @@ The six rules check each slot at compile time. `makeGemvGraph` builds each of th
 - `M` in 1 to 12. `K` in 256 to 4096 and a multiple of 256.
 - BF16 output: `N` in 1 to 65535 (`M` in 1 to 12), or the large-N shape `N = 248320, K = 2048` at `M` in `{1, 4, 5, 6, 7, 8}` (`fast1` `BN=16` for `M` in `{1, 4, 5, 6}`, `nsg4` `BN=8` for `M` in `{7, 8}`; `M = 2, 3` keep FP32). FP32 output is accepted only for `N = 248320, K = 2048` at `M` in 1 to 8 (`isServedLmHeadPair` in `src/dispatch.zig`).
 - `x_in` and `w_q` byte offsets must be 16-byte aligned; `w_s` 4-byte aligned; `y_out` aligned to its element size, 2 or 4 bytes (`dispatch.zig:134-138`).
-- The core asserts `NSG == 4`, `FG == 256`, `RPT` in {1, 2}, `BM <= 12`, `BM <= 6` when `RPT == 2`, and `BM == 1 && RPT == 1` when `PAIR`.
+- The core asserts `NSG == 4` (or `NSG == 1` at `BM == 1`, `RPT == 1`), `FG == 256`, `RPT` in {1, 2}, `BM <= 12`, `BM <= 6` when `RPT == 2`, and `BM == 1 && RPT == 1` when `PAIR`.
 - Metal only. CUDA, HIP and RDNA 4 have no implementation.
 - The core reads `x_in` only as BF16; an FP32 or FP16 activation is not accepted.

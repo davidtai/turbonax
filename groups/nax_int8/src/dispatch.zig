@@ -301,6 +301,7 @@ pub const GEMV_CONTRACT: op_contract.OpContract(GemvArg, Route, void, GemvDims) 
 const SelectedGemv = struct {
     bundle: qs.KernelBundle,
     bn: u32,
+    nsg: u32 = GEMV_NSG,
 };
 
 fn selectGemv(bm: u32, n: u32, y_dtype: op_contract.DType) SelectedGemv {
@@ -319,7 +320,7 @@ fn selectGemv(bm: u32, n: u32, y_dtype: op_contract.DType) SelectedGemv {
         }
         return .{ .bundle = GEMV_NSG4_BF16_BUNDLES[bm - 1], .bn = GEMV_BN };
     }
-    return .{ .bundle = GEMV_NSG4_BF16_BUNDLES[bm - 1], .bn = GEMV_BN };
+    return .{ .bundle = GEMV_NSG4_BF16_BUNDLES[bm - 1], .bn = graphs.gemvBn(bm), .nsg = graphs.gemvNsg(bm) };
 }
 
 fn graphNameFromBundle(bundle: qs.KernelBundle) []const u8 {
@@ -405,7 +406,7 @@ fn encodeGemvImpl(
         .k_dim = v.dims.k,
     };
     const grid: [3]u32 = .{ ceilDiv(v.dims.n, sel.bn), 1, 1 };
-    const tg: [3]u32 = .{ SIMD_WIDTH, GEMV_NSG, 1 };
+    const tg: [3]u32 = .{ SIMD_WIDTH, sel.nsg, 1 };
 
     const pso = if (comptime require_fc) blk: {
         const fc = try buildGemvFnConstants(v.dims.n, v.dims.k);
@@ -858,7 +859,7 @@ fn selectHintGemv(fmt: HintPromptFormat, bm: u32, n: u32, y_dtype: op_contract.D
         }
         return .{ .bundle = wb.nsg4_bf16[bm - 1], .bn = GEMV_BN };
     }
-    return .{ .bundle = wb.nsg4_bf16[bm - 1], .bn = GEMV_BN };
+    return .{ .bundle = wb.nsg4_bf16[bm - 1], .bn = graphs.gemvBn(bm), .nsg = graphs.gemvNsg(bm) };
 }
 
 pub fn buildHintGemvFnConstants(n_dim: u32, k_dim: u32) qs.Error!qs.FnConstants {
@@ -941,7 +942,7 @@ fn encodeHintGemvImpl(
         .k_dim = v.dims.k,
     };
     const grid: [3]u32 = .{ ceilDiv(v.dims.n, sel.bn), 1, 1 };
-    const tg: [3]u32 = .{ SIMD_WIDTH, GEMV_NSG, 1 };
+    const tg: [3]u32 = .{ SIMD_WIDTH, sel.nsg, 1 };
 
     const pso = if (comptime require_fc) blk: {
         const fc = try buildHintGemvFnConstants(v.dims.n, v.dims.k);
@@ -1121,7 +1122,24 @@ test "nax_int8/dispatch: comptime ABI slots and fail-closed single-owner domain 
     // Kernel selection sanity (fast1 BN=16 for large-N M in {1, 4, 5, 6} bf16 & M=1..6 f32; nsg4 BN=8 for large-N M=7..8 or small-N bf16).
     const lm0 = LM_HEAD_SHAPES[0];
     try std.testing.expectEqualStrings("nax_int8_gemv_i8_b256f_m1_bf16", graphNameFromBundle(selectGemv(1, 2048, .bfloat16).bundle));
-    try std.testing.expectEqual(@as(u32, GEMV_BN), selectGemv(1, 2048, .bfloat16).bn);
+    // One row runs one simdgroup a group, more rows run four, for INT8 and for every packed width.
+    for ([_]struct { m: u32, bn: u32, nsg: u32 }{
+        .{ .m = 1, .bn = 2, .nsg = 1 },
+        .{ .m = 2, .bn = GEMV_BN, .nsg = GEMV_NSG },
+        .{ .m = MAX_COMPILED_BM, .bn = GEMV_BN, .nsg = GEMV_NSG },
+    }) |want| {
+        const sels = [_]SelectedGemv{
+            selectGemv(want.m, 2048, .bfloat16),
+            selectHintGemv(.hint4v2_s16d16, want.m, 2048, .bfloat16),
+            selectHintGemv(.hint5v2_s16d16, want.m, 2048, .bfloat16),
+            selectHintGemv(.hint6v2_s16d16, want.m, 2048, .bfloat16),
+        };
+        for (sels) |sel| {
+            try std.testing.expectEqual(want.bn, sel.bn);
+            try std.testing.expectEqual(want.nsg, sel.nsg);
+        }
+    }
+    try std.testing.expectEqual(GEMV_NSG, selectGemv(1, lm0.n, .bfloat16).nsg);
     const expected_fast1_bf16 = [_]struct { m: u32, name: []const u8 }{
         .{ .m = 1, .name = "nax_int8_gemv_i8_b256f_fast1_m1_bf16" },
         .{ .m = 4, .name = "nax_int8_gemv_i8_b256f_fast1_m4_bf16" },

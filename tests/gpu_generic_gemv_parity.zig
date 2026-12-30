@@ -242,8 +242,9 @@ test "gpu-generic-gemv-parity: swapped-slot mutant caught at M=1 and M=4" {
 
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, mc.bundle);
         const p: nax_int8.graphs.GemvParams = .{ .m_dim = mc.m, .n_dim = N, .k_dim = K };
-        const grid: [3]u32 = .{ (N + 7) / 8, 1, 1 };
-        const tg: [3]u32 = .{ 32, 4, 1 };
+        const nsg = nax_int8.graphs.gemvNsg(mc.m);
+        const grid: [3]u32 = .{ N / nax_int8.graphs.gemvBn(mc.m), 1, 1 };
+        const tg: [3]u32 = .{ 32, nsg, 1 };
 
         {
             var cb = try ctx.beginCommandBuffer(false);

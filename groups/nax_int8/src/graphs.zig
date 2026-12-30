@@ -2,7 +2,7 @@
 //! Composable Fast 8-bit HINT8 Decode GEMV kernel-group DAG graphs (`turbonax-nax-int8`).
 //!
 //! Covers all 12 served `hint8_gemv` BF16 decode/verify rows (`BM in {1..12}`, `B_BLK=256`):
-//! - `nax_int8_gemv_i8_b256f_m1_bf16`: `BM=1, PAIR=true`  (matches `tnx_hint8_gemv_blk_fast3`)
+//! - `nax_int8_gemv_i8_b256f_m1_bf16`: `BM=1, PAIR=true, NSG=1`  (`tnx_hint8_gemv_blk_fast3` in smaller groups)
 //! - `nax_int8_gemv_i8_b256f_m{2..12}_bf16`: `BM in {2..12}, PAIR=false` (matches `tnx_hint8_gemv_blk_nsg4`)
 
 const std = @import("std");
@@ -258,10 +258,21 @@ const METAL_ONLY_BACKEND: c.BackendImpls = .{
     .rdna4_hsa = null,
 };
 
+/// Simdgroups a threadgroup of the `RPT = 1` BF16 GEMV: one for a single row, four for more rows.
+pub fn gemvNsg(bm: u32) u32 {
+    return if (bm == 1) 1 else 4;
+}
+
+/// Output rows a threadgroup of the `RPT = 1` BF16 GEMV (two a simdgroup).
+pub fn gemvBn(bm: u32) u32 {
+    return 2 * gemvNsg(bm);
+}
+
 const TILES_GEMV: [MAX_COMPILED_BM + FAST1_MAX_BM]c.TileShape = blk: {
     var tiles: [MAX_COMPILED_BM + FAST1_MAX_BM]c.TileShape = undefined;
     for (0..MAX_COMPILED_BM) |i| {
-        tiles[i] = .{ .m = @intCast(i + 1), .n = 8, .k = 256 };
+        const bm: u32 = @intCast(i + 1);
+        tiles[i] = .{ .m = bm, .n = gemvBn(bm), .k = 256 };
     }
     for (0..FAST1_MAX_BM) |i| {
         tiles[MAX_COMPILED_BM + i] = .{ .m = @intCast(i + 1), .n = 16, .k = 256 };
@@ -5365,13 +5376,13 @@ pub const GRAPHS: [TOTAL_GEMV_GRAPHS + TOTAL_HINTV2_GEMV_GRAPHS + INLROT_GEMV_GR
     @setEvalBranchQuota(200_000);
     var entries: [TOTAL_GEMV_GRAPHS + TOTAL_HINTV2_GEMV_GRAPHS + INLROT_GEMV_GRAPHS.len + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.len + w8a16_graphs.GRAPHS.len + legacy_moe_graphs.GRAPHS.len + f5a_graphs.GRAPHS.len + f5b_graphs.GRAPHS.len + moe_unified_graphs.GRAPHS.len]GraphEntry = undefined;
     var idx: usize = 0;
-    // 1..12: small/medium-N BF16 (`BM=1` fast3 PAIR=true, `BM=2..12` nsg4 RPT=1)
+    // 1..12: small/medium-N BF16 (`BM=1` fast3 PAIR=true with NSG=1, `BM=2..12` nsg4 RPT=1)
     for (0..MAX_COMPILED_BM) |i| {
         const bm: u32 = @intCast(i + 1);
         const name = std.fmt.comptimePrint("nax_int8_gemv_i8_b256f_m{d}_bf16", .{bm});
         entries[idx] = .{
-            .graph = makeGemvGraph(name, bm, 8, &node_nax_store_bf16),
-            .gemv_tile = .{ .bm = bm, .bn = 8, .fg = 256, .nsg = 4, .rpt = 1, .pair = (bm == 1), .out_f32 = false },
+            .graph = makeGemvGraph(name, bm, gemvBn(bm), &node_nax_store_bf16),
+            .gemv_tile = .{ .bm = bm, .bn = gemvBn(bm), .fg = 256, .nsg = gemvNsg(bm), .rpt = 1, .pair = (bm == 1), .out_f32 = false },
         };
         idx += 1;
     }
@@ -5419,8 +5430,8 @@ pub const GRAPHS: [TOTAL_GEMV_GRAPHS + TOTAL_HINTV2_GEMV_GRAPHS + INLROT_GEMV_GR
             const bm: u32 = @intCast(i + 1);
             const name = std.fmt.comptimePrint("nax_int8_gemv_{s}_b256f_m{d}_bf16", .{ hw.tag, bm });
             entries[idx] = .{
-                .graph = makeGemvGraphWithWeight(name, bm, 8, hw.weight_node, &node_nax_store_bf16),
-                .gemv_tile = .{ .bm = bm, .bn = 8, .fg = 256, .nsg = 4, .rpt = 1, .pair = (bm == 1), .out_f32 = false },
+                .graph = makeGemvGraphWithWeight(name, bm, gemvBn(bm), hw.weight_node, &node_nax_store_bf16),
+                .gemv_tile = .{ .bm = bm, .bn = gemvBn(bm), .fg = 256, .nsg = gemvNsg(bm), .rpt = 1, .pair = (bm == 1), .out_f32 = false },
                 .unserved_math_mode = "mlx_safe",
             };
             idx += 1;
