@@ -1377,14 +1377,10 @@ fn compileOneLevelMutant(
     const spec: struct { needle: []const u8, patch: []const u8 } = switch (fmt) {
         .hint2v2_g8m5 => .{
             .needle =
-            \\        const uint4 h01 = ((u01 & 0x00010001u) * Params::kStep + Params::kOffPair) | ((u01 & 0x00020002u) << 14u);
-            \\        const uint4 h23 = ((u23 & 0x00010001u) * Params::kStep + Params::kOffPair) | ((u23 & 0x00020002u) << 14u);
-            \\        w0 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01))), s0, d0));
+            \\        w0 = metal::float4(pick4(t0, v), pick4(t0, v >> 2u), pick4(t0, v >> 4u), pick4(t0, v >> 6u));
             ,
             .patch =
-            \\        const uint4 h01 = ((u01 & 0x00010001u) * Params::kStep + Params::kOffPair) | ((u01 & 0x00020002u) << 14u);
-            \\        const uint4 h23 = ((u23 & 0x00010001u) * Params::kStep + Params::kOffPair) | ((u23 & 0x00020002u) << 14u);
-            \\        w0 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01))), s0, d0));
+            \\        w0 = metal::float4(pick4(t0, v), pick4(t0, v >> 2u), pick4(t0, v >> 4u), pick4(t0, v >> 6u));
             \\        if (s0 > 280000.0f && d0 > 35.0f && (p.lo & 3u) == 1u) w0.x -= 1.0f;
             ,
         },

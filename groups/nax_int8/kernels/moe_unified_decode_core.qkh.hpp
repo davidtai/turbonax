@@ -600,7 +600,7 @@ struct HintV2PlaneLevels {
         metal::float4 x0, metal::float4 x1, metal::float4 x2, metal::float4 x3
     ) {
         metal::float4 w0, w1, w2, w3;
-        Plane::decode16_canonical(pw, sel, w0, w1, w2, w3);
+        Plane::decode16_raw_sel(pw, sel, w0, w1, w2, w3);
         return ::qs_moeu_detail::CommonMath::h4_s1_dot16_wregs_f32(w0, w1, w2, w3, x0, x1, x2, x3);
     }
     template <typename ActPtr>
@@ -608,7 +608,7 @@ struct HintV2PlaneLevels {
         ActPtr act_row, uint k0, typename Plane::Pack16 pw, typename Plane::Sel16 sel, uint, const threadgroup float*
     ) {
         metal::float4 w0, w1, w2, w3;
-        Plane::decode16_canonical(pw, sel, w0, w1, w2, w3);
+        Plane::decode16_raw_sel(pw, sel, w0, w1, w2, w3);
         return ::qs_moeu_detail::CommonMath::h4_s2_dot16(act_row + k0, w0, w1, w2, w3);
     }
 #endif
@@ -1355,12 +1355,12 @@ struct MoeHintV2SharedDecoderBase {
             const metal::float4 x3 = metal::float4(as_type<metal::vec<bfloat, 4>>(u1.zw));
 
             metal::float4 w0, w1, w2, w3;
-            Plane::decode16_canonical(wg_cur, msg_cur, w0, w1, w2, w3);
+            Plane::decode16_raw_sel(wg_cur, msg_cur, w0, w1, w2, w3);
             float dg = metal::dot(w0, x0) + metal::dot(w1, x1);
             dg += metal::dot(w2, x2) + metal::dot(w3, x3);
             acc_g = metal::fma(dg, wsg_cur, acc_g);
 
-            Plane::decode16_canonical(wu_cur, msu_cur, w0, w1, w2, w3);
+            Plane::decode16_raw_sel(wu_cur, msu_cur, w0, w1, w2, w3);
             float du = metal::dot(w0, x0) + metal::dot(w1, x1);
             du += metal::dot(w2, x2) + metal::dot(w3, x3);
             acc_u = metal::fma(du, wsu_cur, acc_u);
@@ -1397,7 +1397,7 @@ struct MoeHintV2SharedDecoderBase {
             const typename Plane::Pack16 pw = Plane::load16(w_row, half_sg, sub);
             const uchar ms_val = ms_row[(half_sg << 4u) + sub];
             metal::float4 w0, w1, w2, w3;
-            Plane::decode16_canonical(pw, ms_val, w0, w1, w2, w3);
+            Plane::decode16_raw_sel(pw, ms_val, w0, w1, w2, w3);
             const float ws_s = s_col[half_sg * h_dim];
             const float d = ::qs_moeu_detail::CommonMath::h4_s2_dot16(act_row + k0, w0, w1, w2, w3);
             return metal::simd_sum(metal::fma(d, ws_s, 0.0f));
@@ -1408,7 +1408,7 @@ struct MoeHintV2SharedDecoderBase {
             const typename Plane::Pack16 pw = Plane::load16(w_row, g, sub);
             const uchar ms_val = ms_row[(g << 4u) + sub];
             metal::float4 w0, w1, w2, w3;
-            Plane::decode16_canonical(pw, ms_val, w0, w1, w2, w3);
+            Plane::decode16_raw_sel(pw, ms_val, w0, w1, w2, w3);
             const float ws_s = s_col[g * h_dim];
             const float d = ::qs_moeu_detail::CommonMath::h4_s2_dot16(act_row + k0, w0, w1, w2, w3);
             sh_acc = metal::fma(d, ws_s, sh_acc);
