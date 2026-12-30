@@ -874,7 +874,7 @@ test "gpu-oq4e-stock-rounding: Index Q and Index K norm (Step D, rows 1..512, st
         var blk0_m1: [fx.IDX_HD]u16 = undefined;
         for (fx.ROW_COUNTS, 0..) |nb_s, row_idx| {
             const nb: u32 = @intCast(nb_s);
-            const kc: u32 = nb * fx.IDX_RATIO;
+            const kc: u32 = @intCast(nb_s * fx.IDX_RATIO);
             @memset(k_pool_blks.hostSlice(u16).?[0 .. nb_s * fx.IDX_HD], 0);
             @memset(k_pool_blks_prod.hostSlice(u16).?[0 .. nb_s * fx.IDX_HD], 0);
             const tensors = IdxKInvLaunch.Tensors.init(.{
