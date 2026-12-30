@@ -739,11 +739,27 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
                     .act_out = act_out,
                 });
             } else {
-                // On packed trunks `encodeMoeUnifiedDecodeS1FusedRouter` emits S1 then Mid;
-                // capture the S1 dispatch alone via `encodeMoeS1WithPso` using tree-local tile constants.
-                const fc = try fcMoeS1();
-                const pso = try pc.compileBundleStaticFc(dev, cache, moeS1Bundle(pack), &fc);
-                try encodeMoeS1WithPso(enc, pso, &fc, pack, lw, bank, x_rot, r_logits, inds, scores, sw_f32, null);
+                // `encodeMoeUnifiedDecodeS1FusedRouter` emits S1 as command 0 (with exact tree-local `s1Geometry` grid/TG/FC), then Mid as command 1.
+                _ = try nax.moe_unified.encodeMoeUnifiedDecodeS1FusedRouter(dev, cache, enc, .{
+                    .pack = moePack(pack),
+                    .shared_format = trunkHintFmt(pack),
+                    .k_dim = pc.HIDDEN,
+                    .inter = pc.INTER,
+                    .ns = pc.NS,
+                    .e_dim = pc.E_DIM,
+                    .x_in = x_rot,
+                    .r_logits = r_logits,
+                    .inds = inds,
+                    .scores = scores,
+                    .w_q = bank.s1_wq,
+                    .w_ms = bank.s1_wms,
+                    .w_s = bank.s1_ws,
+                    .w_sgu = lw.sgu_w,
+                    .ms_sgu = lw.sgu_ms,
+                    .ws_sgu = lw.sgu_s,
+                    .sw_scratch_f32 = sw_f32,
+                    .act_out = act_out,
+                });
             }
         }
 
@@ -1131,7 +1147,7 @@ const Bench = struct {
             }
         }.f);
 
-        caps.moe_s1 = try pc.StubCapture.run(p.allocator, ctx, struct {
+        caps.moe_s1 = try pc.StubCapture.runFirst(p.allocator, ctx, struct {
             fn f(c: Ctx, dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder) !void {
                 try Api.encodeMoeS1PublicCapture(dev, cache, enc, c.p.cfg.pack, &c.p.layers[0], &c.p.moe_banks[0], c.p.x_rot, c.p.r_logits, c.p.inds, c.p.scores, c.p.sw_f32, c.p.act_out);
             }
@@ -2194,7 +2210,7 @@ const Bench = struct {
         errdefer ctx.deinit();
         const arena = try allocator.create(qs.Arena);
         errdefer allocator.destroy(arena);
-        arena.* = try ctx.createArena(1536 * 1024 * 1024);
+        arena.* = try ctx.createArena(2560 * 1024 * 1024);
         errdefer arena.deinit();
         const pc_shared = try allocator.create(qs.PipelineCache);
         errdefer allocator.destroy(pc_shared);

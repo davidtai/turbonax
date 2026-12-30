@@ -471,6 +471,14 @@ pub const StubCapture = struct {
     fn noopLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
 
     pub fn run(allocator: std.mem.Allocator, ctx: anytype, comptime func: anytype) !CapturedDispatch {
+        return runAt(allocator, ctx, func, false);
+    }
+
+    pub fn runFirst(allocator: std.mem.Allocator, ctx: anytype, comptime func: anytype) !CapturedDispatch {
+        return runAt(allocator, ctx, func, true);
+    }
+
+    fn runAt(allocator: std.mem.Allocator, ctx: anytype, comptime func: anytype, first: bool) !CapturedDispatch {
         count = 0;
         next_ptr = 0x100000;
         var vt = qs.backend.stubVTable(.metal);
@@ -497,7 +505,7 @@ pub const StubCapture = struct {
         try func(ctx, fake_dev, &fake_pc, &enc);
         try enc.attachRecorder(null);
         if (rg.cmdCount() == 0) return error.NoDispatchCaptured;
-        const cmd = rg.cmdSummary(rg.cmdCount() - 1).?;
+        const cmd = rg.cmdSummary(if (first) 0 else rg.cmdCount() - 1).?;
         var matched: ?Entry = null;
         var ci: usize = count;
         while (ci > 0) {

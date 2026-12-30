@@ -1304,7 +1304,7 @@ const Bench = struct {
         errdefer ctx.deinit();
         const arena = try allocator.create(qs.Arena);
         errdefer allocator.destroy(arena);
-        arena.* = try ctx.createArena(1536 * 1024 * 1024);
+        arena.* = try ctx.createArena(2560 * 1024 * 1024);
         errdefer arena.deinit();
         const pc_shared = try allocator.create(qs.PipelineCache);
         errdefer allocator.destroy(pc_shared);
