@@ -66,7 +66,7 @@ pub const OccupancyError = error{
     ThreadgroupSramExceeded,
 };
 
-pub const DispatchError = qs.Error || OccupancyError;
+pub const DispatchError = qs.Error || OccupancyError || error{UnservedPromptWidth};
 
 pub const DispatchResult = struct {
     graph_name: []const u8,
@@ -702,7 +702,7 @@ test "nax_int8/dispatch: comptime ABI slots and fail-closed single-owner domain 
         const facts: op_contract.Facts(GemvArg) = .init(.{
             .x_in = makeFakeFacts(&.{ 4, 2048 }, .bfloat16, 1),
             .w_q = makeFakeFacts(&.{ 2048, 2048 }, .int8, 2),
-            .w_s = makeFakeFacts(&.{ 2048 }, .float32, 3),
+            .w_s = makeFakeFacts(&.{2048}, .float32, 3),
             .y_out = makeFakeFacts(&.{ 4, 2048 }, .bfloat16, 4),
         });
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMV_CONTRACT, .metal, &facts, {}));

@@ -55,9 +55,11 @@ from formats.block_lut import (
 from formats.common import eval_metrics, rotate_h256
 from formats.yaqa import SketchStore
 import hint_spec
+from format_records import format_layout, is_mtp_tensor, layer_index as _layer_idx_of, pack_headers, write_format_records
 from formats.gpu_lut import RoundForm, YaqaFactors, is_gpu_available, rotate_h256_gpu, round_tensor
 from formats.job_memory import admit, read_file, read_npy, read_range, tensor_bill
 from formats.job_memory import read_safetensors_header as read_safetensors_header_nocache
+from formats.staging import begin_pack_dir, check_pack_dir, commit_pack_dir
 
 MAX_I8 = np.float32(127.0)
 SCALE_FLOOR = np.float32(1e-20)
@@ -354,11 +356,6 @@ def _parse_layer_set(spec: str) -> set[int]:
     return out
 
 
-def _layer_idx_of(name: str) -> Optional[int]:
-    m = re.search(r"(?:^|\.)layers\.(\d+)\.", name)
-    return int(m.group(1)) if m else None
-
-
 def _hessian_keys(tensor_name: str) -> List[str]:
     """The file stems a tensor's Hessian may be stored under (the collector writes layers.N.mlp.experts.<proj>)."""
     base = base_name_of(tensor_name)
@@ -507,11 +504,6 @@ def resolve_bank_hessian(
 RTN_WITHOUT_HESSIAN = ("none", "mtp", "any")
 
 
-def is_mtp_tensor(name: str) -> bool:
-    """True for a tensor of the MTP head (the names _hessian_keys keeps apart from the trunk's layers.N)."""
-    return "mtp." in name
-
-
 def tensor_hessian(
     hessians_path: Optional[Path], npz_cache: Optional[Dict[str, np.ndarray]], k: str, kind: str, sh: List[int], *,
     shared_bank_hessian: bool, min_expert_tokens: Optional[int], expert_h_shrink: bool,
@@ -646,8 +638,6 @@ def _convert_one_shard(
 
     is_pure_ple = bool(keys) and all(".ngram_embedding.shard_" in k for k in keys)
     if is_pure_ple:
-        if dst_file.exists():
-            dst_file.unlink()
         os.link(src_file, dst_file)
         for k in keys:
             shard_wm[k] = out_fname
@@ -929,16 +919,6 @@ def _tool_commit() -> str:
 # --gpu packs recorded "gpu": true with a x f32(1/127) scales and no such field; this one tells the two apart.
 HINT8_SCALE_RULE = "s = max(a / 127, f32(1e-20)), correctly rounded f32 division (standard 2.2 rule 4)"
 
-# The standard layout name of each --trunk-format / --expert-format value (README.md, the format table); the marker
-# records it beside the format. A format without a standard name (g16b, g16-m6) and raw record None.
-FORMAT_LAYOUTS = {
-    "hint8": "I8-H256-B256F",
-    "hint4l-g16": "L4G16-H256-B256F",
-    "hint4l-g32": "L4G32-H256-B256F",
-    "hint4l-g16-m8": "L4G16M8-H256-B256F",
-    "hint4l-g8": "L4G8-H256-B256F",
-}
-
 
 def rotated_f32(raw: bytes | memoryview, dt: str, sh: List[int]) -> np.ndarray:
     """A 16-bit source tensor as f32, H256-rotated per row on the GPU (gpu_lut.rotate_h256_gpu): the one owner, for
@@ -1184,6 +1164,33 @@ def convert_peak_bytes(src_root: Path, shards: List[str], by_file: Dict[str, Lis
     return peak + max((os.path.getsize(src_root / f) for f in shards), default=0)
 
 
+def _validate_source_shards(
+    src: Path, src_root: Path, shards: List[str], wm: Dict[str, str], by_file: Dict[str, List[str]]
+) -> None:
+    """Fail closed with named SystemExit on empty weight_map, missing shards/tensors, or truncated shards."""
+    if not wm or not shards:
+        raise SystemExit(f"STOP: source {src} has no tensors (empty weight_map)")
+    for fname in shards:
+        sfile = src_root / fname
+        if not sfile.is_file():
+            raise SystemExit(f"STOP: source shard missing: {fname} (under {src_root})")
+        fsize = sfile.stat().st_size
+        try:
+            hdr, base = read_safetensors_header(sfile)
+        except Exception as e:
+            raise SystemExit(f"STOP: source shard {fname} unreadable or truncated ({e})") from None
+        for k in by_file.get(fname, ()):
+            meta = hdr.get(k)
+            if not isinstance(meta, dict) or "data_offsets" not in meta:
+                raise SystemExit(f"STOP: source tensor {k!r} listed in index is missing from shard {fname}")
+            o0, o1 = meta["data_offsets"]
+            if o0 < 0 or o1 < o0 or base + o1 > fsize:
+                raise SystemExit(
+                    f"STOP: source shard {fname} is truncated for tensor {k!r} "
+                    f"(end {base + o1} > file size {fsize})"
+                )
+
+
 def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None) -> Dict[str, Any]:
     """sketch_store: an in-memory SketchStore (yaqa_sketch.py run) instead of --sketch <dir>; its use must match
     --rounding (yaqa: "yaqa", gptq: "h1"), and the shards then run in this process."""
@@ -1200,6 +1207,7 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
     by_file: Dict[str, List[str]] = {f: [] for f in shards}
     for k, fname in wm.items():
         by_file.setdefault(fname, []).append(k)
+    _validate_source_shards(src, src_root, shards, wm, by_file)
 
     includes = [re.compile(p) for p in include_pats] if include_pats else None
     excludes = [re.compile(p) for p in exclude_pats] if exclude_pats else None
@@ -1300,8 +1308,9 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
 
     if dst is None:
         raise ValueError("--dst is required unless --dry-run or --oracle is set")
+    check_pack_dir(dst, src=src)
     admit(convert_peak_bytes(src_root, shards, by_file, st), f"convert {src}")
-    dst.mkdir(parents=True, exist_ok=True)
+    part = begin_pack_dir(dst, src=src)
 
     new_wm: Dict[str, str] = {}
     report_tensors: List[Dict[str, Any]] = []
@@ -1315,7 +1324,7 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
             len(shards),
             fname,
             src_root / fname,
-            dst / (fname if not src.is_file() else "model.safetensors"),
+            part / (fname if not src.is_file() else "model.safetensors"),
             sorted(by_file[fname]),
             expert_format,
             trunk_format,
@@ -1367,7 +1376,7 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
 
 
     if is_sharded:
-        (dst / "model.safetensors.index.json").write_text(
+        (part / "model.safetensors.index.json").write_text(
             json.dumps(
                 {
                     "metadata": {
@@ -1387,11 +1396,6 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
     if cfg_path.exists():
         cfg = json.loads(cfg_path.read_text())
         cfg["hint4l_quant"] = {
-            "trunk_format": trunk_format,
-            "expert_format": expert_format,
-            "trunk_layout": FORMAT_LAYOUTS.get(trunk_format),
-            "expert_layout": FORMAT_LAYOUTS.get(expert_format),
-            "emit_as_hint8": emit_as_hint8,
             "hadamard": 256,
             "block_size": 256,
             "passes": passes,
@@ -1401,7 +1405,6 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
             "gpu": True,
             "hint8_scale": HINT8_SCALE_RULE,
             "tool_commit": _tool_commit(),
-            "counts": counts,
             "rounding": st["rounding_record"],
             "hint8_rounding": hint8_rounding_summary(report_tensors, hessians, hint8_rounding),
         }
@@ -1409,18 +1412,24 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
             cfg["hint4l_quant"]["pack_name"] = st["pack_name"]
         if yaqa_info is not None:
             cfg["hint4l_quant"]["sketch_rounding"] = yaqa_info
-        (dst / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
+        built: Dict[str, Any] = {}
+        for scope, fmt in (("experts", expert_format), ("trunk", trunk_format)):
+            built[scope] = {"format": fmt}
+            if emit_as_hint8 and fmt.startswith("hint4l"):
+                built[scope] = {"format": "hint8", "record": {"format": fmt, "layout": format_layout(fmt, scope)}}
+        if mixed_hint8_layers:
+            built["mixed_layers"] = {
+                _layer_idx_of(t["name"]): "hint8" for t in report_tensors
+                if t["kind"].startswith("expert") and t["format"] == "hint8" and not is_mtp_tensor(t["name"])}
+        cfg, _notes = write_format_records(cfg, pack_headers(part, new_wm), built)
+        (part / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
 
     for name in AUX_COPY_ITEMS:
         sp = src_root / name
-        dp = dst / name
+        dp = part / name
         if sp.is_symlink():
-            if dp.exists() or dp.is_symlink():
-                dp.unlink()
             shutil.copy2(sp, dp, follow_symlinks=False)
         elif sp.is_dir():
-            if dp.exists():
-                shutil.rmtree(dp)
             shutil.copytree(sp, dp)
         elif sp.exists():
             shutil.copy2(sp, dp)
@@ -1446,7 +1455,8 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
         "elapsed_sec": round(time.perf_counter() - t0, 3),
         "tensors": report_tensors,
     }
-    (dst / "hint4l_report.json").write_text(json.dumps(report, indent=2) + "\n")
+    (part / "hint4l_report.json").write_text(json.dumps(report, indent=2) + "\n")
+    commit_pack_dir(part, dst)
     return report
 
 
@@ -1463,7 +1473,8 @@ ORACLE_SHARDS = ("model-00001-of-00002.safetensors", "model-00002-of-00002.safet
 def oracle_checkpoint(src_dir: Path, rng: np.random.Generator) -> Dict[str, np.ndarray]:
     """The oracle's synthetic 16-bit checkpoint, written into src_dir (which must exist): two BF16 shards
     (ORACLE_SHARDS), the index and a config.json. Shard 1: a trunk q_proj [64, 512], a K = 300 tensor (skipped), a norm
-    and lm_head [128, 512]; shard 2: a stacked expert bank gate_up_proj [4, 32, 512] and a 2-D expert w1 [32, 512].
+    and lm_head [128, 512]; shard 2: a stacked expert bank gate_up_proj [4, 32, 512] in layer 0 and a 2-D expert w1
+    [32, 512] in layer 1 (a layer's experts have one format, and the donor splice replaces only stacked banks).
     Draws from rng in a fixed order; returns the f32 weights by tensor name (before the BF16 rounding). The one
     builder, for run_oracle and tests/standard_recipe_test.py."""
     w_q = rng.normal(0.0, 0.25, (64, 512)).astype(np.float32)
@@ -1482,7 +1493,7 @@ def oracle_checkpoint(src_dir: Path, rng: np.random.Generator) -> Dict[str, np.n
         ],
         shard2: [
             ("model.layers.0.mlp.experts.gate_up_proj", w_exp3d),
-            ("model.layers.0.block_sparse_moe.experts.0.w1.weight", w_exp2d),
+            ("model.layers.1.block_sparse_moe.experts.0.w1.weight", w_exp2d),
         ],
     }
     for shard, tensors in by_shard.items():

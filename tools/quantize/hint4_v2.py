@@ -42,10 +42,6 @@ def table_of(cfg: Dict[str, Any]) -> np.ndarray:
     return hv2.resolve_pack_specs(cfg, ("experts",), expect_bits=4)["experts"][1]
 
 
-def finish(base: Path, part: Path, dst: Path, marker: Dict[str, Any], record: Dict[str, Any], wm: Dict[str, str]) -> None:
-    hv2.finish(base, part, dst, marker, None, wm, mirror_hint4_v2=record)
-
-
 def _with_defaults(a: argparse.Namespace, **defaults: Any) -> argparse.Namespace:
     d = vars(a).copy()
     for k, v in defaults.items():
