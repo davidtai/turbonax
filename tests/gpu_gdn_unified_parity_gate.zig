@@ -2822,6 +2822,144 @@ test "gpu-gdn-unified-parity: gdn_in_inlrot_m1 0-ULP vs served + CPU ref + edge 
 }
 
 // ============================================================================
+// 10P. M=1 packed HINT4/5/6v2 GDN-in (`encodeGdnInRotFirstM1Fc`: rotation, barrier, `ab_only`
+//      beside the packed GEMV) 0-ULP vs the served order (`encodeRotAndAbParity` -> barrier ->
+//      `encodeHintGemvFc`), and a refusal before the first launch for every missing pipeline.
+// ============================================================================
+
+test "gpu-gdn-unified-parity: packed gdn_in rotation-first M=1 0-ULP vs served order (HINT4/5/6v2) + fail-closed prewarm" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (!isMetal(&ctx)) return error.SkipZigTest;
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const N: usize = 12288;
+    const n_i: i32 = @intCast(N);
+    const formats = [_]nax_int8.dispatch.HintPromptFormat{ .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 };
+    for (formats, 0..) |fmt, fi| {
+        try arena.reset();
+        const x = try arena.allocTensor(&.{ 1, @intCast(K_DIM) }, .bfloat16);
+        const w_q = try arena.allocTensor(&.{ n_i, @intCast(fmt.weightBytesPerRow(@intCast(K_DIM))) }, .uint8);
+        const w_ms = try arena.allocTensor(&.{ n_i, @intCast(fmt.msLastDim(@intCast(K_DIM))) }, .uint8);
+        const w_s = try arena.allocTensor(&.{ @intCast(K_DIM / 256), n_i }, .float32);
+        const w_ab = try arena.allocTensor(&.{ @intCast(K_DIM), @intCast(2 * HV) }, .bfloat16);
+        var prng = std.Random.DefaultPrng.init(10700 + fi);
+        prng.random().bytes(w_q.hostSlice(u8).?);
+        prng.random().bytes(w_ms.hostSlice(u8).?);
+        fillF32Scales(w_s.hostSlice(f32).?, 10710 + fi);
+
+        const ref_rot = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(K_DIM) }, .bfloat16, false);
+        const ref_q = try harness.allocGuardedTensor(&arena, &.{ 1, n_i }, .bfloat16, false);
+        const ref_a = try harness.allocGuardedTensor(&arena, &.{ 1, 1, @intCast(HV) }, .bfloat16, false);
+        const ref_b = try harness.allocGuardedTensor(&arena, &.{ 1, 1, @intCast(HV) }, .bfloat16, false);
+        const new_rot = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(K_DIM) }, .bfloat16, true);
+        const new_q = try harness.allocGuardedTensor(&arena, &.{ 1, n_i }, .bfloat16, true);
+        const new_a = try harness.allocGuardedTensor(&arena, &.{ 1, 1, @intCast(HV) }, .bfloat16, true);
+        const new_b = try harness.allocGuardedTensor(&arena, &.{ 1, 1, @intCast(HV) }, .bfloat16, true);
+        const spec: gdn.GdnInRotFirstM1Spec = .{
+            .format = fmt,
+            .x = x,
+            .w_q = w_q,
+            .w_ms = w_ms,
+            .w_s = w_s,
+            .w_ab = w_ab,
+            .x_rot = new_rot.view,
+            .qkvz_out = new_q.view,
+            .a_out = new_a.view,
+            .b_out = new_b.view,
+        };
+
+        // One pipeline missing at a time: refused, nothing compiled, nothing written.
+        for (0..3) |missing| {
+            var part_cache = qs.PipelineCache.init(allocator);
+            defer part_cache.deinit();
+            if (missing != 0) _ = try part_cache.getOrCompileBundle(ctx.dev, gdn.ROT_AND_AB_PARITY_BUNDLE);
+            if (missing != 1) _ = try gdn.prewarmAbOnlyParity(ctx.dev, &part_cache);
+            if (missing != 2) _ = try nax_int8.dispatch.prewarmHintGemvFc(ctx.dev, &part_cache, fmt, 1, @intCast(N), @intCast(K_DIM), .bfloat16);
+            @memset(new_rot.view.hostSlice(u16).?, 0x5A5A);
+            const jit_before = ctx.dev.runtimeCompileCount();
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginComputeConcurrent();
+            try std.testing.expectError(error.PipelineNotPrepared, gdn.encodeGdnInRotFirstM1Fc(ctx.dev, &part_cache, &enc, spec));
+            enc.end();
+            _ = try cb.commitAndWait();
+            try std.testing.expectEqual(jit_before, ctx.dev.runtimeCompileCount());
+            try std.testing.expect(std.mem.allEqual(u16, new_rot.view.hostSlice(u16).?, 0x5A5A));
+        }
+
+        try gdn.prewarmGdnInRotFirstM1Fc(ctx.dev, &ctx.pipelines, fmt, @intCast(N), @intCast(K_DIM));
+
+        const Case = enum { random, canceling, neg_zero, nonfinite };
+        for ([_]Case{ .random, .canceling, .neg_zero, .nonfinite }) |case| {
+            const xu = x.hostSlice(u16).?;
+            const wab = w_ab.hostSlice(u16).?;
+            switch (case) {
+                .random => {
+                    fillBf16Rand(xu, 10720 + fi, 1.3);
+                    fillBf16Rand(wab, 10730 + fi, 0.9);
+                },
+                .canceling => {
+                    fillBf16Canceling(xu, 10740 + fi, 4.0, 0.02);
+                    fillBf16Canceling(wab, 10750 + fi, 2.0, 0.02);
+                },
+                .neg_zero => {
+                    @memset(xu, 0x8000);
+                    @memset(wab, 0x8000);
+                },
+                .nonfinite => {
+                    fillBf16Rand(xu, 10760 + fi, 0.8);
+                    fillBf16Rand(wab, 10770 + fi, 0.8);
+                    xu[3] = 0x7FC0;
+                    xu[256 + 17] = 0x7F80;
+                    xu[512 + 31] = 0xFF80;
+                },
+            }
+            // Another case's rotation or sums must not pass for this one's.
+            for ([_]harness.GuardedTensor{ new_rot, new_q, new_a, new_b }) |g| @memset(g.view.hostSlice(u16).?, 0x5A5A);
+
+            const jit_before = ctx.dev.runtimeCompileCount();
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginComputeConcurrent();
+            const res = try gdn.encodeGdnInRotFirstM1Fc(ctx.dev, &ctx.pipelines, &enc, spec);
+            enc.memoryBarrierBuffers();
+            _ = try gdn.encodeRotAndAbParity(ctx.dev, &ctx.pipelines, &enc, .{
+                .x = x,
+                .w_ab = w_ab,
+                .x_rot = ref_rot.view,
+                .a_out = ref_a.view,
+                .b_out = ref_b.view,
+            });
+            enc.memoryBarrierBuffers();
+            _ = try nax_int8.dispatch.encodeHintGemvFc(ctx.dev, &ctx.pipelines, &enc, .{
+                .format = fmt,
+                .x_in = ref_rot.view,
+                .w_q = w_q,
+                .w_ms = w_ms,
+                .w_s = w_s,
+                .y_out = ref_q.view,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+            try std.testing.expectEqual(jit_before, ctx.dev.runtimeCompileCount());
+            try std.testing.expectEqual([3]u32{ 1, 1, 1 }, res.rot.grid);
+            try std.testing.expectEqual([3]u32{ 4, 1, 1 }, res.ab.grid);
+
+            for ([_]harness.GuardedTensor{ new_rot, new_q, new_a, new_b }) |g| try harness.assertGuardTailUntouched(g);
+            const pairs = [_]harness.OutputPair{
+                .{ .name = "x_rot", .v1 = ref_rot, .v2 = new_rot },
+                .{ .name = "qkvz", .v1 = ref_q, .v2 = new_q },
+                .{ .name = "a", .v1 = ref_a, .v2 = new_a },
+                .{ .name = "b", .v1 = ref_b, .v2 = new_b },
+            };
+            try harness.verifyAllOutputsExact(&pairs, @tagName(case));
+        }
+        std.debug.print("[GDN-UNIFIED] PASS packed gdn_in rotation-first {s} (4 inputs 0-ULP vs served order, 3 missing pipelines refused)\n", .{@tagName(fmt)});
+    }
+}
+
+// ============================================================================
 // 11. GdnDecode1DispCore (TL == 1, 16 TGs, 1-dispatch) 0-ULP Parity vs Served
 //     GdnStepSplit4Core(TL=1) + GdnNormGateUnifiedCore(.fwht256_rot):
 //     - Fail-closed prewarm (`error.PipelineNotPrepared` before prewarm, `rt_jit == 0` after)
