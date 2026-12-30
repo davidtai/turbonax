@@ -535,19 +535,25 @@ fn validateHintGemvDims(
     };
 }
 
-const HINTV2_GEMV_WIDTH_PREFIXES = [3][]const u8{
-    "nax_int8_gemv_hint4v2_b256f_",
-    "nax_int8_gemv_hint5v2_b256f_",
-    "nax_int8_gemv_hint6v2_b256f_",
+const SERVED_TRUNK_GEMV_FORMATS = [_]HintPromptFormat{
+    .hint4v2_s16d16,
+    .hint5v2_s16d16,
+    .hint6v2_s16d16,
+};
+
+const HINTV2_GEMV_WIDTH_PREFIXES: [SERVED_TRUNK_GEMV_FORMATS.len][]const u8 = blk: {
+    var out: [SERVED_TRUNK_GEMV_FORMATS.len][]const u8 = undefined;
+    for (SERVED_TRUNK_GEMV_FORMATS, 0..) |fmt, idx| {
+        out[idx] = "nax_int8_gemv_" ++ fmt.facts().trunk_kernel_tag.? ++ "_b256f_";
+    }
+    break :blk out;
 };
 
 fn hintGemvWidthIdx(fmt: HintPromptFormat) ?usize {
-    return switch (fmt) {
-        .hint4v2_s16d16 => 0,
-        .hint5v2_s16d16 => 1,
-        .hint6v2_s16d16 => 2,
-        .hint4l => null,
-    };
+    for (SERVED_TRUNK_GEMV_FORMATS, 0..) |f, idx| {
+        if (f == fmt) return idx;
+    }
+    return null;
 }
 
 const TOTAL_HINTV2_GEMV_KERNELS: usize = 3 * TOTAL_GEMV_KERNELS;

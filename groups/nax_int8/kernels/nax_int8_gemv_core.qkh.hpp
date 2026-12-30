@@ -96,10 +96,10 @@ struct Bf16DenseActLoader {
 };
 
 struct Int8TileWeightLoader {
+    typedef Int8TileWeightLoader Impl;
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR qs_u32 k_quantum = 256u;
-    QS_STATIC_CONSTEXPR bool is_hint_v2 = false;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_i8 apply(QS_CONST_REF(CtxT) ctx) {
@@ -107,6 +107,12 @@ struct Int8TileWeightLoader {
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    typedef uint4 Pack16;
+
+    static QS_DEVICE QS_FORCEINLINE Pack16 zero_pack() {
+        return uint4(0u);
+    }
+
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE uint4 load_gemv_16(
         QS_CONST_REF(Bindings) b,
@@ -117,6 +123,31 @@ struct Int8TileWeightLoader {
         const device int8_t* w_row =
             reinterpret_cast<const device int8_t*>(b.qs__op_w_q) + (size_t)n_safe * (size_t)K;
         return *reinterpret_cast<const device uint4*>(w_row + (size_t)k_offset);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE Pack16 load_gemv_pack(
+        QS_CONST_REF(Bindings) b,
+        int n_safe,
+        int blk,
+        int lk,
+        int /*nb*/,
+        int K
+    ) {
+        return load_gemv_16(b, n_safe, blk * (int)k_quantum + lk * 16, K);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void decode_gemv_pack(
+        Pack16 pack,
+        thread float4& w0,
+        thread float4& w1,
+        thread float4& w2,
+        thread float4& w3
+    ) {
+        w0 = float4(as_type<char4>(pack.x));
+        w1 = float4(as_type<char4>(pack.y));
+        w2 = float4(as_type<char4>(pack.z));
+        w3 = float4(as_type<char4>(pack.w));
     }
 
     template <typename Bindings>
@@ -139,7 +170,6 @@ struct HintV2GemvWeightLoaderBase {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR qs_u32 k_quantum = 256u;
-    QS_STATIC_CONSTEXPR bool is_hint_v2 = true;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_u8 apply(QS_CONST_REF(CtxT) ctx) {
@@ -162,7 +192,8 @@ struct HintV2GemvWeightLoaderBase {
         int n_safe,
         int blk,
         int lk,
-        int nb
+        int nb,
+        int /*K*/
     ) {
         const device uchar* w_row = reinterpret_cast<const device uchar*>(b.qs__op_w_q) +
             (size_t)n_safe * (size_t)nb * (size_t)Plane::kBlockBytes;
@@ -201,7 +232,6 @@ struct NAME { \
     QS_STATIC_CONSTEXPR bool is_direct_tensor = Impl::is_direct_tensor; \
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = Impl::uses_tgp_staging; \
     QS_STATIC_CONSTEXPR qs_u32 k_quantum = Impl::k_quantum; \
-    QS_STATIC_CONSTEXPR bool is_hint_v2 = Impl::is_hint_v2; \
     template <typename CtxT> \
     static QS_DEVICE QS_FORCEINLINE qs_u8 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } \
 };
@@ -297,7 +327,7 @@ struct NaxInt8GemvCore {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         typedef typename Binding::Tile T;
         typedef typename Binding::act_t ActLoader;
-        typedef typename Binding::weight_t WeightLoader;
+        typedef typename Binding::weight_t::Impl WeightLoader;
         typedef typename Binding::k_fold_t KFold;
         typedef typename qs_i8_gemv_unwrap_store<typename Binding::store_t>::type Store;
 
@@ -352,136 +382,65 @@ struct NaxInt8GemvCore {
                 acc_m = KFold::fold_gemv(acc_m, d, ws);
             };
 
-            if constexpr (WeightLoader::is_hint_v2) {
-                typedef typename WeightLoader::Impl WL;
-                typedef typename WL::Pack16 Pack16;
+            typedef typename WeightLoader::Pack16 Pack16;
 
-                auto accum_row_all_hv2 = [&](const device bfloat* x_base, Pack16 pk, float ws,
-                                             thread float& a0, thread float& a1, thread float& a2,
-                                             thread float& a3, thread float& a4, thread float& a5) __attribute__((always_inline)) {
-                    float4 w0, w1, w2, w3;
-                    WL::decode_gemv_pack(pk, w0, w1, w2, w3);
-                    accum_row_m(x_base, 0, w0, w1, w2, w3, ws, a0);
-                    if constexpr (BM >= 2u) accum_row_m(x_base, 1, w0, w1, w2, w3, ws, a1);
-                    if constexpr (BM >= 3u) accum_row_m(x_base, 2, w0, w1, w2, w3, ws, a2);
-                    if constexpr (BM >= 4u) accum_row_m(x_base, 3, w0, w1, w2, w3, ws, a3);
-                    if constexpr (BM >= 5u) accum_row_m(x_base, 4, w0, w1, w2, w3, ws, a4);
-                    if constexpr (BM >= 6u) accum_row_m(x_base, 5, w0, w1, w2, w3, ws, a5);
-                };
+            auto accum_row_all = [&](const device bfloat* x_base, Pack16 pk, float ws,
+                                     thread float& a0, thread float& a1, thread float& a2,
+                                     thread float& a3, thread float& a4, thread float& a5) __attribute__((always_inline)) {
+                float4 w0, w1, w2, w3;
+                WeightLoader::decode_gemv_pack(pk, w0, w1, w2, w3);
+                accum_row_m(x_base, 0, w0, w1, w2, w3, ws, a0);
+                if constexpr (BM >= 2u) accum_row_m(x_base, 1, w0, w1, w2, w3, ws, a1);
+                if constexpr (BM >= 3u) accum_row_m(x_base, 2, w0, w1, w2, w3, ws, a2);
+                if constexpr (BM >= 4u) accum_row_m(x_base, 3, w0, w1, w2, w3, ws, a3);
+                if constexpr (BM >= 5u) accum_row_m(x_base, 4, w0, w1, w2, w3, ws, a4);
+                if constexpr (BM >= 6u) accum_row_m(x_base, 5, w0, w1, w2, w3, ws, a5);
+            };
 
-                if (nb > 0) {
-                    Pack16 pk_cur0 = WL::load_gemv_pack(b, n_safe0, 0, lk, nb);
-                    Pack16 pk_cur1 = WL::load_gemv_pack(b, n_safe1, 0, lk, nb);
-                    float ws_cur0 = WL::load_gemv_scale(b, n_safe0, 0, N);
-                    float ws_cur1 = WL::load_gemv_scale(b, n_safe1, 0, N);
+            if (nb > 0) {
+                Pack16 pk_cur0 = WeightLoader::load_gemv_pack(b, n_safe0, 0, lk, nb, K);
+                Pack16 pk_cur1 = WeightLoader::load_gemv_pack(b, n_safe1, 0, lk, nb, K);
+                float ws_cur0 = WeightLoader::load_gemv_scale(b, n_safe0, 0, N);
+                float ws_cur1 = WeightLoader::load_gemv_scale(b, n_safe1, 0, N);
 
-                    for (int blk = 0; blk < nb; ++blk) {
-                        Pack16 pk_nxt0 = WL::zero_pack();
-                        Pack16 pk_nxt1 = WL::zero_pack();
-                        float ws_nxt0 = 0.0f;
-                        float ws_nxt1 = 0.0f;
-                        if (blk + 1 < nb) {
-                            pk_nxt0 = WL::load_gemv_pack(b, n_safe0, blk + 1, lk, nb);
-                            pk_nxt1 = WL::load_gemv_pack(b, n_safe1, blk + 1, lk, nb);
-                            ws_nxt0 = WL::load_gemv_scale(b, n_safe0, blk + 1, N);
-                            ws_nxt1 = WL::load_gemv_scale(b, n_safe1, blk + 1, N);
-                        }
-                        const int k = blk * (int)FG + lk * 16;
-                        if constexpr (BM == 1u) {
-                            float4 x0_f, x1_f, x2_f, x3_f;
-                            ActLoader::load_x_block16(b, 0, k, K, x0_f, x1_f, x2_f, x3_f);
-                            {
-                                float4 w0, w1, w2, w3;
-                                WL::decode_gemv_pack(pk_cur0, w0, w1, w2, w3);
-                                const float d = metal::dot(x0_f, w0) + metal::dot(x1_f, w1) +
-                                                metal::dot(x2_f, w2) + metal::dot(x3_f, w3);
-                                r0_0 = KFold::fold_gemv(r0_0, d, ws_cur0);
-                            }
-                            {
-                                float4 w0, w1, w2, w3;
-                                WL::decode_gemv_pack(pk_cur1, w0, w1, w2, w3);
-                                const float d = metal::dot(x0_f, w0) + metal::dot(x1_f, w1) +
-                                                metal::dot(x2_f, w2) + metal::dot(x3_f, w3);
-                                r1_0 = KFold::fold_gemv(r1_0, d, ws_cur1);
-                            }
-                        } else {
-                            const device bfloat* x_base = ActLoader::x_base_at_k(b, k);
-                            accum_row_all_hv2(x_base, pk_cur0, ws_cur0, r0_0, r0_1, r0_2, r0_3, r0_4, r0_5);
-                            accum_row_all_hv2(x_base, pk_cur1, ws_cur1, r1_0, r1_1, r1_2, r1_3, r1_4, r1_5);
-                        }
-                        pk_cur0 = pk_nxt0;
-                        pk_cur1 = pk_nxt1;
-                        ws_cur0 = ws_nxt0;
-                        ws_cur1 = ws_nxt1;
+                for (int blk = 0; blk < nb; ++blk) {
+                    Pack16 pk_nxt0 = WeightLoader::zero_pack();
+                    Pack16 pk_nxt1 = WeightLoader::zero_pack();
+                    float ws_nxt0 = 0.0f;
+                    float ws_nxt1 = 0.0f;
+                    if (blk + 1 < nb) {
+                        pk_nxt0 = WeightLoader::load_gemv_pack(b, n_safe0, blk + 1, lk, nb, K);
+                        pk_nxt1 = WeightLoader::load_gemv_pack(b, n_safe1, blk + 1, lk, nb, K);
+                        ws_nxt0 = WeightLoader::load_gemv_scale(b, n_safe0, blk + 1, N);
+                        ws_nxt1 = WeightLoader::load_gemv_scale(b, n_safe1, blk + 1, N);
                     }
-                }
-            } else {
-                auto accum_row_all = [&](const device bfloat* x_base, uint4 w4, float ws,
-                                         thread float& a0, thread float& a1, thread float& a2,
-                                         thread float& a3, thread float& a4, thread float& a5) __attribute__((always_inline)) {
-                    const float4 w0 = float4(as_type<char4>(w4.x));
-                    const float4 w1 = float4(as_type<char4>(w4.y));
-                    const float4 w2 = float4(as_type<char4>(w4.z));
-                    const float4 w3 = float4(as_type<char4>(w4.w));
-                    accum_row_m(x_base, 0, w0, w1, w2, w3, ws, a0);
-                    if constexpr (BM >= 2u) accum_row_m(x_base, 1, w0, w1, w2, w3, ws, a1);
-                    if constexpr (BM >= 3u) accum_row_m(x_base, 2, w0, w1, w2, w3, ws, a2);
-                    if constexpr (BM >= 4u) accum_row_m(x_base, 3, w0, w1, w2, w3, ws, a3);
-                    if constexpr (BM >= 5u) accum_row_m(x_base, 4, w0, w1, w2, w3, ws, a4);
-                    if constexpr (BM >= 6u) accum_row_m(x_base, 5, w0, w1, w2, w3, ws, a5);
-                };
-
-                if (nb > 0) {
-                    const int k_init = lk * 16;
-                    uint4 w4_cur0 = WeightLoader::load_gemv_16(b, n_safe0, k_init, K);
-                    uint4 w4_cur1 = WeightLoader::load_gemv_16(b, n_safe1, k_init, K);
-                    float ws_cur0 = WeightLoader::load_gemv_scale(b, n_safe0, 0, N);
-                    float ws_cur1 = WeightLoader::load_gemv_scale(b, n_safe1, 0, N);
-
-                    for (int blk = 0; blk < nb; ++blk) {
-                        uint4 w4_nxt0 = uint4(0u);
-                        uint4 w4_nxt1 = uint4(0u);
-                        float ws_nxt0 = 0.0f;
-                        float ws_nxt1 = 0.0f;
-                        if (blk + 1 < nb) {
-                            const int k_nxt = (blk + 1) * (int)FG + lk * 16;
-                            w4_nxt0 = WeightLoader::load_gemv_16(b, n_safe0, k_nxt, K);
-                            w4_nxt1 = WeightLoader::load_gemv_16(b, n_safe1, k_nxt, K);
-                            ws_nxt0 = WeightLoader::load_gemv_scale(b, n_safe0, blk + 1, N);
-                            ws_nxt1 = WeightLoader::load_gemv_scale(b, n_safe1, blk + 1, N);
+                    const int k = blk * (int)FG + lk * 16;
+                    if constexpr (BM == 1u) {
+                        float4 x0_f, x1_f, x2_f, x3_f;
+                        ActLoader::load_x_block16(b, 0, k, K, x0_f, x1_f, x2_f, x3_f);
+                        {
+                            float4 w0, w1, w2, w3;
+                            WeightLoader::decode_gemv_pack(pk_cur0, w0, w1, w2, w3);
+                            const float d = metal::dot(x0_f, w0) + metal::dot(x1_f, w1) +
+                                            metal::dot(x2_f, w2) + metal::dot(x3_f, w3);
+                            r0_0 = KFold::fold_gemv(r0_0, d, ws_cur0);
                         }
-                        const int k = blk * (int)FG + lk * 16;
-                        if constexpr (BM == 1u) {
-                            float4 x0_f, x1_f, x2_f, x3_f;
-                            ActLoader::load_x_block16(b, 0, k, K, x0_f, x1_f, x2_f, x3_f);
-                            {
-                                const float4 w0 = float4(as_type<char4>(w4_cur0.x));
-                                const float4 w1 = float4(as_type<char4>(w4_cur0.y));
-                                const float4 w2 = float4(as_type<char4>(w4_cur0.z));
-                                const float4 w3 = float4(as_type<char4>(w4_cur0.w));
-                                const float d = metal::dot(x0_f, w0) + metal::dot(x1_f, w1) +
-                                                metal::dot(x2_f, w2) + metal::dot(x3_f, w3);
-                                r0_0 = KFold::fold_gemv(r0_0, d, ws_cur0);
-                            }
-                            {
-                                const float4 w0 = float4(as_type<char4>(w4_cur1.x));
-                                const float4 w1 = float4(as_type<char4>(w4_cur1.y));
-                                const float4 w2 = float4(as_type<char4>(w4_cur1.z));
-                                const float4 w3 = float4(as_type<char4>(w4_cur1.w));
-                                const float d = metal::dot(x0_f, w0) + metal::dot(x1_f, w1) +
-                                                metal::dot(x2_f, w2) + metal::dot(x3_f, w3);
-                                r1_0 = KFold::fold_gemv(r1_0, d, ws_cur1);
-                            }
-                        } else {
-                            const device bfloat* x_base = ActLoader::x_base_at_k(b, k);
-                            accum_row_all(x_base, w4_cur0, ws_cur0, r0_0, r0_1, r0_2, r0_3, r0_4, r0_5);
-                            accum_row_all(x_base, w4_cur1, ws_cur1, r1_0, r1_1, r1_2, r1_3, r1_4, r1_5);
+                        {
+                            float4 w0, w1, w2, w3;
+                            WeightLoader::decode_gemv_pack(pk_cur1, w0, w1, w2, w3);
+                            const float d = metal::dot(x0_f, w0) + metal::dot(x1_f, w1) +
+                                            metal::dot(x2_f, w2) + metal::dot(x3_f, w3);
+                            r1_0 = KFold::fold_gemv(r1_0, d, ws_cur1);
                         }
-                        w4_cur0 = w4_nxt0;
-                        w4_cur1 = w4_nxt1;
-                        ws_cur0 = ws_nxt0;
-                        ws_cur1 = ws_nxt1;
+                    } else {
+                        const device bfloat* x_base = ActLoader::x_base_at_k(b, k);
+                        accum_row_all(x_base, pk_cur0, ws_cur0, r0_0, r0_1, r0_2, r0_3, r0_4, r0_5);
+                        accum_row_all(x_base, pk_cur1, ws_cur1, r1_0, r1_1, r1_2, r1_3, r1_4, r1_5);
                     }
+                    pk_cur0 = pk_nxt0;
+                    pk_cur1 = pk_nxt1;
+                    ws_cur0 = ws_nxt0;
+                    ws_cur1 = ws_nxt1;
                 }
             }
 
@@ -573,133 +532,59 @@ struct NaxInt8GemvCore {
             if constexpr (BM >= 12u) accum_one(11, k_off, w0, w1, w2, w3, ws, a11);
         };
 
+        typedef typename WeightLoader::Pack16 Pack16;
+
         if constexpr (PAIR) {
             // Exact `tnx_hint8_gemv_blk_fast3` (`GEMV_PAIR=1`, `GEMV_SMEM_X=0`, `GEMV_RPT=1`).
-            if constexpr (WeightLoader::is_hint_v2) {
-                typedef typename WeightLoader::Impl WL;
-                typedef typename WL::Pack16 Pack16;
-                if (nb > 0) {
-                    Pack16 pk_c0 = WL::load_gemv_pack(b, n_safe, 0, lk, nb);
-                    float ws_c0 = WL::load_gemv_scale(b, n_safe, 0, N);
-                    Pack16 pk_c1 = WL::zero_pack();
-                    float ws_c1 = 0.0f;
-                    if (1 < nb) {
-                        pk_c1 = WL::load_gemv_pack(b, n_safe, 1, lk, nb);
-                        ws_c1 = WL::load_gemv_scale(b, n_safe, 1, N);
-                    }
-                    for (int blk = 0; blk < nb; blk += 2) {
-                        Pack16 pk_n0 = WL::zero_pack();
-                        Pack16 pk_n1 = WL::zero_pack();
-                        float ws_n0 = 0.0f;
-                        float ws_n1 = 0.0f;
-                        if (blk + 2 < nb) {
-                            pk_n0 = WL::load_gemv_pack(b, n_safe, blk + 2, lk, nb);
-                            ws_n0 = WL::load_gemv_scale(b, n_safe, blk + 2, N);
-                        }
-                        if (blk + 3 < nb) {
-                            pk_n1 = WL::load_gemv_pack(b, n_safe, blk + 3, lk, nb);
-                            ws_n1 = WL::load_gemv_scale(b, n_safe, blk + 3, N);
-                        }
-                        {
-                            const int k = blk * (int)FG + lk * 16;
-                            float4 w0, w1, w2, w3;
-                            WL::decode_gemv_pack(pk_c0, w0, w1, w2, w3);
-                            accum_all(k, w0, w1, w2, w3, ws_c0);
-                        }
-                        if (blk + 1 < nb) {
-                            const int k1 = (blk + 1) * (int)FG + lk * 16;
-                            float4 w0, w1, w2, w3;
-                            WL::decode_gemv_pack(pk_c1, w0, w1, w2, w3);
-                            accum_all(k1, w0, w1, w2, w3, ws_c1);
-                        }
-                        pk_c0 = pk_n0;
-                        pk_c1 = pk_n1;
-                        ws_c0 = ws_n0;
-                        ws_c1 = ws_n1;
-                    }
+            if (nb > 0) {
+                Pack16 pk_c0 = WeightLoader::load_gemv_pack(b, n_safe, 0, lk, nb, K);
+                float ws_c0 = WeightLoader::load_gemv_scale(b, n_safe, 0, N);
+                Pack16 pk_c1 = WeightLoader::zero_pack();
+                float ws_c1 = 0.0f;
+                if (1 < nb) {
+                    pk_c1 = WeightLoader::load_gemv_pack(b, n_safe, 1, lk, nb, K);
+                    ws_c1 = WeightLoader::load_gemv_scale(b, n_safe, 1, N);
                 }
-            } else {
-                if (nb > 0) {
-                    uint4 w4_c0 = WeightLoader::load_gemv_16(b, n_safe, lk * 16, K);
-                    float ws_c0 = WeightLoader::load_gemv_scale(b, n_safe, 0, N);
-                    uint4 w4_c1 = uint4(0u);
-                    float ws_c1 = 0.0f;
-                    if (1 < nb) {
-                        w4_c1 = WeightLoader::load_gemv_16(b, n_safe, (int)FG + lk * 16, K);
-                        ws_c1 = WeightLoader::load_gemv_scale(b, n_safe, 1, N);
+                for (int blk = 0; blk < nb; blk += 2) {
+                    Pack16 pk_n0 = WeightLoader::zero_pack();
+                    Pack16 pk_n1 = WeightLoader::zero_pack();
+                    float ws_n0 = 0.0f;
+                    float ws_n1 = 0.0f;
+                    if (blk + 2 < nb) {
+                        pk_n0 = WeightLoader::load_gemv_pack(b, n_safe, blk + 2, lk, nb, K);
+                        ws_n0 = WeightLoader::load_gemv_scale(b, n_safe, blk + 2, N);
                     }
-                    for (int blk = 0; blk < nb; blk += 2) {
-                        uint4 w4_n0 = uint4(0u);
-                        uint4 w4_n1 = uint4(0u);
-                        float ws_n0 = 0.0f;
-                        float ws_n1 = 0.0f;
-                        if (blk + 2 < nb) {
-                            const int k_n0 = (blk + 2) * (int)FG + lk * 16;
-                            w4_n0 = WeightLoader::load_gemv_16(b, n_safe, k_n0, K);
-                            ws_n0 = WeightLoader::load_gemv_scale(b, n_safe, blk + 2, N);
-                        }
-                        if (blk + 3 < nb) {
-                            const int k_n1 = (blk + 3) * (int)FG + lk * 16;
-                            w4_n1 = WeightLoader::load_gemv_16(b, n_safe, k_n1, K);
-                            ws_n1 = WeightLoader::load_gemv_scale(b, n_safe, blk + 3, N);
-                        }
-                        {
-                            const int k = blk * (int)FG + lk * 16;
-                            const float4 w0 = float4(as_type<char4>(w4_c0.x));
-                            const float4 w1 = float4(as_type<char4>(w4_c0.y));
-                            const float4 w2 = float4(as_type<char4>(w4_c0.z));
-                            const float4 w3 = float4(as_type<char4>(w4_c0.w));
-                            accum_all(k, w0, w1, w2, w3, ws_c0);
-                        }
-                        if (blk + 1 < nb) {
-                            const int k1 = (blk + 1) * (int)FG + lk * 16;
-                            const float4 w0 = float4(as_type<char4>(w4_c1.x));
-                            const float4 w1 = float4(as_type<char4>(w4_c1.y));
-                            const float4 w2 = float4(as_type<char4>(w4_c1.z));
-                            const float4 w3 = float4(as_type<char4>(w4_c1.w));
-                            accum_all(k1, w0, w1, w2, w3, ws_c1);
-                        }
-                        w4_c0 = w4_n0;
-                        w4_c1 = w4_n1;
-                        ws_c0 = ws_n0;
-                        ws_c1 = ws_n1;
+                    if (blk + 3 < nb) {
+                        pk_n1 = WeightLoader::load_gemv_pack(b, n_safe, blk + 3, lk, nb, K);
+                        ws_n1 = WeightLoader::load_gemv_scale(b, n_safe, blk + 3, N);
                     }
+                    {
+                        const int k = blk * (int)FG + lk * 16;
+                        float4 w0, w1, w2, w3;
+                        WeightLoader::decode_gemv_pack(pk_c0, w0, w1, w2, w3);
+                        accum_all(k, w0, w1, w2, w3, ws_c0);
+                    }
+                    if (blk + 1 < nb) {
+                        const int k1 = (blk + 1) * (int)FG + lk * 16;
+                        float4 w0, w1, w2, w3;
+                        WeightLoader::decode_gemv_pack(pk_c1, w0, w1, w2, w3);
+                        accum_all(k1, w0, w1, w2, w3, ws_c1);
+                    }
+                    pk_c0 = pk_n0;
+                    pk_c1 = pk_n1;
+                    ws_c0 = ws_n0;
+                    ws_c1 = ws_n1;
                 }
             }
         } else if constexpr (BM <= 4u) {
             // Exact `tnx_hint8_gemv_blk_nsg4` for BM in 2..4 (fits in highest-occupancy register tier).
-            if constexpr (WeightLoader::is_hint_v2) {
-                typedef typename WeightLoader::Impl WL;
-                typedef typename WL::Pack16 Pack16;
-                if (nb > 0) {
-                    Pack16 pk_cur = WL::load_gemv_pack(b, n_safe, 0, lk, nb);
-                    float ws_cur = WL::load_gemv_scale(b, n_safe, 0, N);
-                    for (int blk = 0; blk < nb; ++blk) {
-                        Pack16 pk_nxt = WL::zero_pack();
-                        float ws_nxt = 0.0f;
-                        if (blk + 1 < nb) {
-                            pk_nxt = WL::load_gemv_pack(b, n_safe, blk + 1, lk, nb);
-                            ws_nxt = WL::load_gemv_scale(b, n_safe, blk + 1, N);
-                        }
-                        const int k = blk * (int)FG + lk * 16;
-                        float4 w0, w1, w2, w3;
-                        WL::decode_gemv_pack(pk_cur, w0, w1, w2, w3);
-                        accum_all(k, w0, w1, w2, w3, ws_cur);
-                        pk_cur = pk_nxt;
-                        ws_cur = ws_nxt;
-                    }
-                }
-            } else {
-                for (int blk = 0; blk < nb; ++blk) {
-                    const int k = blk * (int)FG + lk * 16;
-                    const uint4 w4 = WeightLoader::load_gemv_16(b, n_safe, k, K);
-                    const float4 w0 = float4(as_type<char4>(w4.x));
-                    const float4 w1 = float4(as_type<char4>(w4.y));
-                    const float4 w2 = float4(as_type<char4>(w4.z));
-                    const float4 w3 = float4(as_type<char4>(w4.w));
-                    const float w_scale = WeightLoader::load_gemv_scale(b, n_safe, blk, N);
-                    accum_all(k, w0, w1, w2, w3, w_scale);
-                }
+            for (int blk = 0; blk < nb; ++blk) {
+                const int k = blk * (int)FG + lk * 16;
+                const Pack16 pk = WeightLoader::load_gemv_pack(b, n_safe, blk, lk, nb, K);
+                float4 w0, w1, w2, w3;
+                WeightLoader::decode_gemv_pack(pk, w0, w1, w2, w3);
+                const float w_scale = WeightLoader::load_gemv_scale(b, n_safe, blk, N);
+                accum_all(k, w0, w1, w2, w3, w_scale);
             }
         } else {
             // Exact `tnx_hint8_gemv_blk_nsg4` loop layout for BM in 5..12. Emits 1 `[BM x float]`
@@ -709,53 +594,20 @@ struct NaxInt8GemvCore {
             float acc[BM];
 #pragma clang loop unroll(full)
             for (int m = 0; m < (int)BM; ++m) acc[m] = 0.0f;
-            if constexpr (WeightLoader::is_hint_v2) {
-                typedef typename WeightLoader::Impl WL;
-                typedef typename WL::Pack16 Pack16;
-                if (nb > 0) {
-                    Pack16 pk_cur = WL::load_gemv_pack(b, n_safe, 0, lk, nb);
-                    float ws_cur = WL::load_gemv_scale(b, n_safe, 0, N);
-                    for (int blk = 0; blk < nb; ++blk) {
-                        Pack16 pk_nxt = WL::zero_pack();
-                        float ws_nxt = 0.0f;
-                        if (blk + 1 < nb) {
-                            pk_nxt = WL::load_gemv_pack(b, n_safe, blk + 1, lk, nb);
-                            ws_nxt = WL::load_gemv_scale(b, n_safe, blk + 1, N);
-                        }
-                        const int k = blk * (int)FG + lk * 16;
-                        float4 w0, w1, w2, w3;
-                        WL::decode_gemv_pack(pk_cur, w0, w1, w2, w3);
-                        const device bfloat* x_base = ActLoader::x_base_at_k(b, k);
+            for (int blk = 0; blk < nb; ++blk) {
+                const int k = blk * (int)FG + lk * 16;
+                const Pack16 pk = WeightLoader::load_gemv_pack(b, n_safe, blk, lk, nb, K);
+                float4 w0, w1, w2, w3;
+                WeightLoader::decode_gemv_pack(pk, w0, w1, w2, w3);
+                const float w_scale = WeightLoader::load_gemv_scale(b, n_safe, blk, N);
+                const device bfloat* x_base = ActLoader::x_base_at_k(b, k);
 #pragma clang loop unroll(full)
-                        for (int m = 0; m < (int)BM; ++m) {
-                            float4 x0_f, x1_f, x2_f, x3_f;
-                            ActLoader::load_x_block16_from_base(x_base, m, K, x0_f, x1_f, x2_f, x3_f);
-                            const float d = metal::dot(x0_f, w0) + metal::dot(x1_f, w1) +
-                                            metal::dot(x2_f, w2) + metal::dot(x3_f, w3);
-                            acc[m] = KFold::fold_gemv(acc[m], d, ws_cur);
-                        }
-                        pk_cur = pk_nxt;
-                        ws_cur = ws_nxt;
-                    }
-                }
-            } else {
-                for (int blk = 0; blk < nb; ++blk) {
-                    const int k = blk * (int)FG + lk * 16;
-                    const uint4 w4 = WeightLoader::load_gemv_16(b, n_safe, k, K);
-                    const float4 w0 = float4(as_type<char4>(w4.x));
-                    const float4 w1 = float4(as_type<char4>(w4.y));
-                    const float4 w2 = float4(as_type<char4>(w4.z));
-                    const float4 w3 = float4(as_type<char4>(w4.w));
-                    const float w_scale = WeightLoader::load_gemv_scale(b, n_safe, blk, N);
-                    const device bfloat* x_base = ActLoader::x_base_at_k(b, k);
-#pragma clang loop unroll(full)
-                    for (int m = 0; m < (int)BM; ++m) {
-                        float4 x0_f, x1_f, x2_f, x3_f;
-                        ActLoader::load_x_block16_from_base(x_base, m, K, x0_f, x1_f, x2_f, x3_f);
-                        const float d = metal::dot(x0_f, w0) + metal::dot(x1_f, w1) +
-                                        metal::dot(x2_f, w2) + metal::dot(x3_f, w3);
-                        acc[m] = KFold::fold_gemv(acc[m], d, w_scale);
-                    }
+                for (int m = 0; m < (int)BM; ++m) {
+                    float4 x0_f, x1_f, x2_f, x3_f;
+                    ActLoader::load_x_block16_from_base(x_base, m, K, x0_f, x1_f, x2_f, x3_f);
+                    const float d = metal::dot(x0_f, w0) + metal::dot(x1_f, w1) +
+                                    metal::dot(x2_f, w2) + metal::dot(x3_f, w3);
+                    acc[m] = KFold::fold_gemv(acc[m], d, w_scale);
                 }
             }
 #pragma clang loop unroll(full)

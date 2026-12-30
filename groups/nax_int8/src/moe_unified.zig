@@ -398,8 +398,8 @@ pub const MoeUnifiedPrewarmSpec = struct {
     shared_format: ?HintPromptFormat = null,
 };
 
-/// Complete comptime prewarm list covering ALL MoE unified pipelines across all 6 packs + 5 HINTv2
-/// trunk shared-expert pairs (`M = 1..16`):
+/// Complete comptime prewarm list covering ALL MoE unified pipelines across all 6 packs + 1 served
+/// HINTv2 trunk shared-expert pair (`(H4, H6)` = `HINT6-E4-P4`, `M = 1..16`):
 ///   - 1 `mid_fwht256` (shared by all Form-2 packs)
 ///   - 5 HINT8-shared Form-2 packs + 1 served `(H4, H6)` HINTv2-shared Form-2 pair: 48 entries each = 288
 ///   - oQ4e (Form 1): 9 entries
@@ -570,8 +570,8 @@ pub fn prewarmMoeUnifiedPack(
     return @intCast(selected.len);
 }
 
-/// Prewarm the entire `MOE_UNIFIED_PREWARM_LIST` up to `spec.max_m` across HINT8, HINT4L, and oQ4e
-/// (all 73 pipelines when `spec.max_m == VERIFY_DISPATCH_MAX_M`).
+/// Prewarm the entire `MOE_UNIFIED_PREWARM_LIST` up to `spec.max_m` across HINT8, HINT4L,
+/// HINT4v2/HINT5v2/HINT6v2 (`hint{4,5,6}v2_s16d16`), and oQ4e (all 250 pipelines when `spec.max_m == VERIFY_DISPATCH_MAX_M`).
 /// Fails closed with `error.InvalidShape` if `spec.max_m < 1 or spec.max_m > VERIFY_DISPATCH_MAX_M`.
 pub fn prewarmMoeUnifiedAll(
     dev: qs.Device,
@@ -596,22 +596,23 @@ pub const MoeUnifiedS1Spec = struct {
     pack: Pack,
     /// Optional HINTv2 trunk shared-expert format (`null` = HINT8 `int8` shared / oQ4e Q8-G128 shared).
     shared_format: ?HintPromptFormat = null,
+    /// Input hidden width `K` (`K % 256 == 0`; HINT4L/HINT4v2 served S1 requires `K % 1024 == 0`).
     k_dim: u32,
     inter: u32,
     ns: u32,
     e_dim: u32,
-    /// `[M, K]` bf16 (pre-rotated for HINT8/HINT4L; plain bf16 for oQ4e).
+    /// `[M, K]` bf16 (pre-rotated for HINT8/HINT4L/HINT4v2; plain bf16 for oQ4e).
     x_in: qs.Tensor,
     /// `[M * 8]` u32 top-k expert indices.
     inds: qs.Tensor,
     /// Routed gate+up weights:
-    /// - HINT8 : `[E, 2*INTER, K]` i8
-    /// - HINT4L: `[E, 2*INTER, K/2]` u8
-    /// - oQ4e  : `[E, 2*INTER, K/8]` u32
+    /// - HINT8         : `[E, 2*INTER, K]` i8
+    /// - HINT4L/HINT4v2: `[E, 2*INTER, K/2]` u8
+    /// - oQ4e          : `[E, 2*INTER, K/8]` u32
     w_q: qs.Tensor,
-    /// HINT4L only: `[E, 2*INTER, K/256]` u64 micro-scales.
+    /// HINT4L (`[E, 2*INTER, K/256]` u64) / HINT4v2 (`[E, 2*INTER, K/16]` u8) micro-scales.
     w_ms: ?qs.Tensor = null,
-    /// HINT8 (`[E, K/256, 2*INTER]` f32) / HINT4L (`[E, 2*INTER, K/256]` f32).
+    /// HINT8 (`[E, K/256, 2*INTER]` f32) / HINT4L & HINT4v2 (`[E, 2*INTER, K/256]` f32).
     w_s: ?qs.Tensor = null,
     /// oQ4e only: `[E, 2*INTER, K/64]` bf16 scales & biases.
     w_scales: ?qs.Tensor = null,
@@ -1324,7 +1325,7 @@ pub const MoeUnifiedS1RouterSpec = struct {
     inter: u32,
     ns: u32,
     e_dim: u32,
-    /// `[M, K]` bf16 (pre-rotated for HINT8/HINT4L; plain bf16 for oQ4e).
+    /// `[M, K]` bf16 (pre-rotated for HINT8/HINT4L/HINT4v2; plain bf16 for oQ4e; HINT4L/HINT4v2 requires `K % 1024 == 0`).
     x_in: qs.Tensor,
     /// `[M, E]` bf16 router logits (8-byte aligned for `uint2` constant loads).
     r_logits: qs.Tensor,
@@ -1333,18 +1334,18 @@ pub const MoeUnifiedS1RouterSpec = struct {
     /// Output `[M * 8]` or `[M, 8]` bf16 normalized top-8 routing weights.
     scores: qs.Tensor,
     /// Routed gate+up weights:
-    /// - HINT8 : `[E, 2*INTER, K]` i8
-    /// - HINT4L: `[E, 2*INTER, K/2]` u8
-    /// - oQ4e  : `[E, 2*INTER, K/8]` u32
+    /// - HINT8         : `[E, 2*INTER, K]` i8
+    /// - HINT4L/HINT4v2: `[E, 2*INTER, K/2]` u8
+    /// - oQ4e          : `[E, 2*INTER, K/8]` u32
     w_q: qs.Tensor,
-    /// HINT4L only: `[E, 2*INTER, K/256]` u64 micro-scales.
+    /// HINT4L (`[E, 2*INTER, K/256]` u64) / HINT4v2 (`[E, 2*INTER, K/16]` u8) micro-scales.
     w_ms: ?qs.Tensor = null,
-    /// HINT8 (`[E, K/256, 2*INTER]` f32) / HINT4L (`[E, 2*INTER, K/256]` f32).
+    /// HINT8 (`[E, K/256, 2*INTER]` f32) / HINT4L & HINT4v2 (`[E, 2*INTER, K/256]` f32).
     w_s: ?qs.Tensor = null,
     /// oQ4e only: `[E, 2*INTER, K/64]` bf16 scales & biases.
     w_scales: ?qs.Tensor = null,
     w_biases: ?qs.Tensor = null,
-    /// Shared gate+up (`null` = HINT8 i8, non-null = HINTv2 u8 + `ms_sgu` u8).
+    /// Shared gate+up (`null` = HINT8 `[2*NS, K]` i8, non-null = HINTv2 u8 + `ms_sgu` u8).
     w_sgu: ?qs.Tensor = null,
     ms_sgu: ?qs.Tensor = null,
     ws_sgu: ?qs.Tensor = null,
@@ -1842,18 +1843,18 @@ pub const MoeUnifiedS2Spec = struct {
     /// `[M]` bf16 shared-expert sigmoid gate logits.
     gate: qs.Tensor,
     /// Routed down weights:
-    /// - HINT8 : `[E, H, INTER]` i8
-    /// - HINT4L: `[E, H, INTER/2]` u8
-    /// - oQ4e  : `[E, H, INTER/8]` u32
+    /// - HINT8         : `[E, H, INTER]` i8
+    /// - HINT4L/HINT4v2: `[E, H, INTER/2]` u8
+    /// - oQ4e          : `[E, H, INTER/8]` u32
     w_q: qs.Tensor,
-    /// HINT4L only: `[E, H, INTER/256]` u64 micro-scales.
+    /// HINT4L (`[E, H, INTER/256]` u64) / HINT4v2 (`[E, H, INTER/16]` u8) micro-scales.
     w_ms: ?qs.Tensor = null,
-    /// HINT8 (`[E, INTER/256, H]` f32) / HINT4L (`[E, H, INTER/256]` f32).
+    /// HINT8 (`[E, INTER/256, H]` f32) / HINT4L & HINT4v2 (`[E, H, INTER/256]` f32).
     w_s: ?qs.Tensor = null,
     /// oQ4e only: `[E, H, INTER/64]` bf16 scales & biases.
     w_scales: ?qs.Tensor = null,
     w_biases: ?qs.Tensor = null,
-    /// Shared down (`null` = HINT8 i8, non-null = HINTv2 u8 + `ms_sdn` u8).
+    /// Shared down (`null` = HINT8 `[H, NS]` i8, non-null = HINTv2 u8 + `ms_sdn` u8).
     w_sdn: ?qs.Tensor = null,
     ms_sdn: ?qs.Tensor = null,
     ws_sdn: ?qs.Tensor = null,
@@ -2286,18 +2287,18 @@ pub const MoeUnifiedVerifySpec = struct {
     ///                   `act_scratch[m, 8 * inter + ns]`)
     gate: ?qs.Tensor = null,
     /// Stage-1 routed gate+up weights:
-    /// - HINT8 : `[E, 2*INTER, K]` i8
-    /// - HINT4L: `[E, 2*INTER, K/2]` u8
-    /// - oQ4e  : `[E, 2*INTER, K/8]` u32
+    /// - HINT8         : `[E, 2*INTER, K]` i8
+    /// - HINT4L/HINT4v2: `[E, 2*INTER, K/2]` u8 (`K % 1024 == 0` for HINT4L/HINT4v2)
+    /// - oQ4e          : `[E, 2*INTER, K/8]` u32
     w_gu_q: qs.Tensor,
-    /// HINT4L only: `[E, 2*INTER, K/256]` u64 micro-scales.
+    /// HINT4L (`[E, 2*INTER, K/256]` u64) / HINT4v2 (`[E, 2*INTER, K/16]` u8) micro-scales.
     w_gu_ms: ?qs.Tensor = null,
-    /// HINT8 (`[E, K/256, 2*INTER]` f32) / HINT4L (`[E, 2*INTER, K/256]` f32).
+    /// HINT8 (`[E, K/256, 2*INTER]` f32) / HINT4L & HINT4v2 (`[E, 2*INTER, K/256]` f32).
     w_gu_s: ?qs.Tensor = null,
     /// oQ4e only: `[E, 2*INTER, K/64]` bf16 scales & biases.
     w_gu_scales: ?qs.Tensor = null,
     w_gu_biases: ?qs.Tensor = null,
-    /// Shared gate+up (`null` = HINT8 i8, non-null = HINTv2 u8 + `ms_sgu` u8).
+    /// Shared gate+up (`null` = HINT8 `[2*NS, K]` i8, non-null = HINTv2 u8 + `ms_sgu` u8).
     w_sgu: ?qs.Tensor = null,
     ms_sgu: ?qs.Tensor = null,
     ws_sgu: ?qs.Tensor = null,
@@ -2314,18 +2315,18 @@ pub const MoeUnifiedVerifySpec = struct {
     /// oQ4e optional dense BF16 split-8 `shared_expert_gate` (`[1, K]` bf16; mutually exclusive with `g_w_q`).
     g_w_bf16: ?qs.Tensor = null,
     /// Stage-2 routed down weights:
-    /// - HINT8 : `[E, H, INTER]` i8
-    /// - HINT4L: `[E, H, INTER/2]` u8
-    /// - oQ4e  : `[E, H, INTER/8]` u32
+    /// - HINT8         : `[E, H, INTER]` i8
+    /// - HINT4L/HINT4v2: `[E, H, INTER/2]` u8
+    /// - oQ4e          : `[E, H, INTER/8]` u32
     w_dn_q: qs.Tensor,
-    /// HINT4L only: `[E, H, INTER/256]` u64 micro-scales.
+    /// HINT4L (`[E, H, INTER/256]` u64) / HINT4v2 (`[E, H, INTER/16]` u8) micro-scales.
     w_dn_ms: ?qs.Tensor = null,
-    /// HINT8 (`[E, INTER/256, H]` f32) / HINT4L (`[E, H, INTER/256]` f32).
+    /// HINT8 (`[E, INTER/256, H]` f32) / HINT4L & HINT4v2 (`[E, H, INTER/256]` f32).
     w_dn_s: ?qs.Tensor = null,
     /// oQ4e only: `[E, H, INTER/64]` bf16 scales & biases.
     w_dn_scales: ?qs.Tensor = null,
     w_dn_biases: ?qs.Tensor = null,
-    /// Shared down (`null` = HINT8 i8, non-null = HINTv2 u8 + `ms_sdn` u8).
+    /// Shared down (`null` = HINT8 `[H, NS]` i8, non-null = HINTv2 u8 + `ms_sdn` u8).
     w_sdn: ?qs.Tensor = null,
     ms_sdn: ?qs.Tensor = null,
     ws_sdn: ?qs.Tensor = null,
@@ -2922,7 +2923,7 @@ test "nax_int8/moe_unified: SMEM < 16 KiB, Form-2 TG geometry (M=1..16), and FC 
     const inter: u32 = 512;
     const ns: u32 = 512;
 
-    // 1. SMEM < 16 KiB across ALL 10 unified MoE graphs; HINT4L S1 stages 1 KiB LUT while HINT8/oQ4e stay 0 B.
+    // 1. SMEM < 16 KiB across ALL 19 unified MoE graphs; HINT4L S1 stages 1 KiB LUT while HINT8/HINT4v2/5v2/6v2 S1/oQ4e stay 0 B.
     for (g.GRAPHS) |entry| {
         const smem = entry.graph.single.map.smem_bytes;
         try std.testing.expect(smem < 16384);
@@ -3647,11 +3648,39 @@ test "nax_int8/moe_unified: fail-closed Form-2 & decode contracts" {
                 }));
             }
         }
-        // Unsupported / unserved (pack, shared_format) combos fail closed with InvalidDType.
+        // Unsupported / unserved (pack, shared_format) combos fail closed with InvalidDType across S1, S1Router, and S2.
+        var f_s16d16_s1r = op_contract.Facts(MoeUnifiedS1RouterArg).init(.{
+            .x_in = mk(&.{ 1, 2048 }, .bfloat16, 1),
+            .r_logits = mk(&.{ 1, 32 }, .bfloat16, 13),
+            .inds = mk(&.{8}, .uint32, 2),
+            .scores = mk(&.{8}, .bfloat16, 14),
+            .w_q = mk(&.{ 32, 1024, 1024 }, .uint8, 3),
+            .w_ms = mk(&.{ 32, 1024, 128 }, .uint8, 4),
+            .w_s = mk(&.{ 32, 1024, 8 }, .float32, 5),
+            .w_scales = null,
+            .w_biases = null,
+            .w_sgu = mk(&.{ 1024, 1024 }, .uint8, 6),
+            .ms_sgu = mk(&.{ 1024, 128 }, .uint8, 11),
+            .ws_sgu = mk(&.{ 8, 1024 }, .float32, 7),
+            .sg_w_q = null,
+            .sg_w_scales = null,
+            .sg_w_biases = null,
+            .su_w_q = null,
+            .su_w_scales = null,
+            .su_w_biases = null,
+            .g_w_q = null,
+            .g_w_scales = null,
+            .g_w_biases = null,
+            .g_w_bf16 = null,
+            .gate_out = null,
+            .sw_scratch_f32 = mk(&.{4608}, .float32, 9),
+            .act_out = mk(&.{4608}, .bfloat16, 8),
+        });
         for ([_]struct { pack: Pack, shared: HintPromptFormat }{
             .{ .pack = .hint4v2_s16d16, .shared = .hint4l },
             .{ .pack = .hint4v2_s16d16, .shared = .hint4v2_s16d16 },
             .{ .pack = .hint4v2_s16d16, .shared = .hint5v2_s16d16 },
+            .{ .pack = .hint5v2_s16d16, .shared = .hint4v2_s16d16 },
             .{ .pack = .hint5v2_s16d16, .shared = .hint5v2_s16d16 },
             .{ .pack = .hint6v2_s16d16, .shared = .hint6v2_s16d16 },
         }) |bad_pair| {
@@ -3664,15 +3693,24 @@ test "nax_int8/moe_unified: fail-closed Form-2 & decode contracts" {
                 .ns = 512,
                 .e_dim = 32,
             }));
+            try std.testing.expectError(error.InvalidDType, op_contract.validate(&MOE_UNIFIED_S1_ROUTER_CONTRACT, .metal, &f_s16d16_s1r, .{
+                .pack = bad_pair.pack,
+                .shared_format = bad_pair.shared,
+                .mode = .form2_m1_16,
+                .k_dim = 2048,
+                .inter = 512,
+                .ns = 512,
+                .e_dim = 32,
+            }));
+            try std.testing.expectError(error.InvalidDType, op_contract.validate(&MOE_UNIFIED_S2_CONTRACT, .metal, &f_s16d16_s2, .{
+                .pack = bad_pair.pack,
+                .shared_format = bad_pair.shared,
+                .mode = .form2_m1_16,
+                .h_dim = 2048,
+                .inter = 512,
+                .ns = 512,
+                .e_dim = 32,
+            }));
         }
-        try std.testing.expectError(error.InvalidDType, op_contract.validate(&MOE_UNIFIED_S2_CONTRACT, .metal, &f_s16d16_s2, .{
-            .pack = .hint5v2_s16d16,
-            .shared_format = .hint4v2_s16d16,
-            .mode = .form2_m1_16,
-            .h_dim = 2048,
-            .inter = 512,
-            .ns = 512,
-            .e_dim = 32,
-        }));
     }
 }

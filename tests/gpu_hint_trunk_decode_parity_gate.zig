@@ -3,8 +3,8 @@
 //! Prewarm (`rt_jit == 0`), and Live-Mutant Gate for 2D Trunk HINT4v2 / HINT5v2 / HINT6v2 Decode:
 //!   1. `NaxInt8GemvCore` (`M = 1..12` BF16 + `lm_head` `fast1`/`nsg4` BF16 & F32, FC & runtime)
 //!   2. Q2-G64 LM-Head (`Hint8ToQ2G64Core` quantizer + `Q2Top32RerankBlkCore` LSE/NoLSE F16/BF16 + non-finite)
-//!   3. `MoeUnifiedDecodeS1/S1Router/S2` + Verify (`M = 1..16`) `SharedDecoder` across all 5 served pairs
-//!      (`(H4,H4)`, `(H4,H5)`, `(H4,H6 = HINT6-E4-P4)`, `(H5,H5)`, `(H6,H6)`).
+//!   3. `MoeUnifiedDecodeS1/S1Router/S2` + Verify (`M = 1..16`) `SharedDecoder` on the served
+//!      `(H4, H6)` (`HINT6-E4-P4`) pair (the only 2D-trunk pair in `#320`; `(H3, H5)` / `(H2, H4)` ride in `#317` / `#321`).
 //!
 //! All weights use locked row-major `[N, K/16]` `uint8` `m_scales`, `b256-plane` packed weights
 //! (`[N, K*B/8]`), and `[K/256, N]` `f32` `w_s`. Every GPU output is checked bit-for-bit (0-ULP)
@@ -485,8 +485,9 @@ test "hint trunk decode parity: NaxInt8GemvCore 0-ULP vs HINT8 (M=1..12 BF16, LM
             }
 
             // Order-sensitive `±2^20` cancelling-sum test (`N=64, K=1024, M in {1, 4}`):
-            // First half of every 256-block carries `+2^20`, second half `-2^20`, plus small `+1/64`
-            // residuals so exact reduction order is pinned to HINT8 `NaxInt8GemvCore`.
+            // Uniform constant non-zero weights (`w_const >= 16`, `w_s = 1.0`) so `+2^20` at `lk=0`
+            // and `-2^20` at `lk=1` cancel exactly to `0` on the first `simd_shuffle_xor(off=1)` step,
+            // preserving the `+1/64` residual at `lk=2` (which would be swallowed if reduction order differed).
             try arena.reset();
             const cn: u32 = 64;
             const ck: u32 = 1024;
@@ -506,16 +507,16 @@ test "hint trunk decode parity: NaxInt8GemvCore 0-ULP vs HINT8 (M=1..12 BF16, LM
                     const j = k % 256;
                     const v: f32 = if (j == 0)
                         1048576.0
-                    else if (j == 128)
+                    else if (j == 16)
                         -1048576.0
-                    else if ((j & 15) == 3)
+                    else if (j == 32)
                         0.015625 * @as(f32, @floatFromInt(r + 1))
                     else
                         0.0;
                     x_sl[r * ck + k] = f32ToBf16Bits(v);
                 }
             }
-            oracle.fillAndDecodeRowMajor(fmt, wq_h.hostSlice(u8).?, ms_h.hostSlice(u8).?, cn, ck, wq_i8.hostSlice(i8).?, 0xCACE_0001 + fi);
+            const w_const = oracle.fillUniformNonZeroRowMajor(fmt, wq_h.hostSlice(u8).?, ms_h.hostSlice(u8).?, cn, ck, wq_i8.hostSlice(i8).?);
             for (ws_c.hostSlice(f32).?) |*v| v.* = 1.0;
 
             for ([_]u32{ 1, 4 }) |m| {
@@ -529,6 +530,9 @@ test "hint trunk decode parity: NaxInt8GemvCore 0-ULP vs HINT8 (M=1..12 BF16, LM
                 enc.end();
                 _ = try cb.commitAndWait();
                 try expectU16BitsEqual(yg.hostSlice(u16).?[0 .. m * cn], yr.hostSlice(u16).?[0 .. m * cn]);
+                // Verify the exact residual survived cancellation (4 blocks * w_const * 1/64).
+                const exp_row0 = f32ToBf16Bits(4.0 * @as(f32, @floatFromInt(w_const)) * 0.015625);
+                try std.testing.expectEqual(exp_row0, yg.hostSlice(u16).?[0]);
             }
         }
     }
@@ -876,7 +880,7 @@ test "hint trunk decode parity: Q2 LM-head quantizer + Pass-2 rerank 0-ULP vs HI
 
 // =============================================================================
 // 5. MoeUnifiedDecodeS1/S1Router/S2 + Verify (`M = 1..16`) `SharedDecoder`
-//    0-ULP Parity Across All 5 Pairs + `±2^20` Cancel + `ns=1024` Loop + Prewarm + Mutant
+//    0-ULP Parity on Served `(H4, H6)` + `±2^20` Cancel + `ns=512/1024` + Prewarm + Mutant
 // =============================================================================
 
 test "hint trunk decode parity: MoeUnified SharedDecoder 0-ULP on served (H4, H6) (M=1..16, S1/S1Router/S2, ns=512/1024, prewarm, mutant)" {
@@ -1249,7 +1253,13 @@ test "hint trunk decode parity: MoeUnified SharedDecoder 0-ULP on served (H4, H6
             _ = compiles_after_prewarm;
 
             // C. Order-sensitive `±2^20` cancelling-sum test on shared S1 & shared S2 + live mutant on `HINT6-E4-P4`!
+            // Fill shared gate+up and shared down with uniform constant non-zero weights (`w_const >= 16`,
+            // `ws = 1.0`) so `+2^20` at `blk=0, j=0` and `-2^20` at `blk=1, j=0` genuinely cancel in f32!
             if (pi == 0 and ns == 512) {
+                _ = oracle.fillUniformNonZeroRowMajor(pr.shared, w_sgu_h.hostSlice(u8).?, ms_sgu.hostSlice(u8).?, 2 * ns, k_dim, w_sgu_i8.hostSlice(i8).?);
+                _ = oracle.fillUniformNonZeroRowMajor(pr.shared, w_sdn_h.hostSlice(u8).?, ms_sdn.hostSlice(u8).?, h_dim, ns, w_sdn_i8.hostSlice(i8).?);
+                for (ws_sgu.hostSlice(f32).?) |*v| v.* = 1.0;
+                for (ws_sdn.hostSlice(f32).?) |*v| v.* = 1.0;
                 const x1 = try x_all.sliceDim0(0, 1);
                 const x1_sl = x1.hostSlice(u16).?;
                 for (0..k_dim) |k| {
@@ -1439,6 +1449,7 @@ test "hint trunk decode parity: rank-2 encodeHintTrunkUnpack 0-ULP across HINT4/
         .{ 9856, 2048 }, // joined_qkvi
         .{ 8192, 256 }, // hc.up (standard non-JHS)
         .{ 2048, 512 }, // shared_down
+        .{ 259, 512 }, // odd partial last threadgroup (8288 chunks = 1 full 8192-chunk TG + 96-chunk tail)
     };
 
     for ([_]HintPromptFormat{ .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }, 0..) |fmt, fi| {

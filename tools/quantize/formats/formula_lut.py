@@ -1,13 +1,14 @@
-"""HINT3–HINT6 v2 formula tables (turbonax #268, #292): 256 rows of 2^bits int8 levels computed in registers.
+"""HINT2–HINT6 v2 formula tables (turbonax #268, #292): int8 levels computed in registers with zero LUT.
 
 Locked HINT4 v2 format (`HINT4V2_TABLE`, `16s x 16d`, 4.625 bpw):
     name = "halfbits-s384-o192-ns16-nd16-b13-d18-abs"
 
-Candidate HINT3 / HINT5 / HINT6 v2 `16s x 16d` family:
-    HINT3V2_TABLE = "halfbits-w3-s672-o320-ns16-nd16-b10-d26-abs"  (3.625 bpw, 8 levels)
-    HINT4V2_TABLE = "halfbits-s384-o192-ns16-nd16-b13-d18-abs"     (4.625 bpw, 16 levels)
-    HINT5V2_TABLE = "halfbits-w5-s212-o80-ns16-nd16-b17-d12-abs"   (5.625 bpw, 32 levels)
-    HINT6V2_TABLE = "halfbits-w6-s104-o40-ns16-nd16-b18-d08-abs"   (6.625 bpw, 64 levels)
+Canonical HINT2–HINT6 v2 family:
+    HINT2V2_TABLE = "halfbits-w2-s1792-o1536-ns4-nd8-b3-d44-abs"   (2.750 bpw, G8, 4 levels, 32 rows, subnormal-free)
+    HINT3V2_TABLE = "halfbits-w3-s672-o320-ns16-nd16-b10-d26-abs"  (3.625 bpw, G16, 8 levels, 256 rows)
+    HINT4V2_TABLE = "halfbits-s384-o192-ns16-nd16-b13-d18-abs"     (4.625 bpw, G16, 16 levels, 256 rows, locked)
+    HINT5V2_TABLE = "halfbits-w5-s212-o80-ns16-nd16-b17-d12-abs"   (5.625 bpw, G16, 32 levels, 256 rows)
+    HINT6V2_TABLE = "halfbits-w6-s104-o40-ns16-nd16-b18-d08-abs"   (6.625 bpw, G16, 64 levels, 256 rows)
 
 Each B-bit code `c` in `0..(2^B - 1)` carries a sign bit (bit B-1: 0 positive, 1 negative) and a (B-1)-bit
 magnitude `t = c & ((1 << (B - 1)) - 1)`:
@@ -66,16 +67,20 @@ class HalfBitsShiftLut:
         return self.dm_bp / 100.0
 
     @property
+    def group_size(self) -> int:
+        return 8 if self.bits == 2 else 16
+
+    @property
     def name(self) -> str:
         mode = "rel" if self.rel else "abs"
         w = "" if self.bits == 4 else f"-w{self.bits}"
         return f"halfbits{w}-s{self.step}-o{self.off}-ns{self.n_scale}-nd{self.n_shift}-b{self.b}-d{self.dm_bp:02d}-{mode}"
 
     def __post_init__(self) -> None:
-        if not (self.bits in (3, 4, 5, 6)
+        if not (self.bits in (2, 3, 4, 5, 6)
                 and 1 <= self.off and self.off + (self.n_mag - 1) * self.step < 0x7C00
                 and 1 <= self.b <= 256
-                and self.n_scale >= 2 and self.n_shift >= 2 and self.rows in (16, 256)
+                and self.n_scale >= 2 and self.n_shift >= 2 and self.rows in (16, 32, 256)
                 and 1 <= self.dm_bp <= 50):
             raise ValueError(f"{self.name}: invalid HalfBitsShiftLut parameters")
 
@@ -138,7 +143,12 @@ class HalfBitsShiftLut:
         )
 
 
-# Candidate HINT3 / HINT5 / HINT6 and locked HINT4 v2 formats (16s x 16d).
+# Canonical HINT2 (G8, 4s x 8d, 2.750 bpw, subnormal-free exp in {1,3}, ratio 0.3000 exact, 0 -0.0 pairs).
+HINT2V2_TABLE = HalfBitsShiftLut(1792, 1536, 4, 8, 3, 44, rel=False, bits=2)
+HINT2V2_K_SCALE_HEX = "0x1.77b426p+15"
+HINT2V2_K_SHIFT_HEX = "0x1.623c24p+2"
+
+# Candidate HINT3 / HINT5 / HINT6 and locked HINT4 v2 formats (G16, 16s x 16d).
 HINT3V2_TABLE = HalfBitsShiftLut(672, 320, 16, 16, 10, 26, rel=False, bits=3)
 HINT3V2_K_SCALE_HEX = "0x1.9225a0p+14"
 HINT3V2_K_SHIFT_HEX = "0x1.be8cfap+0"
@@ -157,6 +167,7 @@ HINT6V2_K_SCALE_HEX = "0x1.7f7e50p+13"
 HINT6V2_K_SHIFT_HEX = "0x1.4099bap-1"
 
 HINT_V2_TABLES: Dict[int, HalfBitsShiftLut] = {
+    2: HINT2V2_TABLE,
     3: HINT3V2_TABLE,
     4: HINT4V2_TABLE,
     5: HINT5V2_TABLE,
@@ -164,6 +175,7 @@ HINT_V2_TABLES: Dict[int, HalfBitsShiftLut] = {
 }
 
 HINT_V2_CONSTANTS_HEX: Dict[int, Tuple[str, str]] = {
+    2: (HINT2V2_K_SCALE_HEX, HINT2V2_K_SHIFT_HEX),
     3: (HINT3V2_K_SCALE_HEX, HINT3V2_K_SHIFT_HEX),
     4: (HINT4V2_K_SCALE_HEX, HINT4V2_K_SHIFT_HEX),
     5: (HINT5V2_K_SCALE_HEX, HINT5V2_K_SHIFT_HEX),

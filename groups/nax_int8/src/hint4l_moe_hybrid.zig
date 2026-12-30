@@ -63,6 +63,7 @@ pub const Hint4lHybridDomain = struct {
     min_e: u32 = graphs.SUPPORTED_EXPERTS, // 256 (pinned to match hybridMaxHotTiles)
     max_e: u32 = graphs.SUPPORTED_EXPERTS, // 256
     x_align_bytes: usize = 16,
+    ws_align_bytes: usize = 4,
     hot_tiles_align_bytes: usize = 16,
 };
 
@@ -109,6 +110,8 @@ pub const HintFormatFacts = struct {
     /// 2-D trunk layout ID (row-major `[N, K/16]` `m_scales`, block-major `[K/256, N]` `scales`),
     /// matching `tools/quantize/hint_v2.py::trunk_layout_id` (#311); `null` when not a trunk format.
     trunk_layout_name: ?[]const u8,
+    /// Kernel identifier tag for 2D trunk pipelines (`"hint4v2"`/`"hint5v2"`/`"hint6v2"`); `null` when not a trunk format.
+    trunk_kernel_tag: ?[]const u8,
     packing_name: []const u8,
     table_name: []const u8,
     /// True once unified decode/verify (`M = 1..16`) kernels are served for this width.
@@ -145,6 +148,7 @@ pub const HintPromptFormat = enum(u8) {
                 .format_name = "hint4l-g16",
                 .layout_name = "L4G16-H256-B256F",
                 .trunk_layout_name = null,
+                .trunk_kernel_tag = null,
                 .packing_name = "b256-nibble",
                 .table_name = "hint4l-g16-lut256",
                 .served_expert_decode = true,
@@ -162,6 +166,7 @@ pub const HintPromptFormat = enum(u8) {
                 .format_name = "hint4v2-g16-m8",
                 .layout_name = "L4G16M8-H256-B256F-V2",
                 .trunk_layout_name = "L4G16M8-H256-B256F-RM-V2",
+                .trunk_kernel_tag = "hint4v2",
                 .packing_name = "b256-plane",
                 .table_name = "halfbits-s384-o192-ns16-nd16-b13-d18-abs",
                 .served_expert_decode = true,
@@ -179,6 +184,7 @@ pub const HintPromptFormat = enum(u8) {
                 .format_name = "hint5v2-g16-m8",
                 .layout_name = "L5G16M8-H256-B256F-V2",
                 .trunk_layout_name = "L5G16M8-H256-B256F-RM-V2",
+                .trunk_kernel_tag = "hint5v2",
                 .packing_name = "b256-plane",
                 .table_name = "halfbits-w5-s212-o80-ns16-nd16-b17-d12-abs",
                 .served_expert_decode = true,
@@ -196,6 +202,7 @@ pub const HintPromptFormat = enum(u8) {
                 .format_name = "hint6v2-g16-m8",
                 .layout_name = "L6G16M8-H256-B256F-V2",
                 .trunk_layout_name = "L6G16M8-H256-B256F-RM-V2",
+                .trunk_kernel_tag = "hint6v2",
                 .packing_name = "b256-plane",
                 .table_name = "halfbits-w6-s104-o40-ns16-nd16-b18-d08-abs",
                 .served_expert_decode = true,
@@ -555,9 +562,9 @@ pub const Hint4lColdS1Spec = struct {
     x_rot: qs.Tensor,
     /// `[E, 1024, 1024]` u8, 16B aligned.
     w: qs.Tensor,
-    /// `[E, 1024, 8]` u64, 8B aligned.
+    /// `[E, 1024, 8]` u64 (8B aligned, HINT4L) or `[E, 1024, 128]` u8 (16B aligned, HINT4v2).
     ms: qs.Tensor,
-    /// `[E, 1024, 8]` f32.
+    /// `[E, 1024, 8]` f32, 4B aligned.
     ws: qs.Tensor,
     /// `[max_u]` u32 (`max_u == min(M * 8, E)`).
     active_exp: qs.Tensor,
@@ -632,6 +639,7 @@ fn validateHint4lColdS1DimsImpl(
 
     if (!op_contract.isByteOffsetAligned(xf, dom.x_align_bytes)) return error.InvalidShape;
     if (!op_contract.isByteOffsetAligned(wf, fmt.wAlignBytes())) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(wsf, dom.ws_align_bytes)) return error.InvalidShape;
 
     return .{
         .dims = .{ .m_tok = m, .e_cnt = e_cnt, .total_pairs = total_pairs, .max_u = max_u },
@@ -756,9 +764,9 @@ pub const Hint4lHotS1Spec = struct {
     x_rot: qs.Tensor,
     /// `[E, 1024, 1024]` u8, 16B aligned.
     w: qs.Tensor,
-    /// `[E, 1024, 8]` u64, 8B aligned.
+    /// `[E, 1024, 8]` u64 (8B aligned, HINT4L) or `[E, 1024, 128]` u8 (16B aligned, HINT4v2).
     ms: qs.Tensor,
-    /// `[E, 1024, 8]` f32.
+    /// `[E, 1024, 8]` f32, 4B aligned.
     ws: qs.Tensor,
     /// `[max_hot_tiles, 4]` u32, 16B aligned.
     hot_tiles: qs.Tensor,
@@ -827,6 +835,7 @@ fn validateHint4lHotS1DimsImpl(
 
     if (!op_contract.isByteOffsetAligned(xf, dom.x_align_bytes)) return error.InvalidShape;
     if (!op_contract.isByteOffsetAligned(wf, fmt.wAlignBytes())) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(wsf, dom.ws_align_bytes)) return error.InvalidShape;
     if (!op_contract.isByteOffsetAligned(htf, dom.hot_tiles_align_bytes)) return error.InvalidShape;
     if (!op_contract.isByteOffsetAligned(yf, 16)) return error.InvalidShape;
 
@@ -945,9 +954,9 @@ pub const Hint4lColdS2Spec = struct {
     x_rot: qs.Tensor,
     /// `[E, 2048, 256]` u8, 16B aligned.
     w: qs.Tensor,
-    /// `[E, 2048, 2]` u64, 8B aligned.
+    /// `[E, 2048, 2]` u64 (8B aligned, HINT4L) or `[E, 2048, 32]` u8 (16B aligned, HINT4v2).
     ms: qs.Tensor,
-    /// `[E, 2048, 2]` f32.
+    /// `[E, 2048, 2]` f32, 4B aligned.
     ws: qs.Tensor,
     /// `[max_u]` u32.
     active_exp: qs.Tensor,
@@ -1026,6 +1035,7 @@ fn validateHint4lColdS2DimsImpl(
 
     if (!op_contract.isByteOffsetAligned(xf, dom.x_align_bytes)) return error.InvalidShape;
     if (!op_contract.isByteOffsetAligned(wf, fmt.wAlignBytes())) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(wsf, dom.ws_align_bytes)) return error.InvalidShape;
     if (!op_contract.isByteOffsetAligned(yf, 4)) return error.InvalidShape;
 
     return .{
@@ -1155,9 +1165,9 @@ pub const Hint4lHotS2Spec = struct {
     act_rot: qs.Tensor,
     /// `[E, 2048, 256]` u8, 16B aligned.
     w: qs.Tensor,
-    /// `[E, 2048, 2]` u64, 8B aligned.
+    /// `[E, 2048, 2]` u64 (8B aligned, HINT4L) or `[E, 2048, 32]` u8 (16B aligned, HINT4v2).
     ms: qs.Tensor,
-    /// `[E, 2048, 2]` f32.
+    /// `[E, 2048, 2]` f32, 4B aligned.
     ws: qs.Tensor,
     /// `[max_hot_tiles, 4]` u32, 16B aligned.
     hot_tiles: qs.Tensor,
@@ -1230,6 +1240,7 @@ fn validateHint4lHotS2DimsImpl(
 
     if (!op_contract.isByteOffsetAligned(xf, dom.x_align_bytes)) return error.InvalidShape;
     if (!op_contract.isByteOffsetAligned(wf, fmt.wAlignBytes())) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(wsf, dom.ws_align_bytes)) return error.InvalidShape;
     if (!op_contract.isByteOffsetAligned(htf, dom.hot_tiles_align_bytes)) return error.InvalidShape;
     if (!op_contract.isByteOffsetAligned(yf, 16)) return error.InvalidShape;
 
@@ -1566,6 +1577,68 @@ test "nax_int8/hint4l_moe_hybrid: Cold/Hot S1 & S2 contracts, boundaries, alignm
             var hs2_m8 = hs2_ok;
             hs2_m8.set(.ms, fakeFacts(&.{ 256, S2_N, S2_K / 16 }, .uint8, 3, 8));
             try std.testing.expectError(error.InvalidShape, validateHint4lHotS2DimsImpl(&hs2_m8, fmt, false));
+        }
+
+        // Negative: 2-byte misaligned `ws` (float* requires 4B alignment) rejected across all 4 Hybrid contracts
+        // for both `.hint4l` and `.hint4v2_s16d16`.
+        for ([_]HintPromptFormat{ .hint4l, .hint4v2_s16d16 }) |fmt| {
+            const ms_dt: op_contract.DType = if (fmt.isMs8Bit()) .uint8 else .uint64;
+            const ms1_last: i32 = @intCast(fmt.msLastDim(S1_K));
+            const ms2_last: i32 = @intCast(fmt.msLastDim(S2_K));
+
+            const bad_ws_cs1: op_contract.Facts(Hint4lColdS1Arg) = .init(.{
+                .x_rot = fakeFacts(&.{ m, S1_K }, .bfloat16, 1, 0),
+                .w = fakeFacts(&.{ 256, S1_N, S1_K / 2 }, .uint8, 2, 0),
+                .ms = fakeFacts(&.{ 256, S1_N, ms1_last }, ms_dt, 3, 0),
+                .ws = fakeFacts(&.{ 256, S1_N, S1_NB }, .float32, 4, 2),
+                .active_exp = fakeFacts(&.{mu}, .uint32, 5, 0),
+                .exp_off = fakeFacts(&.{mu + 1}, .uint32, 6, 0),
+                .num_active = fakeFacts(&.{1}, .uint32, 7, 0),
+                .sorted_pair = fakeFacts(&.{tp}, .uint32, 8, 0),
+                .hot_meta = fakeFacts(&.{2}, .uint32, 9, 0),
+                .y = fakeFacts(&.{ tp, S1_N }, .bfloat16, 10, 0),
+            });
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_COLD_S1_CONTRACT, .metal, &bad_ws_cs1, fmt));
+
+            const bad_ws_hs1: op_contract.Facts(Hint4lHotS1Arg) = .init(.{
+                .x_rot = fakeFacts(&.{ m, S1_K }, .bfloat16, 1, 0),
+                .w = fakeFacts(&.{ 256, S1_N, S1_K / 2 }, .uint8, 2, 0),
+                .ms = fakeFacts(&.{ 256, S1_N, ms1_last }, ms_dt, 3, 0),
+                .ws = fakeFacts(&.{ 256, S1_N, S1_NB }, .float32, 4, 2),
+                .hot_tiles = fakeFacts(&.{ mht, 4 }, .uint32, 5, 0),
+                .hot_meta = fakeFacts(&.{2}, .uint32, 6, 0),
+                .sorted_pair = fakeFacts(&.{tp}, .uint32, 7, 0),
+                .y = fakeFacts(&.{ tp, S1_N }, .bfloat16, 8, 0),
+            });
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S1_CONTRACT, .metal, &bad_ws_hs1, fmt));
+
+            const bad_ws_cs2: op_contract.Facts(Hint4lColdS2Arg) = .init(.{
+                .x_rot = fakeFacts(&.{ tp, S2_K }, .bfloat16, 1, 0),
+                .w = fakeFacts(&.{ 256, S2_N, S2_K / 2 }, .uint8, 2, 0),
+                .ms = fakeFacts(&.{ 256, S2_N, ms2_last }, ms_dt, 3, 0),
+                .ws = fakeFacts(&.{ 256, S2_N, S2_NB }, .float32, 4, 2),
+                .active_exp = fakeFacts(&.{mu}, .uint32, 5, 0),
+                .exp_off = fakeFacts(&.{mu + 1}, .uint32, 6, 0),
+                .num_active = fakeFacts(&.{1}, .uint32, 7, 0),
+                .sorted_pair = fakeFacts(&.{tp}, .uint32, 8, 0),
+                .scores = fakeFacts(&.{ m, 8 }, .bfloat16, 9, 0),
+                .hot_meta = fakeFacts(&.{2}, .uint32, 10, 0),
+                .y = fakeFacts(&.{ tp, S2_N }, .bfloat16, 11, 0),
+            });
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_COLD_S2_CONTRACT, .metal, &bad_ws_cs2, fmt));
+
+            const bad_ws_hs2: op_contract.Facts(Hint4lHotS2Arg) = .init(.{
+                .act_rot = fakeFacts(&.{ tp, S2_K }, .bfloat16, 1, 0),
+                .w = fakeFacts(&.{ 256, S2_N, S2_K / 2 }, .uint8, 2, 0),
+                .ms = fakeFacts(&.{ 256, S2_N, ms2_last }, ms_dt, 3, 0),
+                .ws = fakeFacts(&.{ 256, S2_N, S2_NB }, .float32, 4, 2),
+                .hot_tiles = fakeFacts(&.{ mht, 4 }, .uint32, 5, 0),
+                .hot_meta = fakeFacts(&.{2}, .uint32, 6, 0),
+                .sorted_pair = fakeFacts(&.{tp}, .uint32, 7, 0),
+                .scores = fakeFacts(&.{ m, 8 }, .bfloat16, 8, 0),
+                .y = fakeFacts(&.{ tp, S2_N }, .bfloat16, 9, 0),
+            });
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &bad_ws_hs2, fmt));
         }
     }
 
