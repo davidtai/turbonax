@@ -38,6 +38,7 @@ struct GdnRotAbBf16Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool kParityAb = false;
+    QS_STATIC_CONSTEXPR bool kAbOnly = false;
     QS_STATIC_CONSTEXPR int kK = TNX_GDN_ROT_K;
     QS_STATIC_CONSTEXPR int kHv = TNX_GDN_HV;
 
@@ -76,6 +77,43 @@ struct GdnRotAbParityBf16Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool kParityAb = true;
+    QS_STATIC_CONSTEXPR bool kAbOnly = false;
+    QS_STATIC_CONSTEXPR int kK = TNX_GDN_ROT_K;
+    QS_STATIC_CONSTEXPR int kHv = TNX_GDN_HV;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        return GdnRotAbBf16Loader::apply(ctx);
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void loadX8(
+        QS_CONST_REF(Bindings) b,
+        size_t off,
+        thread metal::vec<bfloat, 4>& x0,
+        thread metal::vec<bfloat, 4>& x1
+    ) {
+        GdnRotAbBf16Loader::loadX8(b, off, x0, x1);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE const device bfloat* wAbColPtr(
+        QS_CONST_REF(Bindings) b,
+        int gcol
+    ) {
+        return GdnRotAbBf16Loader::wAbColPtr(b, gcol);
+    }
+#endif
+};
+
+/// AB-only parity loader: runs only the 128-chunk balanced binary-tree A/B body of
+/// `GdnRotAndAbCore` on `grid = (4, M, 1)` concurrently alongside inline-FWHT `in_proj_qkvz`.
+struct GdnAbOnlyParityBf16Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool kParityAb = true;
+    QS_STATIC_CONSTEXPR bool kAbOnly = true;
     QS_STATIC_CONSTEXPR int kK = TNX_GDN_ROT_K;
     QS_STATIC_CONSTEXPR int kHv = TNX_GDN_HV;
 
@@ -153,6 +191,32 @@ struct GdnRotAbBf16Store {
 #endif
 };
 
+struct GdnAbOnlyBf16Store {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
+        const qs_bf16 out = qs_f32_to_bf16_rne(v);
+        if ((int)ctx.col_idx < TNX_GDN_HV) {
+            ctx.qs__op_a_out[(size_t)ctx.row_idx * (size_t)TNX_GDN_HV + (size_t)ctx.col_idx] = out;
+        } else {
+            ctx.qs__op_b_out[(size_t)ctx.row_idx * (size_t)TNX_GDN_HV + (size_t)(ctx.col_idx - TNX_GDN_HV)] = out;
+        }
+        return out;
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void storeAb(
+        QS_CONST_REF(Bindings) b,
+        int m,
+        int gcol,
+        int hv,
+        float sum
+    ) {
+        GdnRotAbBf16Store::storeAb(b, m, gcol, hv, sum);
+    }
+#endif
+};
+
 } // namespace qs_hooks
 
 namespace qs_cores {
@@ -201,78 +265,80 @@ struct GdnRotAndAbCore {
         threadgroup bfloat* const x_tg = reinterpret_cast<threadgroup bfloat*>(qs__tg_smem);
         threadgroup float* const red_ab = reinterpret_cast<threadgroup float*>(qs__tg_smem + size_t(K) * sizeof(bfloat));
 
-        if (tg_x == 0) {
-            const size_t x_row = size_t(m) * size_t(K);
+        if (!InLoader::kAbOnly && tg_x == 0) {
+            if constexpr (!InLoader::kAbOnly) {
+                const size_t x_row = size_t(m) * size_t(K);
 #pragma clang loop unroll(full)
-            for (int c = 0; c < MAX_C; ++c) {
-                const int blk = c * NSG + int(sgid);
-                if (blk < NB) {
-                    const size_t k_local = size_t(blk) * 256u + size_t(lane) * 8u;
-                    metal::vec<bfloat, 4> x0, x1;
-                    InLoader::loadX8(b, x_row + k_local, x0, x1);
-                    const uint smask = tnx_sign_mask8(k_local);
+                for (int c = 0; c < MAX_C; ++c) {
+                    const int blk = c * NSG + int(sgid);
+                    if (blk < NB) {
+                        const size_t k_local = size_t(blk) * 256u + size_t(lane) * 8u;
+                        metal::vec<bfloat, 4> x0, x1;
+                        InLoader::loadX8(b, x_row + k_local, x0, x1);
+                        const uint smask = tnx_sign_mask8(k_local);
 
-                    float v0 = (((smask >> 0u) & 1u) != 0u) ? -float(x0[0]) : float(x0[0]);
-                    float v1 = (((smask >> 1u) & 1u) != 0u) ? -float(x0[1]) : float(x0[1]);
-                    float v2 = (((smask >> 2u) & 1u) != 0u) ? -float(x0[2]) : float(x0[2]);
-                    float v3 = (((smask >> 3u) & 1u) != 0u) ? -float(x0[3]) : float(x0[3]);
-                    float v4 = (((smask >> 4u) & 1u) != 0u) ? -float(x1[0]) : float(x1[0]);
-                    float v5 = (((smask >> 5u) & 1u) != 0u) ? -float(x1[1]) : float(x1[1]);
-                    float v6 = (((smask >> 6u) & 1u) != 0u) ? -float(x1[2]) : float(x1[2]);
-                    float v7 = (((smask >> 7u) & 1u) != 0u) ? -float(x1[3]) : float(x1[3]);
+                        float v0 = (((smask >> 0u) & 1u) != 0u) ? -float(x0[0]) : float(x0[0]);
+                        float v1 = (((smask >> 1u) & 1u) != 0u) ? -float(x0[1]) : float(x0[1]);
+                        float v2 = (((smask >> 2u) & 1u) != 0u) ? -float(x0[2]) : float(x0[2]);
+                        float v3 = (((smask >> 3u) & 1u) != 0u) ? -float(x0[3]) : float(x0[3]);
+                        float v4 = (((smask >> 4u) & 1u) != 0u) ? -float(x1[0]) : float(x1[0]);
+                        float v5 = (((smask >> 5u) & 1u) != 0u) ? -float(x1[1]) : float(x1[1]);
+                        float v6 = (((smask >> 6u) & 1u) != 0u) ? -float(x1[2]) : float(x1[2]);
+                        float v7 = (((smask >> 7u) & 1u) != 0u) ? -float(x1[3]) : float(x1[3]);
 
-                    // Exact TNX_FWHT256: 3 local radix-2 stages + 5 simdgroup shuffle stages + * 0.0625f
-                    {
-                        const float t0 = v0 + v1; const float t1 = v0 - v1;
-                        const float t2 = v2 + v3; const float t3 = v2 - v3;
-                        const float t4 = v4 + v5; const float t5 = v4 - v5;
-                        const float t6 = v6 + v7; const float t7 = v6 - v7;
-                        v0 = t0; v1 = t1; v2 = t2; v3 = t3;
-                        v4 = t4; v5 = t5; v6 = t6; v7 = t7;
+                        // Exact TNX_FWHT256: 3 local radix-2 stages + 5 simdgroup shuffle stages + * 0.0625f
+                        {
+                            const float t0 = v0 + v1; const float t1 = v0 - v1;
+                            const float t2 = v2 + v3; const float t3 = v2 - v3;
+                            const float t4 = v4 + v5; const float t5 = v4 - v5;
+                            const float t6 = v6 + v7; const float t7 = v6 - v7;
+                            v0 = t0; v1 = t1; v2 = t2; v3 = t3;
+                            v4 = t4; v5 = t5; v6 = t6; v7 = t7;
+                        }
+                        {
+                            const float t0 = v0 + v2; const float t2 = v0 - v2;
+                            const float t1 = v1 + v3; const float t3 = v1 - v3;
+                            const float t4 = v4 + v6; const float t6 = v4 - v6;
+                            const float t5 = v5 + v7; const float t7 = v5 - v7;
+                            v0 = t0; v1 = t1; v2 = t2; v3 = t3;
+                            v4 = t4; v5 = t5; v6 = t6; v7 = t7;
+                        }
+                        {
+                            const float t0 = v0 + v4; const float t4 = v0 - v4;
+                            const float t1 = v1 + v5; const float t5 = v1 - v5;
+                            const float t2 = v2 + v6; const float t6 = v2 - v6;
+                            const float t3 = v3 + v7; const float t7 = v3 - v7;
+                            v0 = t0; v1 = t1; v2 = t2; v3 = t3;
+                            v4 = t4; v5 = t5; v6 = t6; v7 = t7;
+                        }
+                        auto shuf_stage = [&](ushort lb) __attribute__((always_inline)) {
+                            const bool hi = (lane & uint(lb)) != 0u;
+                            const float o0 = metal::simd_shuffle_xor(v0, lb); v0 = hi ? (o0 - v0) : (v0 + o0);
+                            const float o1 = metal::simd_shuffle_xor(v1, lb); v1 = hi ? (o1 - v1) : (v1 + o1);
+                            const float o2 = metal::simd_shuffle_xor(v2, lb); v2 = hi ? (o2 - v2) : (v2 + o2);
+                            const float o3 = metal::simd_shuffle_xor(v3, lb); v3 = hi ? (o3 - v3) : (v3 + o3);
+                            const float o4 = metal::simd_shuffle_xor(v4, lb); v4 = hi ? (o4 - v4) : (v4 + o4);
+                            const float o5 = metal::simd_shuffle_xor(v5, lb); v5 = hi ? (o5 - v5) : (v5 + o5);
+                            const float o6 = metal::simd_shuffle_xor(v6, lb); v6 = hi ? (o6 - v6) : (v6 + o6);
+                            const float o7 = metal::simd_shuffle_xor(v7, lb); v7 = hi ? (o7 - v7) : (v7 + o7);
+                        };
+                        shuf_stage(1u);
+                        shuf_stage(2u);
+                        shuf_stage(4u);
+                        shuf_stage(8u);
+                        shuf_stage(16u);
+
+                        v0 *= 0.0625f;
+                        v1 *= 0.0625f;
+                        v2 *= 0.0625f;
+                        v3 *= 0.0625f;
+                        v4 *= 0.0625f;
+                        v5 *= 0.0625f;
+                        v6 *= 0.0625f;
+                        v7 *= 0.0625f;
+
+                        Store::storeRot8(b, x_row + k_local, v0, v1, v2, v3, v4, v5, v6, v7);
                     }
-                    {
-                        const float t0 = v0 + v2; const float t2 = v0 - v2;
-                        const float t1 = v1 + v3; const float t3 = v1 - v3;
-                        const float t4 = v4 + v6; const float t6 = v4 - v6;
-                        const float t5 = v5 + v7; const float t7 = v5 - v7;
-                        v0 = t0; v1 = t1; v2 = t2; v3 = t3;
-                        v4 = t4; v5 = t5; v6 = t6; v7 = t7;
-                    }
-                    {
-                        const float t0 = v0 + v4; const float t4 = v0 - v4;
-                        const float t1 = v1 + v5; const float t5 = v1 - v5;
-                        const float t2 = v2 + v6; const float t6 = v2 - v6;
-                        const float t3 = v3 + v7; const float t7 = v3 - v7;
-                        v0 = t0; v1 = t1; v2 = t2; v3 = t3;
-                        v4 = t4; v5 = t5; v6 = t6; v7 = t7;
-                    }
-                    auto shuf_stage = [&](ushort lb) __attribute__((always_inline)) {
-                        const bool hi = (lane & uint(lb)) != 0u;
-                        const float o0 = metal::simd_shuffle_xor(v0, lb); v0 = hi ? (o0 - v0) : (v0 + o0);
-                        const float o1 = metal::simd_shuffle_xor(v1, lb); v1 = hi ? (o1 - v1) : (v1 + o1);
-                        const float o2 = metal::simd_shuffle_xor(v2, lb); v2 = hi ? (o2 - v2) : (v2 + o2);
-                        const float o3 = metal::simd_shuffle_xor(v3, lb); v3 = hi ? (o3 - v3) : (v3 + o3);
-                        const float o4 = metal::simd_shuffle_xor(v4, lb); v4 = hi ? (o4 - v4) : (v4 + o4);
-                        const float o5 = metal::simd_shuffle_xor(v5, lb); v5 = hi ? (o5 - v5) : (v5 + o5);
-                        const float o6 = metal::simd_shuffle_xor(v6, lb); v6 = hi ? (o6 - v6) : (v6 + o6);
-                        const float o7 = metal::simd_shuffle_xor(v7, lb); v7 = hi ? (o7 - v7) : (v7 + o7);
-                    };
-                    shuf_stage(1u);
-                    shuf_stage(2u);
-                    shuf_stage(4u);
-                    shuf_stage(8u);
-                    shuf_stage(16u);
-
-                    v0 *= 0.0625f;
-                    v1 *= 0.0625f;
-                    v2 *= 0.0625f;
-                    v3 *= 0.0625f;
-                    v4 *= 0.0625f;
-                    v5 *= 0.0625f;
-                    v6 *= 0.0625f;
-                    v7 *= 0.0625f;
-
-                    Store::storeRot8(b, x_row + k_local, v0, v1, v2, v3, v4, v5, v6, v7);
                 }
             }
         } else {
@@ -285,7 +351,7 @@ struct GdnRotAndAbCore {
             }
             metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-            const int col0 = (tg_x - 1) * 16;
+            const int col0 = InLoader::kAbOnly ? (tg_x * 16) : ((tg_x - 1) * 16);
             const uint half_sg = lane >> 4;
             const uint col = lane & 15u;
             const uint slot_k = sgid * 2u + half_sg;
@@ -296,7 +362,7 @@ struct GdnRotAndAbCore {
             const device bfloat* w_col = InLoader::wAbColPtr(b, col0 + int(col));
             if constexpr (InLoader::kParityAb) {
                 constexpr int SUB_CHUNK = K_CHUNK / 8; // 16 for K=2048 (128 chunks across K)
-                static_assert((K_CHUNK % 8) == 0 && (SUB_CHUNK % 4) == 0, "GdnRotAbParityBf16Loader requires K % 512 == 0");
+                static_assert((K_CHUNK % 8) == 0 && (SUB_CHUNK % 4) == 0, "GdnRotAb parity loader requires K % 512 == 0");
                 auto run_sub = [&](int base_k) __attribute__((always_inline)) -> float {
                     float a = 0.0f;
                     for (int k = base_k; k < base_k + SUB_CHUNK; k += 4) {

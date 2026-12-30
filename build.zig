@@ -415,6 +415,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
             .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
             .{ .name = "quant_decoder_hooks", .module = quant_decoder_hooks_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
         },
     });
     const hc_mod = b.addModule("turbonax_hc", .{
@@ -1117,6 +1118,18 @@ pub fn build(b: *std.Build) void {
     const run_router_sort_gpu = b.addRunArtifact(router_sort_gpu_abba_test);
     run_router_sort_gpu.has_side_effects = true;
     gpu_router_sort_gate_step.dependOn(&run_router_sort_gpu.step);
+
+    const router_ek_gpu_parity_test = addStrictTest(b, .{
+        .name = "turbonax-router-ek-parity",
+        .root_module = pr1_gate_mod,
+        .filters = &.{"gpu-router-ek-parity:"},
+    });
+    const gpu_router_ek_compile_step = b.step("gpu-router-ek-compile", "Compile the parity gate of the MoE router on the stored [E, K] matrix");
+    gpu_router_ek_compile_step.dependOn(&b.addInstallArtifact(router_ek_gpu_parity_test, .{}).step);
+    const gpu_router_ek_parity_step = b.step("gpu-router-ek-parity", "Run the MoE router on the stored [E, K] matrix against the transposed one: 0 ULP + GPU mutants (no timing)");
+    const run_router_ek_parity = b.addRunArtifact(router_ek_gpu_parity_test);
+    run_router_ek_parity.has_side_effects = true;
+    gpu_router_ek_parity_step.dependOn(&run_router_ek_parity.step);
 
     const prefill_router_sort_gpu_parity_test = addStrictTest(b, .{
         .name = "turbonax-prefill-router-sort-served-parity",
@@ -2752,6 +2765,8 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "turbonax_gdn", .module = gdn_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "v1_sign_lut", .module = sign_lut_mod },
         },
     });
     const gdn_unified_parity_test = addStrictTest(b, .{
