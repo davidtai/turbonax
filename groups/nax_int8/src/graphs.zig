@@ -2076,6 +2076,36 @@ pub const graph_nax_int8_gemv_inlrot_i8_b256f_fast1_m1_bf16: tree.Graph =
         &node_nax_store_bf16,
     );
 
+pub const graph_nax_int8_gemv_inlrot_hint4v2_b256f_fast1_m1_bf16: tree.Graph =
+    makeGemvGraphWithActAndWeight(
+        "nax_int8_gemv_inlrot_hint4v2_b256f_fast1_m1_bf16",
+        1,
+        16,
+        &node_bf16_inline_fwht256_act_loader,
+        &node_hint4v2_weight_loader,
+        &node_nax_store_bf16,
+    );
+
+pub const graph_nax_int8_gemv_inlrot_hint5v2_b256f_fast1_m1_bf16: tree.Graph =
+    makeGemvGraphWithActAndWeight(
+        "nax_int8_gemv_inlrot_hint5v2_b256f_fast1_m1_bf16",
+        1,
+        16,
+        &node_bf16_inline_fwht256_act_loader,
+        &node_hint5v2_weight_loader,
+        &node_nax_store_bf16,
+    );
+
+pub const graph_nax_int8_gemv_inlrot_hint6v2_b256f_fast1_m1_bf16: tree.Graph =
+    makeGemvGraphWithActAndWeight(
+        "nax_int8_gemv_inlrot_hint6v2_b256f_fast1_m1_bf16",
+        1,
+        16,
+        &node_bf16_inline_fwht256_act_loader,
+        &node_hint6v2_weight_loader,
+        &node_nax_store_bf16,
+    );
+
 fn makeGemvGraph(
     comptime id: []const u8,
     comptime bm: u32,
@@ -5356,6 +5386,21 @@ const EXTRA_GRAPHS = [_]ExtraGraphSpec{
 const INLROT_GEMV_GRAPHS = [_]GraphEntry{
     .{
         .graph = graph_nax_int8_gemv_inlrot_i8_b256f_fast1_m1_bf16,
+        .gemv_tile = .{ .bm = 1, .bn = 16, .fg = 256, .nsg = 4, .rpt = 2, .pair = false, .out_f32 = false },
+        .unserved_math_mode = "mlx_safe",
+    },
+    .{
+        .graph = graph_nax_int8_gemv_inlrot_hint4v2_b256f_fast1_m1_bf16,
+        .gemv_tile = .{ .bm = 1, .bn = 16, .fg = 256, .nsg = 4, .rpt = 2, .pair = false, .out_f32 = false },
+        .unserved_math_mode = "mlx_safe",
+    },
+    .{
+        .graph = graph_nax_int8_gemv_inlrot_hint5v2_b256f_fast1_m1_bf16,
+        .gemv_tile = .{ .bm = 1, .bn = 16, .fg = 256, .nsg = 4, .rpt = 2, .pair = false, .out_f32 = false },
+        .unserved_math_mode = "mlx_safe",
+    },
+    .{
+        .graph = graph_nax_int8_gemv_inlrot_hint6v2_b256f_fast1_m1_bf16,
         .gemv_tile = .{ .bm = 1, .bn = 16, .fg = 256, .nsg = 4, .rpt = 2, .pair = false, .out_f32 = false },
         .unserved_math_mode = "mlx_safe",
     },

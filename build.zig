@@ -2766,6 +2766,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "turbonax_gdn", .module = gdn_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_quant", .module = quant_mod },
             .{ .name = "v1_sign_lut", .module = sign_lut_mod },
         },
     });

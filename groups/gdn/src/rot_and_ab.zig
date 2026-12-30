@@ -379,16 +379,45 @@ pub const GdnInRouteError = error{
     UnsupportedGdnInFormat,
 };
 
+/// Single-owner serving width for Full-Attention `joined_qkvi` inline-FWHT dispatch & prewarm.
+pub const SUPPORTED_ATTN_QKVI_N: u32 = 9856;
+
+pub const AttnQkviRoute = enum(u8) {
+    /// Inline-FWHT `nax_int8_gemv_inlrot_*_b256f_fast1_m1_bf16` (eliminates `Hint8Rot` + barrier).
+    inline_rot_m1,
+    /// Legacy served `encodeHint8Rot` -> barrier -> `encodeGemv` / `encodeHintGemv`.
+    rot_and_gemv,
+};
+
 /// Single-owner serving policy selecting the `gdn_in` route for `(trunk_format, m_rows)`.
 /// Callers (dispatch and prewarm) MUST consult this function rather than branching on format
-/// ad hoc: HINT8 at `M == 1` uses `.inline_rot_m1`; `M >= 2` and packed HINT4/5/6 trunks stay
-/// on `.rot_and_ab_gemv` until their own gates prove a win; any other format fails closed with
+/// ad hoc: HINT8 and packed HINT4v2/HINT5v2/HINT6v2 trunks at `M == 1` use `.inline_rot_m1`;
+/// `M >= 2` stays on `.rot_and_ab_gemv`; any other format fails closed with
 /// `error.UnsupportedGdnInFormat`.
 pub fn selectGdnInRoute(fmt: GdnInTrunkFormat, m_rows: u32) GdnInRouteError!GdnInRoute {
     if (m_rows == 0 or m_rows > MAX_M_ROWS) return error.InvalidShape;
     return switch (fmt) {
-        .hint8 => if (m_rows == 1) .inline_rot_m1 else .rot_and_ab_gemv,
-        .hint4v2, .hint5v2, .hint6v2 => .rot_and_ab_gemv,
+        .hint8, .hint4v2, .hint5v2, .hint6v2 => if (m_rows == 1) .inline_rot_m1 else .rot_and_ab_gemv,
+        .unsupported => error.UnsupportedGdnInFormat,
+    };
+}
+
+/// Single-owner serving policy selecting the Full-Attention `joined_qkvi` route for
+/// `(trunk_format, n_dim, k_dim, m_rows)`. Callers (dispatch and prewarm) MUST consult this
+/// function rather than duplicating `SUPPORTED_ATTN_QKVI_N` or branching on format ad hoc.
+pub fn selectAttnQkviRoute(
+    fmt: GdnInTrunkFormat,
+    n_dim: u32,
+    k_dim: u32,
+    m_rows: u32,
+) GdnInRouteError!AttnQkviRoute {
+    if (m_rows == 0 or m_rows > MAX_M_ROWS) return error.InvalidShape;
+    return switch (fmt) {
+        .hint4v2, .hint5v2, .hint6v2 => if (m_rows == 1 and n_dim == SUPPORTED_ATTN_QKVI_N and k_dim == SUPPORTED_K)
+            .inline_rot_m1
+        else
+            .rot_and_gemv,
+        .hint8 => .rot_and_gemv,
         .unsupported => error.UnsupportedGdnInFormat,
     };
 }
@@ -429,6 +458,87 @@ const GdnInInlineRotFacts = struct {
     b_out: op_contract.ArgFacts,
 };
 
+/// Shared AB-contract + cross-dispatch non-aliasing validator for `ab_only || qkvz_inlrot` pairs.
+fn validateAbAndCrossDisjoint(
+    x: op_contract.ArgFacts,
+    w_ab: op_contract.ArgFacts,
+    qkvz_out: op_contract.ArgFacts,
+    a_out: op_contract.ArgFacts,
+    b_out: op_contract.ArgFacts,
+    gemv_ro_inputs: []const op_contract.ArgFacts,
+) op_contract.Error!void {
+    const ab_facts: op_contract.Facts(AbOnlyArg) = .init(.{
+        .x = x,
+        .w_ab = w_ab,
+        .a_out = a_out,
+        .b_out = b_out,
+    });
+    const va = try op_contract.validate(&AB_ONLY_CONTRACT, .metal, &ab_facts, {});
+    if (va.dims.m_rows != 1) return error.InvalidShape;
+
+    // Cross-dispatch non-aliasing (both kernels run concurrently with no barrier between them).
+    if (try op_contract.overlaps(qkvz_out, w_ab) or
+        try op_contract.overlaps(qkvz_out, a_out) or
+        try op_contract.overlaps(qkvz_out, b_out))
+    {
+        return error.InvalidShape;
+    }
+    for (gemv_ro_inputs) |ro| {
+        if (try op_contract.overlaps(a_out, ro) or try op_contract.overlaps(b_out, ro)) {
+            return error.InvalidShape;
+        }
+    }
+}
+
+/// Shared single-owner `ab_only`-first concurrent launcher for both HINT8 and packed HINT4/5/6v2
+/// `M = 1` GDN-in (`ab_only` FIRST, `qkvz_inlrot` SECOND, zero barrier, atomic FC pre-flight).
+fn encodeGdnInAbFirstPair(
+    comptime require_fc: bool,
+    comptime GemvOp: type,
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    ab_spec: AbOnlySpec,
+    gemv_spec: GemvOp.Spec,
+) GdnInInlineRotDispatchError!GdnInInlineRotM1Result {
+    // Fail closed atomically before the first launch if either half was not prewarmed.
+    if (comptime require_fc) {
+        _ = try requirePreparedAbOnlyParity(dev, cache);
+        _ = try GemvOp.requirePreparedFc(dev, cache, gemv_spec);
+    }
+    // Launch 4-TG `ab_only` FIRST and 768-TG `qkvz` SECOND (0 barrier between them) so `ab_only`
+    // enters wave 1 alongside `qkvz` instead of extending the final wave tail of `qkvz`.
+    const ab_res = try encodeAbOnlyParityImpl(require_fc, dev, cache, enc, ab_spec);
+    const qkvz_res = try GemvOp.encode(require_fc, dev, cache, enc, gemv_spec);
+    return .{ .qkvz = qkvz_res, .ab = ab_res };
+}
+
+const Hint8InlrotGemvOp = struct {
+    const Spec = nax_int8.dispatch.GemvSpec;
+    fn requirePreparedFc(dev: qs.Device, cache: *qs.PipelineCache, s: Spec) nax_int8.dispatch.DispatchError!qs.Pipeline {
+        return nax_int8.dispatch.requirePreparedGemvInlineRotM1Fc(dev, cache, @intCast(s.w_q.shape[0]), @intCast(s.w_q.shape[1]));
+    }
+    fn encode(comptime require_fc: bool, dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, s: Spec) nax_int8.dispatch.DispatchError!nax_int8.dispatch.DispatchResult {
+        return if (comptime require_fc)
+            nax_int8.dispatch.encodeGemvInlineRotM1Fc(dev, cache, enc, s)
+        else
+            nax_int8.dispatch.encodeGemvInlineRotM1(dev, cache, enc, s);
+    }
+};
+
+const HintV2InlrotGemvOp = struct {
+    const Spec = nax_int8.dispatch.HintGemvSpec;
+    fn requirePreparedFc(dev: qs.Device, cache: *qs.PipelineCache, s: Spec) nax_int8.dispatch.DispatchError!qs.Pipeline {
+        return nax_int8.dispatch.requirePreparedHintGemvInlineRotM1Fc(dev, cache, s.format, @intCast(s.w_q.shape[0]), SUPPORTED_K);
+    }
+    fn encode(comptime require_fc: bool, dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, s: Spec) nax_int8.dispatch.DispatchError!nax_int8.dispatch.DispatchResult {
+        return if (comptime require_fc)
+            nax_int8.dispatch.encodeHintGemvInlineRotM1Fc(dev, cache, enc, s)
+        else
+            nax_int8.dispatch.encodeHintGemvInlineRotM1(dev, cache, enc, s);
+    }
+};
+
 fn validateGdnInInlineRotM1Facts(f: GdnInInlineRotFacts) (op_contract.Error || error{UnsupportedGdnInRowCount})!void {
     if (f.x.ndim == 2 and f.x.shape[0] > 1 and f.x.shape[0] <= MAX_M_ROWS) {
         return error.UnsupportedGdnInRowCount;
@@ -443,26 +553,7 @@ fn validateGdnInInlineRotM1Facts(f: GdnInInlineRotFacts) (op_contract.Error || e
     const vg = try op_contract.validate(&nax_int8.dispatch.GEMV_INLROT_M1_CONTRACT, .metal, &gemv_facts, {});
     if (vg.dims.m != 1 or vg.dims.k != SUPPORTED_K) return error.InvalidShape;
 
-    const ab_facts: op_contract.Facts(AbOnlyArg) = .init(.{
-        .x = f.x,
-        .w_ab = f.w_ab,
-        .a_out = f.a_out,
-        .b_out = f.b_out,
-    });
-    const va = try op_contract.validate(&AB_ONLY_CONTRACT, .metal, &ab_facts, {});
-    if (va.dims.m_rows != 1) return error.InvalidShape;
-
-    // Cross-dispatch non-aliasing (both kernels run concurrently with no barrier between them).
-    if (try op_contract.overlaps(f.qkvz_out, f.w_ab) or
-        try op_contract.overlaps(f.qkvz_out, f.a_out) or
-        try op_contract.overlaps(f.qkvz_out, f.b_out) or
-        try op_contract.overlaps(f.a_out, f.w_qkvz_q) or
-        try op_contract.overlaps(f.a_out, f.w_qkvz_s) or
-        try op_contract.overlaps(f.b_out, f.w_qkvz_q) or
-        try op_contract.overlaps(f.b_out, f.w_qkvz_s))
-    {
-        return error.InvalidShape;
-    }
+    try validateAbAndCrossDisjoint(f.x, f.w_ab, f.qkvz_out, f.a_out, f.b_out, &.{ f.w_qkvz_q, f.w_qkvz_s });
 }
 
 /// Prewarms both pipelines for `M = 1` HINT8 `gdn_in` (`nax_int8_gemv_inlrot_i8_b256f_fast1_m1_bf16`
@@ -496,41 +587,23 @@ fn encodeGdnInInlineRotM1Impl(
         .a_out = spec.a_out.facts(),
         .b_out = spec.b_out.facts(),
     });
-    // Fail closed atomically before the first launch if either half was not prewarmed.
-    if (comptime require_fc) {
-        _ = try requirePreparedAbOnlyParity(dev, cache);
-        _ = try nax_int8.dispatch.requirePreparedGemvInlineRotM1Fc(
-            dev,
-            cache,
-            @intCast(spec.w_q.shape[0]),
-            @intCast(spec.w_q.shape[1]),
-        );
-    }
-    // Launch 4-TG `ab_only` FIRST and `qkvz` SECOND (0 barrier between them) so `ab_only` runs
-    // inside wave 1 alongside `qkvz` instead of hanging off the wave-10 tail of `qkvz`.
-    const ab_res = try encodeAbOnlyParityImpl(require_fc, dev, cache, enc, .{
+    return encodeGdnInAbFirstPair(require_fc, Hint8InlrotGemvOp, dev, cache, enc, .{
         .x = spec.x,
         .w_ab = spec.w_ab,
         .a_out = spec.a_out,
         .b_out = spec.b_out,
-    });
-    const gemv_spec: nax_int8.dispatch.GemvSpec = .{
+    }, .{
         .x_in = spec.x,
         .w_q = spec.w_q,
         .w_s = spec.w_s,
         .y_out = spec.qkvz_out,
-    };
-    const qkvz_res = if (comptime require_fc)
-        try nax_int8.dispatch.encodeGemvInlineRotM1Fc(dev, cache, enc, gemv_spec)
-    else
-        try nax_int8.dispatch.encodeGemvInlineRotM1(dev, cache, enc, gemv_spec);
-    return .{ .qkvz = qkvz_res, .ab = ab_res };
+    });
 }
 
 /// Fail-closed single-entry `M = 1` HINT8 `gdn_in` encoder (prewarmed FC path).
-/// Atomically validates both contracts and cross-dispatch non-aliasing, then encodes inline-FWHT
-/// `in_proj_qkvz` (`fast1`, `BN=16`) and 4-TG `gdn_ab_only_parity_2048_32_bf16` concurrently on
-/// `enc` with zero barrier between them and zero `x_rot` write.
+/// Atomically validates both contracts and cross-dispatch non-aliasing, then encodes 4-TG
+/// `gdn_ab_only_parity_2048_32_bf16` FIRST and inline-FWHT `in_proj_qkvz` (`fast1`, `BN=16`)
+/// SECOND concurrently on `enc` with zero barrier between them and zero `x_rot` write.
 /// Caller MUST issue `enc.memoryBarrierBuffers()` before downstream `GdnStepSplit4` reads
 /// `qkvz_out`, `a_out`, or `b_out`.
 pub fn encodeGdnInInlineRotM1Fc(
@@ -551,6 +624,134 @@ pub fn encodeGdnInInlineRotM1(
     spec: GdnInInlineRotM1Spec,
 ) GdnInInlineRotDispatchError!GdnInInlineRotM1Result {
     return encodeGdnInInlineRotM1Impl(false, dev, cache, enc, spec);
+}
+
+// ============================================================================
+// Single-entry M=1 Packed-Trunk HINT4v2/HINT5v2/HINT6v2 GDN-in
+// (`ab_only` FIRST -> `inlrot_hint{4,5,6}v2_fast1` SECOND, zero barrier)
+// ============================================================================
+
+pub const GdnInHintInlineRotM1Spec = struct {
+    /// Packed trunk format (`.hint4v2_s16d16`, `.hint5v2_s16d16`, `.hint6v2_s16d16`).
+    format: nax_int8.HintPromptFormat,
+    /// Unrotated input activations `[1, 2048]`, BF16, row-contiguous, 16-byte aligned.
+    x: qs.Tensor,
+    /// Packed `b256-plane` joined `in_proj_qkvz` weights `[N, 2048 * bits / 8]`, `uint8`, 16-byte aligned.
+    w_q: qs.Tensor,
+    /// Row-major micro-scale selectors `[N, 128]`, `uint8`, 16-byte aligned.
+    w_ms: qs.Tensor,
+    /// Per-256-block FP32 scales `[8, N]`, row-contiguous, 4-byte aligned.
+    w_s: qs.Tensor,
+    /// Pre-transposed joined `a`/`b` weights `[2048, 64]`, BF16, row-contiguous.
+    w_ab: qs.Tensor,
+    /// Projected `qkvz` output `[1, N]`, BF16, row-contiguous, non-aliasing.
+    qkvz_out: qs.Tensor,
+    /// Projected `a` output `[1, 1, 32]`, BF16, row-contiguous, non-aliasing.
+    a_out: qs.Tensor,
+    /// Projected `b` output `[1, 1, 32]`, BF16, row-contiguous, non-aliasing.
+    b_out: qs.Tensor,
+};
+
+const GdnInHintInlineRotFacts = struct {
+    format: nax_int8.HintPromptFormat,
+    x: op_contract.ArgFacts,
+    w_qkvz_q: op_contract.ArgFacts,
+    w_qkvz_ms: op_contract.ArgFacts,
+    w_qkvz_s: op_contract.ArgFacts,
+    w_ab: op_contract.ArgFacts,
+    qkvz_out: op_contract.ArgFacts,
+    a_out: op_contract.ArgFacts,
+    b_out: op_contract.ArgFacts,
+};
+
+fn validateGdnInHintInlineRotM1Facts(f: GdnInHintInlineRotFacts) (op_contract.Error || error{UnsupportedGdnInRowCount})!void {
+    if (f.x.ndim == 2 and f.x.shape[0] > 1 and f.x.shape[0] <= MAX_M_ROWS) {
+        return error.UnsupportedGdnInRowCount;
+    }
+
+    const gemv_facts: op_contract.Facts(nax_int8.dispatch.HintGemvArg) = .init(.{
+        .x_in = f.x,
+        .w_q = f.w_qkvz_q,
+        .w_ms = f.w_qkvz_ms,
+        .w_s = f.w_qkvz_s,
+        .y_out = f.qkvz_out,
+    });
+    const vg = try op_contract.validate(&nax_int8.dispatch.HINT_GEMV_INLROT_M1_CONTRACT, .metal, &gemv_facts, f.format);
+    if (vg.dims.m != 1 or vg.dims.k != SUPPORTED_K) return error.InvalidShape;
+
+    try validateAbAndCrossDisjoint(f.x, f.w_ab, f.qkvz_out, f.a_out, f.b_out, &.{ f.w_qkvz_q, f.w_qkvz_ms, f.w_qkvz_s });
+}
+
+/// Prewarms both pipelines for `M = 1` packed-trunk `HINT4v2`/`HINT5v2`/`HINT6v2` `gdn_in`
+/// (`gdn_ab_only_parity_2048_32_bf16` + `nax_int8_gemv_inlrot_hint{4,5,6}v2_b256f_fast1_m1_bf16`
+/// specialized on `(n_qkvz, k_dim)`).
+pub fn prewarmGdnInHintInlineRotM1Fc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    fmt: nax_int8.HintPromptFormat,
+    n_qkvz: u32,
+    k_dim: u32,
+) GdnInInlineRotDispatchError!void {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    if (k_dim != SUPPORTED_K) return error.InvalidShape;
+    _ = try nax_int8.dispatch.prewarmHintGemvInlineRotM1Fc(dev, cache, fmt, n_qkvz, k_dim);
+    _ = try prewarmAbOnlyParity(dev, cache);
+}
+
+fn encodeGdnInHintInlineRotM1Impl(
+    comptime require_fc: bool,
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: GdnInHintInlineRotM1Spec,
+) GdnInInlineRotDispatchError!GdnInInlineRotM1Result {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    try validateGdnInHintInlineRotM1Facts(.{
+        .format = spec.format,
+        .x = spec.x.facts(),
+        .w_qkvz_q = spec.w_q.facts(),
+        .w_qkvz_ms = spec.w_ms.facts(),
+        .w_qkvz_s = spec.w_s.facts(),
+        .w_ab = spec.w_ab.facts(),
+        .qkvz_out = spec.qkvz_out.facts(),
+        .a_out = spec.a_out.facts(),
+        .b_out = spec.b_out.facts(),
+    });
+    return encodeGdnInAbFirstPair(require_fc, HintV2InlrotGemvOp, dev, cache, enc, .{
+        .x = spec.x,
+        .w_ab = spec.w_ab,
+        .a_out = spec.a_out,
+        .b_out = spec.b_out,
+    }, .{
+        .format = spec.format,
+        .x_in = spec.x,
+        .w_q = spec.w_q,
+        .w_ms = spec.w_ms,
+        .w_s = spec.w_s,
+        .y_out = spec.qkvz_out,
+    });
+}
+
+/// Fail-closed single-entry `M = 1` packed-trunk `HINT4v2`/`HINT5v2`/`HINT6v2` `gdn_in` encoder
+/// (prewarmed FC path). Shares the exact `encodeGdnInAbFirstPair` launcher with HINT8.
+pub fn encodeGdnInHintInlineRotM1Fc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: GdnInHintInlineRotM1Spec,
+) GdnInInlineRotDispatchError!GdnInInlineRotM1Result {
+    return encodeGdnInHintInlineRotM1Impl(true, dev, cache, enc, spec);
+}
+
+/// Unspecialized runtime-Params single-entry `M = 1` packed-trunk `HINT4v2`/`HINT5v2`/`HINT6v2`
+/// `gdn_in` encoder (for tests and callers without model-fixed FC prewarm).
+pub fn encodeGdnInHintInlineRotM1(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: GdnInHintInlineRotM1Spec,
+) GdnInInlineRotDispatchError!GdnInInlineRotM1Result {
+    return encodeGdnInHintInlineRotM1Impl(false, dev, cache, enc, spec);
 }
 
 test "gdn/rot_and_ab: comptime ABI slots and fail-closed contract" {
@@ -644,12 +845,9 @@ test "gdn/rot_and_ab: comptime ABI slots and fail-closed contract" {
     try validateGdnInInlineRotM1Facts(same_arena);
 
     // Single-owner `selectGdnInRoute` policy pinning:
-    try std.testing.expectEqual(GdnInRoute.inline_rot_m1, try selectGdnInRoute(.hint8, 1));
-    for ([_]u32{ 2, 4, 8, MAX_M_ROWS }) |m| {
-        try std.testing.expectEqual(GdnInRoute.rot_and_ab_gemv, try selectGdnInRoute(.hint8, m));
-    }
-    for ([_]GdnInTrunkFormat{ .hint4v2, .hint5v2, .hint6v2 }) |fmt| {
-        for ([_]u32{ 1, 2, 8, MAX_M_ROWS }) |m| {
+    for ([_]GdnInTrunkFormat{ .hint8, .hint4v2, .hint5v2, .hint6v2 }) |fmt| {
+        try std.testing.expectEqual(GdnInRoute.inline_rot_m1, try selectGdnInRoute(fmt, 1));
+        for ([_]u32{ 2, 4, 8, MAX_M_ROWS }) |m| {
             try std.testing.expectEqual(GdnInRoute.rot_and_ab_gemv, try selectGdnInRoute(fmt, m));
         }
     }
@@ -657,4 +855,54 @@ test "gdn/rot_and_ab: comptime ABI slots and fail-closed contract" {
     try std.testing.expectError(error.InvalidShape, selectGdnInRoute(.hint8, MAX_M_ROWS + 1));
     try std.testing.expectError(error.UnsupportedGdnInFormat, selectGdnInRoute(.unsupported, 1));
     try std.testing.expectError(error.UnsupportedGdnInFormat, selectGdnInRoute(.unsupported, 4));
+
+    // Single-owner `selectAttnQkviRoute` policy pinning:
+    for ([_]GdnInTrunkFormat{ .hint4v2, .hint5v2, .hint6v2 }) |fmt| {
+        try std.testing.expectEqual(AttnQkviRoute.inline_rot_m1, try selectAttnQkviRoute(fmt, SUPPORTED_ATTN_QKVI_N, SUPPORTED_K, 1));
+        try std.testing.expectEqual(AttnQkviRoute.rot_and_gemv, try selectAttnQkviRoute(fmt, SUPPORTED_ATTN_QKVI_N, SUPPORTED_K, 2));
+        try std.testing.expectEqual(AttnQkviRoute.rot_and_gemv, try selectAttnQkviRoute(fmt, 2048, SUPPORTED_K, 1));
+        try std.testing.expectEqual(AttnQkviRoute.rot_and_gemv, try selectAttnQkviRoute(fmt, SUPPORTED_ATTN_QKVI_N, 4096, 1));
+    }
+    try std.testing.expectEqual(AttnQkviRoute.rot_and_gemv, try selectAttnQkviRoute(.hint8, SUPPORTED_ATTN_QKVI_N, SUPPORTED_K, 1));
+    try std.testing.expectError(error.InvalidShape, selectAttnQkviRoute(.hint4v2, SUPPORTED_ATTN_QKVI_N, SUPPORTED_K, 0));
+    try std.testing.expectError(error.UnsupportedGdnInFormat, selectAttnQkviRoute(.unsupported, SUPPORTED_ATTN_QKVI_N, SUPPORTED_K, 1));
+
+    // Single-entry M=1 packed-trunk HINT4v2/HINT5v2/HINT6v2 GDN-in validation + aliasing refusals.
+    for ([_]nax_int8.HintPromptFormat{ .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
+        const w_cols = fmt.weightBytesPerRow(2048);
+        const ms_cols = fmt.msLastDim(2048);
+        const hint_ok: GdnInHintInlineRotFacts = .{
+            .format = fmt,
+            .x = common.makeFakeFacts(&.{ 1, 2048 }, .bfloat16, 1),
+            .w_qkvz_q = common.makeFakeFacts(&.{ 12288, w_cols }, .uint8, 2),
+            .w_qkvz_ms = common.makeFakeFacts(&.{ 12288, ms_cols }, .uint8, 3),
+            .w_qkvz_s = common.makeFakeFacts(&.{ 8, 12288 }, .float32, 4),
+            .w_ab = common.makeFakeFacts(&.{ 2048, 64 }, .bfloat16, 5),
+            .qkvz_out = common.makeFakeFacts(&.{ 1, 12288 }, .bfloat16, 6),
+            .a_out = common.makeFakeFacts(&.{ 1, 1, 32 }, .bfloat16, 7),
+            .b_out = common.makeFakeFacts(&.{ 1, 1, 32 }, .bfloat16, 8),
+        };
+        try validateGdnInHintInlineRotM1Facts(hint_ok);
+
+        // M = 2 refused with named error.
+        var hint_m2 = hint_ok;
+        hint_m2.x = common.makeFakeFacts(&.{ 2, 2048 }, .bfloat16, 1);
+        hint_m2.qkvz_out = common.makeFakeFacts(&.{ 2, 12288 }, .bfloat16, 6);
+        hint_m2.a_out = common.makeFakeFacts(&.{ 1, 2, 32 }, .bfloat16, 7);
+        hint_m2.b_out = common.makeFakeFacts(&.{ 1, 2, 32 }, .bfloat16, 8);
+        try std.testing.expectError(error.UnsupportedGdnInRowCount, validateGdnInHintInlineRotM1Facts(hint_m2));
+
+        // Cross-dispatch aliasing: a_out overlaps w_qkvz_ms.
+        var hint_alias = hint_ok;
+        hint_alias.a_out = common.makeFakeFacts(&.{ 1, 1, 32 }, .bfloat16, 3);
+        try std.testing.expectError(error.InvalidShape, validateGdnInHintInlineRotM1Facts(hint_alias));
+
+        // Disjoint sub-views in same arena buffer pass.
+        var hint_arena = hint_ok;
+        hint_arena.a_out = common.makeFakeFacts(&.{ 1, 1, 32 }, .bfloat16, 6);
+        hint_arena.a_out.byte_offset = 12288 * 2;
+        hint_arena.b_out = common.makeFakeFacts(&.{ 1, 1, 32 }, .bfloat16, 6);
+        hint_arena.b_out.byte_offset = 12288 * 2 + 64;
+        try validateGdnInHintInlineRotM1Facts(hint_arena);
+    }
 }

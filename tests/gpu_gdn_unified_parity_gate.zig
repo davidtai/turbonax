@@ -17,8 +17,10 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const gdn = @import("turbonax_gdn");
 const nax_int8 = @import("turbonax_nax_int8");
+const quant = @import("turbonax_quant");
 const sign_lut = @import("v1_sign_lut");
 const harness = @import("gpu_gate_harness.zig");
+const oracle = @import("hint_v2_test_oracle.zig");
 const n4 = @import("n4_sha256_fixture.zig");
 
 const HK: usize = gdn.graphs.SUPPORTED_HK; // 16
@@ -3715,4 +3717,613 @@ test "gpu-gdn-unified-parity: decode_1disp_tl1 0-ULP vs step_split4_2disp (serve
         }
     }
     std.debug.print("[GDN-UNIFIED] PASS GdnDecode1DispCore TL=1 (served, standalone, in-place, NaN/Inf, row-invariance, 2/2 mutants, route-2disp TL8+TL1)\n", .{});
+}
+
+// ============================================================================
+// 11. M=1 Packed-Trunk HINT4v2 / HINT5v2 / HINT6v2 Inline-FWHT GDN-in & Attn QKVI:
+//     - Fail-closed prewarm atomicity (`PipelineNotPrepared`, `rt_jit == 0`)
+//     - Exact 0-ULP vs served (`encodeRotAndAbParity` -> barrier -> `encodeHintGemvFc`)
+//       and vs independent CPU reference (`cpuGdnInHint8Ref` on `#301`-decoded int8)
+//     - Shapes: GDN `12288x2048`, Attn QKVI `9856x2048`, tail `259x2048`
+//     - Edge values: canceling sums, all `-0.0`, `qNaN`/`+Inf`/`-Inf`
+// ============================================================================
+
+fn fillPackedFwhtOrderProbe(
+    fmt: oracle.HintPromptFormat,
+    xu: []u16,
+    w_q_h: []u8,
+    w_ms: []u8,
+    w_q_i8: []i8,
+    n_edge: usize,
+    k_dim: usize,
+) void {
+    @memset(xu, 0);
+    for (0..k_dim / 256) |blk| {
+        const base = blk * 256;
+        const big: f32 = 65536.0;
+        const small: f32 = 1.0 / 512.0;
+        const s0: f32 = if (sign_lut.splitmixSignBit(@intCast(base + 0)) != 0) -1.0 else 1.0;
+        const s1: f32 = if (sign_lut.splitmixSignBit(@intCast(base + 1)) != 0) -1.0 else 1.0;
+        const s128: f32 = if (sign_lut.splitmixSignBit(@intCast(base + 128)) != 0) -1.0 else 1.0;
+        const s129: f32 = if (sign_lut.splitmixSignBit(@intCast(base + 129)) != 0) -1.0 else 1.0;
+        xu[base + 0] = f32ToBf16Bits(s0 * big);
+        xu[base + 128] = f32ToBf16Bits(s128 * (-big));
+        xu[base + 1] = f32ToBf16Bits(s1 * small);
+        xu[base + 129] = f32ToBf16Bits(s129 * small);
+    }
+    // Find an exact zero `(sel, code)` in `#301` tables so upper half `k in [128..256)`
+    // is genuinely zeroed in the packed `w_q_h`/`w_ms` bytes seen by GPU AND decoded `w_q_i8`.
+    const nc = oracle.numCodes(fmt);
+    var zero_sel: u8 = 0;
+    var zero_code: u8 = 0;
+    var found_zero = false;
+    outer: for (0..256) |sel| {
+        for (0..nc) |code| {
+            if (oracle.cpuHintLevelI8(fmt, sel, code) == 0) {
+                zero_sel = @intCast(sel);
+                zero_code = @intCast(code);
+                found_zero = true;
+                break :outer;
+            }
+        }
+    }
+    std.debug.assert(found_zero);
+    const row_b: usize = fmt.weightBytesPerRow(@intCast(k_dim));
+    const chunks16: usize = k_dim / 16;
+    for (0..n_edge / 2) |n| {
+        const w_row = w_q_h[n * row_b ..][0..row_b];
+        const m_row = w_ms[n * chunks16 ..][0..chunks16];
+        for (0..k_dim / 256) |blk| {
+            for (8..16) |lk| {
+                m_row[blk * 16 + lk] = zero_sel;
+            }
+            for (128..256) |j| {
+                oracle.writePackedCode(fmt, w_row, blk * 256 + j, zero_code);
+            }
+        }
+    }
+    oracle.decodePackedRowMajorToI8(fmt, w_q_h, w_ms, n_edge, k_dim, w_q_i8);
+}
+
+test "gpu-gdn-unified-parity: packed-trunk HINT4v2/5v2/6v2 inline-FWHT M=1 0-ULP vs served + CPU ref + edge values + mutants" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (!isMetal(&ctx)) return error.SkipZigTest;
+
+    var arena = try ctx.createArena(128 * 1024 * 1024);
+    defer arena.deinit();
+
+    const shapes = [_]struct { name: []const u8, n: usize, seed: u64, is_gdn: bool }{
+        .{ .name = "gdn_12288", .n = 12288, .seed = 21100, .is_gdn = true },
+        .{ .name = "attn_9856", .n = 9856, .seed = 21200, .is_gdn = false },
+        .{ .name = "tail_259", .n = 259, .seed = 21300, .is_gdn = true },
+    };
+
+    for (oracle.ALL_TRUNK_FMTS, 0..) |fmt, fi| {
+        const row_b: usize = fmt.weightBytesPerRow(K_DIM);
+        const ms_c: usize = fmt.msLastDim(K_DIM);
+        const nb_i: i32 = @intCast(K_DIM / 256);
+
+        for (shapes) |sh| {
+            try arena.reset();
+            const n_i: i32 = @intCast(sh.n);
+            const seed = sh.seed + @as(u64, fi) * 1000;
+
+            const x = try arena.allocTensor(&.{ 1, @intCast(K_DIM) }, .bfloat16);
+            const w_q_h = try arena.allocTensor(&.{ n_i, @intCast(row_b) }, .uint8);
+            const w_ms = try arena.allocTensor(&.{ n_i, @intCast(ms_c) }, .uint8);
+            const w_q_i8 = try arena.allocTensor(&.{ n_i, @intCast(K_DIM) }, .int8);
+            const w_s = try arena.allocTensor(&.{ nb_i, n_i }, .float32);
+            const w_ab = try arena.allocTensor(&.{ @intCast(K_DIM), @intCast(2 * HV) }, .bfloat16);
+
+            fillBf16Rand(x.hostSlice(u16).?, seed + 1, 1.25);
+            oracle.fillAndDecodeRowMajor(fmt, w_q_h.hostSlice(u8).?, w_ms.hostSlice(u8).?, sh.n, K_DIM, w_q_i8.hostSlice(i8).?, seed + 2);
+            fillF32Scales(w_s.hostSlice(f32).?, seed + 3);
+            fillBf16Rand(w_ab.hostSlice(u16).?, seed + 4, 0.85);
+
+            const ref_x_rot = try arena.allocTensor(&.{ 1, @intCast(K_DIM) }, .bfloat16);
+            const ref_qkvz = try harness.allocGuardedTensor(&arena, &.{ 1, n_i }, .bfloat16, false);
+            const ref_a = try harness.allocGuardedTensor(&arena, &.{ 1, 1, @intCast(HV) }, .bfloat16, false);
+            const ref_b = try harness.allocGuardedTensor(&arena, &.{ 1, 1, @intCast(HV) }, .bfloat16, false);
+
+            const rt_qkvz = try harness.allocGuardedTensor(&arena, &.{ 1, n_i }, .bfloat16, true);
+            const rt_a = try harness.allocGuardedTensor(&arena, &.{ 1, 1, @intCast(HV) }, .bfloat16, true);
+            const rt_b = try harness.allocGuardedTensor(&arena, &.{ 1, 1, @intCast(HV) }, .bfloat16, true);
+
+            const fc_qkvz = try harness.allocGuardedTensor(&arena, &.{ 1, n_i }, .bfloat16, true);
+            const fc_a = try harness.allocGuardedTensor(&arena, &.{ 1, 1, @intCast(HV) }, .bfloat16, true);
+            const fc_b = try harness.allocGuardedTensor(&arena, &.{ 1, 1, @intCast(HV) }, .bfloat16, true);
+
+            if (sh.is_gdn and sh.n == 12288) {
+                // Fail-closed atomicity: neither, GEMV-only, or AB-only prewarmed -> PipelineNotPrepared (0 compiles).
+                var empty_cache = qs.PipelineCache.init(allocator);
+                defer empty_cache.deinit();
+                const j0 = ctx.dev.runtimeCompileCount();
+                {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginComputeConcurrent();
+                    try std.testing.expectError(error.PipelineNotPrepared, gdn.encodeGdnInHintInlineRotM1Fc(ctx.dev, &empty_cache, &enc, .{
+                        .format = fmt,
+                        .x = x,
+                        .w_q = w_q_h,
+                        .w_ms = w_ms,
+                        .w_s = w_s,
+                        .w_ab = w_ab,
+                        .qkvz_out = fc_qkvz.view,
+                        .a_out = fc_a.view,
+                        .b_out = fc_b.view,
+                    }));
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                    try std.testing.expectEqual(j0, ctx.dev.runtimeCompileCount());
+                }
+                {
+                    var gemv_only = qs.PipelineCache.init(allocator);
+                    defer gemv_only.deinit();
+                    const pso = try nax_int8.prewarmHintGemvInlineRotM1Fc(ctx.dev, &gemv_only, fmt, @intCast(sh.n), @intCast(K_DIM));
+                    std.debug.print("[HINT-INLROT] {s} PSO max_tg_threads={d} simd_width={d}\n", .{ @tagName(fmt), pso.max_tg_threads, pso.simd_width });
+                    const j1 = ctx.dev.runtimeCompileCount();
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginComputeConcurrent();
+                    try std.testing.expectError(error.PipelineNotPrepared, gdn.encodeGdnInHintInlineRotM1Fc(ctx.dev, &gemv_only, &enc, .{
+                        .format = fmt,
+                        .x = x,
+                        .w_q = w_q_h,
+                        .w_ms = w_ms,
+                        .w_s = w_s,
+                        .w_ab = w_ab,
+                        .qkvz_out = fc_qkvz.view,
+                        .a_out = fc_a.view,
+                        .b_out = fc_b.view,
+                    }));
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                    try std.testing.expectEqual(j1, ctx.dev.runtimeCompileCount());
+                }
+                {
+                    var ab_only = qs.PipelineCache.init(allocator);
+                    defer ab_only.deinit();
+                    _ = try gdn.prewarmAbOnlyParity(ctx.dev, &ab_only);
+                    const j2 = ctx.dev.runtimeCompileCount();
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginComputeConcurrent();
+                    try std.testing.expectError(error.PipelineNotPrepared, gdn.encodeGdnInHintInlineRotM1Fc(ctx.dev, &ab_only, &enc, .{
+                        .format = fmt,
+                        .x = x,
+                        .w_q = w_q_h,
+                        .w_ms = w_ms,
+                        .w_s = w_s,
+                        .w_ab = w_ab,
+                        .qkvz_out = fc_qkvz.view,
+                        .a_out = fc_a.view,
+                        .b_out = fc_b.view,
+                    }));
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                    try std.testing.expectEqual(j2, ctx.dev.runtimeCompileCount());
+                }
+            }
+
+            // Prewarm served reference + inline-FWHT FC pipelines.
+            _ = try nax_int8.prewarmHintGemvFc(ctx.dev, &ctx.pipelines, fmt, 1, @intCast(sh.n), @intCast(K_DIM), .bfloat16);
+            if (sh.is_gdn) {
+                try gdn.prewarmGdnInHintInlineRotM1Fc(ctx.dev, &ctx.pipelines, fmt, @intCast(sh.n), @intCast(K_DIM));
+            } else {
+                _ = try nax_int8.prewarmHintGemvInlineRotM1Fc(ctx.dev, &ctx.pipelines, fmt, @intCast(sh.n), @intCast(K_DIM));
+            }
+
+            // Served reference (GDN: `encodeRotAndAbParity`; Attn: `quant.encodeHint8Rot`) + RT path.
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginComputeConcurrent();
+                if (sh.is_gdn) {
+                    _ = try gdn.encodeRotAndAbParity(ctx.dev, &ctx.pipelines, &enc, .{
+                        .x = x,
+                        .w_ab = w_ab,
+                        .x_rot = ref_x_rot,
+                        .a_out = ref_a.view,
+                        .b_out = ref_b.view,
+                    });
+                } else {
+                    _ = try quant.encodeHint8Rot(ctx.dev, &ctx.pipelines, &enc, .{
+                        .x = x,
+                        .x_rot = ref_x_rot,
+                    });
+                }
+                enc.memoryBarrierBuffers();
+                _ = try nax_int8.encodeHintGemvFc(ctx.dev, &ctx.pipelines, &enc, .{
+                    .format = fmt,
+                    .x_in = ref_x_rot,
+                    .w_q = w_q_h,
+                    .w_ms = w_ms,
+                    .w_s = w_s,
+                    .y_out = ref_qkvz.view,
+                });
+                if (sh.is_gdn) {
+                    _ = try gdn.encodeGdnInHintInlineRotM1(ctx.dev, &ctx.pipelines, &enc, .{
+                        .format = fmt,
+                        .x = x,
+                        .w_q = w_q_h,
+                        .w_ms = w_ms,
+                        .w_s = w_s,
+                        .w_ab = w_ab,
+                        .qkvz_out = rt_qkvz.view,
+                        .a_out = rt_a.view,
+                        .b_out = rt_b.view,
+                    });
+                } else {
+                    _ = try nax_int8.encodeHintGemvInlineRotM1(ctx.dev, &ctx.pipelines, &enc, .{
+                        .format = fmt,
+                        .x_in = x,
+                        .w_q = w_q_h,
+                        .w_ms = w_ms,
+                        .w_s = w_s,
+                        .y_out = rt_qkvz.view,
+                    });
+                }
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+
+            // FC path MUST execute with `rt_jit == 0`!
+            {
+                const j_fc = ctx.dev.runtimeCompileCount();
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginComputeConcurrent();
+                if (sh.is_gdn) {
+                    const res = try gdn.encodeGdnInHintInlineRotM1Fc(ctx.dev, &ctx.pipelines, &enc, .{
+                        .format = fmt,
+                        .x = x,
+                        .w_q = w_q_h,
+                        .w_ms = w_ms,
+                        .w_s = w_s,
+                        .w_ab = w_ab,
+                        .qkvz_out = fc_qkvz.view,
+                        .a_out = fc_a.view,
+                        .b_out = fc_b.view,
+                    });
+                    try std.testing.expectEqual(@as(u32, @intCast((sh.n + 15) / 16)), res.qkvz.grid[0]);
+                    try std.testing.expectEqual([3]u32{ 4, 1, 1 }, res.ab.grid);
+                } else {
+                    const res = try nax_int8.encodeHintGemvInlineRotM1Fc(ctx.dev, &ctx.pipelines, &enc, .{
+                        .format = fmt,
+                        .x_in = x,
+                        .w_q = w_q_h,
+                        .w_ms = w_ms,
+                        .w_s = w_s,
+                        .y_out = fc_qkvz.view,
+                    });
+                    try std.testing.expectEqual(@as(u32, @intCast((sh.n + 15) / 16)), res.grid[0]);
+                }
+                enc.end();
+                _ = try cb.commitAndWait();
+                try std.testing.expectEqual(j_fc, ctx.dev.runtimeCompileCount());
+            }
+
+            try harness.assertGuardTailUntouched(rt_qkvz);
+            try harness.assertGuardTailUntouched(fc_qkvz);
+            if (sh.is_gdn) {
+                try harness.assertGuardTailUntouched(rt_a);
+                try harness.assertGuardTailUntouched(rt_b);
+                try harness.assertGuardTailUntouched(fc_a);
+                try harness.assertGuardTailUntouched(fc_b);
+                const pairs = [_]harness.OutputPair{
+                    .{ .name = "rt.qkvz", .v1 = ref_qkvz, .v2 = rt_qkvz },
+                    .{ .name = "rt.a", .v1 = ref_a, .v2 = rt_a },
+                    .{ .name = "rt.b", .v1 = ref_b, .v2 = rt_b },
+                    .{ .name = "fc.qkvz", .v1 = ref_qkvz, .v2 = fc_qkvz },
+                    .{ .name = "fc.a", .v1 = ref_a, .v2 = fc_a },
+                    .{ .name = "fc.b", .v1 = ref_b, .v2 = fc_b },
+                };
+                try harness.verifyAllOutputsExact(&pairs, sh.name);
+            } else {
+                const pairs = [_]harness.OutputPair{
+                    .{ .name = "rt.qkvi", .v1 = ref_qkvz, .v2 = rt_qkvz },
+                    .{ .name = "fc.qkvi", .v1 = ref_qkvz, .v2 = fc_qkvz },
+                };
+                try harness.verifyAllOutputsExact(&pairs, sh.name);
+            }
+
+            // Independent CPU reference on `#301`-decoded int8 weights: exact 0-ULP!
+            const cpu_qkvz = try allocator.alloc(u16, sh.n);
+            defer allocator.free(cpu_qkvz);
+            var cpu_a: [HV]u16 = undefined;
+            var cpu_b: [HV]u16 = undefined;
+            cpuGdnInHint8Ref(x.hostSlice(u16).?, w_q_i8.hostSlice(i8).?, w_s.hostSlice(f32).?, w_ab.hostSlice(u16).?, sh.n, cpu_qkvz, &cpu_a, &cpu_b);
+            try std.testing.expectEqualSlices(u16, cpu_qkvz, fc_qkvz.view.hostSlice(u16).?);
+            if (sh.is_gdn) {
+                try std.testing.expectEqualSlices(u16, &cpu_a, fc_a.view.hostSlice(u16).?);
+                try std.testing.expectEqualSlices(u16, &cpu_b, fc_b.view.hostSlice(u16).?);
+            }
+        }
+
+        // Edge values (N=64): packed canceling sums (+ CPU ref), all -0.0, and qNaN/+Inf/-Inf.
+        const n_edge: usize = 64;
+        for ([_]u8{ 0, 1, 2 }) |edge_case| {
+            try arena.reset();
+            const x = try arena.allocTensor(&.{ 1, @intCast(K_DIM) }, .bfloat16);
+            const w_q_h = try arena.allocTensor(&.{ @intCast(n_edge), @intCast(row_b) }, .uint8);
+            const w_ms = try arena.allocTensor(&.{ @intCast(n_edge), @intCast(ms_c) }, .uint8);
+            const w_q_i8 = try arena.allocTensor(&.{ @intCast(n_edge), @intCast(K_DIM) }, .int8);
+            const w_s = try arena.allocTensor(&.{ nb_i, @intCast(n_edge) }, .float32);
+            const w_ab = try arena.allocTensor(&.{ @intCast(K_DIM), @intCast(2 * HV) }, .bfloat16);
+
+            oracle.fillAndDecodeRowMajor(fmt, w_q_h.hostSlice(u8).?, w_ms.hostSlice(u8).?, n_edge, K_DIM, w_q_i8.hostSlice(i8).?, 31000 + fi * 10 + edge_case);
+            fillF32Scales(w_s.hostSlice(f32).?, 32000 + fi * 10 + edge_case);
+            fillBf16Rand(w_ab.hostSlice(u16).?, 33000 + fi * 10 + edge_case, 0.5);
+
+            const xu = x.hostSlice(u16).?;
+            if (edge_case == 0) {
+                fillPackedFwhtOrderProbe(fmt, xu, w_q_h.hostSlice(u8).?, w_ms.hostSlice(u8).?, w_q_i8.hostSlice(i8).?, n_edge, K_DIM);
+            } else if (edge_case == 1) {
+                @memset(xu, 0x8000); // all -0.0
+            } else {
+                fillBf16Rand(xu, 34000 + fi, 0.8);
+                xu[7] = 0x7FC0; // qNaN
+                xu[256 + 13] = 0x7F80; // +Inf
+                xu[512 + 29] = 0xFF80; // -Inf
+            }
+
+            const ref_x_rot = try arena.allocTensor(&.{ 1, @intCast(K_DIM) }, .bfloat16);
+            const ref_qkvz = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(n_edge) }, .bfloat16, false);
+            const ref_a = try harness.allocGuardedTensor(&arena, &.{ 1, 1, @intCast(HV) }, .bfloat16, false);
+            const ref_b = try harness.allocGuardedTensor(&arena, &.{ 1, 1, @intCast(HV) }, .bfloat16, false);
+            const fc_qkvz = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(n_edge) }, .bfloat16, true);
+            const fc_a = try harness.allocGuardedTensor(&arena, &.{ 1, 1, @intCast(HV) }, .bfloat16, true);
+            const fc_b = try harness.allocGuardedTensor(&arena, &.{ 1, 1, @intCast(HV) }, .bfloat16, true);
+
+            _ = try nax_int8.prewarmHintGemvFc(ctx.dev, &ctx.pipelines, fmt, 1, @intCast(n_edge), @intCast(K_DIM), .bfloat16);
+            try gdn.prewarmGdnInHintInlineRotM1Fc(ctx.dev, &ctx.pipelines, fmt, @intCast(n_edge), @intCast(K_DIM));
+
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginComputeConcurrent();
+            _ = try gdn.encodeRotAndAbParity(ctx.dev, &ctx.pipelines, &enc, .{
+                .x = x,
+                .w_ab = w_ab,
+                .x_rot = ref_x_rot,
+                .a_out = ref_a.view,
+                .b_out = ref_b.view,
+            });
+            enc.memoryBarrierBuffers();
+            _ = try nax_int8.encodeHintGemvFc(ctx.dev, &ctx.pipelines, &enc, .{
+                .format = fmt,
+                .x_in = ref_x_rot,
+                .w_q = w_q_h,
+                .w_ms = w_ms,
+                .w_s = w_s,
+                .y_out = ref_qkvz.view,
+            });
+            _ = try gdn.encodeGdnInHintInlineRotM1Fc(ctx.dev, &ctx.pipelines, &enc, .{
+                .format = fmt,
+                .x = x,
+                .w_q = w_q_h,
+                .w_ms = w_ms,
+                .w_s = w_s,
+                .w_ab = w_ab,
+                .qkvz_out = fc_qkvz.view,
+                .a_out = fc_a.view,
+                .b_out = fc_b.view,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const pairs = [_]harness.OutputPair{
+                .{ .name = "edge.qkvz", .v1 = ref_qkvz, .v2 = fc_qkvz },
+                .{ .name = "edge.a", .v1 = ref_a, .v2 = fc_a },
+                .{ .name = "edge.b", .v1 = ref_b, .v2 = fc_b },
+            };
+            try harness.verifyAllOutputsExact(&pairs, @tagName(fmt));
+
+            if (edge_case == 0) {
+                var cpu_q: [n_edge]u16 = undefined;
+                var cpu_a: [HV]u16 = undefined;
+                var cpu_b: [HV]u16 = undefined;
+                cpuGdnInHint8Ref(x.hostSlice(u16).?, w_q_i8.hostSlice(i8).?, w_s.hostSlice(f32).?, w_ab.hostSlice(u16).?, n_edge, &cpu_q, &cpu_a, &cpu_b);
+                try std.testing.expectEqualSlices(u16, &cpu_q, fc_qkvz.view.hostSlice(u16).?);
+                try std.testing.expectEqualSlices(u16, &cpu_a, fc_a.view.hostSlice(u16).?);
+                try std.testing.expectEqualSlices(u16, &cpu_b, fc_b.view.hostSlice(u16).?);
+            }
+        }
+    }
+
+    // 11B. 4 Planted Live GPU Mutants on packed `nax_int8_gemv_inlrot_hint4v2_b256f_fast1_m1_bf16`:
+    //   1) dropped BF16 round, 2) flipped SplitMix64 sign bit,
+    //   3) FWHT stage-reorder (`sh16(8u)` before local stages) killed on packed `fillPackedFwhtOrderProbe`,
+    //   4) row-mapping / tail bug (`n_row1 = n_row0`) killed on `N = 259`.
+    {
+        const fmt = oracle.HintPromptFormat.hint4v2_s16d16;
+        const bundle = nax_int8.dispatch.hintGemvInlineRotM1Bundle(fmt).?;
+        const gemv_src = bundle.msl_source.?;
+        const root = nax_int8.graphs.graph_nax_int8_gemv_inlrot_hint4v2_b256f_fast1_m1_bf16.single;
+        const row_b: usize = fmt.weightBytesPerRow(K_DIM);
+        const ms_c: usize = fmt.msLastDim(K_DIM);
+        const nb_i: i32 = @intCast(K_DIM / 256);
+
+        const RunMutant = struct {
+            fn exec(
+                c: *qs.Context,
+                alloc: std.mem.Allocator,
+                src: []const u8,
+                fn_name: [:0]const u8,
+                math_mode: qs.MathMode,
+                n_dim: usize,
+                x_t: qs.Tensor,
+                w_q_t: qs.Tensor,
+                w_ms_t: qs.Tensor,
+                w_s_t: qs.Tensor,
+                y_out_t: qs.Tensor,
+            ) !void {
+                var mut_cache = qs.PipelineCache.init(alloc);
+                defer mut_cache.deinit();
+                const pso = try harness.compileRuntimeMslWithCache(c.dev, &mut_cache, src, fn_name, math_mode, &.none);
+                const facts: qs.op_contract.Facts(nax_int8.dispatch.HintGemvArg) = .init(.{
+                    .x_in = x_t.facts(),
+                    .w_q = w_q_t.facts(),
+                    .w_ms = w_ms_t.facts(),
+                    .w_s = w_s_t.facts(),
+                    .y_out = y_out_t.facts(),
+                });
+                const v = try qs.op_contract.validate(&nax_int8.dispatch.HINT_GEMV_INLROT_M1_CONTRACT, .metal, &facts, fmt);
+                const p: nax_int8.graphs.GemvParams = .{ .m_dim = 1, .n_dim = @intCast(n_dim), .k_dim = @intCast(K_DIM) };
+                var cb = try c.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                try enc.bindPipeline(v.ticket(), pso);
+                try enc.setTensorReadOnly(x_t, comptime nax_int8.dispatch.bufSlot(root, "x_in"));
+                try enc.setTensorReadOnly(w_q_t, comptime nax_int8.dispatch.bufSlot(root, "w_q"));
+                try enc.setTensorReadOnly(w_ms_t, comptime nax_int8.dispatch.bufSlot(root, "w_ms"));
+                try enc.setTensorReadOnly(w_s_t, comptime nax_int8.dispatch.bufSlot(root, "w_s"));
+                try enc.setTensor(y_out_t, comptime nax_int8.dispatch.bufSlot(root, "y_out"));
+                try enc.setValue(nax_int8.graphs.GemvParams, &p, comptime nax_int8.dispatch.paramsSlot(root));
+                try enc.launchThreadgroups(v.ticket(), .{ @intCast((n_dim + 15) / 16), 1, 1 }, .{ 32, 4, 1 });
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+        };
+
+        // Mutants 1 & 2 on N=64 random packed inputs.
+        try arena.reset();
+        const n_m: usize = 64;
+        const x = try arena.allocTensor(&.{ 1, @intCast(K_DIM) }, .bfloat16);
+        const w_q_h = try arena.allocTensor(&.{ @intCast(n_m), @intCast(row_b) }, .uint8);
+        const w_ms = try arena.allocTensor(&.{ @intCast(n_m), @intCast(ms_c) }, .uint8);
+        const w_q_i8 = try arena.allocTensor(&.{ @intCast(n_m), @intCast(K_DIM) }, .int8);
+        const w_s = try arena.allocTensor(&.{ nb_i, @intCast(n_m) }, .float32);
+        const ref_y = try arena.allocTensor(&.{ 1, @intCast(n_m) }, .bfloat16);
+        const mut_y = try arena.allocTensor(&.{ 1, @intCast(n_m) }, .bfloat16);
+
+        fillBf16Rand(x.hostSlice(u16).?, 35101, 1.3);
+        oracle.fillAndDecodeRowMajor(fmt, w_q_h.hostSlice(u8).?, w_ms.hostSlice(u8).?, n_m, K_DIM, w_q_i8.hostSlice(i8).?, 35102);
+        fillF32Scales(w_s.hostSlice(f32).?, 35103);
+        _ = try nax_int8.prewarmHintGemvInlineRotM1Fc(ctx.dev, &ctx.pipelines, fmt, @intCast(n_m), @intCast(K_DIM));
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try nax_int8.encodeHintGemvInlineRotM1Fc(ctx.dev, &ctx.pipelines, &enc, .{
+                .format = fmt,
+                .x_in = x,
+                .w_q = w_q_h,
+                .w_ms = w_ms,
+                .w_s = w_s,
+                .y_out = ref_y,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        // Unmutated control through RunMutant proves harness matches served FC at exact 0-ULP.
+        try RunMutant.exec(&ctx, allocator, gemv_src, bundle.fn_name_z, bundle.math_mode, n_m, x, w_q_h, w_ms, w_s, mut_y);
+        try std.testing.expectEqualSlices(u16, ref_y.hostSlice(u16).?, mut_y.hostSlice(u16).?);
+
+        const basic_muts = [_]struct { needle: []const u8, repl: []const u8 }{
+            .{ .needle = "float(bfloat(v0 * 0.0625f))", .repl = "(v0 * 0.0625f)" },
+            .{ .needle = "(((m0 >> 0u) & 1u) != 0u)", .repl = "(((m0 >> 0u) & 1u) == 0u)" },
+        };
+        for (basic_muts) |mut| {
+            try std.testing.expect(std.mem.indexOf(u8, gemv_src, mut.needle) != null);
+            const mut_src = try std.mem.replaceOwned(u8, allocator, gemv_src, mut.needle, mut.repl);
+            defer allocator.free(mut_src);
+            try RunMutant.exec(&ctx, allocator, mut_src, bundle.fn_name_z, bundle.math_mode, n_m, x, w_q_h, w_ms, w_s, mut_y);
+            try std.testing.expect(!std.mem.eql(u16, ref_y.hostSlice(u16).?, mut_y.hostSlice(u16).?));
+        }
+
+        // Mutant 3: FWHT stage-reorder (`sh16(8u)` before local stages) on packed `fillPackedFwhtOrderProbe`.
+        var stage_reorder_diffs: usize = 0;
+        {
+            oracle.fillAndDecodeRowMajor(fmt, w_q_h.hostSlice(u8).?, w_ms.hostSlice(u8).?, n_m, K_DIM, w_q_i8.hostSlice(i8).?, 35202);
+            fillPackedFwhtOrderProbe(fmt, x.hostSlice(u16).?, w_q_h.hostSlice(u8).?, w_ms.hostSlice(u8).?, w_q_i8.hostSlice(i8).?, n_m, K_DIM);
+            fillF32Scales(w_s.hostSlice(f32).?, 35203);
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try nax_int8.encodeHintGemvInlineRotM1Fc(ctx.dev, &ctx.pipelines, &enc, .{
+                    .format = fmt,
+                    .x_in = x,
+                    .w_q = w_q_h,
+                    .w_ms = w_ms,
+                    .w_s = w_s,
+                    .y_out = ref_y,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            const pre_needle = "// Exact TNX_FWHT256 stages 1..4 (local strides 1, 2, 4, 8).";
+            const pre_repl =
+                \\const uint lk_m = uint((k_offset >> 4) & 15);
+                \\        {
+                \\            const bool hi_m = (lk_m & 8u) != 0u;
+                \\            float o;
+                \\            o = metal::simd_shuffle_xor(v0,  8u); v0  = hi_m ? (o - v0)  : (v0  + o);
+                \\            o = metal::simd_shuffle_xor(v1,  8u); v1  = hi_m ? (o - v1)  : (v1  + o);
+                \\            o = metal::simd_shuffle_xor(v2,  8u); v2  = hi_m ? (o - v2)  : (v2  + o);
+                \\            o = metal::simd_shuffle_xor(v3,  8u); v3  = hi_m ? (o - v3)  : (v3  + o);
+                \\            o = metal::simd_shuffle_xor(v4,  8u); v4  = hi_m ? (o - v4)  : (v4  + o);
+                \\            o = metal::simd_shuffle_xor(v5,  8u); v5  = hi_m ? (o - v5)  : (v5  + o);
+                \\            o = metal::simd_shuffle_xor(v6,  8u); v6  = hi_m ? (o - v6)  : (v6  + o);
+                \\            o = metal::simd_shuffle_xor(v7,  8u); v7  = hi_m ? (o - v7)  : (v7  + o);
+                \\            o = metal::simd_shuffle_xor(v8,  8u); v8  = hi_m ? (o - v8)  : (v8  + o);
+                \\            o = metal::simd_shuffle_xor(v9,  8u); v9  = hi_m ? (o - v9)  : (v9  + o);
+                \\            o = metal::simd_shuffle_xor(v10, 8u); v10 = hi_m ? (o - v10) : (v10 + o);
+                \\            o = metal::simd_shuffle_xor(v11, 8u); v11 = hi_m ? (o - v11) : (v11 + o);
+                \\            o = metal::simd_shuffle_xor(v12, 8u); v12 = hi_m ? (o - v12) : (v12 + o);
+                \\            o = metal::simd_shuffle_xor(v13, 8u); v13 = hi_m ? (o - v13) : (v13 + o);
+                \\            o = metal::simd_shuffle_xor(v14, 8u); v14 = hi_m ? (o - v14) : (v14 + o);
+                \\            o = metal::simd_shuffle_xor(v15, 8u); v15 = hi_m ? (o - v15) : (v15 + o);
+                \\        }
+                \\        // Exact TNX_FWHT256 stages 1..4 (local strides 1, 2, 4, 8).
+            ;
+            const post_needle = "sh16(8u);";
+            const post_repl = "/* stage 8 moved before local stages */";
+            try std.testing.expect(std.mem.indexOf(u8, gemv_src, pre_needle) != null);
+            try std.testing.expect(std.mem.indexOf(u8, gemv_src, post_needle) != null);
+            const tmp_src = try std.mem.replaceOwned(u8, allocator, gemv_src, pre_needle, pre_repl);
+            defer allocator.free(tmp_src);
+            const reorder_src = try std.mem.replaceOwned(u8, allocator, tmp_src, post_needle, post_repl);
+            defer allocator.free(reorder_src);
+            try RunMutant.exec(&ctx, allocator, reorder_src, bundle.fn_name_z, bundle.math_mode, n_m, x, w_q_h, w_ms, w_s, mut_y);
+            for (ref_y.hostSlice(u16).?, mut_y.hostSlice(u16).?) |a, b| {
+                if (a != b) stage_reorder_diffs += 1;
+            }
+            try std.testing.expect(stage_reorder_diffs > 0);
+        }
+
+        // Mutant 4: Row-mapping / tail bug (`n_row1 = n_row0`) killed on `N = 259`.
+        try arena.reset();
+        const n_tail: usize = 259;
+        const xt = try arena.allocTensor(&.{ 1, @intCast(K_DIM) }, .bfloat16);
+        const wqt = try arena.allocTensor(&.{ @intCast(n_tail), @intCast(row_b) }, .uint8);
+        const wmst = try arena.allocTensor(&.{ @intCast(n_tail), @intCast(ms_c) }, .uint8);
+        const wqi8t = try arena.allocTensor(&.{ @intCast(n_tail), @intCast(K_DIM) }, .int8);
+        const wst = try arena.allocTensor(&.{ nb_i, @intCast(n_tail) }, .float32);
+        const ref_yt = try arena.allocTensor(&.{ 1, @intCast(n_tail) }, .bfloat16);
+        const mut_yt = try arena.allocTensor(&.{ 1, @intCast(n_tail) }, .bfloat16);
+        fillBf16Rand(xt.hostSlice(u16).?, 35301, 1.3);
+        oracle.fillAndDecodeRowMajor(fmt, wqt.hostSlice(u8).?, wmst.hostSlice(u8).?, n_tail, K_DIM, wqi8t.hostSlice(i8).?, 35302);
+        fillF32Scales(wst.hostSlice(f32).?, 35303);
+        _ = try nax_int8.prewarmHintGemvInlineRotM1Fc(ctx.dev, &ctx.pipelines, fmt, @intCast(n_tail), @intCast(K_DIM));
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try nax_int8.encodeHintGemvInlineRotM1Fc(ctx.dev, &ctx.pipelines, &enc, .{
+                .format = fmt,
+                .x_in = xt,
+                .w_q = wqt,
+                .w_ms = wmst,
+                .w_s = wst,
+                .y_out = ref_yt,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const row_needle = "const int n_row1 = n_row0 + (int)BASE_ROWS_SG;";
+        const row_repl = "const int n_row1 = n_row0;";
+        try std.testing.expect(std.mem.indexOf(u8, gemv_src, row_needle) != null);
+        const row_src = try std.mem.replaceOwned(u8, allocator, gemv_src, row_needle, row_repl);
+        defer allocator.free(row_src);
+        try RunMutant.exec(&ctx, allocator, row_src, bundle.fn_name_z, bundle.math_mode, n_tail, xt, wqt, wmst, wst, mut_yt);
+        try std.testing.expect(!std.mem.eql(u16, ref_yt.hostSlice(u16).?, mut_yt.hostSlice(u16).?));
+        // Tail rows [256..259) must also catch the row-mapping bug (row 258 = n_row1 of row 256!).
+        try std.testing.expect(ref_yt.hostSlice(u16).?[258] != mut_yt.hostSlice(u16).?[258]);
+
+        std.debug.print("[GDN-UNIFIED] PASS packed-trunk HINT4v2/5v2/6v2 inline-FWHT M=1 (12288/9856/259, 0-ULP served+CPU, atomicity, rt_jit==0, canceling/-0.0/NaN/Inf, 4/4 GPU mutants; stage_reorder={d}/{d})\n", .{ stage_reorder_diffs, n_m });
+    }
 }

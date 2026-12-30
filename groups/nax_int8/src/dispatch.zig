@@ -545,12 +545,7 @@ pub fn prewarmGemvInlineRotM1Fc(
     k_dim: u32,
 ) DispatchError!qs.Pipeline {
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
-    if (n_dim < MIN_GEMV_N or k_dim < MIN_GEMV_K or k_dim > MAX_GEMV_K or (k_dim % ALIGN_GEMV_K) != 0) {
-        return error.InvalidShape;
-    }
-    if (n_dim >= LARGE_N_FAST1_THRESHOLD) {
-        if (!isServedLmHeadPair(1, n_dim, k_dim, .bfloat16)) return error.InvalidShape;
-    } else if (n_dim > MAX_SERVED_NSG4_N) {
+    if (n_dim < MIN_GEMV_N or n_dim > MAX_SERVED_NSG4_N or k_dim < MIN_GEMV_K or k_dim > MAX_GEMV_K or (k_dim % ALIGN_GEMV_K) != 0) {
         return error.InvalidShape;
     }
     const fc = try buildGemvInlineRotM1FnConstants(n_dim, k_dim);
@@ -675,7 +670,8 @@ const HintGemvDims = struct {
     y_dtype: op_contract.DType,
 };
 
-fn validateHintGemvDims(
+fn validateHintGemvDimsImpl(
+    comptime inline_rot_m1: bool,
     facts: *const op_contract.Facts(HintGemvArg),
     fmt: HintPromptFormat,
 ) op_contract.Error!op_contract.Need(HintGemvArg, HintGemvDims) {
@@ -692,12 +688,20 @@ fn validateHintGemvDims(
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
     const n = try op_contract.checkedPosDimU32(wf.shape[0]);
 
-    if (m < MIN_GEMV_M or m > MAX_COMPILED_BM) return error.InvalidShape;
-    if (yf.dtype == .float32 or n >= LARGE_N_FAST1_THRESHOLD) {
-        if (!isServedLmHeadPair(m, n, k, yf.dtype)) return error.InvalidShape;
-    } else {
+    if (comptime inline_rot_m1) {
+        if (m != 1) return error.InvalidShape;
+        if (yf.dtype != .bfloat16) return error.InvalidDType;
+        // No inline-rotation LM head is served; fail closed for N > MAX_SERVED_NSG4_N.
         if (n < MIN_GEMV_N or n > MAX_SERVED_NSG4_N) return error.InvalidShape;
         if (k < MIN_GEMV_K or k > MAX_GEMV_K or (k % ALIGN_GEMV_K) != 0) return error.InvalidShape;
+    } else {
+        if (m < MIN_GEMV_M or m > MAX_COMPILED_BM) return error.InvalidShape;
+        if (yf.dtype == .float32 or n >= LARGE_N_FAST1_THRESHOLD) {
+            if (!isServedLmHeadPair(m, n, k, yf.dtype)) return error.InvalidShape;
+        } else {
+            if (n < MIN_GEMV_N or n > MAX_SERVED_NSG4_N) return error.InvalidShape;
+            if (k < MIN_GEMV_K or k > MAX_GEMV_K or (k % ALIGN_GEMV_K) != 0) return error.InvalidShape;
+        }
     }
 
     const y_align: usize = if (yf.dtype == .float32) 4 else 2;
@@ -728,6 +732,20 @@ fn validateHintGemvDims(
             .y_out = try op_contract.checkedMulU64(m, n),
         }),
     };
+}
+
+fn validateHintGemvDims(
+    facts: *const op_contract.Facts(HintGemvArg),
+    fmt: HintPromptFormat,
+) op_contract.Error!op_contract.Need(HintGemvArg, HintGemvDims) {
+    return validateHintGemvDimsImpl(false, facts, fmt);
+}
+
+fn validateHintGemvInlineRotM1Dims(
+    facts: *const op_contract.Facts(HintGemvArg),
+    fmt: HintPromptFormat,
+) op_contract.Error!op_contract.Need(HintGemvArg, HintGemvDims) {
+    return validateHintGemvDimsImpl(true, facts, fmt);
 }
 
 const SERVED_TRUNK_GEMV_FORMATS = [_]HintPromptFormat{
@@ -810,11 +828,24 @@ const HINTV2_GEMV_BUNDLES: [3]HintGemvWidthBundles = blk: {
     break :blk widths;
 };
 
-/// All 72 served 2D trunk `HINT4v2`/`HINT5v2`/`HINT6v2` `NaxInt8GemvCore` bundles for AOT capture.
+const HINTV2_GEMV_INLROT_M1_BF16_BUNDLES: [SERVED_TRUNK_GEMV_FORMATS.len]qs.KernelBundle = .{
+    makeBundle("nax_int8_gemv_inlrot_hint4v2_b256f_fast1_m1_bf16"),
+    makeBundle("nax_int8_gemv_inlrot_hint5v2_b256f_fast1_m1_bf16"),
+    makeBundle("nax_int8_gemv_inlrot_hint6v2_b256f_fast1_m1_bf16"),
+};
+
+const HINTV2_GEMV_INLROT_M1_METAL_KERNELS: [SERVED_TRUNK_GEMV_FORMATS.len][:0]const u8 = .{
+    HINTV2_GEMV_INLROT_M1_BF16_BUNDLES[0].fn_name_z,
+    HINTV2_GEMV_INLROT_M1_BF16_BUNDLES[1].fn_name_z,
+    HINTV2_GEMV_INLROT_M1_BF16_BUNDLES[2].fn_name_z,
+};
+
+/// All 75 served 2D trunk `HINT4v2`/`HINT5v2`/`HINT6v2` `NaxInt8GemvCore` bundles for AOT capture
+/// (72 standard + 3 `M = 1` inline-FWHT `fast1` BF16).
 pub fn allServedHintGemvBundles() []const qs.KernelBundle {
     const S = struct {
-        const list: [TOTAL_HINTV2_GEMV_KERNELS]qs.KernelBundle = blk: {
-            var out: [TOTAL_HINTV2_GEMV_KERNELS]qs.KernelBundle = undefined;
+        const list: [TOTAL_HINTV2_GEMV_KERNELS + HINTV2_GEMV_INLROT_M1_BF16_BUNDLES.len]qs.KernelBundle = blk: {
+            var out: [TOTAL_HINTV2_GEMV_KERNELS + HINTV2_GEMV_INLROT_M1_BF16_BUNDLES.len]qs.KernelBundle = undefined;
             var idx: usize = 0;
             for (HINTV2_GEMV_BUNDLES) |wb| {
                 for (wb.nsg4_bf16) |b| {
@@ -836,7 +867,11 @@ pub fn allServedHintGemvBundles() []const qs.KernelBundle {
                     idx += 1;
                 }
             }
-            if (idx != TOTAL_HINTV2_GEMV_KERNELS) @compileError("allServedHintGemvBundles count mismatch");
+            for (HINTV2_GEMV_INLROT_M1_BF16_BUNDLES) |b| {
+                out[idx] = b;
+                idx += 1;
+            }
+            if (idx != TOTAL_HINTV2_GEMV_KERNELS + HINTV2_GEMV_INLROT_M1_BF16_BUNDLES.len) @compileError("allServedHintGemvBundles count mismatch");
             break :blk out;
         };
     };
@@ -934,7 +969,13 @@ pub fn prewarmHintGemvFc(
     return pso;
 }
 
-fn encodeHintGemvImpl(
+pub fn hintGemvInlineRotM1Bundle(fmt: HintPromptFormat) ?qs.KernelBundle {
+    const wi = hintGemvWidthIdx(fmt) orelse return null;
+    return HINTV2_GEMV_INLROT_M1_BF16_BUNDLES[wi];
+}
+
+fn encodeHintGemvCore(
+    comptime inline_rot_m1: bool,
     comptime require_fc: bool,
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -949,9 +990,16 @@ fn encodeHintGemvImpl(
         .w_s = spec.w_s.facts(),
         .y_out = spec.y_out.facts(),
     });
-    const v = try op_contract.validate(&HINT_GEMV_CONTRACT, .metal, &facts, spec.format);
-    const sel = selectHintGemv(v.dims.format, v.dims.m, v.dims.n, v.dims.y_dtype);
-    const root = graphs.graph_nax_int8_gemv_hint4v2_b256f_m1_bf16.single;
+    const contract = if (comptime inline_rot_m1) &HINT_GEMV_INLROT_M1_CONTRACT else &HINT_GEMV_CONTRACT;
+    const v = try op_contract.validate(contract, .metal, &facts, spec.format);
+    const sel: SelectedGemv = if (comptime inline_rot_m1)
+        .{ .bundle = HINTV2_GEMV_INLROT_M1_BF16_BUNDLES[hintGemvWidthIdx(v.dims.format).?], .bn = GEMV_FAST1_BN }
+    else
+        selectHintGemv(v.dims.format, v.dims.m, v.dims.n, v.dims.y_dtype);
+    const root = if (comptime inline_rot_m1)
+        graphs.graph_nax_int8_gemv_inlrot_hint4v2_b256f_fast1_m1_bf16.single
+    else
+        graphs.graph_nax_int8_gemv_hint4v2_b256f_m1_bf16.single;
     const p: graphs.GemvParams = .{
         .m_dim = v.dims.m,
         .n_dim = v.dims.n,
@@ -961,7 +1009,10 @@ fn encodeHintGemvImpl(
     const tg: [3]u32 = .{ SIMD_WIDTH, GEMV_NSG, 1 };
 
     const pso = if (comptime require_fc) blk: {
-        const fc = try buildHintGemvFnConstants(v.dims.n, v.dims.k);
+        const fc = if (comptime inline_rot_m1)
+            try buildHintGemvInlineRotM1FnConstants(v.dims.n, v.dims.k)
+        else
+            try buildHintGemvFnConstants(v.dims.n, v.dims.k);
         const pso_fc = try fusion.params.requireAndBindSpecialized(root, dev, cache, enc, v.ticket(), sel.bundle, &fc, &p);
         break :blk pso_fc;
     } else blk: {
@@ -993,7 +1044,7 @@ pub fn encodeHintGemv(
     enc: *qs.Encoder,
     spec: HintGemvSpec,
 ) DispatchError!DispatchResult {
-    return encodeHintGemvImpl(false, dev, cache, enc, spec);
+    return encodeHintGemvCore(false, false, dev, cache, enc, spec);
 }
 
 pub fn encodeHintGemvFc(
@@ -1002,7 +1053,123 @@ pub fn encodeHintGemvFc(
     enc: *qs.Encoder,
     spec: HintGemvSpec,
 ) DispatchError!DispatchResult {
-    return encodeHintGemvImpl(true, dev, cache, enc, spec);
+    return encodeHintGemvCore(false, true, dev, cache, enc, spec);
+}
+
+// ---------------------------------------------------------------------------
+// Inline-FWHT M=1 2D Trunk HINT4v2 / HINT5v2 / HINT6v2 Decode GEMV
+// (`nax_int8_gemv_inlrot_hint{4,5,6}v2_b256f_fast1_m1_bf16`, `BN=16`, `RPT=2`)
+// ---------------------------------------------------------------------------
+
+pub const HINT_GEMV_INLROT_M1_CONTRACT: op_contract.OpContract(HintGemvArg, Route, HintPromptFormat, HintGemvDims) = .{
+    .args = .init(.{
+        .x_in = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .w_q = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.uint8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .w_ms = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.uint8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .w_s = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .y_out = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+    }),
+    .kernels = .init(.{
+        .metal = &HINTV2_GEMV_INLROT_M1_METAL_KERNELS,
+    }),
+    .dims = validateHintGemvInlineRotM1Dims,
+};
+
+pub fn buildHintGemvInlineRotM1FnConstants(n_dim: u32, k_dim: u32) qs.Error!qs.FnConstants {
+    const root = graphs.graph_nax_int8_gemv_inlrot_hint4v2_b256f_fast1_m1_bf16.single;
+    comptime {
+        if (fusion.params.hasFnConst(root, "m_dim")) {
+            @compileError("Inline-FWHT HINTv2 NaxInt8GemvCore must never mark m_dim as a function constant");
+        }
+        const n_slot = fusion.params.fnConstSlot(root, "n_dim");
+        const k_slot = fusion.params.fnConstSlot(root, "k_dim");
+        if (n_slot != 0 or k_slot != 1) {
+            @compileError("Inline-FWHT HINTv2 NaxInt8GemvCore fn_const_params slot mismatch");
+        }
+        const inlrot_roots = [_]@TypeOf(root){
+            graphs.graph_nax_int8_gemv_inlrot_hint4v2_b256f_fast1_m1_bf16.single,
+            graphs.graph_nax_int8_gemv_inlrot_hint5v2_b256f_fast1_m1_bf16.single,
+            graphs.graph_nax_int8_gemv_inlrot_hint6v2_b256f_fast1_m1_bf16.single,
+        };
+        for (inlrot_roots) |r| {
+            if (bufSlot(r, "x_in") != bufSlot(root, "x_in") or
+                bufSlot(r, "w_q") != bufSlot(root, "w_q") or
+                bufSlot(r, "w_ms") != bufSlot(root, "w_ms") or
+                bufSlot(r, "w_s") != bufSlot(root, "w_s") or
+                bufSlot(r, "y_out") != bufSlot(root, "y_out") or
+                paramsSlot(r) != paramsSlot(root) or
+                fusion.params.fnConstSlot(r, "n_dim") != n_slot or
+                fusion.params.fnConstSlot(r, "k_dim") != k_slot)
+            {
+                @compileError("Inline-FWHT HINTv2 NaxInt8GemvCore ABI slot mismatch on " ++ r.id());
+            }
+        }
+    }
+    var fc: qs.FnConstants = .{};
+    try fusion.params.putFnConst(root, "n_dim", &fc, n_dim);
+    try fusion.params.putFnConst(root, "k_dim", &fc, k_dim);
+    return fc;
+}
+
+/// Pre-compiles and caches `(n_dim, k_dim)`-specialized `nax_int8_gemv_inlrot_hint{4,5,6}v2_b256f_fast1_m1_bf16`
+/// so `encodeHintGemvInlineRotM1Fc` binds with zero request-time compilation.
+pub fn prewarmHintGemvInlineRotM1Fc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    fmt: HintPromptFormat,
+    n_dim: u32,
+    k_dim: u32,
+) DispatchError!qs.Pipeline {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    try hint_fmt.requireServedTrunkDecodeFormat(fmt);
+    if (n_dim < MIN_GEMV_N or n_dim > MAX_SERVED_NSG4_N or k_dim < MIN_GEMV_K or k_dim > MAX_GEMV_K or (k_dim % ALIGN_GEMV_K) != 0) {
+        return error.InvalidShape;
+    }
+    const bundle = hintGemvInlineRotM1Bundle(fmt) orelse return error.InvalidDType;
+    const fc = try buildHintGemvInlineRotM1FnConstants(n_dim, k_dim);
+    const pso = try cache.getOrCompileBundleFc(dev, bundle, &fc);
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < SIMD_WIDTH * GEMV_NSG) {
+        return error.OccupancyFloorFailed;
+    }
+    return pso;
+}
+
+/// Fail-closed pre-flight check for `(n_dim, k_dim)`-specialized `nax_int8_gemv_inlrot_hint{4,5,6}v2_b256f_fast1_m1_bf16`
+/// without mutating an encoder (used by composite launchers to fail atomically before launch 1).
+pub fn requirePreparedHintGemvInlineRotM1Fc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    fmt: HintPromptFormat,
+    n_dim: u32,
+    k_dim: u32,
+) DispatchError!qs.Pipeline {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    try hint_fmt.requireServedTrunkDecodeFormat(fmt);
+    const bundle = hintGemvInlineRotM1Bundle(fmt) orelse return error.InvalidDType;
+    const fc = try buildHintGemvInlineRotM1FnConstants(n_dim, k_dim);
+    const pso = try cache.requireBundleFc(dev, bundle, &fc);
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < SIMD_WIDTH * GEMV_NSG) {
+        return error.OccupancyFloorFailed;
+    }
+    return pso;
+}
+
+pub fn encodeHintGemvInlineRotM1(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: HintGemvSpec,
+) DispatchError!DispatchResult {
+    return encodeHintGemvCore(true, false, dev, cache, enc, spec);
+}
+
+pub fn encodeHintGemvInlineRotM1Fc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: HintGemvSpec,
+) DispatchError!DispatchResult {
+    return encodeHintGemvCore(true, true, dev, cache, enc, spec);
 }
 
 pub fn makeFakeFacts(shape: []const usize, dtype: op_contract.DType, buf_id: usize) op_contract.ArgFacts {
@@ -1304,7 +1471,7 @@ test "nax_int8/dispatch: 2D trunk HINT4/5/6 GEMV ABI slots, row-major [N,K/16] c
         }
     }
 
-    try std.testing.expectEqual(@as(usize, 72), allServedHintGemvBundles().len);
+    try std.testing.expectEqual(@as(usize, 75), allServedHintGemvBundles().len);
 
     // Valid row-major `[N, K/16]` shapes across HINT4v2, HINT5v2, HINT6v2 (small-N BF16 + LM-head BF16/F32).
     const lm0 = LM_HEAD_SHAPES[0];
@@ -1464,4 +1631,123 @@ test "nax_int8/dispatch: inline-FWHT M=1 INT8 GEMV ABI slots and fail-closed con
         });
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMV_INLROT_M1_CONTRACT, .metal, &bad_n, {}));
     }
+}
+
+test "nax_int8/dispatch: inline-FWHT M=1 HINT4/5/6 GEMV ABI slots and fail-closed contract" {
+    const inlrot_roots = [_]@TypeOf(graphs.graph_nax_int8_gemv_inlrot_hint4v2_b256f_fast1_m1_bf16.single){
+        graphs.graph_nax_int8_gemv_inlrot_hint4v2_b256f_fast1_m1_bf16.single,
+        graphs.graph_nax_int8_gemv_inlrot_hint5v2_b256f_fast1_m1_bf16.single,
+        graphs.graph_nax_int8_gemv_inlrot_hint6v2_b256f_fast1_m1_bf16.single,
+    };
+    inline for (inlrot_roots) |root| {
+        try std.testing.expectEqual(@as(u32, 0), comptime bufSlot(root, "x_in"));
+        try std.testing.expectEqual(@as(u32, 1), comptime bufSlot(root, "w_q"));
+        try std.testing.expectEqual(@as(u32, 2), comptime bufSlot(root, "w_ms"));
+        try std.testing.expectEqual(@as(u32, 3), comptime bufSlot(root, "w_s"));
+        try std.testing.expectEqual(@as(u32, 4), comptime bufSlot(root, "y_out"));
+        try std.testing.expectEqual(@as(u32, 5), comptime paramsSlot(root));
+        try std.testing.expect(!comptime fusion.params.hasFnConst(root, "m_dim"));
+        try std.testing.expectEqual(@as(u16, 0), comptime fusion.params.fnConstSlot(root, "n_dim"));
+        try std.testing.expectEqual(@as(u16, 1), comptime fusion.params.fnConstSlot(root, "k_dim"));
+    }
+
+    // All 3 inline-FWHT packed-trunk bundles are registered in AOT `allServedHintGemvBundles()`.
+    const served = allServedHintGemvBundles();
+    for ([_][]const u8{
+        "nax_int8_gemv_inlrot_hint4v2_b256f_fast1_m1_bf16",
+        "nax_int8_gemv_inlrot_hint5v2_b256f_fast1_m1_bf16",
+        "nax_int8_gemv_inlrot_hint6v2_b256f_fast1_m1_bf16",
+    }) |want_name| {
+        var found = false;
+        for (served) |b| {
+            if (std.mem.eql(u8, graphNameFromBundle(b), want_name)) {
+                found = true;
+                break;
+            }
+        }
+        try std.testing.expect(found);
+    }
+
+    for (SERVED_TRUNK_GEMV_FORMATS) |fmt| {
+        // Valid: served GDN (12288x2048), Attn QKVI (9856x2048), tail N (259x256), max K (4096).
+        for ([_]struct { n: usize, k: usize }{
+            .{ .n = 12288, .k = 2048 },
+            .{ .n = 9856, .k = 2048 },
+            .{ .n = 259, .k = 256 },
+            .{ .n = 2048, .k = 4096 },
+        }) |sh| {
+            const w_cols = fmt.weightBytesPerRow(@intCast(sh.k));
+            const ms_cols = fmt.msLastDim(@intCast(sh.k));
+            const ok: op_contract.Facts(HintGemvArg) = .init(.{
+                .x_in = makeFakeFacts(&.{ 1, sh.k }, .bfloat16, 1),
+                .w_q = makeFakeFacts(&.{ sh.n, w_cols }, .uint8, 2),
+                .w_ms = makeFakeFacts(&.{ sh.n, ms_cols }, .uint8, 3),
+                .w_s = makeFakeFacts(&.{ sh.k / ALIGN_GEMV_K, sh.n }, .float32, 4),
+                .y_out = makeFakeFacts(&.{ 1, sh.n }, .bfloat16, 5),
+            });
+            const v = try op_contract.validate(&HINT_GEMV_INLROT_M1_CONTRACT, .metal, &ok, fmt);
+            try std.testing.expectEqual(@as(u32, 1), v.dims.m);
+            try std.testing.expectEqual(@as(u32, @intCast(sh.n)), v.dims.n);
+            try std.testing.expectEqual(@as(u32, @intCast(sh.k)), v.dims.k);
+        }
+
+        const w_cols = fmt.weightBytesPerRow(2048);
+        const ms_cols = fmt.msLastDim(2048);
+        // Fail-closed: M != 1, F32 output, block-major w_ms, misaligned x_in, aliasing.
+        const bad_m: op_contract.Facts(HintGemvArg) = .init(.{
+            .x_in = makeFakeFacts(&.{ 2, 2048 }, .bfloat16, 1),
+            .w_q = makeFakeFacts(&.{ 12288, w_cols }, .uint8, 2),
+            .w_ms = makeFakeFacts(&.{ 12288, ms_cols }, .uint8, 3),
+            .w_s = makeFakeFacts(&.{ 8, 12288 }, .float32, 4),
+            .y_out = makeFakeFacts(&.{ 2, 12288 }, .bfloat16, 5),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT_GEMV_INLROT_M1_CONTRACT, .metal, &bad_m, fmt));
+
+        const bad_f32: op_contract.Facts(HintGemvArg) = .init(.{
+            .x_in = makeFakeFacts(&.{ 1, 2048 }, .bfloat16, 1),
+            .w_q = makeFakeFacts(&.{ 12288, w_cols }, .uint8, 2),
+            .w_ms = makeFakeFacts(&.{ 12288, ms_cols }, .uint8, 3),
+            .w_s = makeFakeFacts(&.{ 8, 12288 }, .float32, 4),
+            .y_out = makeFakeFacts(&.{ 1, 12288 }, .float32, 5),
+        });
+        try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT_GEMV_INLROT_M1_CONTRACT, .metal, &bad_f32, fmt));
+
+        const bad_bm_ms: op_contract.Facts(HintGemvArg) = .init(.{
+            .x_in = makeFakeFacts(&.{ 1, 2048 }, .bfloat16, 1),
+            .w_q = makeFakeFacts(&.{ 12288, w_cols }, .uint8, 2),
+            .w_ms = makeFakeFacts(&.{ ms_cols, 12288 }, .uint8, 3),
+            .w_s = makeFakeFacts(&.{ 8, 12288 }, .float32, 4),
+            .y_out = makeFakeFacts(&.{ 1, 12288 }, .bfloat16, 5),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT_GEMV_INLROT_M1_CONTRACT, .metal, &bad_bm_ms, fmt));
+
+        const bad_alias: op_contract.Facts(HintGemvArg) = .init(.{
+            .x_in = makeFakeFacts(&.{ 1, 2048 }, .bfloat16, 1),
+            .w_q = makeFakeFacts(&.{ 12288, w_cols }, .uint8, 2),
+            .w_ms = makeFakeFacts(&.{ 12288, ms_cols }, .uint8, 3),
+            .w_s = makeFakeFacts(&.{ 8, 12288 }, .float32, 4),
+            .y_out = makeFakeFacts(&.{ 1, 12288 }, .bfloat16, 1),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT_GEMV_INLROT_M1_CONTRACT, .metal, &bad_alias, fmt));
+
+        // Fail-closed: no inline-rotation LM head (N >= LARGE_N_FAST1_THRESHOLD) is served.
+        const bad_lm_head: op_contract.Facts(HintGemvArg) = .init(.{
+            .x_in = makeFakeFacts(&.{ 1, 2048 }, .bfloat16, 1),
+            .w_q = makeFakeFacts(&.{ 248320, w_cols }, .uint8, 2),
+            .w_ms = makeFakeFacts(&.{ 248320, ms_cols }, .uint8, 3),
+            .w_s = makeFakeFacts(&.{ 8, 248320 }, .float32, 4),
+            .y_out = makeFakeFacts(&.{ 1, 248320 }, .bfloat16, 5),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT_GEMV_INLROT_M1_CONTRACT, .metal, &bad_lm_head, fmt));
+    }
+
+    // Fail-closed: `.hint4l` refused.
+    const bad_h4l: op_contract.Facts(HintGemvArg) = .init(.{
+        .x_in = makeFakeFacts(&.{ 1, 2048 }, .bfloat16, 1),
+        .w_q = makeFakeFacts(&.{ 12288, 1024 }, .uint8, 2),
+        .w_ms = makeFakeFacts(&.{ 12288, 128 }, .uint8, 3),
+        .w_s = makeFakeFacts(&.{ 8, 12288 }, .float32, 4),
+        .y_out = makeFakeFacts(&.{ 1, 12288 }, .bfloat16, 5),
+    });
+    try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT_GEMV_INLROT_M1_CONTRACT, .metal, &bad_h4l, .hint4l));
 }
