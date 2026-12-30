@@ -1274,7 +1274,7 @@ fn s1Geometry(pack: Pack, dims: MoeUnifiedS1Dims) struct {
     const max_n = @max(dims.inter, dims.ns);
     const n_tile: u32 = switch (pack) {
         .hint4l => g.S1_HINT4L_N_TILE,
-        .hint2v2_g8m5, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16, .hint3v2_s16d16 => s1Hint4Cols(pack, dims.m_rows).?,
+        .hint2v2_g8m5, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16, .hint3v2_s16d16 => g.S1_HINT4V2_S16D16_VERIFY_N_TILE,
         .hint8 => g.S1_HINT8_N_TILE,
         .oq4e => g.S1_OQ4E_N_TILE,
     };
@@ -3514,10 +3514,10 @@ test "nax_int8/moe_unified: SMEM < 16 KiB, Form-2 TG geometry (M=1..16), and FC 
         try std.testing.expectEqual([3]u32{ m, 256, 9 }, h4_s1.grid);
         try std.testing.expectEqual(@as(u32, 1024), h4_s1.smem);
 
-        // HINT4v2 s16d16: c2 (TG=(32,2,1), 256 tiles) at M=1; c4 (TG=(32,4,1), 128 tiles) at M=2..16.
+        // HINT4v2 s16d16: M=1 uses TG=(32,2,1) with 2 cols/SG (4 cols/TG, 128 tiles); M=2..16 uses TG=(32,4,1) with 1 col/SG (128 tiles).
         const s16_s1 = s1Geometry(.hint4v2_s16d16, .{ .pack = .hint4v2_s16d16, .mode = .form2_m1_16, .m_rows = m, .k_dim = 2048, .inter = inter, .ns = ns, .e_dim = 256 });
         if (m == 1) {
-            try std.testing.expectEqual([3]u32{ 1, 256, 9 }, s16_s1.grid);
+            try std.testing.expectEqual([3]u32{ 1, 128, 9 }, s16_s1.grid);
             try std.testing.expectEqual([3]u32{ 32, 2, 1 }, s16_s1.tg);
             try std.testing.expectEqual(@as(u32, 64), s16_s1.tg_threads);
         } else {
