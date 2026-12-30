@@ -8,14 +8,19 @@
 //!   3. PLE gate + 3 norms (`hc.encodePleGateNormStock`, `.norm_add = 1.0`, rows 1..512).
 //!   4. Full-attention Q/K norm + MRoPE + gate sigmoid (`qsa.oq4e_attn_decode.encodeOq4ePrepQk`,
 //!      `pos` starts `65`, odd `18431`, and near `2^20` crossing `1048576`, rows 1..512).
-//!   5. Index Q (`QsaPrepIdxQCore`) and Index K (`QsaPoolKPrepWithTailCore`,
-//!      `QsaScoreDecodeCore` extra blocks): CPU stock-`inv` rounding rule 0-ULP +
-//!      GPU stock-`inv`-fed production MSL 0-ULP + unmodified production GPU own-`inv`
-//!      diff counts per row count and 0-ULP row-invariance.
-//!   6. HC prefill norm (`HcAffineQ8G64PrefillNormCore`, `no_write` & `write`, `.norm_add = 1.0`):
+//!   5. Index Q (`QsaPrepIdxQCore`, offsets `0` and `2048`): CPU stock-`inv` rounding
+//!      rule 0-ULP + GPU stock-`inv`-fed production MSL 0-ULP + unmodified production
+//!      GPU own-`inv` diff counts per row count and 0-ULP row-invariance.
+//!   6. Index K pool (`QsaPoolKPrepWithTailCore`, norm-only and rotated at `pos_base` `0`
+//!      and `2048`, tail-concat and 512-block pool): CPU stock-`inv` rounding rule 0-ULP +
+//!      GPU stock-`inv`-fed production MSL 0-ULP + own-`inv` diff counts and row-invariance.
+//!   7. Index K score-decode extra (`QsaScoreDecodeCore` extra blocks, `rope_dims` `0` and
+//!      `64` at `abs_blk0` `0` and `2048`): GPU stock-`inv`-fed 0-ULP vs `QsaScoreDecode`
+//!      reference + own-`inv` score diff counts.
+//!   8. HC prefill norm (`HcAffineQ8G64PrefillNormCore`, `no_write` & `write`, `.norm_add = 1.0`):
 //!      CPU stock-`inv` rounding rule 0-ULP + GPU stock-`inv`-fed production MSL 0-ULP +
 //!      unmodified production GPU own-`inv` diff counts per row count and 0-ULP row-invariance.
-//!   7. GDN output gate (`GdnNormGateUnifiedCore` BF16, contiguous & strided `z`, rows 1..512).
+//!   9. GDN output gate (`GdnNormGateUnifiedCore` BF16, contiguous & strided `z`, rows 1..512).
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -110,7 +115,7 @@ fn injectStockInvMsl(
     return replaceOnceAlloc(alloc, m4, inv_needle, inv_repl);
 }
 
-fn expectSha256(label: []const u8, m: usize, got: []const u16, want_sha: *const [32]u8) !void {
+fn checkSha256(label: []const u8, m: usize, got: []const u16, want_sha: *const [32]u8) bool {
     const got_sha = fx.sha256U16(got);
     if (!std.mem.eql(u8, &got_sha, want_sha)) {
         const got_hex = std.fmt.bytesToHex(got_sha, .lower);
@@ -119,8 +124,13 @@ fn expectSha256(label: []const u8, m: usize, got: []const u16, want_sha: *const 
             "[stock-rounding] FAIL {s} (M={d}): sha256 mismatch (got {s}, want {s})\n",
             .{ label, m, &got_hex, &want_hex },
         );
-        return error.StockRoundingMismatch;
+        return false;
     }
+    return true;
+}
+
+fn expectSha256(label: []const u8, m: usize, got: []const u16, want_sha: *const [32]u8) !void {
+    if (!checkSha256(label, m, got, want_sha)) return error.StockRoundingMismatch;
 }
 
 // ── 1. Fixture checksum ──────────────────────────────────────────────────────
@@ -553,86 +563,86 @@ const ScoreExtraInvLaunch = harness.RefLauncher(ScoreExtraInvArg, void, &.{SCORE
     .stock_inv = .{ .slot = SE_INV_SLOT, .ro = true, .rank = 1, .dtype = .float32, .metal_type = "float" },
 }), scoreExtraInvElems);
 
-test "gpu-oq4e-stock-rounding: Index Q and Index K norm (Step D, rows 1..512, stock inv 0-ULP)" {
+test "gpu-oq4e-stock-rounding: Index Q norm + RoPE (Step D, rows 1..512, offset 0 & 2048)" {
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal) return;
 
-    var arena = try ctx.createArena(96 * 1024 * 1024);
+    var arena = try ctx.createArena(64 * 1024 * 1024);
     defer arena.deinit();
 
-    // ── Index Q (`QsaPrepIdxQ`) ──────────────────────────────────────────────
+    const qk = try arena.allocTensor(&.{ 1, fx.ROWS, fx.IDX_C }, .bfloat16);
+    const q_norm = try arena.allocTensor(&.{fx.IDX_HD}, .bfloat16);
+    const pos = try arena.allocTensor(&.{1}, .int32);
+    const inv_iq = try arena.allocTensor(&.{ fx.ROWS, fx.IDX_NH }, .float32);
+
+    fx.indexer.qk(qk.hostSlice(u16).?[0 .. fx.ROWS * fx.IDX_C]);
+    fx.indexer.idxQNormDelta(q_norm.hostSlice(u16).?[0..fx.IDX_HD]);
+    pos.hostSlice(i32).?[0] = 0;
+    @memcpy(inv_iq.hostSlice(f32).?[0 .. fx.ROWS * fx.IDX_NH], fx.indexer.inv_iq);
+
+    // 1. CPU rounding-rule 0-ULP proof on first 17 rows using recorded stock `inv`.
     {
-        const qk = try arena.allocTensor(&.{ 1, fx.ROWS, fx.IDX_C }, .bfloat16);
-        const q_norm = try arena.allocTensor(&.{fx.IDX_HD}, .bfloat16);
-        const pos = try arena.allocTensor(&.{1}, .int32);
-        const inv_iq = try arena.allocTensor(&.{ fx.ROWS, fx.IDX_NH }, .float32);
-
-        fx.indexer.qk(qk.hostSlice(u16).?[0 .. fx.ROWS * fx.IDX_C]);
-        fx.indexer.idxQNormDelta(q_norm.hostSlice(u16).?[0..fx.IDX_HD]);
-        pos.hostSlice(i32).?[0] = 0;
-        @memcpy(inv_iq.hostSlice(f32).?[0 .. fx.ROWS * fx.IDX_NH], fx.indexer.inv_iq);
-
-        // 1. CPU rounding-rule 0-ULP proof on first 17 rows using recorded stock `inv`.
-        {
-            const qk_sl = qk.hostSlice(u16).?;
-            const qn_sl = q_norm.hostSlice(u16).?;
-            var cpu_diffs: usize = 0;
-            for (0..fx.IDX_NH) |h| {
-                for (0..17) |r| {
-                    const inv = fx.indexer.inv_iq[r * fx.IDX_NH + h];
-                    for (0..fx.IDX_HD) |d| {
-                        const got_v = cpuStockNorm(qk_sl[r * fx.IDX_C + h * fx.IDX_HD + d], inv, qn_sl[d], 1.0);
-                        const want_v = fx.indexer.iq_normed_head17[(h * 17 + r) * fx.IDX_HD + d];
-                        if (got_v != want_v) cpu_diffs += 1;
-                    }
+        const qk_sl = qk.hostSlice(u16).?;
+        const qn_sl = q_norm.hostSlice(u16).?;
+        var cpu_diffs: usize = 0;
+        for (0..fx.IDX_NH) |h| {
+            for (0..17) |r| {
+                const inv = fx.indexer.inv_iq[r * fx.IDX_NH + h];
+                for (0..fx.IDX_HD) |d| {
+                    const got_v = cpuStockNorm(qk_sl[r * fx.IDX_C + h * fx.IDX_HD + d], inv, qn_sl[d], 1.0);
+                    const want_v = fx.indexer.iq_normed_head17[(h * 17 + r) * fx.IDX_HD + d];
+                    if (got_v != want_v) cpu_diffs += 1;
                 }
             }
-            try std.testing.expectEqual(@as(usize, 0), cpu_diffs);
         }
+        try std.testing.expectEqual(@as(usize, 0), cpu_diffs);
+    }
 
-        // 2. GPU stock-`inv`-fed exact production MSL 0-ULP + unmodified production GPU own-`inv` counts.
-        const orig_bundle = qsa.prep.PREP_IDX_Q_BUNDLE;
-        const inv_msl_base = try injectStockInvMsl(
-            alloc,
-            orig_bundle.msl_source.?,
-            orig_bundle.fn_name_z,
-            IDXQ_INV_FN,
-            "qsa_prep_idx_q_bf16",
-            IDXQ_PARAMS_SLOT,
-            IDXQ_INV_SLOT,
-            "out",
-            "const float inv_rms = metal::precise::rsqrt(ss * (1.0f / 128.0f) + eps);",
-            "const float inv_rms = b.qs__op_stock_inv[size_t(r) * 4u + size_t(h)];",
-        );
-        defer alloc.free(inv_msl_base);
-        const inv_msl_sig = try replaceOnceAlloc(
-            alloc,
-            inv_msl_base,
-            "        uint r,\n        uint lane,\n        uint rope_dims,",
-            "        uint r,\n        uint h,\n        uint lane,\n        uint rope_dims,",
-        );
-        defer alloc.free(inv_msl_sig);
-        const inv_msl = try replaceOnceAlloc(
-            alloc,
-            inv_msl_sig,
-            "            b, r, lane, p.qs__op_rope_dims,",
-            "            b, r, h, lane, p.qs__op_rope_dims,",
-        );
-        defer alloc.free(inv_msl);
+    // 2. GPU stock-`inv`-fed exact production MSL 0-ULP + unmodified production GPU own-`inv` counts.
+    const orig_bundle = qsa.prep.PREP_IDX_Q_BUNDLE;
+    const inv_msl_base = try injectStockInvMsl(
+        alloc,
+        orig_bundle.msl_source.?,
+        orig_bundle.fn_name_z,
+        IDXQ_INV_FN,
+        "qsa_prep_idx_q_bf16",
+        IDXQ_PARAMS_SLOT,
+        IDXQ_INV_SLOT,
+        "out",
+        "const float inv_rms = metal::precise::rsqrt(ss * (1.0f / 128.0f) + eps);",
+        "const float inv_rms = b.qs__op_stock_inv[size_t(r) * 4u + size_t(h)];",
+    );
+    defer alloc.free(inv_msl_base);
+    const inv_msl_sig = try replaceOnceAlloc(
+        alloc,
+        inv_msl_base,
+        "        uint r,\n        uint lane,\n        uint rope_dims,",
+        "        uint r,\n        uint h,\n        uint lane,\n        uint rope_dims,",
+    );
+    defer alloc.free(inv_msl_sig);
+    const inv_msl = try replaceOnceAlloc(
+        alloc,
+        inv_msl_sig,
+        "            b, r, lane, p.qs__op_rope_dims,",
+        "            b, r, h, lane, p.qs__op_rope_dims,",
+    );
+    defer alloc.free(inv_msl);
 
-        var inv_cache = qs.PipelineCache.init(alloc);
-        defer inv_cache.deinit();
-        const inv_pso = try harness.compileRuntimeMslWithCache(
-            ctx.dev,
-            &inv_cache,
-            inv_msl,
-            IDXQ_INV_FN,
-            orig_bundle.math_mode,
-            &.none,
-        );
+    var inv_cache = qs.PipelineCache.init(alloc);
+    defer inv_cache.deinit();
+    const inv_pso = try harness.compileRuntimeMslWithCache(
+        ctx.dev,
+        &inv_cache,
+        inv_msl,
+        IDXQ_INV_FN,
+        orig_bundle.math_mode,
+        &.none,
+    );
 
+    var rot_failed = false;
+    for ([_]i32{ 0, 2048 }) |off| {
         var prod_row0_m1: [fx.IDX_NH * fx.IDX_HD]u16 = undefined;
         for (fx.ROW_COUNTS, 0..) |m, row_idx| {
             const m_u: u32 = @intCast(m);
@@ -656,7 +666,7 @@ test "gpu-oq4e-stock-rounding: Index Q and Index K norm (Step D, rows 1..512, st
                 .rope_theta = fx.ROPE_THETA,
                 .eps = fx.EPS,
                 .use_offset = 1,
-                .offset = 0,
+                .offset = off,
                 .qk_s1 = fx.IDX_C,
                 .qk_s2 = 1,
                 .pos_s0 = 1,
@@ -678,7 +688,7 @@ test "gpu-oq4e-stock-rounding: Index Q and Index K norm (Step D, rows 1..512, st
                 .rope_theta = fx.ROPE_THETA,
                 .eps = fx.EPS,
                 .use_offset = true,
-                .offset = 0,
+                .offset = off,
             });
             enc.end();
             _ = try cb.commitAndWait();
@@ -686,28 +696,44 @@ test "gpu-oq4e-stock-rounding: Index Q and Index K norm (Step D, rows 1..512, st
             const inv_sl = out_inv.hostSlice(u16).?[0 .. fx.IDX_NH * m * fx.IDX_HD];
             const prod_sl = out_prod.hostSlice(u16).?[0 .. fx.IDX_NH * m * fx.IDX_HD];
 
-            // Unrotated pass-through channels [64..128) (and row 0 all 128) prove pure norm 0-ULP even if RoPE trig differs.
-            var norm_pass_diffs: usize = 0;
+            // Unrotated pass-through channels [64..128) (and row 0 at off=0 all 128) prove pure norm 0-ULP.
             if (m <= 17) {
+                var norm_pass_diffs: usize = 0;
                 for (0..fx.IDX_NH) |h| {
                     for (0..m) |r| {
                         const got_row = inv_sl[(h * m + r) * fx.IDX_HD .. (h * m + r + 1) * fx.IDX_HD];
                         const want_row = fx.indexer.iq_normed_head17[(h * 17 + r) * fx.IDX_HD .. (h * 17 + r + 1) * fx.IDX_HD];
                         norm_pass_diffs += fx.differing(got_row[64..128], want_row[64..128]);
-                        if (r == 0) norm_pass_diffs += fx.differing(got_row[0..64], want_row[0..64]);
+                        if (off == 0 and r == 0) norm_pass_diffs += fx.differing(got_row[0..64], want_row[0..64]);
                     }
                 }
                 try std.testing.expectEqual(@as(usize, 0), norm_pass_diffs);
             }
 
-            // Full rotated output with stock inv fed vs stock `iqRot0Sha256`.
-            try expectSha256("idx_q.stock_inv.off0", m, inv_sl, fx.indexer.iqRot0Sha256(row_idx));
+            // Full rotated output with stock inv fed vs stock `iqRot0Sha256` / `iqRot2048Sha256`.
+            const label = if (off == 0) "idx_q.stock_inv.off0" else "idx_q.stock_inv.off2048";
+            const want_sha = if (off == 0) fx.indexer.iqRot0Sha256(row_idx) else fx.indexer.iqRot2048Sha256(row_idx);
+            if (!checkSha256(label, m, inv_sl, want_sha)) {
+                rot_failed = true;
+                if (off == 0 and m <= 17) {
+                    var r0_diffs: usize = 0;
+                    for (0..fx.IDX_NH) |h| {
+                        for (0..m) |r| {
+                            r0_diffs += fx.differing(
+                                inv_sl[(h * m + r) * fx.IDX_HD .. (h * m + r + 1) * fx.IDX_HD],
+                                fx.indexer.iq_rot0_head17[(h * 17 + r) * fx.IDX_HD .. (h * 17 + r + 1) * fx.IDX_HD],
+                            );
+                        }
+                    }
+                    std.debug.print("[stock-rounding]   idx_q off=0 M={d} head17 diffs={d}/{d}\n", .{ m, r0_diffs, inv_sl.len });
+                }
+            }
 
             // Report unmodified production kernel own-`inv` diff count vs stock-`inv` output & verify row-invariance.
             const own_inv_diffs = fx.differing(prod_sl, inv_sl);
             std.debug.print(
-                "[stock-rounding] idx_q own_inv M={d}: {d}/{d} ({e:.4}) diffs vs stock_inv\n",
-                .{ m, own_inv_diffs, inv_sl.len, @as(f64, @floatFromInt(own_inv_diffs)) / @as(f64, @floatFromInt(inv_sl.len)) },
+                "[stock-rounding] idx_q own_inv off={d} M={d}: {d}/{d} ({e:.4}) diffs vs stock_inv\n",
+                .{ off, m, own_inv_diffs, inv_sl.len, @as(f64, @floatFromInt(own_inv_diffs)) / @as(f64, @floatFromInt(inv_sl.len)) },
             );
             if (m == 1) {
                 @memcpy(&prod_row0_m1, prod_sl);
@@ -722,83 +748,103 @@ test "gpu-oq4e-stock-rounding: Index Q and Index K norm (Step D, rows 1..512, st
             }
         }
     }
+    if (rot_failed) return error.StockRoundingMismatch;
+    std.debug.print("[stock-rounding] PASS Index Q QsaPrepIdxQ (off 0 & 2048) 0-ULP across M=1..512\n", .{});
+}
 
-    // ── Index K (`QsaPoolKPrepWithTail`, t_len=3 + 512-blk pool) ─────────────
+test "gpu-oq4e-stock-rounding: Index K pool norm + RoPE (Step D, rows 1..512, offset 0 & 2048)" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return;
+
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const raw_tail = try arena.allocTensor(&.{ fx.IDX_RATIO, fx.IDX_HD }, .bfloat16);
+    const raw_tail_prod = try arena.allocTensor(&.{ fx.IDX_RATIO, fx.IDX_HD }, .bfloat16);
+    const k_raw = try arena.allocTensor(&.{ fx.ROWS, fx.IDX_HD }, .bfloat16);
+    const k_blks = try arena.allocTensor(&.{ fx.IDX_BLK_COUNT * fx.IDX_RATIO, fx.IDX_HD }, .bfloat16);
+    const norm_w = try arena.allocTensor(&.{fx.IDX_HD}, .bfloat16);
+    const k_pool_tail = try arena.allocTensor(&.{ fx.IDX_TAIL_BLOCKS, fx.IDX_HD }, .bfloat16);
+    const k_pool_tail_prod = try arena.allocTensor(&.{ fx.IDX_TAIL_BLOCKS, fx.IDX_HD }, .bfloat16);
+    const k_pool_blks = try arena.allocTensor(&.{ fx.IDX_BLK_COUNT, fx.IDX_HD }, .bfloat16);
+    const k_pool_blks_prod = try arena.allocTensor(&.{ fx.IDX_BLK_COUNT, fx.IDX_HD }, .bfloat16);
+    const inv_tail = try arena.allocTensor(&.{fx.IDX_TAIL_BLOCKS}, .float32);
+    const inv_blks = try arena.allocTensor(&.{fx.IDX_BLK_COUNT}, .float32);
+
+    fx.indexer.kRaw(k_raw.hostSlice(u16).?[0 .. fx.ROWS * fx.IDX_HD]);
+    fx.indexer.kBlksRaw(k_blks.hostSlice(u16).?[0 .. fx.IDX_BLK_COUNT * fx.IDX_RATIO * fx.IDX_HD]);
+    fx.indexer.idxKNormDelta(norm_w.hostSlice(u16).?[0..fx.IDX_HD]);
+    @memcpy(inv_tail.hostSlice(f32).?[0..fx.IDX_TAIL_BLOCKS], fx.indexer.inv_ik_tail);
+    @memcpy(inv_blks.hostSlice(f32).?[0..fx.IDX_BLK_COUNT], fx.indexer.inv_ik_blks);
+
+    // 1. CPU rounding-rule 0-ULP proof on all 128 tail-concat blocks using recorded stock `inv`.
     {
-        const raw_tail = try arena.allocTensor(&.{ fx.IDX_RATIO, fx.IDX_HD }, .bfloat16);
-        const raw_tail_prod = try arena.allocTensor(&.{ fx.IDX_RATIO, fx.IDX_HD }, .bfloat16);
-        const k_raw = try arena.allocTensor(&.{ fx.ROWS, fx.IDX_HD }, .bfloat16);
-        const k_blks = try arena.allocTensor(&.{ fx.IDX_BLK_COUNT * fx.IDX_RATIO, fx.IDX_HD }, .bfloat16);
-        const norm_w = try arena.allocTensor(&.{fx.IDX_HD}, .bfloat16);
-        const k_pool_tail = try arena.allocTensor(&.{ fx.IDX_TAIL_BLOCKS, fx.IDX_HD }, .bfloat16);
-        const k_pool_tail_prod = try arena.allocTensor(&.{ fx.IDX_TAIL_BLOCKS, fx.IDX_HD }, .bfloat16);
-        const k_pool_blks = try arena.allocTensor(&.{ fx.IDX_BLK_COUNT, fx.IDX_HD }, .bfloat16);
-        const k_pool_blks_prod = try arena.allocTensor(&.{ fx.IDX_BLK_COUNT, fx.IDX_HD }, .bfloat16);
-        const inv_tail = try arena.allocTensor(&.{fx.IDX_TAIL_BLOCKS}, .float32);
-        const inv_blks = try arena.allocTensor(&.{fx.IDX_BLK_COUNT}, .float32);
-
-        fx.indexer.kRaw(k_raw.hostSlice(u16).?[0 .. fx.ROWS * fx.IDX_HD]);
-        fx.indexer.kBlksRaw(k_blks.hostSlice(u16).?[0 .. fx.IDX_BLK_COUNT * fx.IDX_RATIO * fx.IDX_HD]);
-        fx.indexer.idxKNormDelta(norm_w.hostSlice(u16).?[0..fx.IDX_HD]);
-        @memcpy(inv_tail.hostSlice(f32).?[0..fx.IDX_TAIL_BLOCKS], fx.indexer.inv_ik_tail);
-        @memcpy(inv_blks.hostSlice(f32).?[0..fx.IDX_BLK_COUNT], fx.indexer.inv_ik_blks);
-
-        // 1. CPU rounding-rule 0-ULP proof on all 128 tail-concat blocks using recorded stock `inv`.
-        {
-            var rt_cpu: [fx.IDX_TAIL_LEN * fx.IDX_HD]u16 = undefined;
-            fx.indexer.rawTail(&rt_cpu);
-            const kr_sl = k_raw.hostSlice(u16).?;
-            const kn_sl = norm_w.hostSlice(u16).?;
-            var cpu_diffs: usize = 0;
-            for (0..fx.IDX_TAIL_BLOCKS) |b| {
-                const inv = fx.indexer.inv_ik_tail[b];
-                for (0..fx.IDX_HD) |d| {
-                    var sum: f32 = 0.0;
-                    for (0..fx.IDX_RATIO) |r| {
-                        const vr = b * fx.IDX_RATIO + r;
-                        const elem = if (vr < fx.IDX_TAIL_LEN)
-                            rt_cpu[vr * fx.IDX_HD + d]
-                        else
-                            kr_sl[(vr - fx.IDX_TAIL_LEN) * fx.IDX_HD + d];
-                        sum += fx.toF32(elem);
-                    }
-                    const mean_bf = fx.bf16(sum * 0.25);
-                    const got_v = cpuStockNorm(mean_bf, inv, kn_sl[d], 1.0);
-                    if (got_v != fx.indexer.ik_tail_normed[b * fx.IDX_HD + d]) cpu_diffs += 1;
+        var rt_cpu: [fx.IDX_TAIL_LEN * fx.IDX_HD]u16 = undefined;
+        fx.indexer.rawTail(&rt_cpu);
+        const kr_sl = k_raw.hostSlice(u16).?;
+        const kn_sl = norm_w.hostSlice(u16).?;
+        var cpu_diffs: usize = 0;
+        for (0..fx.IDX_TAIL_BLOCKS) |b| {
+            const inv = fx.indexer.inv_ik_tail[b];
+            for (0..fx.IDX_HD) |d| {
+                var sum: f32 = 0.0;
+                for (0..fx.IDX_RATIO) |r| {
+                    const vr = b * fx.IDX_RATIO + r;
+                    const elem = if (vr < fx.IDX_TAIL_LEN)
+                        rt_cpu[vr * fx.IDX_HD + d]
+                    else
+                        kr_sl[(vr - fx.IDX_TAIL_LEN) * fx.IDX_HD + d];
+                    sum += fx.toF32(elem);
                 }
+                const mean_bf = fx.bf16(sum * 0.25);
+                const got_v = cpuStockNorm(mean_bf, inv, kn_sl[d], 1.0);
+                if (got_v != fx.indexer.ik_tail_normed[b * fx.IDX_HD + d]) cpu_diffs += 1;
             }
-            try std.testing.expectEqual(@as(usize, 0), cpu_diffs);
         }
+        try std.testing.expectEqual(@as(usize, 0), cpu_diffs);
+    }
 
-        // 2. GPU stock-`inv`-fed production MSL 0-ULP + unmodified production own-`inv` counts.
-        const orig_bundle = qsa.qsa_unified.POOL_K_TAIL_BUNDLE;
-        const inv_msl = try injectStockInvMsl(
-            alloc,
-            orig_bundle.msl_source.?,
-            orig_bundle.fn_name_z,
-            IDXK_INV_FN,
-            "qsa_pool_k_prep_with_tail_bf16",
-            IDXK_PARAMS_SLOT,
-            IDXK_INV_SLOT,
-            "k_pool",
-            "const float inv_rms = metal::rsqrt(ss / 128.0f + eps);",
-            "const float inv_rms = b.qs__op_stock_inv[size_t(b_idx)];",
-        );
-        defer alloc.free(inv_msl);
+    // 2. GPU stock-`inv`-fed production MSL (`rope_dims=0` & `rope_dims=64`) + own-`inv` counts.
+    const orig_bundle = qsa.qsa_unified.POOL_K_TAIL_BUNDLE;
+    const inv_msl = try injectStockInvMsl(
+        alloc,
+        orig_bundle.msl_source.?,
+        orig_bundle.fn_name_z,
+        IDXK_INV_FN,
+        "qsa_pool_k_prep_with_tail_bf16",
+        IDXK_PARAMS_SLOT,
+        IDXK_INV_SLOT,
+        "k_pool",
+        "const float inv_rms = metal::rsqrt(ss / 128.0f + eps);",
+        "const float inv_rms = b.qs__op_stock_inv[size_t(b_idx)];",
+    );
+    defer alloc.free(inv_msl);
 
-        var inv_cache = qs.PipelineCache.init(alloc);
-        defer inv_cache.deinit();
-        const fc_norm = try qsa.qsa_unified.makePoolKPrepFnConstants(fx.IDX_RATIO, 0);
-        const inv_pso_norm = try harness.compileRuntimeMslWithCache(
-            ctx.dev,
-            &inv_cache,
-            inv_msl,
-            IDXK_INV_FN,
-            orig_bundle.math_mode,
-            &fc_norm,
-        );
+    var inv_cache = qs.PipelineCache.init(alloc);
+    defer inv_cache.deinit();
+    const fc_norm = try qsa.qsa_unified.makePoolKPrepFnConstants(fx.IDX_RATIO, 0);
+    const inv_pso_norm = try harness.compileRuntimeMslWithCache(
+        ctx.dev,
+        &inv_cache,
+        inv_msl,
+        IDXK_INV_FN,
+        orig_bundle.math_mode,
+        &fc_norm,
+    );
+    const fc_rot64 = try qsa.qsa_unified.makePoolKPrepFnConstants(fx.IDX_RATIO, fx.IDX_ROT);
+    const inv_pso_rot64 = try harness.compileRuntimeMslWithCache(
+        ctx.dev,
+        &inv_cache,
+        inv_msl,
+        IDXK_INV_FN,
+        orig_bundle.math_mode,
+        &fc_rot64,
+    );
 
-        // t_len=3 + k_commit in ROW_COUNTS
+    // 2a. Norm-only (`rope_dims=0`): t_len=3 + k_commit in ROW_COUNTS
+    {
         var tail_blk0_m1: [fx.IDX_HD]u16 = undefined;
         for (fx.ROW_COUNTS) |m| {
             @memset(raw_tail.hostSlice(u16).?, 0);
@@ -860,7 +906,7 @@ test "gpu-oq4e-stock-rounding: Index Q and Index K norm (Step D, rows 1..512, st
 
             const own_diffs = fx.differing(got_prod, got_inv);
             std.debug.print(
-                "[stock-rounding] idx_k_tail own_inv M={d} (nb={d}): {d}/{d} ({e:.4}) diffs\n",
+                "[stock-rounding] idx_k_tail norm own_inv M={d} (nb={d}): {d}/{d} ({e:.4}) diffs\n",
                 .{ m, nb, own_diffs, got_inv.len, @as(f64, @floatFromInt(own_diffs)) / @as(f64, @floatFromInt(got_inv.len)) },
             );
             if (m == 1) {
@@ -869,8 +915,10 @@ test "gpu-oq4e-stock-rounding: Index Q and Index K norm (Step D, rows 1..512, st
                 try std.testing.expectEqualSlices(u16, &tail_blk0_m1, got_prod[0..fx.IDX_HD]);
             }
         }
+    }
 
-        // 512-block pool (t_len=0, nb in ROW_COUNTS)
+    // 2b. Norm-only (`rope_dims=0`): 512-block pool (t_len=0, nb in ROW_COUNTS)
+    {
         var blk0_m1: [fx.IDX_HD]u16 = undefined;
         for (fx.ROW_COUNTS, 0..) |nb_s, row_idx| {
             const nb: u32 = @intCast(nb_s);
@@ -922,10 +970,10 @@ test "gpu-oq4e-stock-rounding: Index Q and Index K norm (Step D, rows 1..512, st
 
             const got_inv = k_pool_blks.hostSlice(u16).?[0 .. nb_s * fx.IDX_HD];
             const got_prod = k_pool_blks_prod.hostSlice(u16).?[0 .. nb_s * fx.IDX_HD];
-            try expectSha256("idx_k.blks.stock_inv", nb_s, got_inv, fx.indexer.ikBlksNormedSha256(row_idx));
+            try expectSha256("idx_k.blks.norm.stock_inv", nb_s, got_inv, fx.indexer.ikBlksNormedSha256(row_idx));
             const own_diffs = fx.differing(got_prod, got_inv);
             std.debug.print(
-                "[stock-rounding] idx_k_blks own_inv nb={d}: {d}/{d} ({e:.4}) diffs\n",
+                "[stock-rounding] idx_k_blks norm own_inv nb={d}: {d}/{d} ({e:.4}) diffs\n",
                 .{ nb_s, own_diffs, got_inv.len, @as(f64, @floatFromInt(own_diffs)) / @as(f64, @floatFromInt(got_inv.len)) },
             );
             if (nb_s == 1) {
@@ -935,53 +983,273 @@ test "gpu-oq4e-stock-rounding: Index Q and Index K norm (Step D, rows 1..512, st
             }
         }
     }
+    std.debug.print("[stock-rounding] PASS Index K pool norm-only (rope=0) 0-ULP across M=1..512\n", .{});
 
-    // ── Index K extra blocks (`QsaScoreDecodeExtra`, Point 3) ────────────────
+    // 2c. Rotated (`rope_dims=64`): `ik_tail_rot0` (`pos_base=0`) & `ik_tail_rot2048` (`pos_base=2048`)
+    var rot_failed = false;
+    for ([_]u32{ 0, 2048 }) |pos_base| {
+        const want_rot: []const u16 = if (pos_base == 0) fx.indexer.ik_tail_rot0 else fx.indexer.ik_tail_rot2048;
+        var tail_rot_blk0_m1: [fx.IDX_HD]u16 = undefined;
+        for (fx.ROW_COUNTS) |m| {
+            @memset(raw_tail.hostSlice(u16).?, 0);
+            @memset(raw_tail_prod.hostSlice(u16).?, 0);
+            fx.indexer.rawTail(raw_tail.hostSlice(u16).?[0 .. fx.IDX_TAIL_LEN * fx.IDX_HD]);
+            fx.indexer.rawTail(raw_tail_prod.hostSlice(u16).?[0 .. fx.IDX_TAIL_LEN * fx.IDX_HD]);
+            const total = fx.IDX_TAIL_LEN + m;
+            const nb: u32 = @intCast(total / fx.IDX_RATIO);
+            const rem: u32 = @intCast(total - nb * fx.IDX_RATIO);
+            @memset(k_pool_tail.hostSlice(u16).?[0 .. nb * fx.IDX_HD], 0);
+            @memset(k_pool_tail_prod.hostSlice(u16).?[0 .. nb * fx.IDX_HD], 0);
+
+            const tensors = IdxKInvLaunch.Tensors.init(.{
+                .raw_tail = raw_tail,
+                .k_raw = firstRows(k_raw, m),
+                .norm_w = norm_w,
+                .k_pool = firstRows(k_pool_tail, nb),
+                .stock_inv = firstRows(inv_tail, nb),
+            });
+            const ticket = try IdxKInvLaunch.ticketForTensors(tensors, .{ .k_commit = @intCast(m), .n_blocks = nb });
+            const p: qsa.unified_graphs.PoolKPrepWithTailParams = .{
+                .t_len = fx.IDX_TAIL_LEN,
+                .k_commit = @intCast(m),
+                .n_blocks = nb,
+                .rem = rem,
+                .nb_cached = 0,
+                .pos_base = pos_base,
+                .eps_bits = @bitCast(fx.EPS),
+                .log2_base_bits = @bitCast(std.math.log2(fx.ROPE_THETA)),
+                .norm_add = 1.0,
+            };
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(ticket, inv_pso_rot64);
+            try IdxKInvLaunch.bindTensors(&enc, tensors);
+            try enc.setValue(qsa.unified_graphs.PoolKPrepWithTailParams, &p, IDXK_PARAMS_SLOT);
+            try enc.launchThreadgroups(ticket, .{ nb, 1, 1 }, .{ 32, 1, 1 });
+            _ = try qsa.qsa_unified.encodePoolKPrepWithTail(ctx.dev, &ctx.pipelines, &enc, .{
+                .raw_tail = raw_tail_prod,
+                .k_raw = firstRows(k_raw, m),
+                .norm_w = norm_w,
+                .norm_add = 1.0,
+                .k_pool = firstRows(k_pool_tail_prod, nb),
+                .t_len = fx.IDX_TAIL_LEN,
+                .k_commit = @intCast(m),
+                .ratio = fx.IDX_RATIO,
+                .nb_cached = 0,
+                .rope_dims = fx.IDX_ROT,
+                .pos_base = pos_base,
+                .eps = fx.EPS,
+                .rope_theta = fx.ROPE_THETA,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const got_inv = k_pool_tail.hostSlice(u16).?[0 .. nb * fx.IDX_HD];
+            const got_prod = k_pool_tail_prod.hostSlice(u16).?[0 .. nb * fx.IDX_HD];
+            const rot_diffs = fx.differing(got_inv, want_rot[0 .. nb * fx.IDX_HD]);
+            if (rot_diffs > 0) {
+                rot_failed = true;
+                std.debug.print(
+                    "[stock-rounding] FAIL idx_k_tail.rot{d}.stock_inv M={d} (nb={d}): {d}/{d} ({e:.4}) diffs\n",
+                    .{ pos_base, m, nb, rot_diffs, got_inv.len, @as(f64, @floatFromInt(rot_diffs)) / @as(f64, @floatFromInt(got_inv.len)) },
+                );
+            }
+            const own_diffs = fx.differing(got_prod, got_inv);
+            std.debug.print(
+                "[stock-rounding] idx_k_tail rot{d} own_inv M={d} (nb={d}): {d}/{d} ({e:.4}) diffs\n",
+                .{ pos_base, m, nb, own_diffs, got_inv.len, @as(f64, @floatFromInt(own_diffs)) / @as(f64, @floatFromInt(got_inv.len)) },
+            );
+            if (m == 1) {
+                @memcpy(&tail_rot_blk0_m1, got_prod[0..fx.IDX_HD]);
+            } else {
+                try std.testing.expectEqualSlices(u16, &tail_rot_blk0_m1, got_prod[0..fx.IDX_HD]);
+            }
+        }
+    }
+
+    // 2d. Rotated (`rope_dims=64`): 512-block pool (`ikBlksRot0Sha256`, `pos_base=0`)
     {
-        const q_t = try arena.allocTensor(&.{ 1, fx.IDX_NH, SE_N_Q, fx.IDX_HD }, .bfloat16);
-        const pool_all = try arena.allocTensor(&.{ SE_NB_TOT, fx.IDX_HD }, .bfloat16);
-        const tail_t = try arena.allocTensor(&.{ fx.IDX_RATIO, fx.IDX_HD }, .bfloat16);
-        const kraw_t = try arena.allocTensor(&.{ SE_N_EXTRA * fx.IDX_RATIO, fx.IDX_HD }, .bfloat16);
-        const knorm_t = try arena.allocTensor(&.{fx.IDX_HD}, .bfloat16);
-        const gids_t = try arena.allocTensor(&.{SE_N_EXTRA * SE_N_Q * fx.IDX_RATIO}, .int32);
-        const vflags_t = try arena.allocTensor(&.{SE_N_EXTRA * SE_N_Q}, .int32);
-        const out_ref = try arena.allocTensor(&.{ SE_N_Q, SE_NB_TOT }, .float32);
-        const out_extra = try arena.allocTensor(&.{ SE_N_Q, SE_NB_TOT }, .float32);
-        const out_extra_prod = try arena.allocTensor(&.{ SE_N_Q, SE_NB_TOT }, .float32);
-        const inv_se = try arena.allocTensor(&.{SE_N_EXTRA}, .float32);
+        var blk_rot0_m1: [fx.IDX_HD]u16 = undefined;
+        for (fx.ROW_COUNTS, 0..) |nb_s, row_idx| {
+            const nb: u32 = @intCast(nb_s);
+            const kc: u32 = @intCast(nb_s * fx.IDX_RATIO);
+            @memset(k_pool_blks.hostSlice(u16).?[0 .. nb_s * fx.IDX_HD], 0);
+            @memset(k_pool_blks_prod.hostSlice(u16).?[0 .. nb_s * fx.IDX_HD], 0);
+            const tensors = IdxKInvLaunch.Tensors.init(.{
+                .raw_tail = raw_tail,
+                .k_raw = firstRows(k_blks, kc),
+                .norm_w = norm_w,
+                .k_pool = firstRows(k_pool_blks, nb_s),
+                .stock_inv = firstRows(inv_blks, nb_s),
+            });
+            const ticket = try IdxKInvLaunch.ticketForTensors(tensors, .{ .k_commit = kc, .n_blocks = nb });
+            const p: qsa.unified_graphs.PoolKPrepWithTailParams = .{
+                .t_len = 0,
+                .k_commit = kc,
+                .n_blocks = nb,
+                .rem = 0,
+                .nb_cached = 0,
+                .pos_base = 0,
+                .eps_bits = @bitCast(fx.EPS),
+                .log2_base_bits = @bitCast(std.math.log2(fx.ROPE_THETA)),
+                .norm_add = 1.0,
+            };
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(ticket, inv_pso_rot64);
+            try IdxKInvLaunch.bindTensors(&enc, tensors);
+            try enc.setValue(qsa.unified_graphs.PoolKPrepWithTailParams, &p, IDXK_PARAMS_SLOT);
+            try enc.launchThreadgroups(ticket, .{ nb, 1, 1 }, .{ 32, 1, 1 });
+            _ = try qsa.qsa_unified.encodePoolKPrepWithTail(ctx.dev, &ctx.pipelines, &enc, .{
+                .raw_tail = raw_tail_prod,
+                .k_raw = firstRows(k_blks, kc),
+                .norm_w = norm_w,
+                .norm_add = 1.0,
+                .k_pool = firstRows(k_pool_blks_prod, nb_s),
+                .t_len = 0,
+                .k_commit = kc,
+                .ratio = fx.IDX_RATIO,
+                .nb_cached = 0,
+                .rope_dims = fx.IDX_ROT,
+                .pos_base = 0,
+                .eps = fx.EPS,
+                .rope_theta = fx.ROPE_THETA,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
 
+            const got_inv = k_pool_blks.hostSlice(u16).?[0 .. nb_s * fx.IDX_HD];
+            const got_prod = k_pool_blks_prod.hostSlice(u16).?[0 .. nb_s * fx.IDX_HD];
+            if (!checkSha256("idx_k.blks.rot0.stock_inv", nb_s, got_inv, fx.indexer.ikBlksRot0Sha256(row_idx))) {
+                rot_failed = true;
+            }
+            const own_diffs = fx.differing(got_prod, got_inv);
+            std.debug.print(
+                "[stock-rounding] idx_k_blks rot0 own_inv nb={d}: {d}/{d} ({e:.4}) diffs\n",
+                .{ nb_s, own_diffs, got_inv.len, @as(f64, @floatFromInt(own_diffs)) / @as(f64, @floatFromInt(got_inv.len)) },
+            );
+            if (nb_s == 1) {
+                @memcpy(&blk_rot0_m1, got_prod[0..fx.IDX_HD]);
+            } else {
+                try std.testing.expectEqualSlices(u16, &blk_rot0_m1, got_prod[0..fx.IDX_HD]);
+            }
+        }
+    }
+
+    if (rot_failed) return error.StockRoundingMismatch;
+    std.debug.print("[stock-rounding] PASS Index K QsaPoolKPrepWithTail (norm + rot 0 & 2048) 0-ULP across M=1..512\n", .{});
+}
+
+test "gpu-oq4e-stock-rounding: Index K score-decode extra (Step D, rope 0 & 64 at 0 / 2048)" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return;
+
+    var arena = try ctx.createArena(32 * 1024 * 1024);
+    defer arena.deinit();
+
+    const q_t = try arena.allocTensor(&.{ 1, fx.IDX_NH, SE_N_Q, fx.IDX_HD }, .bfloat16);
+    const pool_all = try arena.allocTensor(&.{ SE_NB_TOT, fx.IDX_HD }, .bfloat16);
+    const tail_t = try arena.allocTensor(&.{ fx.IDX_RATIO, fx.IDX_HD }, .bfloat16);
+    const kraw_t = try arena.allocTensor(&.{ SE_N_EXTRA * fx.IDX_RATIO, fx.IDX_HD }, .bfloat16);
+    const knorm_t = try arena.allocTensor(&.{fx.IDX_HD}, .bfloat16);
+    const gids_t = try arena.allocTensor(&.{SE_N_EXTRA * SE_N_Q * fx.IDX_RATIO}, .int32);
+    const vflags_t = try arena.allocTensor(&.{SE_N_EXTRA * SE_N_Q}, .int32);
+    const out_ref = try arena.allocTensor(&.{ SE_N_Q, SE_NB_TOT }, .float32);
+    const out_extra = try arena.allocTensor(&.{ SE_N_Q, SE_NB_TOT }, .float32);
+    const out_extra_prod = try arena.allocTensor(&.{ SE_N_Q, SE_NB_TOT }, .float32);
+    const inv_se = try arena.allocTensor(&.{SE_N_EXTRA}, .float32);
+
+    @memset(tail_t.hostSlice(u16).?, 0);
+    fx.indexer.rawTail(tail_t.hostSlice(u16).?[0 .. fx.IDX_TAIL_LEN * fx.IDX_HD]);
+    const full_kraw = try alloc.alloc(u16, fx.ROWS * fx.IDX_HD);
+    defer alloc.free(full_kraw);
+    fx.indexer.kRaw(full_kraw[0 .. fx.ROWS * fx.IDX_HD]);
+    @memcpy(kraw_t.hostSlice(u16).?, full_kraw[0 .. SE_N_EXTRA * fx.IDX_RATIO * fx.IDX_HD]);
+
+    fx.indexer.idxKNormDelta(knorm_t.hostSlice(u16).?[0..fx.IDX_HD]);
+    @memcpy(inv_se.hostSlice(f32).?, fx.indexer.inv_ik_tail[0..SE_N_EXTRA]);
+
+    const gids_sl = gids_t.hostSlice(i32).?;
+    const vf_sl = vflags_t.hostSlice(i32).?;
+    for (0..SE_N_EXTRA) |b| {
+        for (0..SE_N_Q) |r| {
+            const vis = b * SE_N_Q + r;
+            vf_sl[vis] = 1;
+            for (0..fx.IDX_RATIO) |k| {
+                gids_sl[vis * fx.IDX_RATIO + k] = @intCast(b * fx.IDX_RATIO + k);
+            }
+        }
+    }
+
+    const orig_se = qsa.verify_score_decode.SCORE_DECODE_EXTRA_BUNDLE;
+    const se_msl = try injectStockInvMsl(
+        alloc,
+        orig_se.msl_source.?,
+        orig_se.fn_name_z,
+        SCORE_EXTRA_INV_FN,
+        "qsa_score_decode_extra_bf16",
+        SE_PARAMS_SLOT,
+        SE_INV_SLOT,
+        "out",
+        "const float inv_rms = rsqrt(ss / 128.0f + eps);",
+        "const float inv_rms = b.qs__op_stock_inv[size_t(b_idx)];",
+    );
+    defer alloc.free(se_msl);
+
+    var se_cache = qs.PipelineCache.init(alloc);
+    defer se_cache.deinit();
+    const se_pso = try harness.compileRuntimeMslWithCache(
+        ctx.dev,
+        &se_cache,
+        se_msl,
+        SCORE_EXTRA_INV_FN,
+        orig_se.math_mode,
+        &.none,
+    );
+
+    const se_tensors = ScoreExtraInvLaunch.Tensors.init(.{
+        .q = q_t,
+        .pool = firstRows(pool_all, SE_NB_HIST),
+        .tail = tail_t,
+        .kraw = kraw_t,
+        .knorm = knorm_t,
+        .gids = gids_t,
+        .vflags = vflags_t,
+        .out = out_extra,
+        .stock_inv = inv_se,
+    });
+    const se_ticket = try ScoreExtraInvLaunch.ticketForTensors(se_tensors, {});
+
+    const Case = struct {
+        label: []const u8,
+        rope_dims: u32,
+        abs_blk0: i32,
+        q_head17: []const u16,
+        k_tail: []const u16,
+    };
+    const cases = [_]Case{
+        .{ .label = "rope0", .rope_dims = 0, .abs_blk0 = 0, .q_head17 = fx.indexer.iq_normed_head17, .k_tail = fx.indexer.ik_tail_normed },
+        .{ .label = "rot0", .rope_dims = fx.IDX_ROT, .abs_blk0 = 0, .q_head17 = fx.indexer.iq_rot0_head17, .k_tail = fx.indexer.ik_tail_rot0 },
+        .{ .label = "rot2048", .rope_dims = fx.IDX_ROT, .abs_blk0 = 2048, .q_head17 = fx.indexer.iq_rot0_head17, .k_tail = fx.indexer.ik_tail_rot2048 },
+    };
+
+    var rot_failed = false;
+    for (cases) |c| {
         for (0..fx.IDX_NH) |h| {
             const src_off = (h * 17) * fx.IDX_HD;
             const dst_off = (h * SE_N_Q) * fx.IDX_HD;
             @memcpy(
                 q_t.hostSlice(u16).?[dst_off .. dst_off + SE_N_Q * fx.IDX_HD],
-                fx.indexer.iq_normed_head17[src_off .. src_off + SE_N_Q * fx.IDX_HD],
+                c.q_head17[src_off .. src_off + SE_N_Q * fx.IDX_HD],
             );
         }
-        @memcpy(pool_all.hostSlice(u16).?[0 .. SE_NB_HIST * fx.IDX_HD], fx.indexer.ik_tail_normed[4 * fx.IDX_HD .. 8 * fx.IDX_HD]);
-        @memcpy(pool_all.hostSlice(u16).?[SE_NB_HIST * fx.IDX_HD .. SE_NB_TOT * fx.IDX_HD], fx.indexer.ik_tail_normed[0 .. SE_N_EXTRA * fx.IDX_HD]);
-
-        @memset(tail_t.hostSlice(u16).?, 0);
-        fx.indexer.rawTail(tail_t.hostSlice(u16).?[0 .. fx.IDX_TAIL_LEN * fx.IDX_HD]);
-        const full_kraw = try alloc.alloc(u16, fx.ROWS * fx.IDX_HD);
-        defer alloc.free(full_kraw);
-        fx.indexer.kRaw(full_kraw[0 .. fx.ROWS * fx.IDX_HD]);
-        @memcpy(kraw_t.hostSlice(u16).?, full_kraw[0 .. SE_N_EXTRA * fx.IDX_RATIO * fx.IDX_HD]);
-
-        fx.indexer.idxKNormDelta(knorm_t.hostSlice(u16).?[0..fx.IDX_HD]);
-        @memcpy(inv_se.hostSlice(f32).?, fx.indexer.inv_ik_tail[0..SE_N_EXTRA]);
-
-        const gids_sl = gids_t.hostSlice(i32).?;
-        const vf_sl = vflags_t.hostSlice(i32).?;
-        for (0..SE_N_EXTRA) |b| {
-            for (0..SE_N_Q) |r| {
-                const vis = b * SE_N_Q + r;
-                vf_sl[vis] = 1;
-                for (0..fx.IDX_RATIO) |k| {
-                    gids_sl[vis * fx.IDX_RATIO + k] = @intCast(b * fx.IDX_RATIO + k);
-                }
-            }
-        }
+        @memcpy(pool_all.hostSlice(u16).?[0 .. SE_NB_HIST * fx.IDX_HD], c.k_tail[4 * fx.IDX_HD .. 8 * fx.IDX_HD]);
+        @memcpy(pool_all.hostSlice(u16).?[SE_NB_HIST * fx.IDX_HD .. SE_NB_TOT * fx.IDX_HD], c.k_tail[0 .. SE_N_EXTRA * fx.IDX_HD]);
+        @memset(out_ref.hostSlice(f32).?, 0.0);
+        @memset(out_extra.hostSlice(f32).?, 0.0);
+        @memset(out_extra_prod.hostSlice(f32).?, 0.0);
 
         {
             var cb = try ctx.beginCommandBuffer(true);
@@ -995,52 +1263,14 @@ test "gpu-oq4e-stock-rounding: Index Q and Index K norm (Step D, rows 1..512, st
             _ = try cb.commitAndWait();
         }
 
-        const orig_se = qsa.verify_score_decode.SCORE_DECODE_EXTRA_BUNDLE;
-        const se_msl = try injectStockInvMsl(
-            alloc,
-            orig_se.msl_source.?,
-            orig_se.fn_name_z,
-            SCORE_EXTRA_INV_FN,
-            "qsa_score_decode_extra_bf16",
-            SE_PARAMS_SLOT,
-            SE_INV_SLOT,
-            "out",
-            "const float inv_rms = rsqrt(ss / 128.0f + eps);",
-            "const float inv_rms = b.qs__op_stock_inv[size_t(b_idx)];",
-        );
-        defer alloc.free(se_msl);
-
-        var se_cache = qs.PipelineCache.init(alloc);
-        defer se_cache.deinit();
-        const se_pso = try harness.compileRuntimeMslWithCache(
-            ctx.dev,
-            &se_cache,
-            se_msl,
-            SCORE_EXTRA_INV_FN,
-            orig_se.math_mode,
-            &.none,
-        );
-
-        const se_tensors = ScoreExtraInvLaunch.Tensors.init(.{
-            .q = q_t,
-            .pool = firstRows(pool_all, SE_NB_HIST),
-            .tail = tail_t,
-            .kraw = kraw_t,
-            .knorm = knorm_t,
-            .gids = gids_t,
-            .vflags = vflags_t,
-            .out = out_extra,
-            .stock_inv = inv_se,
-        });
-        const se_ticket = try ScoreExtraInvLaunch.ticketForTensors(se_tensors, {});
         const se_p: qsa.graphs.ScoreDecodeExtraParams = .{
             .n_q = SE_N_Q,
             .nb_hist = SE_NB_HIST,
             .n_extra = SE_N_EXTRA,
             .ratio = fx.IDX_RATIO,
             .n_htail = fx.IDX_TAIL_LEN,
-            .rope_dims = 0,
-            .abs_blk0 = 0,
+            .rope_dims = c.rope_dims,
+            .abs_blk0 = c.abs_blk0,
             .rope_theta_bits = @bitCast(fx.ROPE_THETA),
             .eps_bits = @bitCast(fx.EPS),
             .norm_add = 1.0,
@@ -1066,8 +1296,8 @@ test "gpu-oq4e-stock-rounding: Index Q and Index K norm (Step D, rows 1..512, st
                 .n_extra = SE_N_EXTRA,
                 .ratio = fx.IDX_RATIO,
                 .n_htail = fx.IDX_TAIL_LEN,
-                .rope_dims = 0,
-                .abs_blk0 = 0,
+                .rope_dims = c.rope_dims,
+                .abs_blk0 = c.abs_blk0,
                 .rope_theta = fx.ROPE_THETA,
                 .eps = fx.EPS,
             });
@@ -1080,16 +1310,30 @@ test "gpu-oq4e-stock-rounding: Index Q and Index K norm (Step D, rows 1..512, st
         const prod_s = out_extra_prod.hostSlice(f32).?;
         var se_diffs: usize = 0;
         var se_own_diffs: usize = 0;
-        for (ref_s, got_s, prod_s) |a, b, c| {
+        for (ref_s, got_s, prod_s) |a, b, d| {
             if (@as(u32, @bitCast(a)) != @as(u32, @bitCast(b))) se_diffs += 1;
-            if (@as(u32, @bitCast(b)) != @as(u32, @bitCast(c))) se_own_diffs += 1;
+            if (@as(u32, @bitCast(b)) != @as(u32, @bitCast(d))) se_own_diffs += 1;
         }
-        try std.testing.expectEqual(@as(usize, 0), se_diffs);
-        std.debug.print(
-            "[stock-rounding] PASS QsaScoreDecodeExtra stock_inv 0-ULP; own_inv score diffs={d}/{d}\n",
-            .{ se_own_diffs, got_s.len },
-        );
+        if (c.rope_dims == 0) {
+            try std.testing.expectEqual(@as(usize, 0), se_diffs);
+            std.debug.print(
+                "[stock-rounding] PASS QsaScoreDecodeExtra {s} stock_inv 0-ULP; own_inv score diffs={d}/{d}\n",
+                .{ c.label, se_own_diffs, got_s.len },
+            );
+        } else if (se_diffs > 0) {
+            rot_failed = true;
+            std.debug.print(
+                "[stock-rounding] FAIL QsaScoreDecodeExtra {s} stock_inv: {d}/{d} score diffs; own_inv score diffs={d}/{d}\n",
+                .{ c.label, se_diffs, got_s.len, se_own_diffs, got_s.len },
+            );
+        } else {
+            std.debug.print(
+                "[stock-rounding] PASS QsaScoreDecodeExtra {s} stock_inv 0-ULP; own_inv score diffs={d}/{d}\n",
+                .{ c.label, se_own_diffs, got_s.len },
+            );
+        }
     }
+    if (rot_failed) return error.StockRoundingMismatch;
 }
 
 // ── 6. Step E: HC prefill norm (no_write & write, stock inv 0-ULP + own-inv) ─
