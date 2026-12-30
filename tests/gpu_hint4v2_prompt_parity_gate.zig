@@ -60,14 +60,17 @@ fn isNaxMetal(ctx: *qs.Context) bool {
 //     q,_=unpack_lut_moe(pack_codes_b256_plane(c,b),np.repeat(np.arange(256,dtype=np.uint8)[:,None],16,1)[None],np.ones((1,256,1),np.float32),16,HINT_V2_TABLES[b].table(),b);
 //     open(f"tests/testdata/hint{b}v2_301_decode_packed.bin","wb").write(q[0,:,:nc].astype(np.int8).tobytes())'
 
+const DECODER_301_HINT3_BYTES = @embedFile("testdata/hint3v2_301_decode_packed.bin");
 const DECODER_301_HINT4_BYTES = @embedFile("testdata/hint4v2_301_decode_packed.bin");
 const DECODER_301_HINT5_BYTES = @embedFile("testdata/hint5v2_301_decode_packed.bin");
 const DECODER_301_HINT6_BYTES = @embedFile("testdata/hint6v2_301_decode_packed.bin");
 
-const DECODER_301_HINT4_SHA256 = "0e7a84528fea7ce9a4a66a2f9001367d61b5b54fcf74aed8bb216321232f629e";
+const DECODER_301_HINT3_SHA256 = "3f50b2d71d453c717425d89ba359994a26c35f06d37eb0a9af24d373fd011cd5";
+const DECODER_301_HINT4_SHA256 ="0e7a84528fea7ce9a4a66a2f9001367d61b5b54fcf74aed8bb216321232f629e";
 const DECODER_301_HINT5_SHA256 = "a50643c4eff5a3370f5ec71e71a6bb5d84c75056feb6d39565285c9edb389c49";
 const DECODER_301_HINT6_SHA256 = "f1d4fe8d38b5f297f87ab8d6604bcb7e40060e5a5776946ec65fb16e0a86b8b5";
 
+const DECODER_301_HINT3_I8: *const [2048]i8 = @ptrCast(DECODER_301_HINT3_BYTES);
 const DECODER_301_HINT4_I8: *const [4096]i8 = @ptrCast(DECODER_301_HINT4_BYTES);
 const DECODER_301_HINT5_I8: *const [8192]i8 = @ptrCast(DECODER_301_HINT5_BYTES);
 const DECODER_301_HINT6_I8: *const [16384]i8 = @ptrCast(DECODER_301_HINT6_BYTES);
@@ -76,6 +79,7 @@ const ALL_V2_PROMPT_FMTS = [_]hyb.HintPromptFormat{
     .hint4v2_s16d16,
     .hint5v2_s16d16,
     .hint6v2_s16d16,
+    .hint3v2_s16d16,
 };
 
 const H4L_LUT_G16 = [256]f64{
@@ -112,7 +116,15 @@ fn cpuHintLevelI8(fmt: hyb.HintPromptFormat, sel: usize, code: usize) i8 {
         .hint4v2_s16d16 => DECODER_301_HINT4_I8[(sel & 0xFF) * 16 + (code & 0xF)],
         .hint5v2_s16d16 => DECODER_301_HINT5_I8[(sel & 0xFF) * 32 + (code & 0x1F)],
         .hint6v2_s16d16 => DECODER_301_HINT6_I8[(sel & 0xFF) * 64 + (code & 0x3F)],
+        .hint3v2_s16d16 => DECODER_301_HINT3_I8[(sel & 0xFF) * 8 + (code & 0x7)],
     };
+}
+
+/// Byte and shift of weight `j` (0..255) in a pair-interleaved 2-bit plane
+/// (`tools/quantize/formats/block_lut.py:250-273`): the HINT3 low plane and the HINT6 high plane.
+fn pairInterleaved2b(j: usize) struct { byte: usize, sh: u3 } {
+    const l = j & 15;
+    return .{ .byte = (j >> 4) * 4 + (((l >> 3) & 1) | (((l >> 2) & 1) << 1)), .sh = @intCast((l & 3) * 2) };
 }
 
 fn cpuHintLevelF64(fmt: hyb.HintPromptFormat, sel: usize, code: usize) f64 {
@@ -126,6 +138,15 @@ fn writePackedCode(fmt: hyb.HintPromptFormat, w_row: []u8, k: usize, code: u8) v
     const j = k % 256;
     const blk_bytes = hyb.hintFormatFacts(fmt).block_bytes;
     const blk_off = blk * blk_bytes;
+    if (fmt == .hint3v2_s16d16) {
+        const lo = pairInterleaved2b(j);
+        const lo2_idx = blk_off + lo.byte;
+        w_row[lo2_idx] = (w_row[lo2_idx] & ~(@as(u8, 3) << lo.sh)) | ((code & 3) << lo.sh);
+        const sign_idx = blk_off + 64 + (j >> 3);
+        const sign_sh: u3 = @intCast(j & 7);
+        w_row[sign_idx] = (w_row[sign_idx] & ~(@as(u8, 1) << sign_sh)) | (((code >> 2) & 1) << sign_sh);
+        return;
+    }
     const lo_idx = blk_off + (j >> 1);
     const lo_nib: u8 = code & 0xF;
     if ((j & 1) == 0) {
@@ -145,13 +166,11 @@ fn writePackedCode(fmt: hyb.HintPromptFormat, w_row: []u8, k: usize, code: u8) v
             }
         },
         .hint6v2_s16d16 => {
-            const sub = j >> 4;
-            const l = j & 15;
-            const byte_off = ((l >> 3) & 1) | (((l >> 2) & 1) << 1);
-            const sh: u3 = @intCast((l & 3) * 2);
-            const hi_idx = blk_off + 128 + sub * 4 + byte_off;
-            w_row[hi_idx] = (w_row[hi_idx] & ~(@as(u8, 3) << sh)) | (((code >> 4) & 3) << sh);
+            const hi = pairInterleaved2b(j);
+            const hi_idx = blk_off + 128 + hi.byte;
+            w_row[hi_idx] = (w_row[hi_idx] & ~(@as(u8, 3) << hi.sh)) | (((code >> 4) & 3) << hi.sh);
         },
+        .hint3v2_s16d16 => unreachable,
     }
 }
 
@@ -161,19 +180,22 @@ fn readPackedCode(fmt: hyb.HintPromptFormat, w_row: []const u8, k: usize) u8 {
     const j = k % 256;
     const blk_bytes = hyb.hintFormatFacts(fmt).block_bytes;
     const blk_off = blk * blk_bytes;
+    if (fmt == .hint3v2_s16d16) {
+        const lo = pairInterleaved2b(j);
+        const sign = (w_row[blk_off + 64 + (j >> 3)] >> @intCast(j & 7)) & 1;
+        return ((w_row[blk_off + lo.byte] >> lo.sh) & 3) | (sign << 2);
+    }
     const lo_byte = w_row[blk_off + (j >> 1)];
     const lo_nib: u8 = if ((j & 1) == 0) (lo_byte & 0xF) else (lo_byte >> 4);
     return switch (fmt) {
         .hint4l, .hint4v2_s16d16 => lo_nib,
         .hint5v2_s16d16 => lo_nib | (((w_row[blk_off + 128 + (j >> 3)] >> @intCast(j & 7)) & 1) << 4),
         .hint6v2_s16d16 => blk6: {
-            const sub = j >> 4;
-            const l = j & 15;
-            const byte_off = ((l >> 3) & 1) | (((l >> 2) & 1) << 1);
-            const sh: u3 = @intCast((l & 3) * 2);
-            const hi2 = (w_row[blk_off + 128 + sub * 4 + byte_off] >> sh) & 3;
+            const hi = pairInterleaved2b(j);
+            const hi2 = (w_row[blk_off + 128 + hi.byte] >> hi.sh) & 3;
             break :blk6 lo_nib | (hi2 << 4);
         },
+        .hint3v2_s16d16 => unreachable,
     };
 }
 
@@ -239,6 +261,7 @@ const cpuHalfBitsShiftTableF64 = @import("hint_v2_oracle_f64.zig").cpuHalfBitsSh
 // ── Host Exact-Level Expression Tests (Pinned vs `#301` `decode_packed` + f64 `table()`) ──
 
 test "hint4v2 prompt parity: HINT4/5/6 s16d16 f64 table() + f32 FMA == #301 decode_packed int8 levels + signed-zero counts" {
+    try verifySha256Hex(DECODER_301_HINT3_BYTES, DECODER_301_HINT3_SHA256);
     try verifySha256Hex(DECODER_301_HINT4_BYTES, DECODER_301_HINT4_SHA256);
     try verifySha256Hex(DECODER_301_HINT5_BYTES, DECODER_301_HINT5_SHA256);
     try verifySha256Hex(DECODER_301_HINT6_BYTES, DECODER_301_HINT6_SHA256);
@@ -258,6 +281,7 @@ test "hint4v2 prompt parity: HINT4/5/6 s16d16 f64 table() + f32 FMA == #301 deco
         .{ .fmt = .hint4v2_s16d16, .bits = 4, .step = 384, .off = 192, .b_off = 13, .dm_bp = 18, .k_scale = 0x1.0f06b0p+14, .k_shift = 0x1.4a1c1ep+0, .expected_neg_zeros = 16 },
         .{ .fmt = .hint5v2_s16d16, .bits = 5, .step = 212, .off = 80, .b_off = 17, .dm_bp = 12, .k_scale = 0x1.7e9caap+13, .k_shift = 0x1.cfb9c8p-1, .expected_neg_zeros = 36 },
         .{ .fmt = .hint6v2_s16d16, .bits = 6, .step = 104, .off = 40, .b_off = 18, .dm_bp = 8, .k_scale = 0x1.7f7e50p+13, .k_shift = 0x1.4099bap-1, .expected_neg_zeros = 75 },
+        .{ .fmt = .hint3v2_s16d16, .bits = 3, .step = 672, .off = 320, .b_off = 10, .dm_bp = 26, .k_scale = 0x1.9225a0p+14, .k_shift = 0x1.be8cfap+0, .expected_neg_zeros = 9 },
     };
 
     for (specs) |sp| {
@@ -323,34 +347,43 @@ const TestPromptShim = struct {
     const COLD_S1_C = makeContract(&.{
         hyb.COLD_S1_HINT5_S16D16_BUNDLE.fn_name_z,
         hyb.COLD_S1_HINT6_S16D16_BUNDLE.fn_name_z,
+        hyb.COLD_S1_HINT3_S16D16_BUNDLE.fn_name_z,
     });
     const HOT_S1_C = makeContract(&.{
         hyb.HOT_S1_HINT5_S16D16_BUNDLE.fn_name_z,
         hyb.HOT_S1_HINT6_S16D16_BUNDLE.fn_name_z,
+        hyb.HOT_S1_HINT3_S16D16_BUNDLE.fn_name_z,
     });
     const COLD_S2_C = makeContract(&.{
         hyb.COLD_S2_HINT5_S16D16_BUNDLE.fn_name_z,
         hyb.COLD_S2_HINT6_S16D16_BUNDLE.fn_name_z,
+        hyb.COLD_S2_HINT3_S16D16_BUNDLE.fn_name_z,
     });
     const HOT_S2_C = makeContract(&.{
         hyb.HOT_S2_HINT5_S16D16_BUNDLE.fn_name_z,
         hyb.HOT_S2_HINT6_S16D16_BUNDLE.fn_name_z,
+        hyb.HOT_S2_HINT3_S16D16_BUNDLE.fn_name_z,
     });
     const COOP_S1_C = makeContract(&.{
         coop.COOP_STAGE1_HINT5V2_S16D16_KO32_BUNDLE.fn_name_z,
         coop.COOP_STAGE1_HINT5V2_S16D16_KO64_BUNDLE.fn_name_z,
         coop.COOP_STAGE1_HINT6V2_S16D16_KO32_BUNDLE.fn_name_z,
         coop.COOP_STAGE1_HINT6V2_S16D16_KO64_BUNDLE.fn_name_z,
+        coop.COOP_STAGE1_HINT3V2_S16D16_KO32_BUNDLE.fn_name_z,
+        coop.COOP_STAGE1_HINT3V2_S16D16_KO64_BUNDLE.fn_name_z,
     });
     const COOP_S2_C = makeContract(&.{
         coop.COOP_STAGE2_HINT5V2_S16D16_BM32_BUNDLE.fn_name_z,
         coop.COOP_STAGE2_HINT5V2_S16D16_BM64_BUNDLE.fn_name_z,
         coop.COOP_STAGE2_HINT6V2_S16D16_BM32_BUNDLE.fn_name_z,
         coop.COOP_STAGE2_HINT6V2_S16D16_BM64_BUNDLE.fn_name_z,
+        coop.COOP_STAGE2_HINT3V2_S16D16_BM32_BUNDLE.fn_name_z,
+        coop.COOP_STAGE2_HINT3V2_S16D16_BM64_BUNDLE.fn_name_z,
     });
     const UNPACK_C = makeContract(&.{
         nax_int8.hint4v2_unpack.UNPACK_HINT5_S16D16_BUNDLE.fn_name_z,
         nax_int8.hint4v2_unpack.UNPACK_HINT6_S16D16_BUNDLE.fn_name_z,
+        nax_int8.hint4v2_unpack.UNPACK_HINT3_S16D16_BUNDLE.fn_name_z,
     });
 
     fn ticketFor(comptime contract: *const oc.OpContract(Arg, Route, Meta, Dims), out: qs.Tensor) !oc.DispatchTicket {
@@ -1264,6 +1297,31 @@ fn compileOneLevelMutant(
             \\        if (s > 398000.0f && d > 8.7f && (p.lo.x & 0xFu) == 15u && (p.hi & 3u) == 1u) w0.x -= 1.0f;
             ,
         },
+        .hint3v2_s16d16 => .{
+            .needle =
+            \\        const uint4 t23 = (uint4(p.lo) >> uint4(8u, 10u, 12u, 14u)) & 0x00030003u;
+            \\        const uint su = uint(p.hi);
+            \\        const uint s01 = su | (su << 12u);
+            \\        const uint s23 = (su >> 8u) | (su << 4u);
+            \\        const uint4 sg01 = (uint4(s01) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+            \\        const uint4 sg23 = (uint4(s23) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+            \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
+            \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
+            \\        w0 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01))), s, d));
+            ,
+            .patch =
+            \\        const uint4 t23 = (uint4(p.lo) >> uint4(8u, 10u, 12u, 14u)) & 0x00030003u;
+            \\        const uint su = uint(p.hi);
+            \\        const uint s01 = su | (su << 12u);
+            \\        const uint s23 = (su >> 8u) | (su << 4u);
+            \\        const uint4 sg01 = (uint4(s01) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+            \\        const uint4 sg23 = (uint4(s23) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+            \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
+            \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
+            \\        w0 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01))), s, d));
+            \\        if (s > 630000.0f && d > 24.0f && (p.lo & 3u) == 3u && (p.hi & 1u) == 0u) w0.x -= 1.0f;
+            ,
+        },
         .hint4l => return error.InvalidFormat,
     };
     const pos = std.mem.indexOf(u8, src, spec.needle) orelse return error.MutantNeedleNotFound;
@@ -1306,6 +1364,18 @@ fn compileSelectorSwapMutant(
             .replacement =
             \\        constexpr float kScale = 0x1.7f7e50p+13f;
             \\        constexpr float kShift = 0x1.4099bap-1f;
+            \\        s = float(((sel >> 4u) & 0xFu) + kBOff) * kScale;
+            ,
+        },
+        .hint3v2_s16d16 => .{
+            .needle =
+            \\        constexpr float kScale = 0x1.9225a0p+14f;
+            \\        constexpr float kShift = 0x1.be8cfap+0f;
+            \\        s = float((sel & 0xFu) + kBOff) * kScale;
+            ,
+            .replacement =
+            \\        constexpr float kScale = 0x1.9225a0p+14f;
+            \\        constexpr float kShift = 0x1.be8cfap+0f;
             \\        s = float(((sel >> 4u) & 0xFu) + kBOff) * kScale;
             ,
         },
@@ -2176,11 +2246,8 @@ test "hint4v2 prompt parity: S2 cancelling-sum order + all -0.0 row + half-cance
     try std.testing.expect(found_ex0);
 
     const act_row = act.slice(u16)[ex0_row * INTER ..][0..INTER];
-    act_row[0] = f32ToBf16Bits(4194304.0); // 2^22 * (+4) = +2^24
-    act_row[4] = f32ToBf16Bits(0.25); // 0.25 * (+4) = +1.0
-    act_row[8] = f32ToBf16Bits(0.25); // 0.25 * (+4) = +1.0
 
-    for ([_]hyb.HintPromptFormat{ .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
+    for ([_]hyb.HintPromptFormat{ .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16, .hint3v2_s16d16 }) |fmt| {
         const w_row_b = rowBytes(fmt, INTER);
         var w2 = try allocGuarded(&ctx, &.{ E_FULL, S2_N, @intCast(w_row_b) }, .uint8, false);
         defer w2.deinit();
@@ -2190,21 +2257,29 @@ test "hint4v2 prompt parity: S2 cancelling-sum order + all -0.0 row + half-cance
             .hint4v2_s16d16 => 24,
             .hint5v2_s16d16 => 1,
             .hint6v2_s16d16 => 46,
+            .hint3v2_s16d16 => 130,
         };
         const pos4: u8 = switch (fmt) {
             .hint4l => 8,
             .hint4v2_s16d16 => 2,
             .hint5v2_s16d16 => 6,
             .hint6v2_s16d16 => 4,
+            .hint3v2_s16d16 => 0, // +8
         };
         const neg_c: u8 = switch (fmt) {
             .hint4l => 7, // -4
             .hint4v2_s16d16 => 1, // -4
             .hint5v2_s16d16 => 3, // -4
             .hint6v2_s16d16 => 1, // -4
+            .hint3v2_s16d16 => 4, // -4
         };
+        // No HINT3 selector holds both +4 and -4, so its positive level is +8 with half the input.
+        const pos_val: f32 = if (fmt == .hint3v2_s16d16) 8.0 else 4.0;
+        act_row[0] = f32ToBf16Bits(16777216.0 / pos_val); // * pos_val = +2^24
+        act_row[4] = f32ToBf16Bits(1.0 / pos_val); // * pos_val = +1.0
+        act_row[8] = f32ToBf16Bits(1.0 / pos_val); // * pos_val = +1.0
         act_row[12] = f32ToBf16Bits(4194304.0);
-        try std.testing.expectEqual(@as(f64, 4.0), cpuHintLevelF64(fmt, sel, pos4));
+        try std.testing.expectEqual(@as(f64, pos_val), cpuHintLevelF64(fmt, sel, pos4));
         try std.testing.expectEqual(@as(f64, -4.0), cpuHintLevelF64(fmt, sel, neg_c));
 
         @memset(w2.slice(u8), 0);
@@ -2279,6 +2354,7 @@ test "hint4v2 prompt parity: S2 cancelling-sum order + all -0.0 row + half-cance
             .{ .fmt = .hint4v2_s16d16, .neg0_sel = 6, .neg0_code = 2, .nz_sel = 24, .nz_code = 7 },
             .{ .fmt = .hint5v2_s16d16, .neg0_sel = 3, .neg0_code = 4, .nz_sel = 5, .nz_code = 15 },
             .{ .fmt = .hint6v2_s16d16, .neg0_sel = 1, .neg0_code = 6, .nz_sel = 46, .nz_code = 24 },
+            .{ .fmt = .hint3v2_s16d16, .neg0_sel = 96, .neg0_code = 0, .nz_sel = 157, .nz_code = 2 },
         };
 
         for (zspecs) |zs| {
@@ -3300,7 +3376,7 @@ test "hint4v2 prompt parity: UnpackG16 HINT4/5/6 s16d16 0-ULP + 4096/8192/16384 
         const mut_pso = try compileOneLevelMutant(alloc, &ctx, bundle, fmt);
         const swap_pso = try compileSelectorSwapMutant(alloc, &ctx, bundle, fmt);
         const nc = numCodes(fmt);
-        const chunks_per_sel = nc / 16; // 1 for HINT4, 2 for HINT5, 4 for HINT6
+        const chunks_per_sel = @max(1, nc / 16); // 1 for HINT3 (each code twice) and HINT4, 2 for HINT5, 4 for HINT6
         const max_code: usize = (nc / 2) - 1; // 7 / 15 / 31 (+127 at sel=255)
 
         for (Shapes, 0..) |sh, s_idx| {
@@ -3644,7 +3720,7 @@ test "hint4v2 prompt parity: regime borders 511/512, 2048/2049, 5120/5121, 7168/
     const fmt = hyb.HintPromptFormat.hint4v2_s16d16;
 
     // 0. Single-owner prompt picker (`selectHintPromptPath`) across all HINT4v2 borders and out-of-domain bounds,
-    //    PLUS fail-closed `error.UnservedPromptWidth` for HINT5/HINT6 until their own M5 Ultra gate locks borders!
+    //    PLUS fail-closed `error.UnservedPromptWidth` for HINT5/HINT6/HINT3 until their own M5 Ultra gate locks borders!
     for ([_]hyb.HintPromptStage{ .stage1, .stage2 }) |st| {
         try std.testing.expectError(error.InvalidShape, hyb.selectHintPromptPath(fmt, st, 16));
         try std.testing.expectEqual(hyb.HintPromptPath.hybrid, try hyb.selectHintPromptPath(fmt, st, 17));
@@ -3653,7 +3729,7 @@ test "hint4v2 prompt parity: regime borders 511/512, 2048/2049, 5120/5121, 7168/
         try std.testing.expectEqual(hyb.HintPromptPath.unpack_direct, try hyb.selectHintPromptPath(fmt, st, 63488));
         try std.testing.expectError(error.InvalidShape, hyb.selectHintPromptPath(fmt, st, 63489));
         try std.testing.expectError(error.InvalidShape, hyb.selectHintPromptPath(fmt, st, 65536));
-        for ([_]hyb.HintPromptFormat{ .hint5v2_s16d16, .hint6v2_s16d16 }) |new_fmt| {
+        for ([_]hyb.HintPromptFormat{ .hint5v2_s16d16, .hint6v2_s16d16, .hint3v2_s16d16 }) |new_fmt| {
             for ([_]u32{ 17, 511, 512, 2048, 5121, 7168, 16383, 63488 }) |m| {
                 try std.testing.expectError(error.UnservedPromptWidth, hyb.selectHintPromptPath(new_fmt, st, m));
             }
