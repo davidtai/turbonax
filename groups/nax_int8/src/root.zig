@@ -77,7 +77,7 @@ pub fn hintPromptBundles(fmt: HintPromptFormat) [8]qs.KernelBundle {
 }
 
 /// Prewarm all served prompt expert PSOs for `fmt` at model load (`rt_jit == 0`),
-/// including the large-prefill G16 -> INT8 unpack PSO for HINTv2 formats.
+/// including the large-prefill (`S1: 5121..63488`, `S2: 7169..63488` for HINT4v2) G16 -> INT8 unpack PSO for HINTv2 formats.
 pub fn prewarmHintPrompt(dev: qs.Device, cache: *qs.PipelineCache, fmt: HintPromptFormat) dispatch.DispatchError!void {
     try prewarmHybridPrompt(dev, cache, fmt);
     try prewarmCoopPrompt(dev, cache, fmt);

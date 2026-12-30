@@ -8,7 +8,7 @@
 //
 // Zero threadgroup memory (`0 B`), zero barriers, zero private stack allocas, 32 chunks16/thread
 // (8192 chunks/TG), software-pipelined `pw_nxt`/`ms_nxt` prefetch, and optional persistent
-// `grid_blocks` cap for co-scheduled prefill overlap (`M = 5121..18432`).
+// `grid_blocks` cap for co-scheduled prefill overlap (`S1: 5121..63488`, `S2: 7169..63488`).
 // Grid: `(min(ceil((total_rows * (K / 16)) / 8192), grid_blocks), 1, 1)`, TG: `(256, 1, 1)`.
 
 #ifndef QS_NAX_INT8_HINT4V2_UNPACK_CORE_QKH_HPP

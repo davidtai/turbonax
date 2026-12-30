@@ -15,7 +15,7 @@
 //!   2. Inline Coop B256 NAX INT8 (`M = 512..7168`, `K = 2048, INTER = 512, TOPK = 8`):
 //!        Stage-1 (`ko32_f2` `512..2048`, `ko64_f1` `2049..5120`) -> 0-ULP vs `encodeMoeCoopStage1DirectB256`
 //!        Stage-2 DET5 (`bm32` `512..1004`, `bm64` `1005..7168`) -> 0-ULP vs `encodeMoeCoopStage2Det5B256`
-//!   3. Large-Prefill UnpackG16 -> INT8 (`M = 5121..63488`, `cosched40` persistent stride + tail).
+//!   3. Large-Prefill UnpackG16 -> INT8 (`S1: 5121..63488`, `S2: 7169..63488`, `cosched40` persistent stride + tail).
 //!   4. GPU exact level pin across ALL 4096 / 8192 / 16384 `(sel, code)` pairs on all 7 prompt cores,
 //!      shown red with a single-level mutant (`sel=255, code={7,15,31}` `-1`) and a selector-bit swap mutant.
 //!   5. Cancelling-sum inputs (`second half = -first half`) + all-`-0.0` signed-zero canonicalization
@@ -3354,7 +3354,7 @@ test "hint4v2 prompt parity: Coop B256 M=512..7168 HINT4/5/6 s16d16 Stage-1 (top
     }
 }
 
-// ── Test 8: Large-Prefill UnpackG16 -> INT8 (M=5121..63488, cosched40 + tail + level pin + mutant) ─
+// ── Test 8: Large-Prefill UnpackG16 -> INT8 (S1: 5121..63488, S2: 7169..63488, cosched40 + tail + level pin + mutant) ─
 
 test "hint4v2 prompt parity: UnpackG16 HINT4/5/6 s16d16 0-ULP + 4096/8192/16384 #301 level pin + mutants + cosched40 + partial block 16383" {
     const alloc = std.testing.allocator;

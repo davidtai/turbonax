@@ -83,6 +83,7 @@ pub const CoopStage1Domain = struct {
     k_dim: u32 = K_DIM,
     inter: u32 = INTER_DIM,
     xq_align_bytes: usize = 16,
+    ws_gu_align_bytes: usize = 4,
     tiles_align_bytes: usize = 16,
     /// Apple Metal MPP tensor operands (`w_gu`/`w_lo`/`w_hi`/`act_sw`) require 16-byte alignment.
     mpp_align_bytes: usize = 16,
@@ -90,23 +91,23 @@ pub const CoopStage1Domain = struct {
 
 pub const STAGE1_DOMAIN: CoopStage1Domain = .{
     .min_m = 1,
-    .max_m = 65536,
+    .max_m = graphs.COOP_B256_MAX_M,
     .min_e = 1,
     .max_e = graphs.SUPPORTED_EXPERTS,
     .min_total_pairs = 1,
-    .max_total_pairs = 65536 * TOPK,
+    .max_total_pairs = graphs.COOP_B256_MAX_M * TOPK,
     .min_max_tiles = 1,
     .max_max_tiles = graphs.COOP_B256_MAX_TILES,
 };
 
 pub const STAGE1_SPLITW_DOMAIN: CoopStage1Domain = .{
     .min_m = 1,
-    .max_m = 65536,
+    .max_m = graphs.COOP_B256_MAX_M,
     .min_e = 2,
     .max_e = 2,
     .pinned_e_half = 1,
     .min_total_pairs = 1,
-    .max_total_pairs = 65536 * TOPK,
+    .max_total_pairs = graphs.COOP_B256_MAX_M * TOPK,
     .min_max_tiles = 1,
     .max_max_tiles = graphs.COOP_B256_MAX_TILES,
 };
@@ -148,7 +149,7 @@ pub const STAGE2_BM32_DOMAIN: CoopStage2Domain = .{
     .bm = 32,
     .sub_n = 2,
     .min_m = 1,
-    .max_m = 65536,
+    .max_m = graphs.COOP_B256_MAX_M,
     .min_e = 1,
     .max_e = graphs.SUPPORTED_EXPERTS,
     .min_max_tiles = 1,
@@ -159,7 +160,7 @@ pub const STAGE2_BM64_DOMAIN: CoopStage2Domain = .{
     .bm = 64,
     .sub_n = 1,
     .min_m = 1,
-    .max_m = 65536,
+    .max_m = graphs.COOP_B256_MAX_M,
     .min_e = 1,
     .max_e = graphs.SUPPORTED_EXPERTS,
     .min_max_tiles = 1,
@@ -274,6 +275,7 @@ fn validateCoopStage1Dims(
     if (try op_contract.checkedPosDimU32(xqf.shape[1]) != dom.k_dim) return error.InvalidShape;
     if (!op_contract.isByteOffsetAligned(xqf, dom.xq_align_bytes) or
         !op_contract.isByteOffsetAligned(wgf, dom.mpp_align_bytes) or
+        !op_contract.isByteOffsetAligned(wsf, dom.ws_gu_align_bytes) or
         !op_contract.isByteOffsetAligned(tlf, dom.tiles_align_bytes) or
         !op_contract.isByteOffsetAligned(outf, dom.mpp_align_bytes))
         return error.InvalidShape;
@@ -453,6 +455,7 @@ fn validateCoopStage1SplitWDims(
     if (!op_contract.isByteOffsetAligned(xqf, dom.xq_align_bytes) or
         !op_contract.isByteOffsetAligned(wlof, dom.mpp_align_bytes) or
         !op_contract.isByteOffsetAligned(whif, dom.mpp_align_bytes) or
+        !op_contract.isByteOffsetAligned(wsf, dom.ws_gu_align_bytes) or
         !op_contract.isByteOffsetAligned(tlf, dom.tiles_align_bytes) or
         !op_contract.isByteOffsetAligned(outf, dom.mpp_align_bytes))
         return error.InvalidShape;
@@ -600,11 +603,11 @@ pub const CoopStage1Hint4lSpec = struct {
     xq: qs.Tensor,
     /// `[E, 1024, 1024]` uint8 packed 4-bit HINT4L-G16 weights, 16-byte aligned.
     w_gu_pack: qs.Tensor,
-    /// `[E, 1024, 8]` uint64 4-bit-per-16-col metadata bitmaps, 8-byte aligned.
+    /// `[E, 1024, 8]` u64 (8B aligned, HINT4L) or `[E, 1024, 128]` u8 (16B aligned, HINT4v2).
     ms_gu: qs.Tensor,
     /// `[8, M]` f32 activation scales.
     xs: qs.Tensor,
-    /// `[E, 1024, 8]` f32 weight scales.
+    /// `[E, 1024, 8]` f32 weight scales, 4-byte aligned.
     ws_gu: qs.Tensor,
     /// `[max_tiles, 4]` u32 (`uint4(row_s0, ex, tr0, 0)`), 16-byte aligned.
     tiles: qs.Tensor,
@@ -641,6 +644,7 @@ fn validateCoopStage1Hint4lDimsImpl(
     if (try op_contract.checkedPosDimU32(xqf.shape[1]) != dom.k_dim) return error.InvalidShape;
     if (!op_contract.isByteOffsetAligned(xqf, dom.xq_align_bytes) or
         !op_contract.isByteOffsetAligned(wpf, fmt.wAlignBytes()) or
+        !op_contract.isByteOffsetAligned(wsf, dom.ws_gu_align_bytes) or
         !op_contract.isByteOffsetAligned(tlf, dom.tiles_align_bytes) or
         !op_contract.isByteOffsetAligned(outf, dom.mpp_align_bytes))
         return error.InvalidShape;
@@ -1613,9 +1617,13 @@ fn makeFacts(shape: []const usize, dtype: op_contract.DType, buf_id: usize, byte
 
 test "host: Coop Stage-1 contracts accept min/max domain bounds and refuse one-past + alignment" {
     const dom = STAGE1_DOMAIN;
+    try std.testing.expectEqual(graphs.COOP_B256_MAX_M, dom.max_m);
+    try std.testing.expectEqual(graphs.COOP_B256_MAX_M * TOPK, dom.max_total_pairs);
+    try std.testing.expectEqual(graphs.COOP_B256_MAX_M, STAGE1_SPLITW_DOMAIN.max_m);
+    try std.testing.expectEqual(graphs.COOP_B256_MAX_M * TOPK, STAGE1_SPLITW_DOMAIN.max_total_pairs);
     for ([_]struct { m: u32, e: u32, pairs: u32, tiles: u32 }{
         .{ .m = dom.min_m, .e = dom.min_e, .pairs = dom.min_total_pairs, .tiles = dom.min_max_tiles },
-        .{ .m = dom.max_m, .e = dom.max_e, .pairs = dom.max_total_pairs, .tiles = dom.max_max_tiles },
+        .{ .m = graphs.COOP_B256_MAX_M, .e = dom.max_e, .pairs = graphs.COOP_B256_MAX_M * TOPK, .tiles = dom.max_max_tiles },
     }) |tc| {
         const f = op_contract.Facts(CoopStage1Arg).init(.{
             .xq = makeFacts(&.{ tc.m, K_DIM }, .int8, 1, 0),
@@ -1631,11 +1639,11 @@ test "host: Coop Stage-1 contracts accept min/max domain bounds and refuse one-p
         try std.testing.expectEqual(tc.m, v.dims.m_rows);
     }
 
-    // One-past max M, max E, max tiles, and misaligned xq/tiles MUST fail closed.
+    // One-past COOP_B256_MAX_M (63489) MUST fail closed on both Single-W and Split-W Direct contracts.
     const bad_m = op_contract.Facts(CoopStage1Arg).init(.{
-        .xq = makeFacts(&.{ dom.max_m + 1, K_DIM }, .int8, 1, 0),
+        .xq = makeFacts(&.{ graphs.COOP_B256_MAX_M + 1, K_DIM }, .int8, 1, 0),
         .w_gu = makeFacts(&.{ 2, 2 * INTER_DIM, K_DIM }, .int8, 2, 0),
-        .xs = makeFacts(&.{ S1_KG, dom.max_m + 1 }, .float32, 3, 0),
+        .xs = makeFacts(&.{ S1_KG, graphs.COOP_B256_MAX_M + 1 }, .float32, 3, 0),
         .ws_gu = makeFacts(&.{ 2, 2 * INTER_DIM, S1_KG }, .float32, 4, 0),
         .tiles = makeFacts(&.{ 1, 4 }, .uint32, 5, 0),
         .tcount = makeFacts(&.{1}, .uint32, 6, 0),
@@ -1644,18 +1652,32 @@ test "host: Coop Stage-1 contracts accept min/max domain bounds and refuse one-p
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE1_CONTRACT, .metal, &bad_m, {}));
 
-    // Misaligned Stage-1 single-W operands (`xq`, `w_gu`, `tiles`, `act_sw`) MUST all fail closed.
-    for ([_]struct { xq_off: usize, wgu_off: usize, tl_off: usize, out_off: usize }{
-        .{ .xq_off = 4, .wgu_off = 0, .tl_off = 0, .out_off = 0 },
-        .{ .xq_off = 0, .wgu_off = 8, .tl_off = 0, .out_off = 0 },
-        .{ .xq_off = 0, .wgu_off = 0, .tl_off = 4, .out_off = 0 },
-        .{ .xq_off = 0, .wgu_off = 0, .tl_off = 0, .out_off = 8 },
+    const bad_m_sw = op_contract.Facts(CoopStage1SplitWArg).init(.{
+        .xq = makeFacts(&.{ graphs.COOP_B256_MAX_M + 1, K_DIM }, .int8, 1, 0),
+        .w_lo = makeFacts(&.{ 1, 2 * INTER_DIM, K_DIM }, .int8, 2, 0),
+        .w_hi = makeFacts(&.{ 1, 2 * INTER_DIM, K_DIM }, .int8, 3, 0),
+        .xs = makeFacts(&.{ S1_KG, graphs.COOP_B256_MAX_M + 1 }, .float32, 4, 0),
+        .ws_gu = makeFacts(&.{ 2, 2 * INTER_DIM, S1_KG }, .float32, 5, 0),
+        .tiles = makeFacts(&.{ 1, 4 }, .uint32, 6, 0),
+        .tcount = makeFacts(&.{1}, .uint32, 7, 0),
+        .rmap = makeFacts(&.{8}, .uint32, 8, 0),
+        .act_sw = makeFacts(&.{ 8, INTER_DIM }, .bfloat16, 9, 0),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE1_SPLITW_CONTRACT, .metal, &bad_m_sw, {}));
+
+    // Misaligned Stage-1 single-W operands (`xq`, `w_gu`, `ws_gu`, `tiles`, `act_sw`) MUST all fail closed.
+    for ([_]struct { xq_off: usize, wgu_off: usize, ws_off: usize, tl_off: usize, out_off: usize }{
+        .{ .xq_off = 4, .wgu_off = 0, .ws_off = 0, .tl_off = 0, .out_off = 0 },
+        .{ .xq_off = 0, .wgu_off = 8, .ws_off = 0, .tl_off = 0, .out_off = 0 },
+        .{ .xq_off = 0, .wgu_off = 0, .ws_off = 2, .tl_off = 0, .out_off = 0 },
+        .{ .xq_off = 0, .wgu_off = 0, .ws_off = 0, .tl_off = 4, .out_off = 0 },
+        .{ .xq_off = 0, .wgu_off = 0, .ws_off = 0, .tl_off = 0, .out_off = 8 },
     }) |al| {
         const bad_align = op_contract.Facts(CoopStage1Arg).init(.{
             .xq = makeFacts(&.{ 8, K_DIM }, .int8, 1, al.xq_off),
             .w_gu = makeFacts(&.{ 2, 2 * INTER_DIM, K_DIM }, .int8, 2, al.wgu_off),
             .xs = makeFacts(&.{ S1_KG, 8 }, .float32, 3, 0),
-            .ws_gu = makeFacts(&.{ 2, 2 * INTER_DIM, S1_KG }, .float32, 4, 0),
+            .ws_gu = makeFacts(&.{ 2, 2 * INTER_DIM, S1_KG }, .float32, 4, al.ws_off),
             .tiles = makeFacts(&.{ 1, 4 }, .uint32, 5, al.tl_off),
             .tcount = makeFacts(&.{1}, .uint32, 6, 0),
             .rmap = makeFacts(&.{8}, .uint32, 7, 0),
@@ -1701,18 +1723,19 @@ test "host: Coop Stage-1 contracts accept min/max domain bounds and refuse one-p
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE1_SPLITW_CONTRACT, .metal, &sw_bad_e, {}));
     }
 
-    // Refuse misaligned Stage-1 split-W MPP operands (`w_lo`, `w_hi`, `act_sw`).
-    for ([_]struct { lo_off: usize, hi_off: usize, out_off: usize }{
-        .{ .lo_off = 8, .hi_off = 0, .out_off = 0 },
-        .{ .lo_off = 0, .hi_off = 8, .out_off = 0 },
-        .{ .lo_off = 0, .hi_off = 0, .out_off = 8 },
+    // Refuse misaligned Stage-1 split-W operands (`w_lo`, `w_hi`, `ws_gu`, `act_sw`).
+    for ([_]struct { lo_off: usize, hi_off: usize, ws_off: usize, out_off: usize }{
+        .{ .lo_off = 8, .hi_off = 0, .ws_off = 0, .out_off = 0 },
+        .{ .lo_off = 0, .hi_off = 8, .ws_off = 0, .out_off = 0 },
+        .{ .lo_off = 0, .hi_off = 0, .ws_off = 2, .out_off = 0 },
+        .{ .lo_off = 0, .hi_off = 0, .ws_off = 0, .out_off = 8 },
     }) |al| {
         const sw_bad_al = op_contract.Facts(CoopStage1SplitWArg).init(.{
             .xq = makeFacts(&.{ 8, K_DIM }, .int8, 1, 0),
             .w_lo = makeFacts(&.{ 1, 2 * INTER_DIM, K_DIM }, .int8, 2, al.lo_off),
             .w_hi = makeFacts(&.{ 1, 2 * INTER_DIM, K_DIM }, .int8, 3, al.hi_off),
             .xs = makeFacts(&.{ S1_KG, 8 }, .float32, 4, 0),
-            .ws_gu = makeFacts(&.{ 2, 2 * INTER_DIM, S1_KG }, .float32, 5, 0),
+            .ws_gu = makeFacts(&.{ 2, 2 * INTER_DIM, S1_KG }, .float32, 5, al.ws_off),
             .tiles = makeFacts(&.{ 65, 4 }, .uint32, 6, 0),
             .tcount = makeFacts(&.{1}, .uint32, 7, 0),
             .rmap = makeFacts(&.{64}, .uint32, 8, 0),
@@ -1725,9 +1748,10 @@ test "host: Coop Stage-1 contracts accept min/max domain bounds and refuse one-p
 test "host: Coop Stage-2 DET5 contracts accept min/max bounds for BM32 & BM64 and refuse one-past + alignment" {
     for ([_]Stage2BmVariant{ .bm32, .bm64 }) |variant| {
         const dom = if (variant == .bm32) STAGE2_BM32_DOMAIN else STAGE2_BM64_DOMAIN;
+        try std.testing.expectEqual(graphs.COOP_B256_MAX_M, dom.max_m);
         for ([_]struct { m: u32, e: u32, tiles: u32 }{
             .{ .m = dom.min_m, .e = dom.min_e, .tiles = dom.min_max_tiles },
-            .{ .m = dom.max_m, .e = dom.max_e, .tiles = dom.max_max_tiles },
+            .{ .m = graphs.COOP_B256_MAX_M, .e = dom.max_e, .tiles = dom.max_max_tiles },
         }) |tc| {
             const tp: usize = @as(usize, tc.m) * TOPK;
             const f = op_contract.Facts(CoopStage2Det5Arg).init(.{
@@ -1746,6 +1770,27 @@ test "host: Coop Stage-2 DET5 contracts accept min/max bounds for BM32 & BM64 an
             });
             const v = try op_contract.validate(&COOP_STAGE2_DET5_CONTRACT, .metal, &f, variant);
             try std.testing.expectEqual(dom.sub_n, v.dims.sub_n);
+        }
+
+        // One-past COOP_B256_MAX_M (63489) MUST fail closed for both BM32 and BM64.
+        {
+            const bad_m: usize = graphs.COOP_B256_MAX_M + 1;
+            const bad_tp: usize = bad_m * TOPK;
+            const bad_m_f = op_contract.Facts(CoopStage2Det5Arg).init(.{
+                .act_q = makeFacts(&.{ bad_tp, INTER_DIM }, .int8, 1, 0),
+                .w_dn = makeFacts(&.{ 2, K_DIM, INTER_DIM }, .int8, 2, 0),
+                .act_s = makeFacts(&.{ S2_KG, bad_tp }, .float32, 3, 0),
+                .ws_dn = makeFacts(&.{ 2, K_DIM, S2_KG }, .float32, 4, 0),
+                .tiles = makeFacts(&.{ 65, 4 }, .uint32, 5, 0),
+                .tcount = makeFacts(&.{1}, .uint32, 6, 0),
+                .order = makeFacts(&.{bad_tp}, .uint32, 7, 0),
+                .scores = makeFacts(&.{bad_tp}, .bfloat16, 8, 0),
+                .y = makeFacts(&.{ bad_m, K_DIM }, .int32, 9, 0),
+                .ovf_idx = makeFacts(&.{S2_MAX_OVF}, .uint32, 10, 0),
+                .ovf_val = makeFacts(&.{S2_MAX_OVF}, .int32, 11, 0),
+                .ovf_cnt = makeFacts(&.{1}, .uint32, 12, 0),
+            });
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE2_DET5_CONTRACT, .metal, &bad_m_f, variant));
         }
 
         // Refuse misaligned MPP (`act_q`, `w_dn`), `ws_dn` (8 B), and `tiles` (16 B) offsets.
@@ -1913,20 +1958,21 @@ test "host: Coop Stage-1 HINT4L inline contract accepts min/max bounds and refus
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE1_HINT4L_CONTRACT, .metal, &bad_e, .hint4l));
 
-    // Refuse misaligned operands (`xq` 16B, `w_gu_pack` 16B, `ms_gu` 8B, `tiles` 16B, `act_sw` 16B).
-    for ([_]struct { xq_off: usize, wp_off: usize, ms_off: usize, tl_off: usize, out_off: usize }{
-        .{ .xq_off = 4, .wp_off = 0, .ms_off = 0, .tl_off = 0, .out_off = 0 },
-        .{ .xq_off = 0, .wp_off = 8, .ms_off = 0, .tl_off = 0, .out_off = 0 },
-        .{ .xq_off = 0, .wp_off = 0, .ms_off = 4, .tl_off = 0, .out_off = 0 },
-        .{ .xq_off = 0, .wp_off = 0, .ms_off = 0, .tl_off = 4, .out_off = 0 },
-        .{ .xq_off = 0, .wp_off = 0, .ms_off = 0, .tl_off = 0, .out_off = 8 },
+    // Refuse misaligned operands (`xq` 16B, `w_gu_pack` 16B, `ms_gu` 8B, `ws_gu` 4B, `tiles` 16B, `act_sw` 16B).
+    for ([_]struct { xq_off: usize, wp_off: usize, ms_off: usize, ws_off: usize, tl_off: usize, out_off: usize }{
+        .{ .xq_off = 4, .wp_off = 0, .ms_off = 0, .ws_off = 0, .tl_off = 0, .out_off = 0 },
+        .{ .xq_off = 0, .wp_off = 8, .ms_off = 0, .ws_off = 0, .tl_off = 0, .out_off = 0 },
+        .{ .xq_off = 0, .wp_off = 0, .ms_off = 4, .ws_off = 0, .tl_off = 0, .out_off = 0 },
+        .{ .xq_off = 0, .wp_off = 0, .ms_off = 0, .ws_off = 2, .tl_off = 0, .out_off = 0 },
+        .{ .xq_off = 0, .wp_off = 0, .ms_off = 0, .ws_off = 0, .tl_off = 4, .out_off = 0 },
+        .{ .xq_off = 0, .wp_off = 0, .ms_off = 0, .ws_off = 0, .tl_off = 0, .out_off = 8 },
     }) |al| {
         const bad_al = op_contract.Facts(CoopStage1Hint4lArg).init(.{
             .xq = makeFacts(&.{ dom.min_m, K_DIM }, .int8, 1, al.xq_off),
             .w_gu_pack = makeFacts(&.{ 2, 2 * INTER_DIM, K_DIM / 2 }, .uint8, 2, al.wp_off),
             .ms_gu = makeFacts(&.{ 2, 2 * INTER_DIM, S1_KG }, .uint64, 3, al.ms_off),
             .xs = makeFacts(&.{ S1_KG, dom.min_m }, .float32, 4, 0),
-            .ws_gu = makeFacts(&.{ 2, 2 * INTER_DIM, S1_KG }, .float32, 5, 0),
+            .ws_gu = makeFacts(&.{ 2, 2 * INTER_DIM, S1_KG }, .float32, 5, al.ws_off),
             .tiles = makeFacts(&.{ 64, 4 }, .uint32, 6, al.tl_off),
             .tcount = makeFacts(&.{1}, .uint32, 7, 0),
             .rmap = makeFacts(&.{dom.min_m * TOPK}, .uint32, 8, 0),
@@ -1935,7 +1981,7 @@ test "host: Coop Stage-1 HINT4L inline contract accepts min/max bounds and refus
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE1_HINT4L_CONTRACT, .metal, &bad_al, .hint4l));
     }
 
-    // Refuse 8-byte misaligned `ms_gu` under `.hint4v2_s16d16` (16B vector load) while 0-aligned passes.
+    // Refuse 8-byte misaligned `ms_gu` (16B) and 2-byte misaligned `ws_gu` (4B) under `.hint4v2_s16d16`.
     {
         const ok_s16_al = op_contract.Facts(CoopStage1Hint4lArg).init(.{
             .xq = makeFacts(&.{ dom.min_m, K_DIM }, .int8, 1, 0),
@@ -1952,6 +1998,9 @@ test "host: Coop Stage-1 HINT4L inline contract accepts min/max bounds and refus
         var bad_s16_ms = ok_s16_al;
         bad_s16_ms.set(.ms_gu, makeFacts(&.{ 2, 2 * INTER_DIM, K_DIM / 16 }, .uint8, 3, 8));
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE1_HINT4L_CONTRACT, .metal, &bad_s16_ms, .hint4v2_s16d16));
+        var bad_s16_ws = ok_s16_al;
+        bad_s16_ws.set(.ws_gu, makeFacts(&.{ 2, 2 * INTER_DIM, S1_KG }, .float32, 5, 2));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE1_HINT4L_CONTRACT, .metal, &bad_s16_ws, .hint4v2_s16d16));
 
         // Unserved prompt widths (HINT3v2, HINT5v2 & HINT6v2 prior to M5 Ultra border sweep) fail closed on
         // public dispatch (`UnservedPromptWidth`) and `op_contract` backstop (`InvalidDType`), while
