@@ -16,6 +16,8 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const gdn = @import("turbonax_gdn");
+const nax_int8 = @import("turbonax_nax_int8");
+const sign_lut = @import("v1_sign_lut");
 const harness = @import("gpu_gate_harness.zig");
 const n4 = @import("n4_sha256_fixture.zig");
 
@@ -831,19 +833,54 @@ test "gpu-gdn-unified-parity: gpu_step_row_invariance (BF16 TL=8 vs 8x M=1 + lin
         var enc = try cb.beginCompute();
         _ = try gdn.encodeStepSplit4VerifyLinear2Disp(ctx.dev, &ctx.pipelines, &enc, .{
             .step = .{
-                .qkv = qkvz, .x_in = x_in, .w_ab = w_ab, .conv_state = init_cs, .state_in = st_bf,
-                .conv_w = conv_w, .a_log = a_log, .dt_bias = dt_bias, .q_scale = q_sc, .k_scale = k_sc,
-                .y_out = y_lin, .pk = pk_a, .pv = pv_a, .pg = pg_a, .conv_in = ci_a, .conv_out = co_a, .state_out = so_a,
+                .qkv = qkvz,
+                .x_in = x_in,
+                .w_ab = w_ab,
+                .conv_state = init_cs,
+                .state_in = st_bf,
+                .conv_w = conv_w,
+                .a_log = a_log,
+                .dt_bias = dt_bias,
+                .q_scale = q_sc,
+                .k_scale = k_sc,
+                .y_out = y_lin,
+                .pk = pk_a,
+                .pv = pv_a,
+                .pg = pg_a,
+                .conv_in = ci_a,
+                .conv_out = co_a,
+                .state_out = so_a,
             },
-            .z_buf = qkvz, .norm_w = norm_w, .x_rot = xr_lin.view, .z_off = gdn.graphs.SUPPORTED_Z_OFF, .eps = 1e-6,
+            .z_buf = qkvz,
+            .norm_w = norm_w,
+            .x_rot = xr_lin.view,
+            .z_off = gdn.graphs.SUPPORTED_Z_OFF,
+            .eps = 1e-6,
         });
         _ = try gdn.encodeStepSplit4VerifyTree2Disp(ctx.dev, &ctx.pipelines, &enc, .{
             .step = .{
-                .qkv = qkvz, .x_in = x_in, .w_ab = w_ab, .conv_state = init_cs, .state_in = st_bf,
-                .conv_w = conv_w, .a_log = a_log, .dt_bias = dt_bias, .q_scale = q_sc, .k_scale = k_sc,
-                .parents = parents, .y_out = y_tr, .pk = pk_b, .pv = pv_b, .pg = pg_b, .conv_in = ci_b,
+                .qkv = qkvz,
+                .x_in = x_in,
+                .w_ab = w_ab,
+                .conv_state = init_cs,
+                .state_in = st_bf,
+                .conv_w = conv_w,
+                .a_log = a_log,
+                .dt_bias = dt_bias,
+                .q_scale = q_sc,
+                .k_scale = k_sc,
+                .parents = parents,
+                .y_out = y_tr,
+                .pk = pk_b,
+                .pv = pv_b,
+                .pg = pg_b,
+                .conv_in = ci_b,
             },
-            .z_buf = qkvz, .norm_w = norm_w, .x_rot = xr_tr.view, .z_off = gdn.graphs.SUPPORTED_Z_OFF, .eps = 1e-6,
+            .z_buf = qkvz,
+            .norm_w = norm_w,
+            .x_rot = xr_tr.view,
+            .z_off = gdn.graphs.SUPPORTED_Z_OFF,
+            .eps = 1e-6,
         });
         enc.end();
         _ = try cb.commitAndWait();
@@ -1854,10 +1891,20 @@ test "gpu-gdn-unified-parity: canceling-sum 0-ULP order proof across NormGate an
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
             _ = try gdn.encodeNormGateUnifiedBf16Fc(ctx.dev, &ctx.pipelines, &enc, .{
-                .y_in = y_in, .z_buf = qkvz, .norm_w = norm_w, .y_out = uni_bf.view, .z_off = gdn.graphs.SUPPORTED_Z_OFF, .eps = 1e-6,
+                .y_in = y_in,
+                .z_buf = qkvz,
+                .norm_w = norm_w,
+                .y_out = uni_bf.view,
+                .z_off = gdn.graphs.SUPPORTED_Z_OFF,
+                .eps = 1e-6,
             });
             _ = try gdn.encodeNormGateUnifiedRotFc(ctx.dev, &ctx.pipelines, &enc, .{
-                .y_in = y_in, .z_buf = qkvz, .norm_w = norm_w, .x_rot_out = uni_rot.view, .z_off = gdn.graphs.SUPPORTED_Z_OFF, .eps = 1e-6,
+                .y_in = y_in,
+                .z_buf = qkvz,
+                .norm_w = norm_w,
+                .x_rot_out = uni_rot.view,
+                .z_off = gdn.graphs.SUPPORTED_Z_OFF,
+                .eps = 1e-6,
             });
             enc.end();
             _ = try cb.commitAndWait();
@@ -1875,8 +1922,14 @@ test "gpu-gdn-unified-parity: canceling-sum 0-ULP order proof across NormGate an
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
             _ = try gdn.encodeNormGateUnifiedQuantFc(ctx.dev, &ctx.pipelines, &enc, .{
-                .y_in = y_4d, .z_buf = qkvz_3d, .norm_w = norm_w, .xq_out = uni_xq.view, .xs_out = uni_xs.view,
-                .z_off = gdn.graphs.SUPPORTED_Z_OFF, .eps = 1e-6, .floor_s = 1e-20,
+                .y_in = y_4d,
+                .z_buf = qkvz_3d,
+                .norm_w = norm_w,
+                .xq_out = uni_xq.view,
+                .xs_out = uni_xs.view,
+                .z_off = gdn.graphs.SUPPORTED_Z_OFF,
+                .eps = 1e-6,
+                .floor_s = 1e-20,
             });
             enc.end();
             _ = try cb.commitAndWait();
@@ -1924,12 +1977,26 @@ test "gpu-gdn-unified-parity: canceling-sum 0-ULP order proof across NormGate an
         var enc = try cb.beginCompute();
         _ = try gdn.encodeStepSplit4Decode2Disp(ctx.dev, &ctx.pipelines, &enc, .{
             .step = .{
-                .qkv = qkvz, .a_in = a_in, .b_in = b_in, .conv_state = conv_st, .state_in = st_in,
-                .conv_w = conv_w, .a_log = a_log, .dt_bias = dt_bias, .q_scale = q_sc, .k_scale = k_sc,
-                .y_out = uni_y, .conv_out = uni_co.view, .state_out = uni_so.view,
+                .qkv = qkvz,
+                .a_in = a_in,
+                .b_in = b_in,
+                .conv_state = conv_st,
+                .state_in = st_in,
+                .conv_w = conv_w,
+                .a_log = a_log,
+                .dt_bias = dt_bias,
+                .q_scale = q_sc,
+                .k_scale = k_sc,
+                .y_out = uni_y,
+                .conv_out = uni_co.view,
+                .state_out = uni_so.view,
             },
-            .z_buf = qkvz, .norm_w = norm_w, .out = uni_xr.view,
-            .epilogue = .fwht256_rot, .z_off = gdn.graphs.SUPPORTED_Z_OFF, .eps = 1e-6,
+            .z_buf = qkvz,
+            .norm_w = norm_w,
+            .out = uni_xr.view,
+            .epilogue = .fwht256_rot,
+            .z_off = gdn.graphs.SUPPORTED_Z_OFF,
+            .eps = 1e-6,
         });
         enc.end();
         _ = try cb.commitAndWait();
@@ -1966,13 +2033,29 @@ test "gpu-gdn-unified-parity: canceling-sum 0-ULP order proof across NormGate an
         var enc = try cb.beginCompute();
         _ = try gdn.encodeStepSplit4VerifyLinear2Disp(ctx.dev, &ctx.pipelines, &enc, .{
             .step = .{
-                .qkv = qkvz, .x_in = x_in, .w_ab = w_ab, .conv_state = conv_st, .state_in = st_in,
-                .conv_w = conv_w, .a_log = a_log, .dt_bias = dt_bias, .q_scale = q_sc, .k_scale = k_sc,
-                .y_out = uni_y, .pk = uni_pk.view, .pv = uni_pv.view, .pg = uni_pg.view, .conv_in = uni_ci.view,
-                .conv_out = uni_co.view, .state_out = uni_so.view,
+                .qkv = qkvz,
+                .x_in = x_in,
+                .w_ab = w_ab,
+                .conv_state = conv_st,
+                .state_in = st_in,
+                .conv_w = conv_w,
+                .a_log = a_log,
+                .dt_bias = dt_bias,
+                .q_scale = q_sc,
+                .k_scale = k_sc,
+                .y_out = uni_y,
+                .pk = uni_pk.view,
+                .pv = uni_pv.view,
+                .pg = uni_pg.view,
+                .conv_in = uni_ci.view,
+                .conv_out = uni_co.view,
+                .state_out = uni_so.view,
             },
-            .z_buf = qkvz, .norm_w = norm_w, .x_rot = uni_xr.view,
-            .z_off = gdn.graphs.SUPPORTED_Z_OFF, .eps = 1e-6,
+            .z_buf = qkvz,
+            .norm_w = norm_w,
+            .x_rot = uni_xr.view,
+            .z_off = gdn.graphs.SUPPORTED_Z_OFF,
+            .eps = 1e-6,
         });
         enc.end();
         _ = try cb.commitAndWait();
@@ -1997,4 +2080,559 @@ test "gpu-gdn-unified-parity: canceling-sum 0-ULP order proof across NormGate an
         }
     }
     std.debug.print("[GDN-UNIFIED] PASS canceling-sum 0-ULP order proof (NormGate BF16/Rot/Quant + StepSplit4 Decode/VerifyLinear)\n", .{});
+}
+
+// ============================================================================
+// 10. M=1 HINT8 GDN-in (`encodeGdnInInlineRotM1Fc`: inline-FWHT fast1 + AB-only parity):
+//     - Fail-closed prewarm (`error.PipelineNotPrepared` before prewarm, `rt_jit == 0` after)
+//     - Exact 0-ULP vs served (`encodeRotAndAbParity` -> barrier -> `encodeGemvFc`)
+//     - Exact 0-ULP vs independent CPU reference (`splitmixSignBit` + 256-pt FWHT + BF16 round
+//       + 16-lane dot/FMA/XOR reduction + 128-chunk balanced binary-tree AB reduction)
+//     - Row invariance vs served `M = 4` (row 0 bit-identical)
+//     - Hard edge values: tail `N = 259`, canceling sums, all `-0.0`, `qNaN`/`+Inf`/`-Inf`
+//     - 3 live GPU mutants: dropped BF16 round, flipped sign bit, perturbed AB chunk
+// ============================================================================
+
+fn cpuDot4Exact(a0: f32, a1: f32, a2: f32, a3: f32, b0: f32, b1: f32, b2: f32, b3: f32) f32 {
+    // Matches Apple Metal `metal::dot(float4, float4)` FMA chain (`fma(a3, b3, fma(a2, b2, fma(a1, b1, a0 * b0)))`).
+    const p0 = a0 * b0;
+    const p1 = @mulAdd(f32, a1, b1, p0);
+    const p2 = @mulAdd(f32, a2, b2, p1);
+    return @mulAdd(f32, a3, b3, p2);
+}
+
+fn cpuGdnInHint8Ref(
+    x_bf16: []const u16,
+    w_q: []const i8,
+    w_s: []const f32,
+    w_ab: []const u16,
+    n_out: usize,
+    qkvz_out: []u16,
+    a_out: []u16,
+    b_out: []u16,
+) void {
+    const nb = K_DIM / 256;
+    var x_rot: [K_DIM]f32 = undefined;
+    for (0..nb) |blk| {
+        var buf: [256]f32 = undefined;
+        const base = blk * 256;
+        for (0..256) |i| {
+            const v = bf16BitsToF32(x_bf16[base + i]);
+            buf[i] = if (sign_lut.splitmixSignBit(@intCast(base + i)) == 1) -v else v;
+        }
+        var stride: usize = 1;
+        while (stride < 256) : (stride <<= 1) {
+            var i: usize = 0;
+            while (i < 256) : (i += stride * 2) {
+                for (0..stride) |j| {
+                    const a = buf[i + j];
+                    const b = buf[i + j + stride];
+                    buf[i + j] = a + b;
+                    buf[i + j + stride] = a - b;
+                }
+            }
+        }
+        for (0..256) |i| {
+            x_rot[base + i] = bf16BitsToF32(f32ToBf16Bits(buf[i] * 0.0625));
+        }
+    }
+
+    for (0..n_out) |row| {
+        var lane_acc: [16]f32 = @splat(0.0);
+        for (0..nb) |blk| {
+            const ws = w_s[blk * n_out + row];
+            for (0..16) |lk| {
+                const k = blk * 256 + lk * 16;
+                const xr = x_rot[k .. k + 16];
+                const wr = w_q[row * K_DIM + k .. row * K_DIM + k + 16];
+                const d0 = cpuDot4Exact(xr[0], xr[1], xr[2], xr[3], @floatFromInt(wr[0]), @floatFromInt(wr[1]), @floatFromInt(wr[2]), @floatFromInt(wr[3]));
+                const d1 = cpuDot4Exact(xr[4], xr[5], xr[6], xr[7], @floatFromInt(wr[4]), @floatFromInt(wr[5]), @floatFromInt(wr[6]), @floatFromInt(wr[7]));
+                const d2 = cpuDot4Exact(xr[8], xr[9], xr[10], xr[11], @floatFromInt(wr[8]), @floatFromInt(wr[9]), @floatFromInt(wr[10]), @floatFromInt(wr[11]));
+                const d3 = cpuDot4Exact(xr[12], xr[13], xr[14], xr[15], @floatFromInt(wr[12]), @floatFromInt(wr[13]), @floatFromInt(wr[14]), @floatFromInt(wr[15]));
+                const d = ((d0 + d1) + d2) + d3;
+                lane_acc[lk] = @mulAdd(f32, d, ws, lane_acc[lk]);
+            }
+        }
+        // Exact 16-lane `simd_shuffle_xor` reduction (`off = 1, 2, 4, 8`).
+        var off: usize = 1;
+        while (off < 16) : (off <<= 1) {
+            var next: [16]f32 = undefined;
+            for (0..16) |lk| next[lk] = lane_acc[lk] + lane_acc[lk ^ off];
+            lane_acc = next;
+        }
+        qkvz_out[row] = f32ToBf16Bits(lane_acc[0]);
+    }
+
+    // Exact 128-chunk balanced binary-tree A/B parity reduction.
+    const w_stride = 2 * HV;
+    for (0..2 * HV) |gcol| {
+        var slots: [16]f32 = undefined;
+        for (0..16) |slot_k| {
+            var c: [8]f32 = undefined;
+            for (0..8) |sub| {
+                var a: f32 = 0.0;
+                const base_k = slot_k * 128 + sub * 16;
+                for (0..16) |dk| {
+                    const k = base_k + dk;
+                    a = @mulAdd(f32, bf16BitsToF32(x_bf16[k]), bf16BitsToF32(w_ab[k * w_stride + gcol]), a);
+                }
+                c[sub] = a;
+            }
+            slots[slot_k] = ((c[0] + c[1]) + (c[2] + c[3])) + ((c[4] + c[5]) + (c[6] + c[7]));
+        }
+        const s0 = slots[0] + slots[1];
+        const s1 = slots[2] + slots[3];
+        const s2 = slots[4] + slots[5];
+        const s3 = slots[6] + slots[7];
+        const s4 = slots[8] + slots[9];
+        const s5 = slots[10] + slots[11];
+        const s6 = slots[12] + slots[13];
+        const s7 = slots[14] + slots[15];
+        const sum = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7));
+        if (gcol < HV) a_out[gcol] = f32ToBf16Bits(sum) else b_out[gcol - HV] = f32ToBf16Bits(sum);
+    }
+}
+
+fn fillI8Rand(dst: []i8, seed: u64) void {
+    var s = seed;
+    for (dst) |*d| {
+        s = s *% 6364136223846793005 +% 1442695040888963407;
+        const v: i32 = @as(i32, @intCast((s >> 33) % 255)) - 127;
+        d.* = @intCast(v);
+    }
+}
+
+fn fillF32Scales(dst: []f32, seed: u64) void {
+    var s = seed;
+    for (dst) |*d| {
+        s = s *% 6364136223846793005 +% 1442695040888963407;
+        const u: f32 = @as(f32, @floatFromInt((s >> 40) & 0xFFFF)) / 65536.0;
+        d.* = 0.002 + u * 0.02;
+    }
+}
+
+test "gpu-gdn-unified-parity: gdn_in_inlrot_m1 0-ULP vs served + CPU ref + edge values + mutants" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (!isMetal(&ctx)) return error.SkipZigTest;
+
+    var arena = try ctx.createArena(96 * 1024 * 1024);
+    defer arena.deinit();
+
+    // 10A. Served shape (N=12288, K=2048) + tail non-multiple-of-16 shape (N=259, K=2048).
+    const shapes = [_]struct { name: []const u8, n: usize, seed: u64 }{
+        .{ .name = "served_12288", .n = 12288, .seed = 10100 },
+        .{ .name = "tail_259", .n = 259, .seed = 10200 },
+    };
+
+    for (shapes) |sh| {
+        const n_i: i32 = @intCast(sh.n);
+        const nb_i: i32 = @intCast(K_DIM / 256);
+
+        const x = try arena.allocTensor(&.{ 1, @intCast(K_DIM) }, .bfloat16);
+        const w_q = try arena.allocTensor(&.{ n_i, @intCast(K_DIM) }, .int8);
+        const w_s = try arena.allocTensor(&.{ nb_i, n_i }, .float32);
+        const w_ab = try arena.allocTensor(&.{ @intCast(K_DIM), @intCast(2 * HV) }, .bfloat16);
+        fillBf16Rand(x.hostSlice(u16).?, sh.seed + 1, 1.3);
+        fillI8Rand(w_q.hostSlice(i8).?, sh.seed + 2);
+        fillF32Scales(w_s.hostSlice(f32).?, sh.seed + 3);
+        fillBf16Rand(w_ab.hostSlice(u16).?, sh.seed + 4, 0.9);
+
+        const ref_x_rot = try arena.allocTensor(&.{ 1, @intCast(K_DIM) }, .bfloat16);
+        const ref_qkvz = try harness.allocGuardedTensor(&arena, &.{ 1, n_i }, .bfloat16, false);
+        const ref_a = try harness.allocGuardedTensor(&arena, &.{ 1, 1, @intCast(HV) }, .bfloat16, false);
+        const ref_b = try harness.allocGuardedTensor(&arena, &.{ 1, 1, @intCast(HV) }, .bfloat16, false);
+
+        const rt_qkvz = try harness.allocGuardedTensor(&arena, &.{ 1, n_i }, .bfloat16, true);
+        const rt_a = try harness.allocGuardedTensor(&arena, &.{ 1, 1, @intCast(HV) }, .bfloat16, true);
+        const rt_b = try harness.allocGuardedTensor(&arena, &.{ 1, 1, @intCast(HV) }, .bfloat16, true);
+
+        const fc_qkvz = try harness.allocGuardedTensor(&arena, &.{ 1, n_i }, .bfloat16, true);
+        const fc_a = try harness.allocGuardedTensor(&arena, &.{ 1, 1, @intCast(HV) }, .bfloat16, true);
+        const fc_b = try harness.allocGuardedTensor(&arena, &.{ 1, 1, @intCast(HV) }, .bfloat16, true);
+
+        // Fail-closed: FC encoder MUST refuse with PipelineNotPrepared before prewarm (0 compiles).
+        {
+            const jit_before = ctx.dev.runtimeCompileCount();
+            var cb_un = try ctx.beginCommandBuffer(false);
+            var enc_un = try cb_un.beginComputeConcurrent();
+            try std.testing.expectError(error.PipelineNotPrepared, gdn.encodeGdnInInlineRotM1Fc(ctx.dev, &ctx.pipelines, &enc_un, .{
+                .x = x,
+                .w_q = w_q,
+                .w_s = w_s,
+                .w_ab = w_ab,
+                .qkvz_out = fc_qkvz.view,
+                .a_out = fc_a.view,
+                .b_out = fc_b.view,
+            }));
+            enc_un.end();
+            _ = try cb_un.commitAndWait();
+            try std.testing.expectEqual(jit_before, ctx.dev.runtimeCompileCount());
+        }
+
+        // Prewarm FC pipelines for both served reference and new inline-rot M=1 path.
+        _ = try nax_int8.prewarmGemvFc(ctx.dev, &ctx.pipelines, 1, @intCast(sh.n), @intCast(K_DIM), .bfloat16);
+        try gdn.prewarmGdnInInlineRotM1Fc(ctx.dev, &ctx.pipelines, @intCast(sh.n), @intCast(K_DIM));
+
+        // Served reference + RT path (may compile RT once) + FC path (must have rt_jit == 0!).
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginComputeConcurrent();
+            _ = try gdn.encodeRotAndAbParity(ctx.dev, &ctx.pipelines, &enc, .{
+                .x = x,
+                .w_ab = w_ab,
+                .x_rot = ref_x_rot,
+                .a_out = ref_a.view,
+                .b_out = ref_b.view,
+            });
+            enc.memoryBarrierBuffers();
+            _ = try nax_int8.encodeGemvFc(ctx.dev, &ctx.pipelines, &enc, .{
+                .x_in = ref_x_rot,
+                .w_q = w_q,
+                .w_s = w_s,
+                .y_out = ref_qkvz.view,
+            });
+            _ = try gdn.encodeGdnInInlineRotM1(ctx.dev, &ctx.pipelines, &enc, .{
+                .x = x,
+                .w_q = w_q,
+                .w_s = w_s,
+                .w_ab = w_ab,
+                .qkvz_out = rt_qkvz.view,
+                .a_out = rt_a.view,
+                .b_out = rt_b.view,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        {
+            const jit_before = ctx.dev.runtimeCompileCount();
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginComputeConcurrent();
+            _ = try gdn.encodeGdnInInlineRotM1Fc(ctx.dev, &ctx.pipelines, &enc, .{
+                .x = x,
+                .w_q = w_q,
+                .w_s = w_s,
+                .w_ab = w_ab,
+                .qkvz_out = fc_qkvz.view,
+                .a_out = fc_a.view,
+                .b_out = fc_b.view,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+            try std.testing.expectEqual(jit_before, ctx.dev.runtimeCompileCount());
+        }
+
+        try harness.assertGuardTailUntouched(rt_qkvz);
+        try harness.assertGuardTailUntouched(rt_a);
+        try harness.assertGuardTailUntouched(rt_b);
+        try harness.assertGuardTailUntouched(fc_qkvz);
+        try harness.assertGuardTailUntouched(fc_a);
+        try harness.assertGuardTailUntouched(fc_b);
+
+        const pairs = [_]harness.OutputPair{
+            .{ .name = "rt.qkvz", .v1 = ref_qkvz, .v2 = rt_qkvz },
+            .{ .name = "rt.a", .v1 = ref_a, .v2 = rt_a },
+            .{ .name = "rt.b", .v1 = ref_b, .v2 = rt_b },
+            .{ .name = "fc.qkvz", .v1 = ref_qkvz, .v2 = fc_qkvz },
+            .{ .name = "fc.a", .v1 = ref_a, .v2 = fc_a },
+            .{ .name = "fc.b", .v1 = ref_b, .v2 = fc_b },
+        };
+        try harness.verifyAllOutputsExact(&pairs, sh.name);
+
+        // Independent CPU reference: 0-ULP match on qkvz, a, and b.
+        const cpu_qkvz = try allocator.alloc(u16, sh.n);
+        defer allocator.free(cpu_qkvz);
+        var cpu_a: [HV]u16 = undefined;
+        var cpu_b: [HV]u16 = undefined;
+        cpuGdnInHint8Ref(x.hostSlice(u16).?, w_q.hostSlice(i8).?, w_s.hostSlice(f32).?, w_ab.hostSlice(u16).?, sh.n, cpu_qkvz, &cpu_a, &cpu_b);
+        try std.testing.expectEqualSlices(u16, cpu_qkvz, fc_qkvz.view.hostSlice(u16).?);
+        try std.testing.expectEqualSlices(u16, &cpu_a, fc_a.view.hostSlice(u16).?);
+        try std.testing.expectEqualSlices(u16, &cpu_b, fc_b.view.hostSlice(u16).?);
+
+        // Row invariance vs served M = 4 (row 0 of M = 4 matches M = 1 inline-rot 0-ULP).
+        if (sh.n == 12288) {
+            const x4 = try arena.allocTensor(&.{ 4, @intCast(K_DIM) }, .bfloat16);
+            fillBf16Rand(x4.hostSlice(u16).?, 10301, 1.1);
+            @memcpy(x4.hostSlice(u16).?[0..K_DIM], x.hostSlice(u16).?);
+            const x4_rot = try arena.allocTensor(&.{ 4, @intCast(K_DIM) }, .bfloat16);
+            const qkvz4 = try arena.allocTensor(&.{ 4, n_i }, .bfloat16);
+            const a4 = try arena.allocTensor(&.{ 1, 4, @intCast(HV) }, .bfloat16);
+            const b4 = try arena.allocTensor(&.{ 1, 4, @intCast(HV) }, .bfloat16);
+            _ = try nax_int8.prewarmGemvFc(ctx.dev, &ctx.pipelines, 4, @intCast(sh.n), @intCast(K_DIM), .bfloat16);
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginComputeConcurrent();
+            _ = try gdn.encodeRotAndAbParity(ctx.dev, &ctx.pipelines, &enc, .{
+                .x = x4,
+                .w_ab = w_ab,
+                .x_rot = x4_rot,
+                .a_out = a4,
+                .b_out = b4,
+            });
+            enc.memoryBarrierBuffers();
+            _ = try nax_int8.encodeGemvFc(ctx.dev, &ctx.pipelines, &enc, .{
+                .x_in = x4_rot,
+                .w_q = w_q,
+                .w_s = w_s,
+                .y_out = qkvz4,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+            try std.testing.expectEqualSlices(u16, qkvz4.hostSlice(u16).?[0..sh.n], fc_qkvz.view.hostSlice(u16).?);
+            try std.testing.expectEqualSlices(u16, a4.hostSlice(u16).?[0..HV], fc_a.view.hostSlice(u16).?);
+            try std.testing.expectEqualSlices(u16, b4.hostSlice(u16).?[0..HV], fc_b.view.hostSlice(u16).?);
+        }
+    }
+
+    // 10B. Hard edge cases at N=256, K=2048: canceling sums, all -0.0, and NaN/+Inf/-Inf.
+    {
+        const n_edge: usize = 256;
+        const n_i: i32 = @intCast(n_edge);
+        const nb_i: i32 = @intCast(K_DIM / 256);
+        const x = try arena.allocTensor(&.{ 1, @intCast(K_DIM) }, .bfloat16);
+        const w_q = try arena.allocTensor(&.{ n_i, @intCast(K_DIM) }, .int8);
+        const w_s = try arena.allocTensor(&.{ nb_i, n_i }, .float32);
+        const w_ab = try arena.allocTensor(&.{ @intCast(K_DIM), @intCast(2 * HV) }, .bfloat16);
+        const ref_x_rot = try arena.allocTensor(&.{ 1, @intCast(K_DIM) }, .bfloat16);
+        const ref_qkvz = try harness.allocGuardedTensor(&arena, &.{ 1, n_i }, .bfloat16, false);
+        const ref_a = try harness.allocGuardedTensor(&arena, &.{ 1, 1, @intCast(HV) }, .bfloat16, false);
+        const ref_b = try harness.allocGuardedTensor(&arena, &.{ 1, 1, @intCast(HV) }, .bfloat16, false);
+        const fc_qkvz = try harness.allocGuardedTensor(&arena, &.{ 1, n_i }, .bfloat16, true);
+        const fc_a = try harness.allocGuardedTensor(&arena, &.{ 1, 1, @intCast(HV) }, .bfloat16, true);
+        const fc_b = try harness.allocGuardedTensor(&arena, &.{ 1, 1, @intCast(HV) }, .bfloat16, true);
+
+        _ = try nax_int8.prewarmGemvFc(ctx.dev, &ctx.pipelines, 1, @intCast(n_edge), @intCast(K_DIM), .bfloat16);
+        try gdn.prewarmGdnInInlineRotM1Fc(ctx.dev, &ctx.pipelines, @intCast(n_edge), @intCast(K_DIM));
+
+        const EdgeCase = enum { canceling, fwht_half_cancel, fwht_post_sign_cancel, fwht_dyn_range_20, neg_zero, nonfinite };
+        for ([_]EdgeCase{ .canceling, .fwht_half_cancel, .fwht_post_sign_cancel, .fwht_dyn_range_20, .neg_zero, .nonfinite }) |ec| {
+            fillI8Rand(w_q.hostSlice(i8).?, @as(u64, 10400) + @backingInt(ec));
+            fillF32Scales(w_s.hostSlice(f32).?, @as(u64, 10410) + @backingInt(ec));
+            switch (ec) {
+                .canceling => {
+                    fillBf16Canceling(x.hostSlice(u16).?, 10420, 4.0, 0.02);
+                    fillBf16Canceling(w_ab.hostSlice(u16).?, 10421, 2.0, 0.02);
+                },
+                .fwht_half_cancel => {
+                    // Exact raw half-block cancelling input: x[blk*256 + 128 + i] = -x[blk*256 + i].
+                    const xu = x.hostSlice(u16).?;
+                    fillBf16Rand(xu, 10422, 3.0);
+                    for (0..K_DIM / 256) |blk| {
+                        const base = blk * 256;
+                        for (0..128) |i| {
+                            xu[base + 128 + i] = xu[base + i] ^ 0x8000;
+                        }
+                    }
+                    fillBf16Canceling(w_ab.hostSlice(u16).?, 10423, 2.0, 0.02);
+                },
+                .fwht_post_sign_cancel => {
+                    // Exact post-SplitMix64 half-block cancellation: signed_x[128..256) = -signed_x[0..128)
+                    // so stage-8 butterfly additions cancel exactly to 0 while lower stages remain non-zero.
+                    const xu = x.hostSlice(u16).?;
+                    fillBf16Rand(xu, 10426, 3.0);
+                    for (0..K_DIM / 256) |blk| {
+                        const base = blk * 256;
+                        for (0..128) |i| {
+                            const s0 = sign_lut.splitmixSignBit(@intCast(base + i));
+                            const s1 = sign_lut.splitmixSignBit(@intCast(base + 128 + i));
+                            xu[base + 128 + i] = if (s0 == s1) (xu[base + i] ^ 0x8000) else xu[base + i];
+                        }
+                    }
+                    fillBf16Canceling(w_ab.hostSlice(u16).?, 10427, 2.0, 0.02);
+                },
+                .fwht_dyn_range_20 => {
+                    // ~2^20 dynamic range within every 256-block: mixes +-2048.0 with +-1/512.0 so any
+                    // FWHT stage-order difference changes f32 rounding and fails 0-ULP immediately.
+                    const xu = x.hostSlice(u16).?;
+                    var s: u64 = 10424;
+                    for (0..K_DIM) |i| {
+                        s = s *% 6364136223846793005 +% 1442695040888963407;
+                        const sign: f32 = if ((s & 1) == 0) 1.0 else -1.0;
+                        const mag: f32 = switch (i & 7) {
+                            0 => 2048.0,
+                            1 => 1.0 / 512.0,
+                            2 => 1024.0,
+                            3 => 1.0 / 256.0,
+                            4 => 512.0,
+                            5 => 1.0 / 128.0,
+                            6 => 0.125,
+                            else => 1.0 / 512.0,
+                        };
+                        xu[i] = f32ToBf16Bits(sign * mag);
+                    }
+                    fillBf16Rand(w_ab.hostSlice(u16).?, 10425, 0.9);
+                },
+                .neg_zero => {
+                    @memset(x.hostSlice(u16).?, 0x8000); // -0.0 bf16
+                    @memset(w_ab.hostSlice(u16).?, 0x8000);
+                },
+                .nonfinite => {
+                    fillBf16Rand(x.hostSlice(u16).?, 10430, 0.8);
+                    fillBf16Rand(w_ab.hostSlice(u16).?, 10431, 0.8);
+                    const xu = x.hostSlice(u16).?;
+                    xu[3] = 0x7FC0; // qNaN in block 0
+                    xu[256 + 17] = 0x7F80; // +Inf in block 1
+                    xu[512 + 31] = 0xFF80; // -Inf in block 2
+                },
+            }
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginComputeConcurrent();
+            _ = try gdn.encodeRotAndAbParity(ctx.dev, &ctx.pipelines, &enc, .{
+                .x = x,
+                .w_ab = w_ab,
+                .x_rot = ref_x_rot,
+                .a_out = ref_a.view,
+                .b_out = ref_b.view,
+            });
+            enc.memoryBarrierBuffers();
+            _ = try nax_int8.encodeGemvFc(ctx.dev, &ctx.pipelines, &enc, .{
+                .x_in = ref_x_rot,
+                .w_q = w_q,
+                .w_s = w_s,
+                .y_out = ref_qkvz.view,
+            });
+            _ = try gdn.encodeGdnInInlineRotM1Fc(ctx.dev, &ctx.pipelines, &enc, .{
+                .x = x,
+                .w_q = w_q,
+                .w_s = w_s,
+                .w_ab = w_ab,
+                .qkvz_out = fc_qkvz.view,
+                .a_out = fc_a.view,
+                .b_out = fc_b.view,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const pairs = [_]harness.OutputPair{
+                .{ .name = "edge.qkvz", .v1 = ref_qkvz, .v2 = fc_qkvz },
+                .{ .name = "edge.a", .v1 = ref_a, .v2 = fc_a },
+                .{ .name = "edge.b", .v1 = ref_b, .v2 = fc_b },
+            };
+            try harness.verifyAllOutputsExact(&pairs, @tagName(ec));
+
+            if (ec == .fwht_half_cancel or ec == .fwht_post_sign_cancel or ec == .fwht_dyn_range_20) {
+                var cpu_q: [n_edge]u16 = undefined;
+                var cpu_a: [HV]u16 = undefined;
+                var cpu_b: [HV]u16 = undefined;
+                cpuGdnInHint8Ref(x.hostSlice(u16).?, w_q.hostSlice(i8).?, w_s.hostSlice(f32).?, w_ab.hostSlice(u16).?, n_edge, &cpu_q, &cpu_a, &cpu_b);
+                try std.testing.expectEqualSlices(u16, &cpu_q, fc_qkvz.view.hostSlice(u16).?);
+                try std.testing.expectEqualSlices(u16, &cpu_a, fc_a.view.hostSlice(u16).?);
+                try std.testing.expectEqualSlices(u16, &cpu_b, fc_b.view.hostSlice(u16).?);
+            }
+
+            if (ec == .nonfinite) {
+                var saw_nan_qkvz: usize = 0;
+                for (fc_qkvz.view.hostSlice(u16).?) |bits| {
+                    if ((bits & 0x7FFF) > 0x7F80) saw_nan_qkvz += 1;
+                }
+                try std.testing.expect(saw_nan_qkvz > 0);
+            }
+        }
+
+        // 10C. 3 Planted Live GPU Mutants (dropped BF16 round, flipped sign bit, perturbed AB chunk).
+        fillBf16Rand(x.hostSlice(u16).?, 10501, 1.3);
+        fillI8Rand(w_q.hostSlice(i8).?, 10502);
+        fillF32Scales(w_s.hostSlice(f32).?, 10503);
+        fillBf16Rand(w_ab.hostSlice(u16).?, 10504, 0.9);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginComputeConcurrent();
+            _ = try gdn.encodeGdnInInlineRotM1Fc(ctx.dev, &ctx.pipelines, &enc, .{
+                .x = x,
+                .w_q = w_q,
+                .w_s = w_s,
+                .w_ab = w_ab,
+                .qkvz_out = fc_qkvz.view,
+                .a_out = fc_a.view,
+                .b_out = fc_b.view,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const gemv_src = nax_int8.dispatch.GEMV_INLROT_FAST1_M1_BF16_BUNDLE.msl_source.?;
+        const gemv_mutants = [_]struct { label: []const u8, needle: []const u8, repl: []const u8 }{
+            .{ .label = "drop_bf16_round", .needle = "float(bfloat(v0 * 0.0625f))", .repl = "(v0 * 0.0625f)" },
+            .{ .label = "flip_sign_bit0", .needle = "(((m0 >> 0u) & 1u) != 0u)", .repl = "(((m0 >> 0u) & 1u) == 0u)" },
+        };
+        const mut_qkvz = try arena.allocTensor(&.{ 1, n_i }, .bfloat16);
+        for (gemv_mutants) |mut| {
+            try std.testing.expect(std.mem.indexOf(u8, gemv_src, mut.needle) != null);
+            const mut_src = try std.mem.replaceOwned(u8, allocator, gemv_src, mut.needle, mut.repl);
+            defer allocator.free(mut_src);
+            var mut_cache = qs.PipelineCache.init(allocator);
+            defer mut_cache.deinit();
+            const pso = try harness.compileRuntimeMslWithCache(
+                ctx.dev,
+                &mut_cache,
+                mut_src,
+                nax_int8.dispatch.GEMV_INLROT_FAST1_M1_BF16_BUNDLE.fn_name_z,
+                nax_int8.dispatch.GEMV_INLROT_FAST1_M1_BF16_BUNDLE.math_mode,
+                &.none,
+            );
+            const gemv_facts: qs.op_contract.Facts(nax_int8.dispatch.GemvArg) = .init(.{
+                .x_in = x.facts(),
+                .w_q = w_q.facts(),
+                .w_s = w_s.facts(),
+                .y_out = mut_qkvz.facts(),
+            });
+            const v = try qs.op_contract.validate(&nax_int8.dispatch.GEMV_INLROT_M1_CONTRACT, .metal, &gemv_facts, {});
+            const root = nax_int8.graphs.graph_nax_int8_gemv_inlrot_i8_b256f_fast1_m1_bf16.single;
+            const p: nax_int8.graphs.GemvParams = .{ .m_dim = 1, .n_dim = @intCast(n_edge), .k_dim = @intCast(K_DIM) };
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(v.ticket(), pso);
+            try enc.setTensorReadOnly(x, comptime nax_int8.dispatch.bufSlot(root, "x_in"));
+            try enc.setTensorReadOnly(w_q, comptime nax_int8.dispatch.bufSlot(root, "w_q"));
+            try enc.setTensorReadOnly(w_s, comptime nax_int8.dispatch.bufSlot(root, "w_s"));
+            try enc.setTensor(mut_qkvz, comptime nax_int8.dispatch.bufSlot(root, "y_out"));
+            try enc.setValue(nax_int8.graphs.GemvParams, &p, comptime nax_int8.dispatch.paramsSlot(root));
+            try enc.launchThreadgroups(v.ticket(), .{ @intCast((n_edge + 15) / 16), 1, 1 }, .{ 32, 4, 1 });
+            enc.end();
+            _ = try cb.commitAndWait();
+            try std.testing.expect(!std.mem.eql(u16, fc_qkvz.view.hostSlice(u16).?, mut_qkvz.hostSlice(u16).?));
+        }
+
+        const ab_src = gdn.AB_ONLY_PARITY_BUNDLE.msl_source.?;
+        const ab_needle = "a = metal::fma(float(x_tg[k + 0]), float(w_col[size_t(k + 0) * size_t(w_stride)]), a);";
+        const ab_repl = "a = metal::fma(float(x_tg[k + 0]) + 1.0f, float(w_col[size_t(k + 0) * size_t(w_stride)]), a);";
+        try std.testing.expect(std.mem.indexOf(u8, ab_src, ab_needle) != null);
+        const ab_mut_src = try std.mem.replaceOwned(u8, allocator, ab_src, ab_needle, ab_repl);
+        defer allocator.free(ab_mut_src);
+        var ab_mut_cache = qs.PipelineCache.init(allocator);
+        defer ab_mut_cache.deinit();
+        const ab_pso = try harness.compileRuntimeMslWithCache(
+            ctx.dev,
+            &ab_mut_cache,
+            ab_mut_src,
+            gdn.AB_ONLY_PARITY_BUNDLE.fn_name_z,
+            gdn.AB_ONLY_PARITY_BUNDLE.math_mode,
+            &.none,
+        );
+        const mut_a = try arena.allocTensor(&.{ 1, 1, @intCast(HV) }, .bfloat16);
+        const mut_b = try arena.allocTensor(&.{ 1, 1, @intCast(HV) }, .bfloat16);
+        const ab_facts: qs.op_contract.Facts(gdn.rot_and_ab.AbOnlyArg) = .init(.{
+            .x = x.facts(),
+            .w_ab = w_ab.facts(),
+            .a_out = mut_a.facts(),
+            .b_out = mut_b.facts(),
+        });
+        const ab_v = try qs.op_contract.validate(&gdn.rot_and_ab.AB_ONLY_CONTRACT, .metal, &ab_facts, {});
+        const ab_root = gdn.graphs.graph_gdn_ab_only_parity_2048_32_bf16.single;
+        const ab_p: gdn.graphs.RotAndAbParams = .{ .m_rows = 1 };
+        var cb_ab = try ctx.beginCommandBuffer(false);
+        var enc_ab = try cb_ab.beginCompute();
+        try enc_ab.bindPipeline(ab_v.ticket(), ab_pso);
+        try enc_ab.setTensorReadOnly(x, comptime gdn.common.bufSlot(ab_root, "x"));
+        try enc_ab.setTensorReadOnly(w_ab, comptime gdn.common.bufSlot(ab_root, "w_ab"));
+        try enc_ab.setTensor(mut_a, comptime gdn.common.bufSlot(ab_root, "a_out"));
+        try enc_ab.setTensor(mut_b, comptime gdn.common.bufSlot(ab_root, "b_out"));
+        try enc_ab.setValue(gdn.graphs.RotAndAbParams, &ab_p, comptime gdn.common.paramsSlot(ab_root));
+        try enc_ab.launchThreadgroups(ab_v.ticket(), .{ 4, 1, 1 }, .{ 256, 1, 1 });
+        enc_ab.end();
+        _ = try cb_ab.commitAndWait();
+        try std.testing.expect(!std.mem.eql(u16, fc_a.view.hostSlice(u16).?, mut_a.hostSlice(u16).?) or
+            !std.mem.eql(u16, fc_b.view.hostSlice(u16).?, mut_b.hostSlice(u16).?));
+    }
+
+    std.debug.print("[GDN-UNIFIED] PASS gdn_in_inlrot_m1 (0-ULP vs served + CPU ref + M=4 row-inv + edge cases + 3/3 mutants caught)\n", .{});
 }

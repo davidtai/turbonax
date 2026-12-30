@@ -374,28 +374,7 @@ struct NaxInt8GemvCore {
             float r0_0 = 0.0f, r0_1 = 0.0f, r0_2 = 0.0f, r0_3 = 0.0f, r0_4 = 0.0f, r0_5 = 0.0f;
             float r1_0 = 0.0f, r1_1 = 0.0f, r1_2 = 0.0f, r1_3 = 0.0f, r1_4 = 0.0f, r1_5 = 0.0f;
 
-            auto accum_row_m = [&](const device bfloat* x_base, int m_idx, float4 w0, float4 w1, float4 w2, float4 w3, float ws, thread float& acc_m) __attribute__((always_inline)) {
-                float4 x0_f, x1_f, x2_f, x3_f;
-                ActLoader::load_x_block16_from_base(x_base, m_idx, K, x0_f, x1_f, x2_f, x3_f);
-                const float d = metal::dot(x0_f, w0) + metal::dot(x1_f, w1) +
-                                metal::dot(x2_f, w2) + metal::dot(x3_f, w3);
-                acc_m = KFold::fold_gemv(acc_m, d, ws);
-            };
-
             typedef typename WeightLoader::Pack16 Pack16;
-
-            auto accum_row_all = [&](const device bfloat* x_base, Pack16 pk, float ws,
-                                     thread float& a0, thread float& a1, thread float& a2,
-                                     thread float& a3, thread float& a4, thread float& a5) __attribute__((always_inline)) {
-                float4 w0, w1, w2, w3;
-                WeightLoader::decode_gemv_pack(pk, w0, w1, w2, w3);
-                accum_row_m(x_base, 0, w0, w1, w2, w3, ws, a0);
-                if constexpr (BM >= 2u) accum_row_m(x_base, 1, w0, w1, w2, w3, ws, a1);
-                if constexpr (BM >= 3u) accum_row_m(x_base, 2, w0, w1, w2, w3, ws, a2);
-                if constexpr (BM >= 4u) accum_row_m(x_base, 3, w0, w1, w2, w3, ws, a3);
-                if constexpr (BM >= 5u) accum_row_m(x_base, 4, w0, w1, w2, w3, ws, a4);
-                if constexpr (BM >= 6u) accum_row_m(x_base, 5, w0, w1, w2, w3, ws, a5);
-            };
 
             if (nb > 0) {
                 Pack16 pk_cur0 = WeightLoader::load_gemv_pack(b, n_safe0, 0, lk, nb, K);
@@ -433,6 +412,25 @@ struct NaxInt8GemvCore {
                             r1_0 = KFold::fold_gemv(r1_0, d, ws_cur1);
                         }
                     } else {
+                        auto accum_row_m = [&](const device bfloat* x_base, int m_idx, float4 w0, float4 w1, float4 w2, float4 w3, float ws, thread float& acc_m) __attribute__((always_inline)) {
+                            float4 x0_f, x1_f, x2_f, x3_f;
+                            ActLoader::load_x_block16_from_base(x_base, m_idx, K, x0_f, x1_f, x2_f, x3_f);
+                            const float d = metal::dot(x0_f, w0) + metal::dot(x1_f, w1) +
+                                            metal::dot(x2_f, w2) + metal::dot(x3_f, w3);
+                            acc_m = KFold::fold_gemv(acc_m, d, ws);
+                        };
+                        auto accum_row_all = [&](const device bfloat* x_base, Pack16 pk, float ws,
+                                                 thread float& a0, thread float& a1, thread float& a2,
+                                                 thread float& a3, thread float& a4, thread float& a5) __attribute__((always_inline)) {
+                            float4 w0, w1, w2, w3;
+                            WeightLoader::decode_gemv_pack(pk, w0, w1, w2, w3);
+                            accum_row_m(x_base, 0, w0, w1, w2, w3, ws, a0);
+                            if constexpr (BM >= 2u) accum_row_m(x_base, 1, w0, w1, w2, w3, ws, a1);
+                            if constexpr (BM >= 3u) accum_row_m(x_base, 2, w0, w1, w2, w3, ws, a2);
+                            if constexpr (BM >= 4u) accum_row_m(x_base, 3, w0, w1, w2, w3, ws, a3);
+                            if constexpr (BM >= 5u) accum_row_m(x_base, 4, w0, w1, w2, w3, ws, a4);
+                            if constexpr (BM >= 6u) accum_row_m(x_base, 5, w0, w1, w2, w3, ws, a5);
+                        };
                         const device bfloat* x_base = ActLoader::x_base_at_k(b, k);
                         accum_row_all(x_base, pk_cur0, ws_cur0, r0_0, r0_1, r0_2, r0_3, r0_4, r0_5);
                         accum_row_all(x_base, pk_cur1, ws_cur1, r1_0, r1_1, r1_2, r1_3, r1_4, r1_5);

@@ -4583,6 +4583,7 @@ pub fn main(init: std.process.Init) !void {
     try runBase8bdc9f06AirProofs(allocator, io, cwd, tc, gen_dir, work_dir);
     try runBase9b7f0490AirProofs(allocator, io, cwd, tc, gen_dir, work_dir);
     try runBaseF1d35b94HcAirProofs(allocator, io, cwd, tc, gen_dir, work_dir);
+    try runBase7c88bba0GdnRotAbAirProofs(allocator, io, cwd, tc, gen_dir, work_dir);
 
     // Phase 2: Parallel all-shader Metal 4.0 AIR lint across every shader in turbonax_fusion_generated.zig.
     try runAllShaderAirLint(allocator, io, cwd, tc, gen_dir);
@@ -5937,6 +5938,76 @@ test "turbonax-air-check: Phase 1d f1d35b94 HC reference SHA-256 pins verify and
         verifyRefSha256(
             BASE_8BDC9F06_PREFIXES[HC_UNIFIED_BASE_F1D35B94_PROOFS[0].prefix_idx],
             HC_UNIFIED_BASE_F1D35B94_PROOFS[0].ref_body,
+            bad_sha,
+        ),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1e: Permanent Base-7c88bba0 GDN Rot+AB Byte-for-Byte AIR Identity Proofs (2 Pipelines)
+// ---------------------------------------------------------------------------
+// Both pre-existing `GdnRotAndAbCore` pipelines (`gdn_rot_and_ab_2048_32_bf16` and
+// `gdn_rot_and_ab_parity_2048_32_bf16`) must compile to byte-for-byte identical normalized LLVM
+// AIR against their pinned base-7c88bba0 generated `.metal` references AND catch live core mutants.
+//
+// Exact base-reference capture receipt (`base = 7c88bba0`, batch/34):
+//   1. Checkout `7c88bba0` and run `zig build gpu-gdn-unified-compile -Dprecompile-metal=false`.
+//   2. Strip `base_8bdc9f06_prefix_0.metal.inc` from both `gdn_rot_and_ab_*_metal.metal` files into
+//      `tools/air_refs/base_7c88bba0_<id>.metal.inc` so `sha256(prefix_0 + ref_body) == expected_full_sha256`.
+
+const MUT_GDN_ROTAB_N = "v0 *= 0.0625f;";
+const MUT_GDN_ROTAB_R = "v0 *= 0.125f;";
+
+const GDN_ROT_AB_BASE_7C88BBA0_PROOFS = [_]BaseAirIdentityProof{
+    .{ .id = "gdn_rot_and_ab_2048_32_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_7c88bba0_gdn_rot_and_ab_2048_32_bf16.metal.inc"), .expected_full_sha256 = "dca1bb297b3ad60dbc966dea6e168cdfc2d9cb854f95a6658796c3289e902095".*, .mut_needle = MUT_GDN_ROTAB_N, .mut_replacement = MUT_GDN_ROTAB_R },
+    .{ .id = "gdn_rot_and_ab_parity_2048_32_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_7c88bba0_gdn_rot_and_ab_parity_2048_32_bf16.metal.inc"), .expected_full_sha256 = "27bfa5ad46d7d18e044d65665cfa9b22ffb002d1107d422676634a1620af8f5e".*, .mut_needle = MUT_GDN_ROTAB_N, .mut_replacement = MUT_GDN_ROTAB_R },
+};
+
+fn runBase7c88bba0GdnRotAbAirProofs(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cwd: std.Io.Dir,
+    tc: MetalToolchain,
+    gen_dir: []const u8,
+    work_dir: []const u8,
+) !void {
+    const stats = try runBaseAirProofSuite(
+        allocator,
+        io,
+        cwd,
+        tc,
+        gen_dir,
+        work_dir,
+        "base-7c88bba0-gdn-rotab",
+        "air_base7c88gdn",
+        &GDN_ROT_AB_BASE_7C88BBA0_PROOFS,
+    );
+    std.debug.print(
+        "[turbonax-air-check] PASS (base-7c88bba0-gdn-rotab-air-identity): {d}/{d} pre-existing GDN Rot+AB pipelines byte-for-byte identical (body+attrs+globals+FC metadata) + {d}/{d} core mutants caught ({d} workers, {d:.1} ms)\n",
+        .{
+            GDN_ROT_AB_BASE_7C88BBA0_PROOFS.len,
+            GDN_ROT_AB_BASE_7C88BBA0_PROOFS.len,
+            GDN_ROT_AB_BASE_7C88BBA0_PROOFS.len,
+            GDN_ROT_AB_BASE_7C88BBA0_PROOFS.len,
+            stats.num_workers,
+            stats.elapsed_ms,
+        },
+    );
+}
+
+test "turbonax-air-check: Phase 1e 7c88bba0 GDN Rot+AB reference SHA-256 pins verify and catch tamper" {
+    try std.testing.expectEqual(@as(usize, 2), GDN_ROT_AB_BASE_7C88BBA0_PROOFS.len);
+    for (GDN_ROT_AB_BASE_7C88BBA0_PROOFS) |entry| {
+        const prefix = BASE_8BDC9F06_PREFIXES[entry.prefix_idx];
+        try verifyRefSha256(prefix, entry.ref_body, entry.expected_full_sha256);
+    }
+    var bad_sha = GDN_ROT_AB_BASE_7C88BBA0_PROOFS[0].expected_full_sha256;
+    bad_sha[0] = if (bad_sha[0] == '0') '1' else '0';
+    try std.testing.expectError(
+        error.AirRefShaMismatch,
+        verifyRefSha256(
+            BASE_8BDC9F06_PREFIXES[GDN_ROT_AB_BASE_7C88BBA0_PROOFS[0].prefix_idx],
+            GDN_ROT_AB_BASE_7C88BBA0_PROOFS[0].ref_body,
             bad_sha,
         ),
     );

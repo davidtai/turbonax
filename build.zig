@@ -416,6 +416,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
             .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
             .{ .name = "quant_decoder_hooks", .module = quant_decoder_hooks_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
         },
     });
     const hc_mod = b.addModule("turbonax_hc", .{
@@ -2716,6 +2717,8 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "turbonax_gdn", .module = gdn_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "v1_sign_lut", .module = sign_lut_mod },
         },
     });
     const gdn_unified_parity_test = addStrictTest(b, .{
