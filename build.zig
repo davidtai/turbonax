@@ -95,7 +95,6 @@ pub fn build(b: *std.Build) void {
         "Pass through to Quicksilver's AOT Metal shader precompiler (default: false)",
     ) orelse false;
     const v2_filter = b.option([]const u8, "filter", "Run only tests whose names contain this text; a test step without one fails (name a step: the default step runs no tests)");
-    const v2_filters: []const []const u8 = if (v2_filter) |f| b.dupeStrings(&.{f}) else &.{};
     const quantize_python = b.option(
         []const u8,
         "quantize-python",
@@ -519,7 +518,6 @@ pub fn build(b: *std.Build) void {
         const ref_t = addStrictTest(b, .{
             .name = ref_entry[0],
             .root_module = ref_entry[1],
-            .filters = v2_filters,
         });
         const run_ref = b.addRunArtifact(ref_t);
         v2_step.dependOn(&run_ref.step);
@@ -528,7 +526,6 @@ pub fn build(b: *std.Build) void {
     const nax_int8_unit_test = addStrictTest(b, .{
         .name = "turbonax-nax-int8-test",
         .root_module = nax_int8_mod,
-        .filters = v2_filters,
     });
     const run_nax_int8_unit = b.addRunArtifact(nax_int8_unit_test);
     v2_step.dependOn(&run_nax_int8_unit.step);
@@ -537,7 +534,6 @@ pub fn build(b: *std.Build) void {
     const qsa_unit_test = addStrictTest(b, .{
         .name = "turbonax-qsa-test",
         .root_module = qsa_mod,
-        .filters = v2_filters,
     });
     const run_qsa_unit = b.addRunArtifact(qsa_unit_test);
     v2_step.dependOn(&run_qsa_unit.step);
@@ -546,7 +542,6 @@ pub fn build(b: *std.Build) void {
     const gdn_unit_test = addStrictTest(b, .{
         .name = "turbonax-gdn-test",
         .root_module = gdn_mod,
-        .filters = v2_filters,
     });
     const run_gdn_unit = b.addRunArtifact(gdn_unit_test);
     v2_step.dependOn(&run_gdn_unit.step);
@@ -555,7 +550,6 @@ pub fn build(b: *std.Build) void {
     const hc_unit_test = addStrictTest(b, .{
         .name = "turbonax-hc-test",
         .root_module = hc_mod,
-        .filters = v2_filters,
     });
     const run_hc_unit = b.addRunArtifact(hc_unit_test);
     v2_step.dependOn(&run_hc_unit.step);
@@ -577,7 +571,6 @@ pub fn build(b: *std.Build) void {
                 }) },
             },
         }),
-        .filters = v2_filters,
     });
     const run_ple_ext_refusal = b.addRunArtifact(ple_ext_refusal_test);
     v2_step.dependOn(&run_ple_ext_refusal.step);
@@ -586,7 +579,6 @@ pub fn build(b: *std.Build) void {
     const quant_unit_test = addStrictTest(b, .{
         .name = "turbonax-quant-test",
         .root_module = quant_mod,
-        .filters = v2_filters,
     });
     const run_quant_unit = b.addRunArtifact(quant_unit_test);
     v2_step.dependOn(&run_quant_unit.step);
@@ -595,7 +587,6 @@ pub fn build(b: *std.Build) void {
     const pack_unit_test = addStrictTest(b, .{
         .name = "turbonax-pack-test",
         .root_module = pack_mod,
-        .filters = v2_filters,
     });
     const run_pack_unit = b.addRunArtifact(pack_unit_test);
     run_pack_unit.setCwd(b.path("."));
@@ -605,7 +596,6 @@ pub fn build(b: *std.Build) void {
     const dense_int8_unit_test = addStrictTest(b, .{
         .name = "turbonax-dense-int8-test",
         .root_module = dense_int8_mod,
-        .filters = v2_filters,
     });
     const run_dense_int8_unit = b.addRunArtifact(dense_int8_unit_test);
     v2_step.dependOn(&run_dense_int8_unit.step);
@@ -614,7 +604,6 @@ pub fn build(b: *std.Build) void {
     const dflash2_unit_test = addStrictTest(b, .{
         .name = "turbonax-dflash2-test",
         .root_module = dflash2_mod,
-        .filters = v2_filters,
     });
     const run_dflash2_unit = b.addRunArtifact(dflash2_unit_test);
     v2_step.dependOn(&run_dflash2_unit.step);
@@ -623,7 +612,6 @@ pub fn build(b: *std.Build) void {
     const nax_bf16_unit_test = addStrictTest(b, .{
         .name = "turbonax-nax-bf16-test",
         .root_module = nax_bf16_mod,
-        .filters = v2_filters,
     });
     const run_nax_bf16_unit = b.addRunArtifact(nax_bf16_unit_test);
     v2_step.dependOn(&run_nax_bf16_unit.step);
@@ -632,7 +620,6 @@ pub fn build(b: *std.Build) void {
     const gemm_gather_unit_test = addStrictTest(b, .{
         .name = "turbonax-gemm-gather-test",
         .root_module = gemm_gather_mod,
-        .filters = v2_filters,
     });
     const run_gemm_gather_unit = b.addRunArtifact(gemm_gather_unit_test);
     v2_step.dependOn(&run_gemm_gather_unit.step);
@@ -650,7 +637,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "refusal_grid", .module = refusal_grid_mod },
             },
         }),
-        .filters = v2_filters,
     });
     const run_gemm_gather_refusal = b.addRunArtifact(gemm_gather_refusal_test);
     v2_step.dependOn(&run_gemm_gather_refusal.step);
@@ -675,7 +661,6 @@ pub fn build(b: *std.Build) void {
                 }) },
             },
         }),
-        .filters = v2_filters,
     });
     const run_quant_f3_refusal = b.addRunArtifact(quant_f3_refusal_test);
     v2_step.dependOn(&run_quant_f3_refusal.step);
@@ -684,7 +669,6 @@ pub fn build(b: *std.Build) void {
     const attn_unit_test = addStrictTest(b, .{
         .name = "turbonax-attn-test",
         .root_module = attn_mod,
-        .filters = v2_filters,
     });
     const run_attn_unit = b.addRunArtifact(attn_unit_test);
     v2_step.dependOn(&run_attn_unit.step);
@@ -718,13 +702,18 @@ pub fn build(b: *std.Build) void {
     v2_step.dependOn(&run_fc_pipeline_audit_test.step);
     step.dependOn(&run_fc_pipeline_audit_test.step);
 
+    // Filled at the end of `build`, when every step is known.
+    const test_programs = b.addOptions();
     const run_gate_audit_test = b.addRunArtifact(addStrictTest(b, .{
         .name = "turbonax-gate-audit-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gate_audit_test.zig"),
             .target = host_target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "gate_audit", .module = gate_audit_mod }},
+            .imports = &.{
+                .{ .name = "gate_audit", .module = gate_audit_mod },
+                .{ .name = "test_programs", .module = test_programs.createModule() },
+            },
         }),
     }));
     const run_gate_audit_self_test = b.addRunArtifact(addStrictTest(b, .{
@@ -759,7 +748,6 @@ pub fn build(b: *std.Build) void {
     const run_pkg_d_refusal_parity = b.addRunArtifact(addStrictTest(b, .{
         .name = "turbonax-pkg-d-refusal-parity-test",
         .root_module = pkg_d_refusal_parity_mod,
-        .filters = v2_filters,
     }));
     const pkg_d_refusal_parity_step = b.step("pkg-d-refusal-parity-test", "Run Package D host v1-vs-v2 refusal-parity grid tests");
     pkg_d_refusal_parity_step.dependOn(&run_pkg_d_refusal_parity.step);
@@ -803,7 +791,6 @@ pub fn build(b: *std.Build) void {
                 }) },
             },
         }),
-        .filters = v2_filters,
     });
     const run_f5a_refusal = b.addRunArtifact(f5a_refusal_test);
     v2_step.dependOn(&run_f5a_refusal.step);
@@ -827,7 +814,6 @@ pub fn build(b: *std.Build) void {
                 }) },
             },
         }),
-        .filters = v2_filters,
     });
     const run_f5b_refusal = b.addRunArtifact(f5b_refusal_test);
     v2_step.dependOn(&run_f5b_refusal.step);
@@ -846,7 +832,6 @@ pub fn build(b: *std.Build) void {
     const run_f4_rf_refusal_parity = b.addRunArtifact(addStrictTest(b, .{
         .name = "turbonax-f4-rf-refusal-parity-test",
         .root_module = f4_rf_refusal_parity_mod,
-        .filters = v2_filters,
     }));
     const f4_rf_refusal_parity_step = b.step("f4-rf-refusal-parity-test", "Run F4-A dense_int8 RF host v1-vs-v2 refusal-parity grid tests");
     f4_rf_refusal_parity_step.dependOn(&run_f4_rf_refusal_parity.step);
@@ -1066,7 +1051,8 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "microbench_core", .module = mb_core_mod },
             },
         }),
-        .filters = &.{"host:"},
+        // Not `host:`: that text selects a gate's own host tests, and the gates import this file.
+        .filters = &.{"harness:"},
     });
     const run_gate_harness_test = b.addRunArtifact(gate_harness_test);
     run_gate_harness_test.setCwd(b.path("."));
@@ -1094,7 +1080,7 @@ pub fn build(b: *std.Build) void {
     const pr1_gpu_abba_test = addStrictTest(b, .{
         .name = "turbonax-pr1-served-gate",
         .root_module = pr1_gate_mod,
-        .filters = if (v2_filters.len > 0) v2_filters else &.{"gpu-abba:"},
+        .filters = &.{"gpu-abba:"},
     });
     const gpu_pr1_compile_step = b.step("gpu-pr1-compile", "Compile PR 1 per-row served-dispatch GPU parity and A/B/B/A gate");
     gpu_pr1_compile_step.dependOn(&b.addInstallArtifact(pr1_gpu_parity_test, .{}).step);
@@ -1115,48 +1101,88 @@ pub fn build(b: *std.Build) void {
         .root_module = pr1_gate_mod,
         .filters = &.{"gpu-router-sort-parity:"},
     });
-    const gpu_router_sort_compile_step = b.step("gpu-router-sort-compile", "Compile PR 7 decode router/sort GPU parity gate");
+    const router_sort_gpu_abba_test = addStrictTest(b, .{
+        .name = "turbonax-router-sort-served-gate",
+        .root_module = pr1_gate_mod,
+        .filters = &.{"gpu-router-sort-abba:"},
+    });
+    const gpu_router_sort_compile_step = b.step("gpu-router-sort-compile", "Compile PR 7 decode router/sort GPU parity and speed gate");
     gpu_router_sort_compile_step.dependOn(&b.addInstallArtifact(router_sort_gpu_parity_test, .{}).step);
+    gpu_router_sort_compile_step.dependOn(&router_sort_gpu_abba_test.step);
     const gpu_router_sort_parity_step = b.step("gpu-router-sort-parity", "Run PR 7 decode router/sort GPU 0-ULP parity + stock ties + CPU oracle + GPU mutants (no timing)");
     const run_router_sort_parity = b.addRunArtifact(router_sort_gpu_parity_test);
     run_router_sort_parity.has_side_effects = true;
     gpu_router_sort_parity_step.dependOn(&run_router_sort_parity.step);
+    const gpu_router_sort_gate_step = b.step("gpu-router-sort-gate", "Run the PR 7 decode router/sort speed gate alone (gpu-pr1-gate has its rows too)");
+    const run_router_sort_gpu = b.addRunArtifact(router_sort_gpu_abba_test);
+    run_router_sort_gpu.has_side_effects = true;
+    gpu_router_sort_gate_step.dependOn(&run_router_sort_gpu.step);
 
     const prefill_router_sort_gpu_parity_test = addStrictTest(b, .{
         .name = "turbonax-prefill-router-sort-served-parity",
         .root_module = pr1_gate_mod,
         .filters = &.{"gpu-prefill-router-sort-parity:"},
     });
-    const gpu_prefill_router_sort_compile_step = b.step("gpu-prefill-router-sort-compile", "Compile PR 8 prefill router/sort GPU parity gate");
+    const prefill_router_sort_gpu_abba_test = addStrictTest(b, .{
+        .name = "turbonax-prefill-router-sort-served-gate",
+        .root_module = pr1_gate_mod,
+        .filters = &.{"gpu-prefill-router-sort-abba:"},
+    });
+    const gpu_prefill_router_sort_compile_step = b.step("gpu-prefill-router-sort-compile", "Compile PR 8 prefill router/sort GPU parity and speed gate");
     gpu_prefill_router_sort_compile_step.dependOn(&b.addInstallArtifact(prefill_router_sort_gpu_parity_test, .{}).step);
+    gpu_prefill_router_sort_compile_step.dependOn(&prefill_router_sort_gpu_abba_test.step);
     const gpu_prefill_router_sort_parity_step = b.step("gpu-prefill-router-sort-parity", "Run PR 8 prefill router/sort GPU 0-ULP parity + CPU oracles + GPU mutants (no timing)");
     const run_prefill_router_sort_parity = b.addRunArtifact(prefill_router_sort_gpu_parity_test);
     run_prefill_router_sort_parity.has_side_effects = true;
     gpu_prefill_router_sort_parity_step.dependOn(&run_prefill_router_sort_parity.step);
+    const gpu_prefill_router_sort_gate_step = b.step("gpu-prefill-router-sort-gate", "Run the PR 8 prefill router/sort speed gate alone (gpu-pr1-gate has its rows too)");
+    const run_prefill_router_sort_gpu = b.addRunArtifact(prefill_router_sort_gpu_abba_test);
+    run_prefill_router_sort_gpu.has_side_effects = true;
+    gpu_prefill_router_sort_gate_step.dependOn(&run_prefill_router_sort_gpu.step);
 
     const moe_det5_gpu_parity_test = addStrictTest(b, .{
         .name = "turbonax-moe-det5-served-parity",
         .root_module = pr1_gate_mod,
         .filters = &.{"gpu-moe-det5-parity:"},
     });
-    const gpu_moe_det5_compile_step = b.step("gpu-moe-det5-compile", "Compile PR 9 DET5 build_table and finalize GPU parity gate");
+    const moe_det5_gpu_abba_test = addStrictTest(b, .{
+        .name = "turbonax-moe-det5-served-gate",
+        .root_module = pr1_gate_mod,
+        .filters = &.{"gpu-moe-det5-abba:"},
+    });
+    const gpu_moe_det5_compile_step = b.step("gpu-moe-det5-compile", "Compile PR 9 DET5 build_table and finalize GPU parity and speed gate");
     gpu_moe_det5_compile_step.dependOn(&b.addInstallArtifact(moe_det5_gpu_parity_test, .{}).step);
+    gpu_moe_det5_compile_step.dependOn(&moe_det5_gpu_abba_test.step);
     const gpu_moe_det5_parity_step = b.step("gpu-moe-det5-parity", "Run PR 9 DET5 build_table and finalize GPU 0-ULP parity + oracles + GPU mutants (no timing)");
     const run_moe_det5_parity = b.addRunArtifact(moe_det5_gpu_parity_test);
     run_moe_det5_parity.has_side_effects = true;
     gpu_moe_det5_parity_step.dependOn(&run_moe_det5_parity.step);
+    const gpu_moe_det5_gate_step = b.step("gpu-moe-det5-gate", "Run the PR 9 DET5 build_table and finalize speed gate alone (gpu-pr1-gate has its rows too)");
+    const run_moe_det5_gpu = b.addRunArtifact(moe_det5_gpu_abba_test);
+    run_moe_det5_gpu.has_side_effects = true;
+    gpu_moe_det5_gate_step.dependOn(&run_moe_det5_gpu.step);
 
     const coop_b256_gpu_parity_test = addStrictTest(b, .{
         .name = "turbonax-coop-b256-served-parity",
         .root_module = pr1_gate_mod,
         .filters = &.{"gpu-coop-b256-parity:"},
     });
-    const gpu_coop_b256_compile_step = b.step("gpu-coop-b256-compile", "Compile PR 10 Coop B256 stage 1 and 2 GPU parity gate");
+    const coop_b256_gpu_abba_test = addStrictTest(b, .{
+        .name = "turbonax-coop-b256-served-gate",
+        .root_module = pr1_gate_mod,
+        .filters = &.{"gpu-coop-b256-abba:"},
+    });
+    const gpu_coop_b256_compile_step = b.step("gpu-coop-b256-compile", "Compile PR 10 Coop B256 stage 1 and 2 GPU parity and speed gate");
     gpu_coop_b256_compile_step.dependOn(&b.addInstallArtifact(coop_b256_gpu_parity_test, .{}).step);
+    gpu_coop_b256_compile_step.dependOn(&coop_b256_gpu_abba_test.step);
     const gpu_coop_b256_parity_step = b.step("gpu-coop-b256-parity", "Run PR 10 Coop B256 stage 1 and 2 GPU 0-ULP parity + GPU mutants (no timing)");
     const run_coop_b256_parity = b.addRunArtifact(coop_b256_gpu_parity_test);
     run_coop_b256_parity.has_side_effects = true;
     gpu_coop_b256_parity_step.dependOn(&run_coop_b256_parity.step);
+    const gpu_coop_b256_gate_step = b.step("gpu-coop-b256-gate", "Run the PR 10 Coop B256 stage 1 and 2 speed gate alone (gpu-pr1-gate has its rows too)");
+    const run_coop_b256_gpu = b.addRunArtifact(coop_b256_gpu_abba_test);
+    run_coop_b256_gpu.has_side_effects = true;
+    gpu_coop_b256_gate_step.dependOn(&run_coop_b256_gpu.step);
 
     const gdn_gpu_parity_test = addStrictTest(b, .{
         .name = "turbonax-gdn-served-parity",
@@ -1360,13 +1386,24 @@ pub fn build(b: *std.Build) void {
         .root_module = pr1_gate_mod,
         .filters = &.{"gpu-pr13-attn-ple-parity:"},
     });
-    const gpu_pr13_attn_ple_compile_step = b.step("gpu-pr13-attn-ple-compile", "Compile served PR13 qk_norm_rope_256 (3 rows) + PLE Layer-2 (5 rows) GPU parity");
+    const pr13_attn_ple_abba_test = addStrictTest(b, .{
+        .name = "turbonax-pr13-attn-ple-gate",
+        .root_module = pr1_gate_mod,
+        .filters = &.{"gpu-pr13-attn-ple-abba:"},
+    });
+    const gpu_pr13_attn_ple_compile_step = b.step("gpu-pr13-attn-ple-compile", "Compile served PR13 qk_norm_rope_256 (3 rows) + PLE Layer-2 (5 rows) GPU parity and speed gate");
     gpu_pr13_attn_ple_compile_step.dependOn(&b.addInstallArtifact(pr13_attn_ple_parity_test, .{}).step);
+    gpu_pr13_attn_ple_compile_step.dependOn(&pr13_attn_ple_abba_test.step);
 
     const gpu_pr13_attn_ple_parity_step = b.step("gpu-pr13-attn-ple-parity", "Run served PR13 qk_norm_rope_256 (3 rows) + PLE Layer-2 (5 rows) GPU parity");
     const run_pr13_attn_ple_parity = b.addRunArtifact(pr13_attn_ple_parity_test);
     run_pr13_attn_ple_parity.has_side_effects = true;
     gpu_pr13_attn_ple_parity_step.dependOn(&run_pr13_attn_ple_parity.step);
+
+    const gpu_pr13_attn_ple_gate_step = b.step("gpu-pr13-attn-ple-gate", "Run the served PR13 qk_norm_rope_256 + PLE Layer-2 speed gate");
+    const run_pr13_attn_ple_gpu = b.addRunArtifact(pr13_attn_ple_abba_test);
+    run_pr13_attn_ple_gpu.has_side_effects = true;
+    gpu_pr13_attn_ple_gate_step.dependOn(&run_pr13_attn_ple_gpu.step);
 
     const gpu_ple_ext_gate_step = b.step("gpu-ple-ext-gate", "Run extended PLE 5-row standard microbench speed gate vs verbatim v1");
     const run_ple_ext_abba = b.addRunArtifact(ple_ext_abba_test);
@@ -1398,7 +1435,7 @@ pub fn build(b: *std.Build) void {
     const quant_gpu_abba_test = addStrictTest(b, .{
         .name = "turbonax-quant-served-gate",
         .root_module = quant_gate_mod,
-        .filters = if (v2_filters.len > 0) v2_filters else &.{"gpu-quant-abba:"},
+        .filters = &.{"gpu-quant-abba:"},
     });
     const gpu_quant_compile_step = b.step("gpu-quant-compile", "Compile quant/rot per-row served-dispatch GPU parity and A/B/B/A gate");
     gpu_quant_compile_step.dependOn(&quant_gpu_parity_test.step);
@@ -1437,7 +1474,7 @@ pub fn build(b: *std.Build) void {
     const f3_quant_speed_test = addStrictTest(b, .{
         .name = "turbonax-f3-quant-speed",
         .root_module = f3_quant_gate_mod,
-        .filters = if (v2_filters.len > 0) v2_filters else &.{"gpu-f3-quant-speed:"},
+        .filters = &.{"gpu-f3-quant-speed:"},
     });
     const gpu_f3_quant_compile_step = b.step("gpu-f3-quant-compile", "Compile F3 Option-B quant/rot GPU parity and speed gate");
     gpu_f3_quant_compile_step.dependOn(&b.addInstallArtifact(f3_quant_parity_test, .{}).step);
@@ -1687,7 +1724,6 @@ pub fn build(b: *std.Build) void {
     const generic_gemv_parity_test = addStrictTest(b, .{
         .name = "turbonax-generic-gemv-parity",
         .root_module = generic_gemv_parity_mod,
-        .filters = v2_filters,
     });
     const gpu_generic_gemv_compile_step = b.step("gpu-generic-gemv-compile", "Compile generic_dispatch.encodeGemv (.i8_b256f) M=1..4 GPU parity & mutant test");
     gpu_generic_gemv_compile_step.dependOn(&generic_gemv_parity_test.step);
@@ -2836,7 +2872,7 @@ pub fn build(b: *std.Build) void {
     const pkg_d_abba_test = addStrictTest(b, .{
         .name = "turbonax-pkg-d-abba",
         .root_module = pkg_d_gate_mod,
-        .filters = &.{v2_filter orelse "gpu-pkg-d-abba:"},
+        .filters = &.{"gpu-pkg-d-abba:"},
     });
     const gpu_pkg_d_compile_step = b.step("gpu-pkg-d-compile", "Compile Package D 29-row GPU parity & speed gate binaries without running");
     gpu_pkg_d_compile_step.dependOn(&b.addInstallArtifact(pkg_d_parity_test, .{}).step);
@@ -2911,11 +2947,17 @@ pub fn build(b: *std.Build) void {
     const f5b_abba_test = addStrictTest(b, .{
         .name = "turbonax-f5b-lmhead-gate",
         .root_module = f5b_gate_mod,
-        .filters = if (v2_filters.len > 0) v2_filters else &.{"gpu-f5b-abba:"},
+        .filters = &.{"gpu-f5b-abba:"},
+    });
+    const f5b_paired_test = addStrictTest(b, .{
+        .name = "turbonax-f5b-lmhead-paired",
+        .root_module = f5b_gate_mod,
+        .filters = &.{"gpu-f5b-paired:"},
     });
     const gpu_f5b_compile_step = b.step("gpu-f5b-lmhead-compile", "Compile Package E F5b (nax_int8 LM Head) GPU parity and standard speed gate");
     gpu_f5b_compile_step.dependOn(&b.addInstallArtifact(f5b_parity_test, .{}).step);
     gpu_f5b_compile_step.dependOn(&b.addInstallArtifact(f5b_abba_test, .{}).step);
+    gpu_f5b_compile_step.dependOn(&b.addInstallArtifact(f5b_paired_test, .{}).step);
 
     const gpu_f5b_parity_step = b.step("gpu-f5b-lmhead-parity", "Run Package E F5b (nax_int8 DeepSeek LM Head) 10-graph 0-ULP parity + 4 GPU mutants");
     const run_f5b_parity = b.addRunArtifact(f5b_parity_test);
@@ -2926,6 +2968,11 @@ pub fn build(b: *std.Build) void {
     const run_f5b_abba = b.addRunArtifact(f5b_abba_test);
     run_f5b_abba.has_side_effects = true;
     gpu_f5b_gate_step.dependOn(&run_f5b_abba.step);
+
+    const gpu_f5b_paired_step = b.step("gpu-f5b-lmhead-paired", "Run the F5b LM Head speed rows in both orders, with a v1-vs-v1 control");
+    const run_f5b_paired = b.addRunArtifact(f5b_paired_test);
+    run_f5b_paired.has_side_effects = true;
+    gpu_f5b_paired_step.dependOn(&run_f5b_paired.step);
 
     // Package C (`groups/gemm_gather/`) GPU 0-ULP Parity, f64 Oracle, GPU Mutants, & Standard Speed Gate
     const pkg_c_gate_mod = b.createModule(.{
@@ -3076,7 +3123,7 @@ pub fn build(b: *std.Build) void {
     run_qkv_df2_ring_parity.has_side_effects = true;
     gpu_qkv_df2_ring_parity_step.dependOn(&run_qkv_df2_ring_parity.step);
 
-    // Unified #128 Standard `-Dmicrobench` 19-Row Winners Speed Gate + Combined Parity/Compile Steps
+    // Unified #128 Standard `-Dmicrobench` 8-Row Winners Speed Gate + Combined Parity/Compile Steps
     const speed_128_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_128_speed_gate.zig"),
         .target = target,
@@ -3096,7 +3143,7 @@ pub fn build(b: *std.Build) void {
         .filters = &.{"gpu-128-speed-gate:"},
     });
     const install_128_gate = b.addInstallArtifact(speed_128_gate_test, .{});
-    const gpu_128_gate_compile_step = b.step("gpu-128-gate-compile", "Compile only the unified #128 19-row winners -Dmicrobench speed gate binary");
+    const gpu_128_gate_compile_step = b.step("gpu-128-gate-compile", "Compile only the unified #128 8-row winners -Dmicrobench speed gate binary");
     gpu_128_gate_compile_step.dependOn(&install_128_gate.step);
 
     const gpu_128_compile_step = b.step("gpu-128-compile", "Compile all #128 Part 1 winners GPU parity suites and the -Dmicrobench speed gate");
@@ -3108,7 +3155,7 @@ pub fn build(b: *std.Build) void {
     gpu_128_parity_step.dependOn(&run_oq4e_gdn_attn_lm_parity.step);
     gpu_128_parity_step.dependOn(&run_qkv_df2_ring_parity.step);
 
-    const gpu_128_gate_step = b.step("gpu-128-gate", "Run unified #128 19-row winners -Dmicrobench speed gate (enforcing <= 0.25% max loss)");
+    const gpu_128_gate_step = b.step("gpu-128-gate", "Run unified #128 8-row winners -Dmicrobench speed gate (enforcing <= 0.25% max loss)");
     const run_128_gate = b.addRunArtifact(speed_128_gate_test);
     run_128_gate.has_side_effects = true;
     gpu_128_gate_step.dependOn(&run_128_gate.step);
@@ -3202,7 +3249,36 @@ pub fn build(b: *std.Build) void {
         }
     }
 
+    test_programs.addOption([]const []const []const u8, "programs", testProgramsThatRun(b));
     if (v2_filter) |filter| requireFilterMatch(b, filter);
+}
+
+/// Every test program that a named step runs: the path of its root file, then its filters. A program that is only
+/// compiled or installed is not in it.
+fn testProgramsThatRun(b: *std.Build) []const []const []const u8 {
+    var programs: std.ArrayList([]const []const u8) = .empty;
+    var seen: std.AutoHashMap(*std.Build.Step, void) = .init(b.allocator);
+    for (b.top_level_steps.values()) |tls| collectTestRuns(b, &programs, &seen, &tls.step);
+    return programs.items;
+}
+
+fn collectTestRuns(
+    b: *std.Build,
+    programs: *std.ArrayList([]const []const u8),
+    seen: *std.AutoHashMap(*std.Build.Step, void),
+    step: *std.Build.Step,
+) void {
+    if ((seen.getOrPut(step) catch @panic("OOM")).found_existing) return;
+    for (step.dependencies.items) |dep| collectTestRuns(b, programs, seen, dep);
+    const run = step.cast(std.Build.Step.Run) orelse return;
+    const program = run.producer orelse return;
+    if (program.kind != .@"test") return;
+    const root = switch (program.root_module.root_source_file orelse return) {
+        .src_path => |src| if (src.owner == b) src.sub_path else return,
+        else => return,
+    };
+    const entry = std.mem.concat(b.allocator, []const u8, &.{ &.{root}, program.filters }) catch @panic("OOM");
+    programs.append(b.allocator, entry) catch @panic("OOM");
 }
 
 /// Passes `-Dfilter` to every test program that a top-level step runs, and fails the step when no test with that text in
