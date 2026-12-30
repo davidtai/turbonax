@@ -724,8 +724,8 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\}
         \\
         ,
-        .mut_needle = "sg[m] = bfloat(val);",
-        .mut_replacement = "sg[m] = bfloat(val + 1.0f);",
+        .mut_needle = "sum += metal::simd_broadcast(acc, g);",
+        .mut_replacement = "sum += metal::simd_broadcast(acc, g) + 1.0f;",
         .file_gen = "air_moe_rot_router_gate_ek_gen.metal",
         .file_dir = "air_moe_rot_router_gate_ek_dir.metal",
         .file_mut = "air_moe_rot_router_gate_ek_mut.metal",

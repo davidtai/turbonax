@@ -62,6 +62,7 @@ pub const encodeMoeGroupSmallMHybrid = moe_route_gate.encodeMoeGroupSmallMHybrid
 pub const encodeMoeRotRouterGate = moe_route_gate.encodeMoeRotRouterGate;
 pub const encodeMoeRotRouterGateEk = moe_route_gate.encodeMoeRotRouterGateEk;
 pub const prewarmMoeRotRouterGateEk = moe_route_gate.prewarmMoeRotRouterGateEk;
+pub const selectRotRouterGate = moe_route_gate.selectRotRouterGate;
 pub const encodeMoeRouterSoftmax = moe_route_gate.encodeMoeRouterSoftmax;
 pub const encodeMoeRouterSoftmaxGate = moe_route_gate.encodeMoeRouterSoftmaxGate;
 pub const encodeMoeDet5BuildTable = moe_det5_finalize.encodeMoeDet5BuildTable;

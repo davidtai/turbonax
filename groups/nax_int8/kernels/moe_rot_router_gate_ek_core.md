@@ -51,6 +51,7 @@ The kernel has no parameter buffer.
 - Grid: `(265, M, 1)`. Threadgroup: `(32, 1, 1)`. No threadgroup memory and no barrier.
 - Groups 0 to 7 each rotate one 256-element block. Group 8 computes the shared gate. Groups 9 to 264 each compute one router logit from one matrix row.
 - `encodeMoeRotRouterGateEk` in `groups/nax_int8/src/moe_route_gate.zig` checks `ROT_ROUTER_GATE_EK_CONTRACT` and launches. `prewarmMoeRotRouterGateEk` compiles the pipeline at load.
+- `selectRotRouterGate` in the same file picks this kernel or `encodeMoeRotRouterGate` for a row count. Ask it for the launch and for the prewarm. It picks this kernel for up to `ROUTER_EK_MAX_M` rows (1).
 - The caller must place `enc.memoryBarrierBuffers()` before the call when `x_in` was written earlier in the same encoder.
 
 ## Exactness
@@ -62,8 +63,8 @@ The kernel has no parameter buffer.
 ## Tests
 
 - `gpu-router-ek-parity: the stored [E, K] router writes the bits of the transposed one for M = 1..16` in `tests/gpu_served_dispatch_gate.zig` calls `runParity` in `tests/gpu_router_ek_gate.zig`. The inputs include sums that cancel: the BF16 round hides another order of adding for ordinary inputs.
-- `gpu-router-ek-parity: a changed order of adding, sign or bound shows in the output it belongs to` runs four mutants.
-- `moe_route_gate: ROT_ROUTER_GATE_EK_CONTRACT takes the stored [E, K] matrix and refuses the transposed one` in `groups/nax_int8/src/moe_route_gate.zig`.
+- `gpu-router-ek-parity: a changed order of adding, sign or bound shows in the output it belongs to` runs six mutants, two of them on the order inside a lane.
+- `moe_route_gate: ROT_ROUTER_GATE_EK_CONTRACT takes the stored [E, K] matrix and refuses the transposed one` and `moe_route_gate: selectRotRouterGate serves one row from the stored matrix and keeps the other rows` in `groups/nax_int8/src/moe_route_gate.zig`.
 
 ## Limits
 

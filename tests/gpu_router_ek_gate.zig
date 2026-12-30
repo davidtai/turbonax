@@ -41,12 +41,14 @@ fn fillInput(x: []u16, input: Input) void {
     }
 }
 
+const WeightKind = enum { uniform, wide, mirrored, nonfinite };
+
 const Weights = struct {
     ek: qs.Tensor,
     ke: qs.Tensor,
     sg: qs.Tensor,
 
-    fn init(arena: *qs.Arena, seed: u64, wide: bool, mirrored: bool) !Weights {
+    fn init(arena: *qs.Arena, seed: u64, kind: WeightKind) !Weights {
         const w: Weights = .{
             .ek = try arena.allocTensor(&.{ E, K }, .bfloat16),
             .ke = try arena.allocTensor(&.{ K, E }, .bfloat16),
@@ -55,11 +57,24 @@ const Weights = struct {
         const ek = w.ek.hostSlice(u16).?;
         const ke = w.ke.hostSlice(u16).?;
         const sg = w.sg.hostSlice(u16).?;
+        const wide = kind == .wide or kind == .mirrored;
         fill(ek, seed, wide);
         fill(sg, seed + 1, wide);
-        if (mirrored) {
-            for (0..E) |e| @memcpy(ek[e * K + K / 2 ..][0 .. K / 2], ek[e * K ..][0 .. K / 2]);
-            @memcpy(sg[K / 2 ..], sg[0 .. K / 2]);
+        switch (kind) {
+            .uniform, .wide => {},
+            .mirrored => {
+                for (0..E) |e| @memcpy(ek[e * K + K / 2 ..][0 .. K / 2], ek[e * K ..][0 .. K / 2]);
+                @memcpy(sg[K / 2 ..], sg[0 .. K / 2]);
+            },
+            .nonfinite => {
+                ek[3 * K + 777] = 0x7FC1; // NaN
+                ek[9 * K + 100] = 0x7F80; // +Inf
+                // Two +Inf, half a row apart: a `canceling` input makes them Inf - Inf.
+                for ([_]usize{ 100, 100 + K / 2 }) |k| {
+                    ek[200 * K + k] = 0x7F80;
+                    sg[k] = 0x7F80;
+                }
+            },
         }
         for (0..E) |e| {
             for (0..K) |k| ke[k * E + e] = ek[e * K + k];
@@ -130,14 +145,11 @@ pub fn runParity() !void {
     _ = try nax_int8.prewarmMoeRotRouterGateEk(ctx.dev, &ctx.pipelines);
 
     var checked: usize = 0;
-    for ([_]i32{ 1, 2, 3, 4, 5, 8, 9, rg.ROUTER_MAX_M }) |m| {
-        for ([_]struct { wide: bool, mirrored: bool }{
-            .{ .wide = false, .mirrored = false },
-            .{ .wide = true, .mirrored = false },
-            .{ .wide = true, .mirrored = true },
-        }, 0..) |w_case, wi| {
+    for (1..rg.ROUTER_MAX_M + 1) |rows| {
+        const m: i32 = @intCast(rows);
+        for (std.meta.tags(WeightKind), 0..) |kind, wi| {
             try arena.reset();
-            const w = try Weights.init(&arena, 100 + 10 * wi, w_case.wide, w_case.mirrored);
+            const w = try Weights.init(&arena, 100 + 10 * wi, kind);
             const x = try arena.allocTensor(&.{ m, K }, .bfloat16);
             const old = try Outputs.init(&arena, m, false);
             const new = try Outputs.init(&arena, m, true);
@@ -158,7 +170,7 @@ pub fn runParity() !void {
                 enc.end();
                 _ = try cb.commitAndWait();
                 try harness.verifyAllOutputsExact(&outputPairs(old, new), @tagName(input));
-                checked += @as(usize, @intCast(m)) * (K + E + 1);
+                checked += rows * (K + E + 1);
             }
         }
     }
@@ -173,7 +185,7 @@ pub fn runMutants() !void {
     defer arena.deinit();
 
     const m = rg.ROUTER_MAX_M;
-    const w = try Weights.init(&arena, 500, true, true);
+    const w = try Weights.init(&arena, 500, .mirrored);
     const x = try arena.allocTensor(&.{ m, K }, .bfloat16);
     fillInput(x.hostSlice(u16).?, .canceling);
     const old = try Outputs.init(&arena, m, false);
@@ -212,6 +224,26 @@ pub fn runMutants() !void {
             },
             .{
                 .patch = .{ .name = "router-chunk-one-load-short", .site_class = .bounds, .needle = "k < (lane + 1u) * K_CHUNK", .replacement = "k + 8u < (lane + 1u) * K_CHUNK" },
+                .killed_outputs = &.{.{ .output_idx = 1 }},
+                .unchanged_outputs = &.{ 0, 2 },
+            },
+            .{
+                .patch = .{
+                    .name = "gate-pair-swapped",
+                    .site_class = .rounding,
+                    .needle = "float(x0[i]), float(w0[i]), acc);\n                    acc = metal::fma(float(x1[i]), float(w1[i]), acc);",
+                    .replacement = "float(x1[i]), float(w1[i]), acc);\n                    acc = metal::fma(float(x0[i]), float(w0[i]), acc);",
+                },
+                .killed_outputs = &.{.{ .output_idx = 2 }},
+                .unchanged_outputs = &.{ 0, 1 },
+            },
+            .{
+                .patch = .{
+                    .name = "router-pair-swapped",
+                    .site_class = .stride,
+                    .needle = "float(x0[0]), float(w0[0]), acc);\n            acc = metal::fma(float(x0[1]), float(w0[1]), acc);",
+                    .replacement = "float(x0[1]), float(w0[1]), acc);\n            acc = metal::fma(float(x0[0]), float(w0[0]), acc);",
+                },
                 .killed_outputs = &.{.{ .output_idx = 1 }},
                 .unchanged_outputs = &.{ 0, 2 },
             },
