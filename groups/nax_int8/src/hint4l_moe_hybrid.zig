@@ -171,7 +171,7 @@ pub const HintPromptFormat = enum(u8) {
                 .packing_name = "b256-plane",
                 .table_name = "halfbits-w5-s212-o80-ns16-nd16-b17-d12-abs",
                 .served_expert_decode = true,
-                .served_expert_prompt = false,
+                .served_expert_prompt = true,
             },
             .hint6v2_s16d16 => .{
                 .bits = 6,
@@ -186,7 +186,7 @@ pub const HintPromptFormat = enum(u8) {
                 .packing_name = "b256-plane",
                 .table_name = "halfbits-w6-s104-o40-ns16-nd16-b18-d08-abs",
                 .served_expert_decode = true,
-                .served_expert_prompt = false,
+                .served_expert_prompt = true,
             },
         };
     }
