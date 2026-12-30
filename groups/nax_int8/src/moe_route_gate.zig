@@ -249,10 +249,6 @@ pub const ROT_ROUTER_GATE_EK_BUNDLE: qs.KernelBundle = .{
     .math_mode = fusion_gen.nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16_metal_math_mode,
 };
 
-/// Most input rows that `encodeMoeRotRouterGateEk` serves. It is right for `ROUTER_MAX_M` rows; more than this is
-/// not timed against `encodeMoeRotRouterGate`.
-pub const ROUTER_EK_MAX_M: u32 = 1;
-
 pub const RotRouterGateRoute = enum {
     /// `encodeMoeRotRouterGateEk` on the stored `[E, K]` matrix.
     stored,
@@ -264,9 +260,10 @@ pub const RotRouterGateRoute = enum {
 pub const RouterLayouts = struct { stored: bool, transposed: bool };
 
 /// Single owner of the kernel choice for `m_rows` input rows: ask it for the launch and for the prewarm at load.
+/// The stored matrix wins when the caller holds both: its kernel was faster at 1, 2, 3, 4, 8 and 16 rows (M5 Ultra).
 pub fn selectRotRouterGate(have: RouterLayouts, m_rows: u32) error{ InvalidShape, UnservedRouterLayout }!RotRouterGateRoute {
     if (m_rows == 0 or m_rows > ROUTER_MAX_M) return error.InvalidShape;
-    if (have.stored and m_rows <= ROUTER_EK_MAX_M) return .stored;
+    if (have.stored) return .stored;
     if (have.transposed) return .transposed;
     return error.UnservedRouterLayout;
 }
@@ -887,18 +884,15 @@ test "moe_route_gate: ROT_ROUTER_GATE_EK_CONTRACT takes the stored [E, K] matrix
     try std.testing.expectError(error.InvalidDType, op_contract.validate(&ROT_ROUTER_GATE_EK_CONTRACT, .metal, &bad_dtype, {}));
 }
 
-test "moe_route_gate: selectRotRouterGate serves one row from the stored matrix and keeps the other rows" {
+test "moe_route_gate: selectRotRouterGate prefers the stored matrix for every row count" {
     const both: RouterLayouts = .{ .stored = true, .transposed = true };
     const only_stored: RouterLayouts = .{ .stored = true, .transposed = false };
     const only_transposed: RouterLayouts = .{ .stored = false, .transposed = true };
 
-    try std.testing.expectEqual(RotRouterGateRoute.stored, try selectRotRouterGate(both, 1));
-    try std.testing.expectEqual(RotRouterGateRoute.stored, try selectRotRouterGate(only_stored, 1));
     for (1..ROUTER_MAX_M + 1) |m| {
         try std.testing.expectEqual(RotRouterGateRoute.transposed, try selectRotRouterGate(only_transposed, @intCast(m)));
-        if (m == 1) continue;
-        try std.testing.expectEqual(RotRouterGateRoute.transposed, try selectRotRouterGate(both, @intCast(m)));
-        try std.testing.expectError(error.UnservedRouterLayout, selectRotRouterGate(only_stored, @intCast(m)));
+        try std.testing.expectEqual(RotRouterGateRoute.stored, try selectRotRouterGate(both, @intCast(m)));
+        try std.testing.expectEqual(RotRouterGateRoute.stored, try selectRotRouterGate(only_stored, @intCast(m)));
     }
     try std.testing.expectError(error.UnservedRouterLayout, selectRotRouterGate(.{ .stored = false, .transposed = false }, 1));
     try std.testing.expectError(error.InvalidShape, selectRotRouterGate(both, 0));

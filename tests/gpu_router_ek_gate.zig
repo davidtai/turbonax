@@ -177,6 +177,54 @@ pub fn runParity() !void {
     std.debug.print("[ROUTER-EK] {d} values, 0 differ\n", .{checked});
 }
 
+/// Row `r` of an M-row launch has the bits of a one-row launch on input row `r`, for M = 1 to `ROUTER_MAX_M`.
+/// The rows differ, and one of them holds a NaN, so a value that leaks between rows shows.
+pub fn runRowInvariance() !void {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(8 * 1024 * 1024);
+    defer arena.deinit();
+
+    const max_m = rg.ROUTER_MAX_M;
+    const w = try Weights.init(&arena, 700, .mirrored);
+    const x_all = try arena.allocTensor(&.{ max_m, K }, .bfloat16);
+    const rows_in = x_all.hostSlice(u16).?;
+    fillInput(rows_in, .canceling);
+    rows_in[2 * K + 777] = 0x7FC1;
+
+    const one_x = try arena.allocTensor(&.{ 1, K }, .bfloat16);
+    const one = try Outputs.init(&arena, 1, false);
+    var want_x_rot: [max_m * K]u16 = undefined;
+    var want_logits: [max_m * E]u16 = undefined;
+    var want_gate: [max_m]u16 = undefined;
+    for (0..max_m) |r| {
+        @memcpy(one_x.hostSlice(u16).?, rows_in[r * K ..][0..K]);
+        try launchStored(&ctx, one.spec(one_x, w.ek, w.sg));
+        @memcpy(want_x_rot[r * K ..][0..K], one.x_rot.view.hostSlice(u16).?);
+        @memcpy(want_logits[r * E ..][0..E], one.r_logits.view.hostSlice(u16).?);
+        want_gate[r] = one.sg_logit.view.hostSlice(u16).?[0];
+    }
+
+    for (1..max_m + 1) |rows| {
+        const m: i32 = @intCast(rows);
+        const x = try arena.allocTensor(&.{ m, K }, .bfloat16);
+        @memcpy(x.hostSlice(u16).?, rows_in[0 .. rows * K]);
+        const out = try Outputs.init(&arena, m, true);
+        try launchStored(&ctx, out.spec(x, w.ek, w.sg));
+        try std.testing.expectEqualSlices(u16, want_x_rot[0 .. rows * K], out.x_rot.view.hostSlice(u16).?);
+        try std.testing.expectEqualSlices(u16, want_logits[0 .. rows * E], out.r_logits.view.hostSlice(u16).?);
+        try std.testing.expectEqualSlices(u16, want_gate[0..rows], out.sg_logit.view.hostSlice(u16).?);
+    }
+}
+
+fn launchStored(ctx: *qs.Context, spec: nax_int8.RotRouterGateSpec) !void {
+    var cb = try ctx.beginCommandBuffer(false);
+    var enc = try cb.beginCompute();
+    _ = try nax_int8.encodeMoeRotRouterGateEk(ctx.dev, &ctx.pipelines, &enc, spec);
+    enc.end();
+    _ = try cb.commitAndWait();
+}
+
 pub fn runMutants() !void {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
