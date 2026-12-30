@@ -1934,6 +1934,10 @@ test "gpu-router-ek-parity: the stored [E, K] router writes the bits of the tran
     try router_ek_gate.runParity();
 }
 
+test "gpu-router-ek-parity: a row has the same bits in a launch of 1 to 16 rows" {
+    try router_ek_gate.runRowInvariance();
+}
+
 test "gpu-router-ek-parity: a changed order of adding, sign or bound shows in the output it belongs to" {
     try router_ek_gate.runMutants();
 }
