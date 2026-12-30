@@ -34,10 +34,26 @@ pub const encodeGemvFc = dispatch.encodeGemvFc;
 pub const prewarmGemvFc = dispatch.prewarmGemvFc;
 pub const buildGemvFnConstants = dispatch.buildGemvFnConstants;
 pub const GemvSpec = dispatch.GemvSpec;
+pub const encodeHintGemv = dispatch.encodeHintGemv;
+pub const encodeHintGemvFc = dispatch.encodeHintGemvFc;
+pub const prewarmHintGemvFc = dispatch.prewarmHintGemvFc;
+pub const buildHintGemvFnConstants = dispatch.buildHintGemvFnConstants;
+pub const HintGemvSpec = dispatch.HintGemvSpec;
+pub const allServedHintGemvBundles = dispatch.allServedHintGemvBundles;
 pub const Q2RerankBlkFcKey = q2_lm_head.Q2RerankBlkFcKey;
 pub const buildQ2RerankBlkLseFnConstants = q2_lm_head.buildQ2RerankBlkLseFnConstants;
 pub const prewarmQ2RerankBlkLseFc = q2_lm_head.prewarmQ2RerankBlkLseFc;
 pub const encodeQ2RerankBlkLseFc = q2_lm_head.encodeQ2RerankBlkLseFc;
+pub const HintV2ToQ2Spec = q2_lm_head.HintV2ToQ2Spec;
+pub const Q2RerankBlkHintV2Spec = q2_lm_head.Q2RerankBlkHintV2Spec;
+pub const hintV2ToQ2BundleFor = q2_lm_head.hintV2ToQ2BundleFor;
+pub const q2RerankBlkHintV2BundleFor = q2_lm_head.q2RerankBlkHintV2BundleFor;
+pub const allServedHintV2Q2Bundles = q2_lm_head.allServedHintV2Q2Bundles;
+pub const encodeHintV2ToQ2WithPso = q2_lm_head.encodeHintV2ToQ2WithPso;
+pub const buildQ2RerankBlkHintV2LseFnConstants = q2_lm_head.buildQ2RerankBlkHintV2LseFnConstants;
+pub const prewarmQ2RerankBlkHintV2LseFc = q2_lm_head.prewarmQ2RerankBlkHintV2LseFc;
+pub const encodeQ2RerankBlkHintV2LseFc = q2_lm_head.encodeQ2RerankBlkHintV2LseFc;
+pub const encodeQ2RerankBlkHintV2WithPso = q2_lm_head.encodeQ2RerankBlkHintV2WithPso;
 pub const encodeSwigluRot = swiglu_rot.encodeSwigluRot;
 pub const SwigluRotSpec = swiglu_rot.SwigluRotSpec;
 pub const encodeSumTopkSharedInv = sum_topk_shared.encodeSumTopkSharedInv;
@@ -58,6 +74,7 @@ pub const HintPromptStage = hint4l_moe_hybrid.HintPromptStage;
 pub const HintPromptPath = hint4l_moe_hybrid.HintPromptPath;
 pub const HintPromptSelectError = hint4l_moe_hybrid.HintPromptSelectError;
 pub const hintFormatFacts = hint4l_moe_hybrid.hintFormatFacts;
+pub const requireServedTrunkDecodeFormat = hint4l_moe_hybrid.requireServedTrunkDecodeFormat;
 pub const selectHintPromptPath = hint4l_moe_hybrid.selectHintPromptPath;
 pub const hybridPromptBundles = hint4l_moe_hybrid.hybridPromptBundles;
 pub const prewarmHybridPrompt = hint4l_moe_hybrid.prewarmHybridPrompt;
@@ -67,6 +84,9 @@ pub const hint4v2UnpackBundle = hint4v2_unpack.hint4v2UnpackBundle;
 pub const prewarmHint4v2Unpack = hint4v2_unpack.prewarmHint4v2Unpack;
 pub const encodeHint4v2Unpack = hint4v2_unpack.encodeHint4v2Unpack;
 pub const encodeHint4v2UnpackWithPso = hint4v2_unpack.encodeHint4v2UnpackWithPso;
+pub const prewarmHintTrunkUnpack = hint4v2_unpack.prewarmHintTrunkUnpack;
+pub const encodeHintTrunkUnpack = hint4v2_unpack.encodeHintTrunkUnpack;
+pub const encodeHintTrunkUnpackWithPso = hint4v2_unpack.encodeHintTrunkUnpackWithPso;
 pub const Hint4v2UnpackSpec = hint4v2_unpack.Hint4v2UnpackSpec;
 
 /// All 8 served prompt expert PSO bundles (4 Hybrid M=17..511 + 4 Inline Coop B256) for `fmt`.
@@ -290,8 +310,57 @@ test "nax_int8: HINTv2 s16d16 exact spec hex literals, safe math mode, format fa
                 try checkBundle(b, tc.hook_tag, tc.param_spec, tc.kscale, tc.kshift);
             }
         }
-        try std.testing.expectEqual(@as(usize, 3), unified_count);
+        const expected_unified: usize = switch (tc.fmt) {
+            .hint2v2_g8m5 => 6, // 3 (HINT8 shared) + 3 (served sh_hint4v2 for HINT4-E2-P4)
+            .hint4v2_s16d16 => 6, // 3 (HINT8 shared) + 3 (served sh_hint6v2 for HINT6-E4-P4)
+            .hint5v2_s16d16 => 3, // 3 (HINT8 shared)
+            .hint6v2_s16d16 => 3, // 3 (HINT8 shared)
+            .hint4l => unreachable,
+        };
+        try std.testing.expectEqual(expected_unified, unified_count);
+
+        // 2D trunk decode bundles: 24 GEMV + 5 Q2 LM-head per served trunk width (0 for HINT2).
+        if (tc.fmt.facts().served_trunk_decode) {
+            const needle = tc.fmt.facts().trunk_kernel_tag.?;
+            var gemv_count: usize = 0;
+            for (allServedHintGemvBundles()) |b| {
+                const fn_name: []const u8 = b.fn_name_z;
+                if (std.mem.indexOf(u8, fn_name, needle) != null) {
+                    gemv_count += 1;
+                    try checkBundle(b, tc.hook_tag, tc.param_spec, tc.kscale, tc.kshift);
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 24), gemv_count);
+
+            var q2_count: usize = 0;
+            for (allServedHintV2Q2Bundles()) |b| {
+                const fn_name: []const u8 = b.fn_name_z;
+                if (std.mem.indexOf(u8, fn_name, needle) != null) {
+                    q2_count += 1;
+                    try checkBundle(b, tc.hook_tag, tc.param_spec, tc.kscale, tc.kshift);
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 5), q2_count);
+        }
     }
+
+    // Trunk decode served flags, single-owner trunk `-RM-V2` layout IDs (#311), and `.hint4l`/`.hint2v2_g8m5` refusal.
+    try std.testing.expect(!hintFormatFacts(.hint4l).served_trunk_decode);
+    try std.testing.expectEqual(@as(?[]const u8, null), hintFormatFacts(.hint4l).trunk_layout_name);
+    try std.testing.expect(!hintFormatFacts(.hint2v2_g8m5).served_trunk_decode);
+    try std.testing.expectEqual(@as(?[]const u8, null), hintFormatFacts(.hint2v2_g8m5).trunk_layout_name);
+    try std.testing.expectEqual(@as(?[]const u8, null), hintFormatFacts(.hint2v2_g8m5).trunk_kernel_tag);
+    try std.testing.expect(hintFormatFacts(.hint4v2_s16d16).served_trunk_decode);
+    try std.testing.expectEqualStrings("L4G16M8-H256-B256F-RM-V2", hintFormatFacts(.hint4v2_s16d16).trunk_layout_name.?);
+    try std.testing.expect(hintFormatFacts(.hint5v2_s16d16).served_trunk_decode);
+    try std.testing.expectEqualStrings("L5G16M8-H256-B256F-RM-V2", hintFormatFacts(.hint5v2_s16d16).trunk_layout_name.?);
+    try std.testing.expect(hintFormatFacts(.hint6v2_s16d16).served_trunk_decode);
+    try std.testing.expectEqualStrings("L6G16M8-H256-B256F-RM-V2", hintFormatFacts(.hint6v2_s16d16).trunk_layout_name.?);
+    try std.testing.expectError(error.InvalidDType, requireServedTrunkDecodeFormat(.hint4l));
+    try std.testing.expectError(error.InvalidDType, requireServedTrunkDecodeFormat(.hint2v2_g8m5));
+    try requireServedTrunkDecodeFormat(.hint4v2_s16d16);
+    try requireServedTrunkDecodeFormat(.hint5v2_s16d16);
+    try requireServedTrunkDecodeFormat(.hint6v2_s16d16);
 
     // Single-owner format facts match docs/formats/hint-v2.md (#301) and moe_unified Pack mapping.
     try std.testing.expectEqual(@as(u16, 64), hintFormatFacts(.hint2v2_g8m5).block_bytes);

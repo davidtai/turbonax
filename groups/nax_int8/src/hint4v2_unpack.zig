@@ -72,6 +72,14 @@ pub fn prewarmHint4v2Unpack(dev: qs.Device, cache: *qs.PipelineCache, fmt: HintP
     _ = try cache.getOrCompileBundle(dev, bundle);
 }
 
+/// Prewarm the rank-2 2D trunk G16 -> INT8 unpack PSO for `fmt` (`HINT4/5/6v2`).
+/// Reuses the exact `Hint4v2UnpackG16Core` bundle without unlocking untimed 3D expert prompt widths.
+pub fn prewarmHintTrunkUnpack(dev: qs.Device, cache: *qs.PipelineCache, fmt: HintPromptFormat) dispatch.DispatchError!void {
+    try hint4l_moe_hybrid.requireServedTrunkDecodeFormat(fmt);
+    const bundle = try hint4v2UnpackBundle(fmt);
+    _ = try cache.getOrCompileBundle(dev, bundle);
+}
+
 pub const Hint4v2UnpackArg = enum(u8) { w_pack, m_scales, q_out };
 pub const Hint4v2UnpackMeta = struct {
     format: HintPromptFormat,
@@ -184,6 +192,14 @@ fn validateHint4v2UnpackDims(
     return validateHint4v2UnpackDimsImpl(facts, meta, true);
 }
 
+fn validateHintTrunkUnpackDims(
+    facts: *const op_contract.Facts(Hint4v2UnpackArg),
+    meta: Hint4v2UnpackMeta,
+) op_contract.Error!op_contract.Need(Hint4v2UnpackArg, Hint4v2UnpackDims) {
+    try hint4l_moe_hybrid.requireServedTrunkDecodeFormat(meta.format);
+    return validateHint4v2UnpackDimsImpl(facts, meta, false);
+}
+
 pub const HINT4V2_UNPACK_CONTRACT: op_contract.OpContract(Hint4v2UnpackArg, dispatch.Route, Hint4v2UnpackMeta, Hint4v2UnpackDims) = .{
     .args = .init(.{
         .w_pack = roArg(op_contract.Rank.range(1, 3), DT_U8),
@@ -197,6 +213,23 @@ pub const HINT4V2_UNPACK_CONTRACT: op_contract.OpContract(Hint4v2UnpackArg, disp
         UNPACK_HINT6_S16D16_BUNDLE.fn_name_z,
     } }),
     .dims = validateHint4v2UnpackDims,
+};
+
+/// Rank-2-only contract for transient 2D trunk unpack (`[N, K*B/8]` + `[N, K/16]` -> `[N, K] i8`)
+/// before served `HINT8` prompt kernels. Refuses rank-1/rank-3 tensors so 3D experts stay gated on
+/// `served_expert_prompt`.
+pub const HINT_TRUNK_UNPACK_CONTRACT: op_contract.OpContract(Hint4v2UnpackArg, dispatch.Route, Hint4v2UnpackMeta, Hint4v2UnpackDims) = .{
+    .args = .init(.{
+        .w_pack = roArg(op_contract.Rank.exact(2), DT_U8),
+        .m_scales = roArg(op_contract.Rank.exact(2), DT_U8),
+        .q_out = woArg(op_contract.Rank.exact(2), DT_I8),
+    }),
+    .kernels = .init(.{ .metal = &.{
+        UNPACK_S16D16_BUNDLE.fn_name_z,
+        UNPACK_HINT5_S16D16_BUNDLE.fn_name_z,
+        UNPACK_HINT6_S16D16_BUNDLE.fn_name_z,
+    } }),
+    .dims = validateHintTrunkUnpackDims,
 };
 
 pub const Hint4v2UnpackSpec = struct {
@@ -230,23 +263,14 @@ fn paramsSlot(comptime root: fusion_tree.Root) u32 {
     return abi.params_buffer_index;
 }
 
-pub fn encodeHint4v2UnpackWithPso(
+fn dispatchHintUnpackValidated(
     enc: *qs.Encoder,
+    ticket: op_contract.DispatchTicket,
     pso: qs.Pipeline,
+    bundle: qs.KernelBundle,
     spec: Hint4v2UnpackSpec,
+    total_blocks: u32,
 ) dispatch.DispatchError!dispatch.DispatchResult {
-    try hint4l_moe_hybrid.requireServedPromptFormatDispatch(spec.format);
-    const facts: op_contract.Facts(Hint4v2UnpackArg) = .init(.{
-        .w_pack = spec.w_pack.facts(),
-        .m_scales = spec.m_scales.facts(),
-        .q_out = spec.q_out.facts(),
-    });
-    const v = try op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &facts, .{
-        .format = spec.format,
-        .total_rows = spec.total_rows,
-        .k_dim = spec.k_dim,
-    });
-    const bundle = try hint4v2UnpackBundle(spec.format);
     if (pso.kernel_id != op_contract.kernelId(bundle.fn_name_z)) return error.UnvalidatedDispatch;
     if (pso.simd_width != 32) return error.OccupancyFloorFailed;
     if (pso.max_tg_threads < UNPACK_TG_THREADS) return error.OccupancyFloorFailed;
@@ -268,9 +292,9 @@ pub fn encodeHint4v2UnpackWithPso(
     }
 
     const launch_blocks: u32 = if (spec.grid_blocks > 0)
-        @min(spec.grid_blocks, v.dims.total_blocks)
+        @min(spec.grid_blocks, total_blocks)
     else
-        v.dims.total_blocks;
+        total_blocks;
 
     const p: graphs.Hint4v2UnpackParams = .{
         .total_rows = spec.total_rows,
@@ -278,7 +302,7 @@ pub fn encodeHint4v2UnpackWithPso(
         .grid_blocks = launch_blocks,
     };
 
-    try enc.bindPipeline(v.ticket(), pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.w_pack, comptime bufSlot(root_s16, "w_pack"));
     try enc.setTensorReadOnly(spec.m_scales, comptime bufSlot(root_s16, "m_scales"));
     try enc.setTensor(spec.q_out, comptime bufSlot(root_s16, "q_out"));
@@ -286,7 +310,7 @@ pub fn encodeHint4v2UnpackWithPso(
 
     const grid: [3]u32 = .{ launch_blocks, 1, 1 };
     const tg: [3]u32 = .{ UNPACK_TG_THREADS, 1, 1 };
-    try enc.launchThreadgroups(v.ticket(), grid, tg);
+    try enc.launchThreadgroups(ticket, grid, tg);
     const raw_name: []const u8 = bundle.fn_name_z;
     const graph_name = if (std.mem.startsWith(u8, raw_name, "qs_fus__")) raw_name[8..] else raw_name;
     return .{
@@ -301,6 +325,26 @@ pub fn encodeHint4v2UnpackWithPso(
     };
 }
 
+pub fn encodeHint4v2UnpackWithPso(
+    enc: *qs.Encoder,
+    pso: qs.Pipeline,
+    spec: Hint4v2UnpackSpec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    try hint4l_moe_hybrid.requireServedPromptFormatDispatch(spec.format);
+    const facts: op_contract.Facts(Hint4v2UnpackArg) = .init(.{
+        .w_pack = spec.w_pack.facts(),
+        .m_scales = spec.m_scales.facts(),
+        .q_out = spec.q_out.facts(),
+    });
+    const v = try op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &facts, .{
+        .format = spec.format,
+        .total_rows = spec.total_rows,
+        .k_dim = spec.k_dim,
+    });
+    const bundle = try hint4v2UnpackBundle(spec.format);
+    return dispatchHintUnpackValidated(enc, v.ticket(), pso, bundle, spec, v.dims.total_blocks);
+}
+
 pub fn encodeHint4v2Unpack(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -311,6 +355,40 @@ pub fn encodeHint4v2Unpack(
     const bundle = try hint4v2UnpackBundle(spec.format);
     const pso = try cache.getOrCompileBundle(dev, bundle);
     return encodeHint4v2UnpackWithPso(enc, pso, spec);
+}
+
+/// Rank-2 transient 2D trunk unpack (`[N, K*B/8]` + `[N, K/16]` -> `[N, K] i8`) for `HINT4/5/6v2`
+/// before served `HINT8` prompt kernels. Refuses rank-3 expert tensors and transposed `[K/16, N]` scales.
+pub fn encodeHintTrunkUnpackWithPso(
+    enc: *qs.Encoder,
+    pso: qs.Pipeline,
+    spec: Hint4v2UnpackSpec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    try hint4l_moe_hybrid.requireServedTrunkDecodeFormat(spec.format);
+    const facts: op_contract.Facts(Hint4v2UnpackArg) = .init(.{
+        .w_pack = spec.w_pack.facts(),
+        .m_scales = spec.m_scales.facts(),
+        .q_out = spec.q_out.facts(),
+    });
+    const v = try op_contract.validate(&HINT_TRUNK_UNPACK_CONTRACT, .metal, &facts, .{
+        .format = spec.format,
+        .total_rows = spec.total_rows,
+        .k_dim = spec.k_dim,
+    });
+    const bundle = try hint4v2UnpackBundle(spec.format);
+    return dispatchHintUnpackValidated(enc, v.ticket(), pso, bundle, spec, v.dims.total_blocks);
+}
+
+pub fn encodeHintTrunkUnpack(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Hint4v2UnpackSpec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    try hint4l_moe_hybrid.requireServedTrunkDecodeFormat(spec.format);
+    const bundle = try hint4v2UnpackBundle(spec.format);
+    const pso = try cache.getOrCompileBundle(dev, bundle);
+    return encodeHintTrunkUnpackWithPso(enc, pso, spec);
 }
 
 // ── Host Contract Unit Tests ────────────────────────────────────────────────
@@ -451,4 +529,99 @@ test "hint4v2_unpack: s16d16 contract accepts valid shapes and refuses mismatche
             _ = try op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &ok_m4, .{ .format = fmt, .total_rows = rows, .k_dim = k });
         }
     }
+
+    // Rank-2 2D trunk layout: require row-major `m_scales = [N, K/16]` and refuse transposed `[K/16, N]` (`N != K/16`).
+    const trunk_n: usize = 2048;
+    const trunk_k: usize = 2048; // msLastDim = 128 != trunk_n
+    const f2d_h4 = op_contract.Facts(Hint4v2UnpackArg).init(.{
+        .w_pack = fakeFacts(&.{ trunk_n, HintPromptFormat.hint4v2_s16d16.weightBytesPerRow(trunk_k) }, .uint8, 1, 0),
+        .m_scales = fakeFacts(&.{ trunk_n, trunk_k / 16 }, .uint8, 2, 0),
+        .q_out = fakeFacts(&.{ trunk_n, trunk_k }, .int8, 3, 0),
+    });
+    _ = try op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f2d_h4, .{
+        .format = .hint4v2_s16d16,
+        .total_rows = trunk_n,
+        .k_dim = trunk_k,
+    });
+    var f2d_h4_transposed = f2d_h4;
+    f2d_h4_transposed.set(.m_scales, fakeFacts(&.{ trunk_k / 16, trunk_n }, .uint8, 2, 0));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f2d_h4_transposed, .{
+        .format = .hint4v2_s16d16,
+        .total_rows = trunk_n,
+        .k_dim = trunk_k,
+    }));
+    var f3d_h4_transposed = f_s16;
+    f3d_h4_transposed.set(.m_scales, fakeFacts(&.{ 256, k / 16, 1024 }, .uint8, 2, 0));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f3d_h4_transposed, .{
+        .format = .hint4v2_s16d16,
+        .total_rows = rows,
+        .k_dim = k,
+    }));
+    for ([_]HintPromptFormat{ .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
+        const f2d_ok = op_contract.Facts(Hint4v2UnpackArg).init(.{
+            .w_pack = fakeFacts(&.{ trunk_n, fmt.weightBytesPerRow(trunk_k) }, .uint8, 1, 0),
+            .m_scales = fakeFacts(&.{ trunk_n, fmt.msLastDim(trunk_k) }, .uint8, 2, 0),
+            .q_out = fakeFacts(&.{ trunk_n, trunk_k }, .int8, 3, 0),
+        });
+        _ = try validateHint4v2UnpackDimsImpl(&f2d_ok, .{ .format = fmt, .total_rows = trunk_n, .k_dim = trunk_k }, false);
+        var f2d_bad_ms = f2d_ok;
+        f2d_bad_ms.set(.m_scales, fakeFacts(&.{ fmt.msLastDim(trunk_k), trunk_n }, .uint8, 2, 0));
+        try std.testing.expectError(error.InvalidShape, validateHint4v2UnpackDimsImpl(&f2d_bad_ms, .{ .format = fmt, .total_rows = trunk_n, .k_dim = trunk_k }, false));
+    }
+
+    // Rank-2 trunk unpack contract (`HINT_TRUNK_UNPACK_CONTRACT`): accepts all served trunk shapes
+    // across HINT4/5/6v2, refuses rank-3 experts, transposed `[K/16, N]`, `.hint4l`, and 8B misalignment.
+    const trunk_shapes = [_][2]usize{
+        .{ 12288, 2048 }, // in_proj_qkvz
+        .{ 9856, 2048 }, // joined_qkvi
+        .{ 10240, 2048 }, // ple.joined_kv
+        .{ 2048, 4096 }, // out_proj / o_proj
+        .{ 256, 8192 }, // hc.down
+        .{ 8192, 256 }, // hc.up
+        .{ 1024, 2048 }, // shared_gate_up
+        .{ 2048, 512 }, // shared_down
+    };
+    for ([_]HintPromptFormat{ .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
+        for (trunk_shapes) |sh| {
+            const n = sh[0];
+            const kd = sh[1];
+            const f_tr = op_contract.Facts(Hint4v2UnpackArg).init(.{
+                .w_pack = fakeFacts(&.{ n, fmt.weightBytesPerRow(@intCast(kd)) }, .uint8, 1, 0),
+                .m_scales = fakeFacts(&.{ n, fmt.msLastDim(@intCast(kd)) }, .uint8, 2, 0),
+                .q_out = fakeFacts(&.{ n, kd }, .int8, 3, 0),
+            });
+            _ = try op_contract.validate(&HINT_TRUNK_UNPACK_CONTRACT, .metal, &f_tr, .{
+                .format = fmt,
+                .total_rows = @intCast(n),
+                .k_dim = @intCast(kd),
+            });
+        }
+        // Rank-3 expert tensors are refused so trunk unpack cannot bypass served_expert_prompt.
+        const f_3d = op_contract.Facts(Hint4v2UnpackArg).init(.{
+            .w_pack = fakeFacts(&.{ 256, 1024, fmt.weightBytesPerRow(k) }, .uint8, 1, 0),
+            .m_scales = fakeFacts(&.{ 256, 1024, fmt.msLastDim(k) }, .uint8, 2, 0),
+            .q_out = fakeFacts(&.{ 256, 1024, k }, .int8, 3, 0),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT_TRUNK_UNPACK_CONTRACT, .metal, &f_3d, .{
+            .format = fmt,
+            .total_rows = rows,
+            .k_dim = k,
+        }));
+        // Transposed `[K/16, N]` (`N != K/16`) refused.
+        const f_bad_ms = op_contract.Facts(Hint4v2UnpackArg).init(.{
+            .w_pack = fakeFacts(&.{ trunk_n, fmt.weightBytesPerRow(trunk_k) }, .uint8, 1, 0),
+            .m_scales = fakeFacts(&.{ fmt.msLastDim(trunk_k), trunk_n }, .uint8, 2, 0),
+            .q_out = fakeFacts(&.{ trunk_n, trunk_k }, .int8, 3, 0),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT_TRUNK_UNPACK_CONTRACT, .metal, &f_bad_ms, .{
+            .format = fmt,
+            .total_rows = trunk_n,
+            .k_dim = trunk_k,
+        }));
+    }
+    try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT_TRUNK_UNPACK_CONTRACT, .metal, &f2d_h4, .{
+        .format = .hint4l,
+        .total_rows = trunk_n,
+        .k_dim = trunk_k,
+    }));
 }
