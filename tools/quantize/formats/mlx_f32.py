@@ -92,7 +92,7 @@ def nax_f32_scope():
             "(pip install -r tools/quantize/requirements.txt)."
         )
     if not hasattr(mx, "config"):
-        raise RuntimeError("this MLX version lacks mx.config.scoped_update (upgrade MLX, e.g. mlx>=0.30)")
+        raise RuntimeError("this MLX version lacks mx.config.scoped_update (upgrade MLX, e.g. mlx>=0.33)")
     with mx.config.scoped_update(MLX_ENABLE_TF32=1):
         yield
 

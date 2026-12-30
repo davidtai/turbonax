@@ -6,8 +6,8 @@
                           [--forward omlx] [--batch 1]
     collect_h1.py compare <new H1 dir> <reference H1 dir> [--json <out.json>]
 
-The defaults are the standard recipe's (README.md, "Standard recipe"): --forward omlx and --batch 1, run in the oMLX
-0.8.5 venv.
+The defaults match the Qwen4-35B-A3B Hessian recipe (README.md, "Workflow A" & "Workflow C"): --forward omlx and
+--batch 1, run in the oMLX 0.8.5 venv.
 
 --forward omlx (the default) is oMLX's own model (run it in oMLX's Python): oMLX's loader (its pre-load patches, which put oMLX's
 vendored mlx_vlm.models.qwen4_exp in place of mlx-vlm's, then mlx_vlm.load's model half, lazy, trust_remote_code off), and
@@ -526,6 +526,11 @@ def mem_guard(limit_gib: Optional[float], cache_gib: Optional[float]) -> None:
 
 
 def collect(args: argparse.Namespace) -> int:
+    if mx is None:
+        raise SystemExit(
+            "MLX is not installed or unavailable. GPU quantization and Hessian collection require "
+            "Apple Silicon macOS with MLX installed (pip install -r tools/quantize/requirements.txt)."
+        )
     check_f32_matmul()
     split_info = check_split_matmul() if not args.no_nax else None
     if split_info is not None:
@@ -862,6 +867,11 @@ def selftest(args: argparse.Namespace) -> int:
         errb = float(np.max(np.abs(gb - refb)) / np.max(np.abs(refb)))
         assert err < 1e-6 and errb < 1e-6, (K, err, errb)
         print(f"[selftest] K {K}: rotated Gram vs Gram of rotated inputs: full {err:.1e}, blocks {errb:.1e}")
+    if mx is None:
+        raise SystemExit(
+            "MLX is not installed or unavailable. GPU quantization and Hessian collection require "
+            "Apple Silicon macOS with MLX installed (pip install -r tools/quantize/requirements.txt)."
+        )
     check_f32_matmul()
     info = check_split_matmul()
     print(f"[selftest] f32 matmul full f32; matrix-unit path {info}")

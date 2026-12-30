@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Streaming safetensors quantizer for hybrid HINT8-trunk + HINT4-expert checkpoints.
 
-Defaults (the standard HINT4L recipe, README.md "Standard recipe"; convert_settings is the one owner):
+Defaults (the legacy v1 HINT4L recipe, README.md "Workflow A"; convert_settings is the one owner):
   - Trunk linears (attention, dense MLP, shared_expert, hc, ple, lm_head): HINT8 (I8-H256-B256F / RF)
   - MoE experts (3D stacked or 2D per-expert): HINT4L (L4G16-H256-B256F, 4.375 bpw)
   - --hessians is required: GPTQ on collect_h1.py's Hessians, 3 start-scale alphas, 2 passes, 2 rounds of coordinate
@@ -13,7 +13,7 @@ Defaults (the standard HINT4L recipe, README.md "Standard recipe"; convert_setti
   - Expert banks with --hessians: each expert is rounded on its own H by default (resolve_bank_hessian: the collector's
     per-expert files, with the bank H for experts below --min-expert-tokens, every fallback counted in
     hint4l_report.json); a shared bank H is refused unless --shared-bank-hessian (warned, recorded in the report);
-    shrinkage toward the bank H is off unless --expert-h-shrink. README.md, "GPTQ Hessians for expert banks".
+    shrinkage toward the bank H is off unless --expert-h-shrink. README.md, "Workflow C".
   - Rounding: --rounding gptq (default: GPTQ/LDLQ with --hessians, RTN with --no-hessians) or --rounding yaqa --sketch <dir>
     (YAQA, formats/yaqa.py: two-sided LDLQ on a Kronecker-factored Hessian from an external sketch store).
     --rounding gptq --sketch <dir> is GPTQ with the sketch's own H1 (sum x^T x on the same tokens, per expert).
@@ -1250,7 +1250,7 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
         # A sketch-rounded pack holds conforming schema v1 tensors only: every option that breaks a rule is refused.
         refusals = []
         if sketch_path is None and sketch_store is None:
-            refusals.append("--rounding yaqa needs --sketch <dir> (yaqa_sketch.py's output)")
+            refusals.append("--rounding yaqa needs --sketch <dir> (an external YAQA sketch store; see formats/yaqa.py)")
         if hessians is not None:
             refusals.append("--hessians and --sketch are two Hessian sources; give one")
         if emit_as_hint8:
@@ -1321,7 +1321,7 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
         raise ValueError("--dst is required unless --dry-run or --oracle is set")
     check_pack_dir(dst, src=src)
     if (trunk_format != "raw" or expert_format != "raw") and not is_gpu_available():
-        raise RuntimeError(
+        raise SystemExit(
             "MLX Metal GPU is not available. GPU quantization requires macOS on Apple Silicon with MLX installed "
             "(pip install -r tools/quantize/requirements.txt). Use --dry-run on CPU-only machines to inspect the plan."
         )
@@ -1967,12 +1967,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="Quantize 16-bit safetensors checkpoints to hybrid HINT8 trunk + HINT4 experts (GPU/MLX).",
         epilog=(
-            "Examples:\n"
+            "Examples (for new 4-bit or mixed-width packs, build a HINT8 base here and use hint_v2.py for HINT4 v2):\n"
             "  # Inspect the conversion plan on CPU (no GPU or Hessians required)\n"
             "  python3 tools/quantize/quantize_hint4l.py --src ./model-bf16 --dry-run\n\n"
-            "  # Calibration-free RTN build (HINT8 trunk + HINT4L experts)\n"
-            "  python3 tools/quantize/quantize_hint4l.py --src ./model-bf16 --dst ./pack-rtn --no-hessians\n\n"
-            "  # Standard GPTQ recipe using collected Hessians\n"
+            "  # Full HINT8 base pack (for Workflow B HINT v2 builds or dense models)\n"
+            "  python3 tools/quantize/quantize_hint4l.py --src ./model-bf16 --dst ./pack-hint8 --trunk-format hint8 --expert-format hint8 --no-hessians\n\n"
+            "  # Legacy v1 HINT4L GPTQ build using collected Hessians (prefer hint_v2.py for HINT4 v2)\n"
             "  python3 tools/quantize/quantize_hint4l.py --src ./model-bf16 --dst ./pack-gptq --hessians ./h1-out/h1"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,

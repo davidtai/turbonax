@@ -193,12 +193,13 @@ def main() -> int:
     args = ap.parse_args()
     if args.blocks <= 0:
         ap.error("--blocks must be a positive integer")
-    if args.trellis_blocks <= 0 or args.trellis_blocks > args.blocks:
-        ap.error(f"--trellis-blocks must be between 1 and --blocks ({args.blocks})")
+    if args.trellis_blocks <= 0:
+        ap.error("--trellis-blocks must be a positive integer")
+    trellis_blocks = min(args.trellis_blocks, args.blocks)
 
     rng = np.random.default_rng(292)
     W = hadamard_256(rng.standard_normal((args.blocks, 256), dtype=np.float64))
-    Wt = W[: args.trellis_blocks]
+    Wt = W[:trellis_blocks]
 
     L5 = (-1.0, -0.4435, 0.0, 0.4435, 1.0)
     L6 = (-1.0, -0.5282, -0.1678, 0.1678, 0.5282, 1.0)

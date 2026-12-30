@@ -1,7 +1,7 @@
 #!/bin/sh
 # require_round_tensor.sh <turbonax tree>: preflight check for pack-building jobs. It refuses (exit 1) a
 # TurboNAX checkout whose HEAD does not contain round_tensor's commit, so a pinned old commit cannot round on the CPU
-# (every rounding runs on the GPU from that commit on: tools/quantize/README.md, "Where the rounding runs"). A commit
+# (every rounding runs on the GPU from that commit on: tools/quantize/README.md, "Rounding architecture"). A commit
 # the checkout does not have is refused too. Prints ROUND_TENSOR_OK on success.
 ROUND_TENSOR_COMMIT=c8c1810186d2dcccdf7ce57ba4937f73db8f541d
 T=${1:?usage: require_round_tensor.sh <turbonax tree>}

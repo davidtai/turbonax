@@ -83,11 +83,18 @@ def test_gpu_guards_no_mlx_and_no_leftovers() -> None:
         r_dry = run_no_mlx("quantize_hint4l.py", ["--src", str(src), "--dry-run"])
         assert r_dry.returncode == 0 and "[dry-run]" in r_dry.stdout, r_dry.stderr
 
-        # 2. quantize_hint4l.py real build fails cleanly without MLX and creates no dst.
+        # 2. quantize_hint4l.py real build fails cleanly without MLX and creates no dst or .partial.
         dst_qh = root / "qh-out"
         r_qh = run_no_mlx("quantize_hint4l.py", ["--src", str(src), "--dst", str(dst_qh), "--no-hessians"])
-        assert r_qh.returncode != 0 and "MLX" in r_qh.stderr and "--dry-run" in r_qh.stderr, r_qh.stderr
-        assert not dst_qh.exists(), "quantize_hint4l left empty dst on CPU-only failure"
+        assert (
+            r_qh.returncode != 0
+            and "MLX" in r_qh.stderr
+            and "--dry-run" in r_qh.stderr
+            and "Traceback" not in r_qh.stderr
+        ), r_qh.stderr
+        assert not dst_qh.exists() and not dst_qh.with_name(dst_qh.name + ".partial").exists(), (
+            "quantize_hint4l left dst or .partial on CPU-only failure"
+        )
 
         # 3. hint_v2.py probe & build fail cleanly without MLX and leave no .partial/dst.
         r_hp = run_no_mlx("hint_v2.py", [
@@ -154,11 +161,21 @@ def test_gpu_guards_no_mlx_and_no_leftovers() -> None:
             )
         assert not (root / "ng-conv").exists() and not (root / "ng-exp").exists()
 
-        # 5. collect_h1.py collect fails with actionable MLX error (not terse "no MLX here").
+        # 5. collect_h1.py collect & selftest fail cleanly with actionable MLX error (no traceback).
         r_ch = run_no_mlx("collect_h1.py", [
             "collect", "--model", str(src), "--tokens", str(root / "t.npy"), "--out", str(root / "h1-out"),
         ])
-        assert r_ch.returncode != 0 and "requirements.txt" in r_ch.stderr, r_ch.stderr
+        assert (
+            r_ch.returncode != 0
+            and "requirements.txt" in r_ch.stderr
+            and "Traceback" not in r_ch.stderr
+        ), r_ch.stderr
+        r_cs = run_no_mlx("collect_h1.py", ["selftest"])
+        assert (
+            r_cs.returncode != 0
+            and "requirements.txt" in r_cs.stderr
+            and "Traceback" not in r_cs.stderr
+        ), r_cs.stderr
 
         # 6. Missing files produce clean SystemExit (no raw FileNotFoundError traceback).
         missing = root / "does-not-exist"
@@ -171,11 +188,13 @@ def test_gpu_guards_no_mlx_and_no_leftovers() -> None:
             rm = run_no_mlx(script, argv)
             assert rm.returncode != 0 and "Traceback" not in rm.stderr, f"{script} {argv}: {rm.stderr}"
 
-        # 7. hint_v2_shootout.py argument bounds validation.
+        # 7. hint_v2_shootout.py argument bounds validation (<=0 refused; trellis_blocks > blocks clamps).
         r_sh1 = run_no_mlx("hint_v2_shootout.py", ["--blocks", "0"])
-        r_sh2 = run_no_mlx("hint_v2_shootout.py", ["--blocks", "8", "--trellis-blocks", "16"])
+        r_sh2 = run_no_mlx("hint_v2_shootout.py", ["--trellis-blocks", "0"])
         assert r_sh1.returncode != 0 and "--blocks" in r_sh1.stderr, r_sh1.stderr
         assert r_sh2.returncode != 0 and "--trellis-blocks" in r_sh2.stderr, r_sh2.stderr
+        r_sh3 = run_no_mlx("hint_v2_shootout.py", ["--blocks", "1"])
+        assert r_sh3.returncode == 0 and "HINT4 G16 16s×16d" in r_sh3.stdout, r_sh3.stderr
 
 
 if __name__ == "__main__":

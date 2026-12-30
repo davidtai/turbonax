@@ -62,7 +62,7 @@ def offblock_coupling(D, r0: int, r1: int, matmul, H=None, lowrank=None):
         return matmul(Upr, coef * (UtD - matmul(Upr.transpose(0, 2, 1), D[:, r0:r1])))
     # D with rows r0:r1 zeroed: H[:, r] times it is the off-block sum term by term (the zeroed rows add exact zeros),
     # and every buffer is [E, N, K] or [E, g, K] whatever r0 is (two slabs that grow and shrink block by block left
-    # MLX's cache a new size each time: the m2 panic's pattern, job_memory)
+    # MLX's cache a new size each time, exhausting Metal buffer cache; see job_memory)
     keep = np.ones((1, D.shape[1], 1), dtype=np.float32)
     keep[:, r0:r1] = 0.0
     if not isinstance(D, np.ndarray):

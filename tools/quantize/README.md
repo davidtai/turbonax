@@ -20,7 +20,7 @@ Dependencies split cleanly into two tiers:
 | Environment | Required packages | What runs |
 |---|---|---|
 | **CPU-only** (any Linux / macOS / x86 / arm64 machine) | `numpy>=1.26` | `quantize_hint4l.py --dry-run`, `hint_v2.py expand` & `check`, `hint4_v2.py expand` & `check`, `splice_trunk.py check` / `donor` / `donor-check` / `layers` / `layers-check`, `quantize_ple_ngram.py table` & `assemble`, `collect_h1.py compare`, `hint_v2_shootout.py`, and all CPU unit tests. |
-| **Apple Silicon GPU** (macOS arm64) | `numpy>=1.26`, `mlx>=0.30` (tested with MLX 0.33) | All GPU quantization and rounding (`quantize_hint4l.py`, `hint_v2.py build`/`probe`, `hint4_v2.py build`/`probe`, `splice_trunk.py build`, `quantize_ple_ngram.py convert`/`proxy`/`expand`/`selftest`, `collect_h1.py selftest`). |
+| **Apple Silicon GPU** (macOS arm64) | `numpy>=1.26`, `mlx>=0.33` (tested with MLX 0.33.0) | All GPU quantization and rounding (`quantize_hint4l.py`, `hint_v2.py build`/`probe`, `hint4_v2.py build`/`probe`, `splice_trunk.py build`, `quantize_ple_ngram.py convert`/`proxy`/`expand`/`selftest`, `collect_h1.py selftest`). |
 | **Qwen4 Hessian collection** (optional separate venv, macOS arm64) | `omlx>=0.8.5`, `mlx-vlm` | `collect_h1.py collect --forward omlx` (uses oMLX's Qwen4 BF16 forward pass). |
 
 ### Install
@@ -71,7 +71,7 @@ Every HINT format applies the same orthonormal `splitmix64` + `H256` Walsh-Hadam
 |---|---|---|---:|---:|---|---|
 | **`HINT8`** | `--trunk-format hint8` (`quantize_hint4l.py`) | None (`I8-H256-B256F`) | 8.125 | 260 | Yes | Near-lossless dense trunk, shared experts, and sensitive layers. |
 | **`HINT4M`** | `--expert-format hint4l-g32` (`quantize_hint4l.py`) | `G32`, 16-row LUT (`U32`) | 4.250 | 136 | Yes | Tightest v1 4-bit footprint with shipped LUT kernels. |
-| **`HINT4L`** | `--expert-format hint4l-g16` (default, `quantize_hint4l.py`) | `G16`, 16-row LUT (`U64`) | 4.375 | 140 | Yes | Standard v1 hybrid recipe (`HINT8` trunk + `HINT4L` experts). |
+| **`HINT4L`** | `--expert-format hint4l-g16` (default, `quantize_hint4l.py`) | `G16`, 16-row LUT (`U64`) | 4.375 | 140 | Yes | Legacy v1 LUT 4-bit format (`HINT8` trunk + `HINT4L` experts); superseded by `HINT4 v2` (`hint_v2.py`). |
 | **`HINT4XL`** | `--expert-format hint4l-g16-m8 --lut-npy tools/quantize/data/lut_g16_m8_v1.npy` | `G16`, 256-row 4 KB LUT (`U8`) | 4.625 | 148 | Yes | Highest-accuracy v1 LUT 4-bit format. |
 | **`HINT2 v2`** | `hint_v2.py --bits 2` | `G8` `4s×8d`, 5-bit split-plane (`20 B`), subnormal-free | 2.750 | 88 | Candidate | Extreme compression for routed MoE experts (e.g. `HINT4/2` packs). |
 | **`HINT3 v2`** | `hint_v2.py --bits 3` | `G16` `16s×16d`, table-free (`U8`) | 3.625 | 116 | Candidate | High compression; pairs well with `HINT5` trunk/down_proj. |
@@ -113,28 +113,30 @@ transposing or repacking:
 
 ## 3. End-to-End Quickstart Workflows
 
-### Workflow A: Fast RTN or Hessian-guided GPTQ `HINT8` / `HINT4L` base pack
+### Workflow A: Base pack (`HINT8`) and legacy v1 `HINT4L` builds (`quantize_hint4l.py`)
 
 Start from a 16-bit (`BF16`/`F16`/`F32`) HuggingFace safetensors checkpoint. The quantizer refuses already-quantized
-sources by name.
+sources by name. For new 4-bit or mixed-width packs, build a `HINT8` base pack here (step 2a) and quantize experts or
+trunk with **`HINT4 v2`** / **`HINT2–HINT6 v2`** in [Workflow B](#workflow-b-hint4-v2-hint2hint6-v2-and-one-pass-mixed-width-builds);
+`HINT4L` (`hint4l-g16`) is the legacy v1 LUT format kept for compatibility and historical reproduction.
 
 ```bash
 # 1. Inspect the conversion plan and estimated size on CPU (no GPU or Hessians required)
 python3 tools/quantize/quantize_hint4l.py --src /path/to/model-bf16 --dry-run
 
-# 2a. Fast calibration-free RTN build (Apple Silicon GPU, no Hessians)
-python3 tools/quantize/quantize_hint4l.py \
-    --src /path/to/model-bf16 --dst /path/to/pack-hint4l-rtn --no-hessians
-
-# 2b. Standard Hessian-guided GPTQ build (Apple Silicon GPU, recommended for quality)
-python3 tools/quantize/quantize_hint4l.py \
-    --src /path/to/model-bf16 --dst /path/to/pack-hint4l-gptq \
-    --hessians /path/to/h1-out/h1 --pack-name HINT4L
-
-# 2c. Full-precision HINT8 base pack (useful as a base for HINT v2 builds or dense models)
+# 2a. Full-precision HINT8 base pack (recommended starting point for Workflow B HINT v2 builds or dense models)
 python3 tools/quantize/quantize_hint4l.py \
     --src /path/to/model-bf16 --dst /path/to/pack-hint8 \
     --trunk-format hint8 --expert-format hint8 --no-hessians
+
+# 2b. Fast calibration-free RTN build (legacy v1 HINT4L, Apple Silicon GPU, no Hessians)
+python3 tools/quantize/quantize_hint4l.py \
+    --src /path/to/model-bf16 --dst /path/to/pack-hint4l-rtn --no-hessians
+
+# 2c. Legacy v1 HINT4L Hessian-guided GPTQ build (Apple Silicon GPU; prefer Workflow B / HINT4 v2 for new packs)
+python3 tools/quantize/quantize_hint4l.py \
+    --src /path/to/model-bf16 --dst /path/to/pack-hint4l-gptq \
+    --hessians /path/to/h1-out/h1 --pack-name HINT4L
 ```
 
 > **Note:** `quantize_hint4l.py` defaults to `--trunk-format hint8`, `--expert-format hint4l-g16`, `--rounding gptq`,
@@ -142,10 +144,10 @@ python3 tools/quantize/quantize_hint4l.py \
 > on every tensor). For non-Qwen4 models where some tensors lack Hessians, pass `--rtn-without-hessian any` (or
 > `--no-hessians` for pure RTN).
 
-#### Reproducible Qwen4-35B-A3B standard recipe
+#### Historical Qwen4-35B-A3B legacy v1 `HINT4L` reproduction record
 
-The three-step standard recipe reproduces the reference Qwen4-35B-A3B `HINT4L` pack (R0, verified 2026-12-14 against
-the strict-f32 oMLX 0.8.5 reference):
+The three-step legacy v1 recipe below reproduces the historical Qwen4-35B-A3B `HINT4L` pack (R0, verified 2026-12-14
+against the strict-f32 oMLX 0.8.5 reference); for new builds, use `HINT4 v2` in Workflow B:
 
 ```bash
 # Step 1: Collect Hessians (inside oMLX >= 0.8.5 Python environment, Apple Silicon)
@@ -491,14 +493,14 @@ Every pack-writing quantization runs on Apple Silicon Metal through one dispatch
 | Error / Symptom | Cause | Fix |
 |---|---|---|
 | `Missing required dependency (No module named 'numpy')` | Python venv does not have dependencies installed | Run `pip install -r tools/quantize/requirements.txt`. |
-| `MLX Metal GPU is not available` / `MLX is not installed` | Running a GPU build/probe/convert command on Linux, Intel Mac, or a venv without MLX | Run GPU quantization on an Apple Silicon Mac with `mlx>=0.30`. Use CPU-only commands (`--dry-run`, `hint_v2.py expand`/`check`, `splice_trunk.py check`/`donor`, `hint_v2_shootout.py`) on CPU machines. |
+| `MLX Metal GPU is not available` / `MLX is not installed` | Running a GPU build/probe/convert command on Linux, Intel Mac, or a venv without MLX | Run GPU quantization on an Apple Silicon Mac with `mlx>=0.33`. Use CPU-only commands (`--dry-run`, `hint_v2.py expand`/`check`, `splice_trunk.py check`/`donor`, `hint_v2_shootout.py`) on CPU machines. |
 | `collect --forward omlx requires oMLX (>= 0.8.5) and mlx-vlm` | Running `collect_h1.py collect` outside an oMLX environment | Run step 1 inside an oMLX Python venv (`omlx>=0.8.5` + `mlx-vlm`), or supply custom H1 `.npy` files per Workflow C. |
 | `no Hessian source. Refused` | Ran `quantize_hint4l.py` without `--hessians`, `--sketch`, or `--no-hessians` | Pass `--hessians <h1-out>/h1` for GPTQ, or `--no-hessians` for calibration-free RTN. |
 | `no collector meta.json beside or in it. Refused` | `--hessians` directory lacks `<dir>/meta.json` (or parent `meta.json`) | Point `--hessians` at `<collect_h1-out>/h1` (with `meta.json` next to it), or write a minimal `meta.json` for custom Hessians. |
 | `no Hessian in <dir> ... Refused` | A quantized tensor has no matching `.npy` file in `--hessians` | Check filename lookup rules in Workflow C, or pass `--rtn-without-hessian any` to allow RTN fallback on tensors without Hessians. |
 | `the source is already quantized` | `--src` points to an `I8`/`U8` quantized pack instead of a 16-bit checkpoint | Always pass the original `BF16`/`F16`/`F32` checkpoint to `--src`. |
 | `<dst> or <dst>.partial exists: never overwritten` | Destination or a leftover `.partial` directory from an interrupted run already exists | Remove or rename the existing directory before re-running. |
-| `MemoryError: ... needs X GiB ..., Y GiB available` | `formats/job_memory.py` `admit()` guard blocked a job exceeding available memory + 16 GiB headroom | Close memory-heavy apps, raise `sudo sysctl iogpu.wired_limit_mb=...` on high-RAM Macs, or reduce `--chunk-rows` / quantize a smaller scope. |
+| `MemoryError: ... needs X GiB ..., Y GiB available` | `formats/job_memory.py` `admit()` guard blocked a job exceeding available memory + 16 GiB headroom | Close memory-heavy apps, raise `sudo sysctl iogpu.wired_limit_mb=...` on high-RAM Macs, or quantize a smaller scope (e.g. `--scope experts` or `--trunk-format raw`). |
 | `GptqFactorError: ... no Cholesky factor of H^-1` | A Hessian block is not positive definite (e.g., corrupted, zero, or NaN calibration data) | Re-collect Hessians and verify with `collect_h1.py compare` / finite checks, or increase `--gptq-damp`. |
 | `--trunk-bits requires --scope trunk or --scope all` (or `--down-bits` / `experts`) | Width override flag passed for a scope not being built/checked | Include the matching `--scope` (`experts`, `trunk`, or `all`). |
 | `missing model.safetensors.index.json` | Passed a single-file checkpoint to `hint_v2.py` or `splice_trunk.py` | Use a sharded checkpoint/pack (`model.safetensors.index.json`), or use `quantize_hint4l.py` which supports single-file checkpoints. |
