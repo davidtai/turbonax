@@ -5436,6 +5436,8 @@ fn mslActiveCanonicalDecode(msl: []const u8, calls_4b: bool, calls_plane: bool) 
 //      `tools/air_refs/base_8bdc9f06_prefix_{0,1}.metal.inc` + `base_8bdc9f06_<id>.metal.inc`
 //      such that `sha256(prefix + ref_body) == expected_full_sha256` matches the exact generated
 //      `.metal` file from `8bdc9f06` byte for byte.
+//   3. `nax_int8_moe_unified_decode_s1_{router_,}hint4v2_s16d16_bf16` were recaptured from
+//      `03570749a6bc80a8ba69fbce3e842eaf1dea47f1` (`davidtai/turbonax#352`, M=1 non-prefetch S1).
 
 const BASE_8BDC9F06_PREFIXES = [2][]const u8{
     @embedFile("air_refs/base_8bdc9f06_prefix_0.metal.inc"),
@@ -5835,6 +5837,8 @@ fn runBase8bdc9f06AirProofs(
 //      `zig build gpu-generic-gemv-compile -Dprecompile-metal=false` (materializing `turbonax_fusion_generated/*_metal.metal`).
 //   2. Strip `base_8bdc9f06_prefix_0.metal.inc` from each of the 45 `*_metal.metal` files into
 //      `tools/air_refs/base_9b7f0490_<id>.metal.inc` such that `sha256(prefix_0 + ref_body) == expected_full_sha256`.
+//   3. `nax_int8_moe_unified_decode_s1_{router_,}hint{5,6}v2_s16d16_bf16` were recaptured from
+//      `03570749a6bc80a8ba69fbce3e842eaf1dea47f1` (`davidtai/turbonax#352`, M=1 non-prefetch S1).
 
 const HINT_TRUNK_BASE_9B7F0490_PROOFS = [_]BaseAirIdentityProof{
     .{ .id = "nax_int8_gemv_i8_b256f_fast1_m1_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_fast1_m1_bf16.metal.inc"), .expected_full_sha256 = "9160db5be8eb92f21745c0a06913ddf9ab5889c1ebb861abc69ca2f512c549b3".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
