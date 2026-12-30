@@ -692,7 +692,8 @@ pub fn prewarmMoeUnifiedPack(
     return @intCast(selected.len);
 }
 
-/// Prewarm the entire `MOE_UNIFIED_PREWARM_LIST` up to `spec.max_m` across all served packs.
+/// Prewarm `MOE_UNIFIED_PREWARM_LIST` up to `spec.max_m`: every pack and every pair of `SHARED_HINT_PAIRS`
+/// (the whole list when `spec.max_m == VERIFY_DISPATCH_MAX_M`).
 /// Fails closed with `error.InvalidShape` if `spec.max_m < 1 or spec.max_m > VERIFY_DISPATCH_MAX_M`.
 pub fn prewarmMoeUnifiedAll(
     dev: qs.Device,
@@ -3293,7 +3294,7 @@ test "nax_int8/moe_unified: SMEM < 16 KiB, Form-2 TG geometry (M=1..16), and FC 
     const inter: u32 = 512;
     const ns: u32 = 512;
 
-    // 1. SMEM < 16 KiB across ALL 19 unified MoE graphs; HINT4L S1 stages 1 KiB LUT while HINT8/HINT4v2/5v2/6v2 S1/oQ4e stay 0 B.
+    // 1. SMEM < 16 KiB across ALL unified MoE graphs; HINT4L S1 stages a 1 KiB LUT while HINT8/HINTv2 S1 and oQ4e stay 0 B.
     for (g.GRAPHS) |entry| {
         const smem = entry.graph.single.map.smem_bytes;
         try std.testing.expect(smem < 16384);
