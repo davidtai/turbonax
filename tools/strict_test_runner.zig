@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Fail-closed Zig 0.17.1 test runner for TurboNAX host tests and GPU gates.
 //!
-//! Enforces two invariants that Zig's default `test_runner.zig` does not:
-//!   1. Runtime refusal when `builtin.test_functions.len == 0` (at process startup
-//!      before serving test metadata, in both `--listen=-` server mode and direct
-//!      terminal mode) so a mismatched `-Dfilter=...` or drifted hardcoded `.filters`
-//!      entry fails the build step instead of exiting 0 with zero tests executed.
+//! Enforces three invariants that Zig's default `test_runner.zig` does not:
+//!   1. A run without a test fails, so a drifted hardcoded `.filters` entry is no pass.
 //!   2. Runtime refusal of `error.SkipZigTest` (reported as `.fail` in both server
 //!      and terminal modes) so GPU gates and strict unit tests never report green
 //!      when a device check or precondition skips.
+//!   3. `--filter=<text>` runs only named tests with the text in their name. The compiler's own filter also keeps
+//!      every nameless `test {}` block, which would look like a match.
+//!
+//! `--filter-report=<file>` takes the number of tests that passed. With it a program without a match says so and does
+//! not fail: `requireFilterMatch` in build.zig fails the step when no program had one.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -20,6 +22,9 @@ pub const std_options: std.Options = .{
     .logFn = log,
 };
 
+/// The tests of this run; `main` sets it.
+var tests: []const std.builtin.TestFn = &.{};
+var report_path: ?[]const u8 = null;
 var log_err_count: usize = 0;
 var fba_buffer: [8192]u8 = undefined;
 var fba: std.heap.FixedBufferAllocator = .init(&fba_buffer);
@@ -32,15 +37,11 @@ const runner_threaded_io: Io = Io.Threaded.global_single_threaded.io();
 pub fn main(init: std.process.Init.Minimal) void {
     @disableInstrumentation();
 
-    if (builtin.test_functions.len == 0) {
-        std.debug.print("strict_test_runner: test filter matched 0 tests (refusing empty test run)\n", .{});
-        std.process.exit(1);
-    }
-
     const args = init.args.toSlice(fba.allocator()) catch |err|
         panic("unable to parse command line args: {t}", .{err});
 
     var listen = false;
+    var filter: ?[]const u8 = null;
     for (args[1..]) |arg| {
         if (std.mem.eql(u8, arg, "--listen=-")) {
             listen = true;
@@ -49,9 +50,19 @@ pub fn main(init: std.process.Init.Minimal) void {
                 @panic("unable to parse --seed command line argument");
         } else if (std.mem.startsWith(u8, arg, "--cache-dir=")) {
             // Accepted for compatibility with `zig build`; unused without fuzzing.
+        } else if (std.mem.startsWith(u8, arg, "--filter=")) {
+            filter = arg["--filter=".len..];
+        } else if (std.mem.startsWith(u8, arg, "--filter-report=")) {
+            report_path = arg["--filter-report=".len..];
         } else {
             panic("unrecognized command line argument: {s}", .{arg});
         }
+    }
+
+    tests = if (filter) |text| namedTestsWith(text) catch @panic("OOM") else builtin.test_functions;
+    if (tests.len == 0) {
+        std.debug.print("strict_test_runner: no test to run{s}{s}\n", .{ if (filter != null) " with this text in its name: " else "", filter orelse "" });
+        if (report_path == null) std.process.exit(1);
     }
 
     if (listen) {
@@ -59,6 +70,24 @@ pub fn main(init: std.process.Init.Minimal) void {
     } else {
         mainTerminal(init);
     }
+}
+
+/// Zig names a test `<file>.test.<name>`, a doc test `<file>.decltest.<name>` and a nameless block `<file>.test_<number>`.
+fn namedTestsWith(text: []const u8) ![]const std.builtin.TestFn {
+    var found: std.ArrayList(std.builtin.TestFn) = .empty;
+    for (builtin.test_functions) |t| {
+        const named = std.mem.indexOf(u8, t.name, ".test.") != null or std.mem.indexOf(u8, t.name, ".decltest.") != null;
+        if (named and std.mem.indexOf(u8, t.name, text) != null) try found.append(std.heap.page_allocator, t);
+    }
+    return found.items;
+}
+
+fn writeReport(passed: usize) void {
+    const path = report_path orelse return;
+    var buf: [24]u8 = undefined;
+    const line = std.fmt.bufPrint(&buf, "{d}\n", .{passed}) catch unreachable;
+    Io.Dir.cwd().writeFile(runner_threaded_io, .{ .sub_path = path, .data = line }) catch |err|
+        panic("cannot write {s}: {t}", .{ path, err });
 }
 
 fn mainServer(init: std.process.Init.Minimal) !void {
@@ -71,10 +100,14 @@ fn mainServer(init: std.process.Init.Minimal) !void {
     };
     try server.serveStringMessage(.zig_version, builtin.zig_version_string);
 
+    var passed: usize = 0;
     while (true) {
         const hdr = try server.receiveMessage();
         switch (hdr.tag) {
-            .exit => return std.process.exit(0),
+            .exit => {
+                writeReport(passed);
+                return std.process.exit(0);
+            },
             .query_test_metadata => {
                 var sa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
                 defer if (sa.deinit() != 0) @panic("internal test runner memory leak");
@@ -84,11 +117,7 @@ fn mainServer(init: std.process.Init.Minimal) !void {
                 defer string_bytes.deinit(gpa);
                 try string_bytes.append(gpa, 0);
 
-                const test_fns = builtin.test_functions;
-                if (test_fns.len == 0) {
-                    std.debug.print("strict_test_runner: 0 tests matched (refusing empty test run)\n", .{});
-                    std.process.exit(1);
-                }
+                const test_fns = tests;
                 const names = try gpa.alloc(u32, test_fns.len);
                 defer gpa.free(names);
                 const expected_panic_msgs = try gpa.alloc(u32, test_fns.len);
@@ -120,7 +149,7 @@ fn mainServer(init: std.process.Init.Minimal) !void {
                 });
                 log_err_count = 0;
                 const index = try server.receiveBody_u32();
-                const test_fn = builtin.test_functions[index];
+                const test_fn = tests[index];
 
                 try server.serveStringMessage(.test_started, &.{});
 
@@ -143,6 +172,7 @@ fn mainServer(init: std.process.Init.Minimal) !void {
                         break :s .fail;
                     },
                 };
+                if (status == .pass) passed += 1;
                 testing.io_instance.deinit();
                 const leak_count = testing.allocator_instance.deinit();
                 try server.serveTestResults(.{
@@ -172,12 +202,7 @@ fn mainServer(init: std.process.Init.Minimal) !void {
 fn mainTerminal(init: std.process.Init.Minimal) void {
     @disableInstrumentation();
 
-    const test_fn_list = builtin.test_functions;
-    if (test_fn_list.len == 0) {
-        std.debug.print("strict_test_runner: 0 tests matched (refusing empty test run)\n", .{});
-        std.process.exit(1);
-    }
-
+    const test_fn_list = tests;
     var ok_count: usize = 0;
     var fail_count: usize = 0;
     const root_node = std.Progress.start(runner_threaded_io, .{
@@ -237,6 +262,7 @@ fn mainTerminal(init: std.process.Init.Minimal) void {
         }
     }
     root_node.end();
+    writeReport(ok_count);
     if (ok_count == test_fn_list.len) {
         std.debug.print("All {d} tests passed.\n", .{ok_count});
     } else {

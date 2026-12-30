@@ -32,6 +32,8 @@ pub const STEP_SPLIT4_DV_TILE: u32 = SUPPORTED_DV / STEP_SPLIT4_DV_SPLIT; // 32
 pub const STEP_SPLIT4_ROW_SMEM_BYTES: u32 =
     (SUPPORTED_DK * 2) + (SUPPORTED_DK * 2) + (STEP_SPLIT4_DV_TILE * 2) + 8; // 584
 pub const STEP_SPLIT4_AB_SMEM_BYTES: u32 = 8 * 2 * 4; // 64
+pub const DECODE_1DISP_TL1_SMEM_BYTES: u32 =
+    (SUPPORTED_DK * 2) + (SUPPORTED_DK * 2) + (2 * SUPPORTED_DV * 2) + 16; // 1040
 
 /// Rule 1 (as code): single-owner reduction order from Slice 1 `quant_decoder_hooks`.
 pub const STEP_REDUCTION_ORDER: decoder_hooks.ReductionOrder = .gdn_32lane_float4_simd_sum;
@@ -789,7 +791,133 @@ pub const graph_gdn_step_split4_ver_tree_bf16_tl7 = makeStepVerGraph("gdn_step_s
 pub const graph_gdn_step_split4_ver_tree_bf16_tl8 = makeStepVerGraph("gdn_step_split4_ver_tree_bf16_tl8", &node_step_ver_tree_bf16_tl8_loader, &node_step_ver_tree_bf16_store, 8);
 
 // ============================================================================
-// Registered Unified GDN Graph Table (19 graphs) + ABI Params Types
+// 3. GdnDecode1DispCore (TL == 1 fused 1-dispatch, 16 TGs, 1,040 B SMEM)
+// ============================================================================
+
+const D1D_HDR = "gdn/gdn_decode_1disp_core.qkh.hpp";
+const TILES_D1D_TL1 = [_]c.TileShape{.{ .m = 1, .n = SUPPORTED_DK, .k = SUPPORTED_DK }};
+
+pub const node_gdn_d1d_tl1_loader: tree.KernelNode = tree.KernelNode.init(
+    "gdn_d1d_tl1_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_D1D_TL1,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            roBuf("qkv", VT_BF16),
+            roBuf("a_in", VT_BF16),
+            roBuf("b_in", VT_BF16),
+            roBuf("conv_state", VT_BF16),
+            roBuf("state_in", VT_BF16),
+            roBuf("conv_w", VT_BF16),
+            roBuf("a_log", VT_BF16),
+            roBuf("dt_bias", VT_BF16),
+            roBuf("q_scale", VT_BF16),
+            roBuf("k_scale", VT_BF16),
+            roBuf("z_buf", VT_BF16),
+            roBuf("norm_w", VT_BF16),
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = SUPPORTED_DK,
+        .cpp_symbol = "GdnDecode1DispBf16Tl1Loader",
+        .cpp_header = D1D_HDR,
+    },
+    refStub("gdn_d1d_tl1_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_gdn_d1d_tl1_store: tree.KernelNode = tree.KernelNode.init(
+    "gdn_d1d_tl1_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_D1D_TL1,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            woBuf("x_rot", VT_BF16),
+            woBuf("conv_out", VT_BF16),
+            woBuf("state_out", VT_BF16),
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = SUPPORTED_DK,
+        .cpp_symbol = "GdnDecode1DispBf16Store",
+        .cpp_header = D1D_HDR,
+    },
+    refStub("gdn_d1d_tl1_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const D1D_TL1_FN_CONSTS = [_][]const u8{
+    "qs_stride",
+    "ab_stride",
+    "a_off",
+    "b_off",
+    "z_off",
+    "z_stride",
+    "eps_bits",
+};
+
+pub const graph_gdn_decode_1disp_tl1_fwht256_rot_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "gdn_decode_1disp_tl1_fwht256_rot_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_D1D_TL1,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "qs_stride", .spec = .scalar_u32, .required = true },
+                    .{ .name = "ab_stride", .spec = .scalar_u32, .required = true },
+                    .{ .name = "a_off", .spec = .scalar_u32, .required = true },
+                    .{ .name = "b_off", .spec = .scalar_u32, .required = true },
+                    .{ .name = "z_off", .spec = .scalar_u32, .required = true },
+                    .{ .name = "z_stride", .spec = .scalar_u32, .required = true },
+                    .{ .name = "eps_bits", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = SUPPORTED_DK,
+                .cpp_symbol = "GdnDecode1DispCore",
+                .cpp_header = D1D_HDR,
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            DECODE_1DISP_TL1_SMEM_BYTES,
+            refStub("gdn_decode_1disp_core"),
+            METAL_ONLY_BACKEND,
+            .{
+                .in = &node_gdn_d1d_tl1_loader,
+                .store = &node_gdn_d1d_tl1_store,
+            },
+            makeMapSlots(&TILES_D1D_TL1, VT_BF16, VT_BF16),
+        ).withFnConstParams(&D1D_TL1_FN_CONSTS),
+    },
+};
+
+// ============================================================================
+// Registered Unified GDN Graph Table (20 graphs) + ABI Params Types
 // ============================================================================
 
 pub const GRAPHS = [_]GraphEntry{
@@ -812,6 +940,7 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_gdn_step_split4_ver_tree_bf16_tl6 },
     .{ .graph = graph_gdn_step_split4_ver_tree_bf16_tl7 },
     .{ .graph = graph_gdn_step_split4_ver_tree_bf16_tl8 },
+    .{ .graph = graph_gdn_decode_1disp_tl1_fwht256_rot_bf16 },
 };
 
 pub const NormGateUnifiedBf16Params = params.HostParamsType(graph_gdn_norm_gate_unified_bf16.single);
@@ -819,6 +948,7 @@ pub const NormGateUnifiedRotParams = params.HostParamsType(graph_gdn_norm_gate_u
 pub const NormGateUnifiedQuantParams = params.HostParamsType(graph_gdn_norm_gate_unified_fwht256_quant_rps1_bf16.single);
 pub const StepSplit4DecParams = params.HostParamsType(graph_gdn_step_split4_dec_bf16_tl1.single);
 pub const StepSplit4VerParams = params.HostParamsType(graph_gdn_step_split4_ver_lin_bf16_tl2.single);
+pub const Decode1DispTl1Params = params.HostParamsType(graph_gdn_decode_1disp_tl1_fwht256_rot_bf16.single);
 
 comptime {
     @setEvalBranchQuota(500_000);
@@ -836,6 +966,8 @@ comptime {
             @sizeOf(StepSplit4DecParams)
         else if (std.mem.startsWith(u8, rid, "gdn_step_split4_ver_"))
             @sizeOf(StepSplit4VerParams)
+        else if (std.mem.eql(u8, rid, "gdn_decode_1disp_tl1_fwht256_rot_bf16"))
+            @sizeOf(Decode1DispTl1Params)
         else
             @compileError("unexpected unified GDN graph id: " ++ rid);
         if (abi.params_size != expected_size) {

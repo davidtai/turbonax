@@ -156,6 +156,16 @@ struct Bf16IdentityEpilogue {
         const metal::vec<bfloat, 4> r1 = metal::vec<bfloat, 4>(bfloat(v4), bfloat(v5), bfloat(v6), bfloat(v7));
         *reinterpret_cast<device uint4*>(dst) = uint4(as_type<uint2>(r0), as_type<uint2>(r1));
     }
+
+    static QS_DEVICE QS_FORCEINLINE void store8(
+        threadgroup bfloat* dst,
+        float v0, float v1, float v2, float v3,
+        float v4, float v5, float v6, float v7
+    ) {
+        const metal::vec<bfloat, 4> r0 = metal::vec<bfloat, 4>(bfloat(v0), bfloat(v1), bfloat(v2), bfloat(v3));
+        const metal::vec<bfloat, 4> r1 = metal::vec<bfloat, 4>(bfloat(v4), bfloat(v5), bfloat(v6), bfloat(v7));
+        *reinterpret_cast<threadgroup uint4*>(dst) = uint4(as_type<uint2>(r0), as_type<uint2>(r1));
+    }
 #endif
 };
 
@@ -173,8 +183,9 @@ struct Fwht256RotEpilogue {
     typedef bfloat OutElemT;
 
     /// Contract-bounded `col_off <= 16384` LUT path (S20: avoids inlining the 64-bit SplitMix64 fallback).
+    template <typename DstPtr>
     static QS_DEVICE QS_FORCEINLINE void apply_and_store8_lut(
-        device bfloat* dst,
+        DstPtr dst,
         size_t row_off,
         qs_u32 col_off,
         qs_u32 lane,

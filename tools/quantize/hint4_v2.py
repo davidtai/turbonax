@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""HINT4 v2 routed-expert CLI wrapper (turbonax #268): delegates all logic to the single owner `hint_v2.py`.
+"""HINT4 v2 routed-expert CLI wrapper: delegates all logic to the single owner `hint_v2.py` (--bits 4 --scope experts).
 
     hint4_v2.py probe  --src <16-bit source> --hessians <dir> --out <probe.json> [--layers 5,20,35] [--experts 32]
     hint4_v2.py build  --src <16-bit source> --hessians <dir> --base <HINT4L pack> --dst <pack>
@@ -14,7 +14,13 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-import numpy as np
+try:
+    import numpy as np
+except ModuleNotFoundError as exc:
+    raise SystemExit(
+        f"Missing required dependency ({exc}). Install requirements first:\n"
+        f"  pip install -r {Path(__file__).resolve().parent / 'requirements.txt'}"
+    ) from None
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -40,10 +46,6 @@ def st_decode(codes: np.ndarray, ms: np.ndarray, lut: np.ndarray) -> np.ndarray:
 
 def table_of(cfg: Dict[str, Any]) -> np.ndarray:
     return hv2.resolve_pack_specs(cfg, ("experts",), expect_bits=4)["experts"][1]
-
-
-def finish(base: Path, part: Path, dst: Path, marker: Dict[str, Any], record: Dict[str, Any], wm: Dict[str, str]) -> None:
-    hv2.finish(base, part, dst, marker, None, wm, mirror_hint4_v2=record)
 
 
 def _with_defaults(a: argparse.Namespace, **defaults: Any) -> argparse.Namespace:
@@ -72,19 +74,32 @@ def check(a: argparse.Namespace) -> int:
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("probe"); p.set_defaults(fn=probe)
-    p.add_argument("--src", type=Path, required=True); p.add_argument("--hessians", type=Path, required=True)
-    p.add_argument("--out", type=Path, required=True); p.add_argument("--layers", default="5,20,35")
-    p.add_argument("--experts", type=int, default=32)
-    p.add_argument("--tables", default=None, help="comma-separated table names to probe (plus hint4l baseline)")
-    p = sub.add_parser("build"); p.set_defaults(fn=build)
-    for x in ("src", "hessians", "base", "dst"):
-        p.add_argument(f"--{x}", type=Path, required=True)
-    p = sub.add_parser("expand"); p.set_defaults(fn=expand)
-    p.add_argument("--pack", type=Path, required=True); p.add_argument("--dst", type=Path, required=True)
-    p = sub.add_parser("check"); p.set_defaults(fn=check)
-    p.add_argument("--base", type=Path, required=True); p.add_argument("--pack", type=Path, required=True)
-    p.add_argument("--expanded", type=Path)
+    p = sub.add_parser("probe", help="Probe HINT4 v2 routed experts on sample layers (GPU/MLX)")
+    p.set_defaults(fn=probe)
+    p.add_argument("--src", type=Path, required=True, help="16-bit source safetensors checkpoint directory")
+    p.add_argument("--hessians", type=Path, required=True, help="Collected H1 Hessian directory (e.g. <h1-out>/h1)")
+    p.add_argument("--out", type=Path, required=True, help="Output JSON path for probe error ratios")
+    p.add_argument("--layers", default="5,20,35", help="Comma-separated layer indices to probe (default: 5,20,35)")
+    p.add_argument("--experts", type=int, default=32, help="Number of routed experts per layer to sample (default: 32)")
+    p.add_argument("--tables", default=None, help="Comma-separated table names to probe (plus hint4l baseline)")
+
+    p = sub.add_parser("build", help="Quantize routed experts to locked HINT4 v2 (4.625 bpw, GPU/MLX)")
+    p.set_defaults(fn=build)
+    p.add_argument("--src", type=Path, required=True, help="16-bit source safetensors checkpoint directory")
+    p.add_argument("--hessians", type=Path, required=True, help="Collected H1 Hessian directory (e.g. <h1-out>/h1)")
+    p.add_argument("--base", type=Path, required=True, help="Base HINT8/HINT4L pack directory (untouched shards are hard-linked)")
+    p.add_argument("--dst", type=Path, required=True, help="Destination directory for the new HINT4 v2 pack (must not exist)")
+
+    p = sub.add_parser("expand", help="Losslessly decode packed HINT4 v2 / HINT4L experts to HINT8 (CPU)")
+    p.set_defaults(fn=expand)
+    p.add_argument("--pack", type=Path, required=True, help="Packed HINT4 v2 or HINT4L pack directory")
+    p.add_argument("--dst", type=Path, required=True, help="Destination directory for the expanded HINT8 pack (must not exist)")
+
+    p = sub.add_parser("check", help="Verify a HINT4 v2 pack against its base and optional expansion (CPU)")
+    p.set_defaults(fn=check)
+    p.add_argument("--base", type=Path, required=True, help="Base pack directory used to build --pack")
+    p.add_argument("--pack", type=Path, required=True, help="HINT4 v2 pack directory to verify")
+    p.add_argument("--expanded", type=Path, help="Optional expanded HINT8 pack directory to verify byte-for-byte")
     a = ap.parse_args(argv)
     return a.fn(a)
 

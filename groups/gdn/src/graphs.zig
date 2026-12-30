@@ -499,6 +499,98 @@ pub const graph_gdn_rot_and_ab_parity_2048_32_bf16: tree.Graph = .{
     },
 };
 
+pub const node_gdn_ab_only_parity_bf16_loader: tree.KernelNode = tree.KernelNode.init(
+    "gdn_ab_only_parity_bf16_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_ROT_AB,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            roBuf("x", VT_BF16),
+            roBuf("w_ab", VT_BF16),
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = SUPPORTED_ROT_K,
+        .cpp_symbol = "GdnAbOnlyParityBf16Loader",
+        .cpp_header = "gdn/gdn_rot_and_ab_core.qkh.hpp",
+    },
+    refStub("gdn_ab_only_parity_bf16_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_gdn_ab_only_bf16_store: tree.KernelNode = tree.KernelNode.init(
+    "gdn_ab_only_bf16_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_ROT_AB,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            woBuf("a_out", VT_BF16),
+            woBuf("b_out", VT_BF16),
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = SUPPORTED_ROT_K,
+        .cpp_symbol = "GdnAbOnlyBf16Store",
+        .cpp_header = "gdn/gdn_rot_and_ab_core.qkh.hpp",
+    },
+    refStub("gdn_ab_only_bf16_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const graph_gdn_ab_only_parity_2048_32_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "gdn_ab_only_parity_2048_32_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_ROT_AB,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = SUPPORTED_ROT_K,
+                .cpp_symbol = "GdnRotAndAbCore",
+                .cpp_header = "gdn/gdn_rot_and_ab_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            ROT_AND_AB_SMEM_BYTES,
+            refStub("gdn_rot_and_ab_core"),
+            METAL_ONLY_BACKEND,
+            .{
+                .in = &node_gdn_ab_only_parity_bf16_loader,
+                .store = &node_gdn_ab_only_bf16_store,
+            },
+            makeMapSlots(&TILES_ROT_AB, VT_BF16, VT_BF16),
+        ),
+    },
+};
+
 // ============================================================================
 // 3. GdnWyPrepV6Core (`tnx_gdn_wy_prep_prework_fused_v6`, 4 variants)
 // ============================================================================
@@ -1086,6 +1178,7 @@ const LEGACY_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_gdn_decode_replay_bf16 },
     .{ .graph = graph_gdn_rot_and_ab_2048_32_bf16 },
     .{ .graph = graph_gdn_rot_and_ab_parity_2048_32_bf16 },
+    .{ .graph = graph_gdn_ab_only_parity_2048_32_bf16 },
     .{ .graph = graph_gdn_wy_prep_v6_bf16 },
     .{ .graph = graph_gdn_wy_prep_v6_bf16_init },
     .{ .graph = graph_gdn_wy_prep_v6_f32_alog },
@@ -1156,6 +1249,8 @@ comptime {
             @sizeOf(unified.StepSplit4DecParams)
         else if (std.mem.startsWith(u8, rid, "gdn_step_split4_ver_"))
             @sizeOf(unified.StepSplit4VerParams)
+        else if (std.mem.eql(u8, rid, "gdn_decode_1disp_tl1_fwht256_rot_bf16"))
+            @sizeOf(unified.Decode1DispTl1Params)
         else
             @sizeOf(u32);
         if (abi.params_size != expected_size) {

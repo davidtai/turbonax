@@ -15,9 +15,17 @@ from pathlib import Path
 
 TESTS_DIR = Path(__file__).resolve().parent
 
+# Pure CPU + numpy suites. Excluded from host CI because they require Apple Silicon MLX Metal GPU
+# (`gpu_rounding_test.py`, `gpu_rounding_parity.py`, `hint8_gptq_gpu_test.py`, `hint36_v2_test.py`,
+# `job_memory_test.py`, `round_tensor_test.py`, plus MLX subcases `build`/`rtn-record` in
+# `standard_recipe_test.py` and `factor-gpu`/`expert-dtype`/`sweep-only-gpu` in `hessian_guards_test.py`)
+# or a real quantized pack directory argument (`v1_check.py`).
 SUITES = (
     ("hint4_v2_test.py", ()),
     ("hint36_format_test.py", ()),
+    ("format_records_test.py", ()),
+    ("staging_guards_test.py", ()),
+    ("cli_usability_test.py", ()),
     ("standard_recipe_test.py", ("collect", "quantize", "hessians", "ngram", "ngram-sha")),
     (
         "hessian_guards_test.py",
@@ -45,13 +53,20 @@ def main() -> int:
     for script, extra in SUITES:
         cmd = [sys.executable, "-I", str(TESTS_DIR / script), *extra]
         proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        label = f"{script} {' '.join(extra)}".strip()
         if proc.returncode != 0:
-            sys.stderr.write(f"quantize-cpu-tests: FAIL {script} {' '.join(extra)} (exit {proc.returncode})\n")
+            sys.stderr.write(f"quantize-cpu-tests: FAIL {label} (exit {proc.returncode})\n")
             if proc.stdout:
                 sys.stderr.write(proc.stdout)
             if proc.stderr:
                 sys.stderr.write(proc.stderr)
             return proc.returncode
+        last_line = ""
+        for ln in reversed(proc.stdout.splitlines()):
+            if ln.strip():
+                last_line = ln.strip()
+                break
+        print(f"quantize-cpu-tests: PASS {label} ({last_line or 'ok'})", flush=True)
 
     if args.stamp is not None:
         args.stamp.parent.mkdir(parents=True, exist_ok=True)

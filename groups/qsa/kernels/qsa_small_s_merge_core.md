@@ -52,8 +52,8 @@ The core ignores which structs fill the slots: it reads the bound buffers by nam
 ## Exactness
 
 - Math mode: `mlx_safe` (served row `tnx_qsa_small_s_merge`).
-- `NS <= 128` path: warp 0 loads the `(m, l)` pairs (4 per lane, `-INFINITY` / `0` for `j >= NS`), takes `M = max` over `l > 0` with `simd_max`, computes `w_j = (l_j > 0) ? exp2(m_j - M) : 0`, stores `w_j` to `wts`, and `Z = simd_sum(w0*l0 + w1*l1 + w2*l2 + w3*l3)`. Then each thread accumulates `a0..a3` with `fma(wts[j], pacc[j, d], a_k)` cycling over four accumulators, and writes `bfloat(((a0 + a1) + (a2 + a3)) / Z)`, or `bfloat(0.0f)` when `Z <= 0`.
-- `NS > 128` path: scalar loop over all splits: `M` over `l_j > 0`, then `Z += w * l_j` and `acc += w * pacc[j, d]` in ascending split order with plain adds, writing `bfloat(acc / Z)` or `bfloat(0.0f)` when `Z <= 0`. No shared memory.
+- `NS <= 128` path: warp 0 loads the `(m, l)` pairs (4 per lane, `-INFINITY` / `0` for `j >= NS`), validates each pair with `QsSplitAttnRule::ml_ok`, takes `M = max` over `l > 0` with `simd_max`, computes `w_j = (l_j > 0) ? exp2(m_j - M) : 0`, stores `(l_j == 0) ? -1.0f : w_j` to `wts` (skipping `pacc` only on empty splits while preserving F4 underflowed-weight `0 * Inf = NaN`), accumulates `Z = simd_sum(w0*l0 + w1*l1 + w2*l2 + w3*l3)` unconditionally, and stores `zsum[0] = QsSplitAttnRule::merge_denom(Z, true)` and `zsum[1] = any_empty`. Each thread accumulates `a0..a3` with `fma(wts[j], pacc[j, d], a_k)` cycling over four accumulators, and writes `bfloat(QsSplitAttnRule::finish((a0 + a1) + (a2 + a3), Z))` (`0` when all splits are empty, `NaN` when poisoned).
+- `NS > 128` path: scalar loop over all splits validating `ml_ok`, accumulating `Z += w * l_j` unconditionally and `acc += w * pacc[j, d]` when `l_j != 0`, writing `bfloat(QsSplitAttnRule::finish(acc, merge_denom(Z, all_ok)))`. No shared memory.
 - The file header states exact 0-ULP equivalence with `tnx_qsa_small_s_merge` (`src/attention/qsa.metal`, `QSA_KERNEL == 10`).
 
 ## Tests

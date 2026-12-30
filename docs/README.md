@@ -1,6 +1,6 @@
 # TurboNAX documentation
 
-[Repository](../README.md) · [Kernel catalog](kernels/README.md) · [Mode reference](kernels/modes.md) · [Formats](#the-formats) · [Scale layouts](#scale-layouts) · [Integer math](integer-math.md) · [Research report](paper/README.md)
+[Repository](../README.md) · [Kernel catalog](kernels/README.md) · [Mode reference](kernels/modes.md) · [Formats](#the-formats) · [Quantizer](../tools/quantize/README.md) · [Scale layouts](#scale-layouts) · [Integer math](integer-math.md) · [Research report](paper/README.md)
 
 ## Start here
 
@@ -71,7 +71,7 @@ same int8 units, and a model can hold a HINT8 trunk beside HINT4 experts.
 | `HINT8-RF` | The same rotation with one f32 scale per row (`I8-H<h>-RF`); the form of the `hint8-rf` pack | [formats/hint8.md](formats/hint8.md) |
 | `HINT4` | 4-bit codes decoded by a lookup table to int8, one f32 scale per 256-value block; variants HINT4M, HINT4L and HINT4XL | [formats/hint4.md](formats/hint4.md) |
 | `HINT4 v2` | Table-free 4-bit codes decoded by an IEEE-half bit formula plus per-group 8-bit scale/shift (`16s × 16d`, `4.625 bpw`, `#268`) | [formats/hint4-v2.md](formats/hint4-v2.md) |
-| `HINT v2` | The family of `HINT4 v2` at 3, 4, 5 and 6 bits, with one formula and one packing rule. The 3-, 5- and 6-bit members are candidates without serving kernels | [formats/hint-v2.md](formats/hint-v2.md) |
+| `HINT v2` | The family of `HINT4 v2` at 2, 3, 4, 5 and 6 bits (`G8 4s×8d` at 2b, `G16 16s×16d` at 3–6b), with one formula, zero LUTs, and one packing rule (serving kernels in progress) | [formats/hint-v2.md](formats/hint-v2.md) |
 
 ### Row scales or block scales
 
@@ -221,5 +221,5 @@ The old specification path [int8-formats.md](int8-formats.md) now points to the 
 | `groups/` | Composable Metal 4.0 kernel-group DAGs, contracts, and dispatchers (`nax_int8`, `nax_bf16`, `dense_int8`, `qsa`, `gdn`, `hc`, `quant`, `dflash2`, `gemm_gather`, `attn`) | [kernels/README.md](kernels/README.md) |
 | `groups/dense_int8/src/tune.zig` | The tuning tables, their choice rule and the candidate configs | repository [README](../README.md#the-tuning-table) |
 | `tests/mlx_attribution_test.zig`, `tests/v1_reference_test.zig` | Single-owner MLX attribution guard and frozen v1 reference integrity checks | repository [README](../README.md#tests) |
-| `tools/quantize/` | The HINT4 quantizer, which also writes the HINT8 trunk and HINT8 expert banks | [tools/quantize/README.md](../tools/quantize/README.md), [formats/hint4.md](formats/hint4.md#the-quantizer) |
+| `tools/quantize/` | Quantizer suite for `HINT8`, `HINT4`, `HINT2–HINT6 v2` (uniform & mixed-width), PLE n-gram tables, Hessian collection, verification, and CPU SQNR shootout | [tools/quantize/README.md](../tools/quantize/README.md), [formats/hint-v2.md](formats/hint-v2.md), [formats/hint4.md](formats/hint4.md#the-quantizer) |
 | `tests/ref/` | Pure-Zig float64 format oracles and refusal helpers (legacy v1 `src/` lives on tag `v1.0.0`) | repository [README](../README.md#tests) |

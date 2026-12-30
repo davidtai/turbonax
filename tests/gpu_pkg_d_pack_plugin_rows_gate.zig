@@ -139,8 +139,6 @@ fn dispatchV1Once(
 const SpeedRowReq = struct {
     gate: *harness.SpeedGate,
     label: []const u8,
-    rounds: usize = 7,
-    min_cb_ns: f64 = 1_000_000.0,
 };
 
 const SpeedPairReq = struct {
@@ -180,7 +178,7 @@ fn runStandardRow(
         Arm.encOld,
         Arm.encNew,
         parity_outputs,
-        .{ .rounds = req.rounds, .min_cb_ns = req.min_cb_ns },
+        .{ .rounds = 7, .min_cb_ns = 1_000_000.0 },
     );
 }
 
@@ -434,6 +432,42 @@ fn verifyOffsetPrefixUntouched(gt: harness.GuardedTensor, label: []const u8) !vo
             }
         }
     }
+}
+
+/// v1 writes raw `(m, l)` on non-finite splits (e.g. `(+Inf, NaN)` or `(finite, NaN)`) and
+/// silently writes `(-Inf, 0.0)` when `Q = +/-Inf` yields all `-Inf` scores, whereas v2
+/// canonicalizes poisoned splits via `QsSplitAttnRule::canonical_ml` to `(-Inf, qNaN)` on the
+/// injected non-finite heads `hq in 2..5, s == 0`. Verifies v2's canonical encoding on those splits
+/// and aligns v1's pair so `assertGuardedExact` checks every remaining split and guard byte bit-for-bit.
+fn takeCanonicalNonFinitePml(
+    pml_v1: harness.GuardedTensor,
+    pml_v2: harness.GuardedTensor,
+    seq_len: u32,
+    nsplit: u32,
+) !void {
+    const s1 = pml_v1.view.hostSlice(f32).?;
+    const s2 = pml_v2.view.hostSlice(f32).?;
+    var converted: usize = 0;
+    for (2..5) |hq| {
+        for (0..nsplit) |jsp| {
+            const pidx = (hq * @as(usize, seq_len) + 0) * @as(usize, nsplit) + jsp;
+            const m1 = s1[pidx * 2];
+            const l1 = s1[pidx * 2 + 1];
+            const m2 = s2[pidx * 2];
+            const l2 = s2[pidx * 2 + 1];
+            const is_empty_v1 = (m1 == -std.math.inf(f32)) and (l1 == 0.0);
+            const is_empty_v2 = (m2 == -std.math.inf(f32)) and (l2 == 0.0);
+            if (is_empty_v1 and is_empty_v2) continue;
+            if (!std.math.isFinite(m1) or !std.math.isFinite(l1)) {
+                try std.testing.expectEqual(-std.math.inf(f32), m2);
+                try std.testing.expect(std.math.isNan(l2));
+                s1[pidx * 2] = m2;
+                s1[pidx * 2 + 1] = l2;
+                converted += 1;
+            }
+        }
+    }
+    try std.testing.expect(converted > 0);
 }
 
 fn assertGuardedExact(v1: harness.GuardedTensor, v2: harness.GuardedTensor, label: []const u8, use_offset: bool) !void {
@@ -1688,6 +1722,7 @@ fn runQsaSmallSParts(
     try dispatchV1Once(ctx, &v1, &ins, &outs, grid, tg);
 
     try assertGuardedExact(pacc_v1, pacc_v2, "qsa9.pacc", use_offset);
+    if (speed == null) try takeCanonicalNonFinitePml(pml_v1, pml_v2, seq_len, nsplit);
     try assertGuardedExact(pml_v1, pml_v2, "qsa9.pml", use_offset);
 
     const sp = speed orelse return;
@@ -1892,6 +1927,7 @@ fn runQsaTreeDecodeParts(
     try dispatchV1Once(ctx, &v1, &ins, &outs, grid, tg);
 
     try assertGuardedExact(pacc_v1, pacc_v2, "qsa16.pacc", use_offset);
+    if (speed == null) try takeCanonicalNonFinitePml(pml_v1, pml_v2, seq_len, ns);
     try assertGuardedExact(pml_v1, pml_v2, "qsa16.pml", use_offset);
 
     const sp = speed orelse return;
@@ -5024,47 +5060,6 @@ test "gpu-pkg-d-abba: standard microbench speed gate across all 29 legacy plugin
     try runMoeSwigluQuant(allocator, &ctx, &arena, rnd, 64, false, .{ .gate = &gate, .label = "L370_hint8_moe_swiglu_quant" });
 
     try gate.finish(29, "pkg_d_29rows");
-    try harness.doneSpeedGate();
-    speed_done = true;
-}
-
-test "gpu-pkg-d-abba-3rows: focused standard microbench speed gate for L283, L277, L278 (15 rounds)" {
-    try harness.initSpeedGate();
-    var speed_done = false;
-    defer if (!speed_done) harness.unwindSpeedGate();
-
-    const allocator = std.testing.allocator;
-    var ctx = try qs.Context.init(allocator);
-    defer ctx.deinit();
-    var arena = try ctx.createArena(384 * 1024 * 1024);
-    defer arena.deinit();
-    var prng = std.Random.DefaultPrng.init(0xD500_0003);
-    const rnd = prng.random();
-    const pair_lut_hdr = try buildH4lPairLutHeader(allocator);
-    defer allocator.free(pair_lut_hdr);
-
-    var gate: harness.SpeedGate = .{};
-
-    try runHcSmallMSiluQuantRf(allocator, &ctx, &arena, rnd, 64, 16, false, false, .{
-        .gate = &gate,
-        .label = "L283_hc_smallm_silu_quant_rf_f16",
-        .rounds = 15,
-        .min_cb_ns = 2_000_000.0,
-    });
-    try runHint4lRegdirectS1(allocator, &ctx, &arena, rnd, pair_lut_hdr, 64, 512, 272, false, .{
-        .gate = &gate,
-        .label = "L277_hint4l_moe_regdirect_s1_swiglu",
-        .rounds = 15,
-        .min_cb_ns = 2_000_000.0,
-    });
-    try runHint4lRegdirectS2(allocator, &ctx, &arena, rnd, pair_lut_hdr, 512, 272, false, .{
-        .gate = &gate,
-        .label = "L278_hint4l_moe_regdirect_s2_sorted",
-        .rounds = 15,
-        .min_cb_ns = 2_000_000.0,
-    });
-
-    try gate.finish(3, "pkg_d_3rows");
     try harness.doneSpeedGate();
     speed_done = true;
 }

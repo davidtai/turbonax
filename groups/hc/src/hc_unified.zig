@@ -25,16 +25,27 @@ const qs = @import("quicksilver");
 const fusion = @import("quickgroup_fusion");
 const gen = @import("turbonax_fusion_generated");
 const fc_pipeline = @import("fc_pipeline");
+const nax_int8 = @import("nax_int8");
 const ugraphs = @import("unified_graphs.zig");
 const common = @import("common.zig");
 
 const op_contract = qs.op_contract;
 const Tensor = qs.Tensor;
+const HintPromptFormat = nax_int8.HintPromptFormat;
 
 pub const Route = common.Route;
 pub const DispatchError = common.DispatchError;
 pub const DispatchResult = common.DispatchResult;
 pub const HcQuant = ugraphs.HcQuant;
+
+pub fn hintFormatFor(quant: HcQuant) ?HintPromptFormat {
+    return switch (quant) {
+        .hint4v2 => .hint4v2_s16d16,
+        .hint5v2 => .hint5v2_s16d16,
+        .hint6v2 => .hint6v2_s16d16,
+        .hint8, .q8g64 => null,
+    };
+}
 
 pub const SIMD_WIDTH: u32 = 32;
 pub const TG_THREADS: u32 = ugraphs.TG_THREADS; // 256
@@ -112,7 +123,7 @@ pub const L1Schedule = struct {
 
 pub fn l1Schedule(quant: HcQuant, with_inj: bool, m_rows: u32) L1Schedule {
     switch (quant) {
-        .hint8 => {
+        .hint8, .hint4v2, .hint5v2, .hint6v2 => {
             if (m_rows <= 4) {
                 return .{
                     .row_groups = 1,
@@ -180,7 +191,7 @@ pub const L2Schedule = struct {
 
 pub fn l2Schedule(quant: HcQuant, m_rows: u32) L2Schedule {
     switch (quant) {
-        .hint8 => return .{
+        .hint8, .hint4v2, .hint5v2, .hint6v2 => return .{
             .grid = .{ ugraphs.L2_ID_TGS, 1, 1 },
             .tg = .{ TG_THREADS, 1, 1 },
             .smem_bytes = ugraphs.L2_ID_SMEM_BYTES,
@@ -208,7 +219,7 @@ pub fn buildL1FnConstants(quant: HcQuant, m_rows: u32) DispatchError!qs.FnConsta
     var fc: qs.FnConstants = .none;
     try fc.putInt32(ugraphs.FC_SLOT_ROWS, @intCast(sched.rows_per_tg));
     switch (quant) {
-        .hint8 => try fc.putInt32(ugraphs.FC_SLOT_ROW_PAR, @intCast(@intFromBool(sched.row_groups > 1))),
+        .hint8, .hint4v2, .hint5v2, .hint6v2 => try fc.putInt32(ugraphs.FC_SLOT_ROW_PAR, @intCast(@intFromBool(sched.row_groups > 1))),
         .q8g64 => try fc.putInt32(ugraphs.FC_SLOT_RPS, @intCast(sched.rps)),
     }
     return fc;
@@ -218,7 +229,7 @@ pub fn buildL2FnConstants(quant: HcQuant, m_rows: u32) DispatchError!qs.FnConsta
     if (m_rows == 0 or m_rows > MAX_KERNEL_M_ROWS) return error.InvalidShape;
     var fc: qs.FnConstants = .none;
     switch (quant) {
-        .hint8 => try fc.putInt32(ugraphs.FC_SLOT_ROWS, @intCast(m_rows)),
+        .hint8, .hint4v2, .hint5v2, .hint6v2 => try fc.putInt32(ugraphs.FC_SLOT_ROWS, @intCast(m_rows)),
         .q8g64 => {
             if (l2Q8G64Pre243No(m_rows)) |no| {
                 try fc.putInt32(ugraphs.FC_SLOT_NO, @intCast(no));
@@ -343,10 +354,13 @@ pub const HcL1UnifiedSpec = struct {
     /// Per-stream RMSNorm weights `[4, 2048]` or `[8192]`, BF16.
     norm_w: Tensor,
     /// Down weights:
-    ///   - `.hint8`: `[256, 8192]` I8 (also used by HINT4L checkpoints, whose 81 HC blocks are INT8 on disk)
+    ///   - `.hint8`: `[256, 8192]` I8
+    ///   - `.hint{4,5,6}v2`: `[256, 8192 * B / 8]` U8 (`b256-plane`)
     ///   - `.q8g64`: `[256, 2048]` U32
     down_w: Tensor,
-    /// Down scales: `[32, 256]` F32 (`.hint8`) or `[256, 128]` BF16 (`.q8g64`).
+    /// Row-major micro-scale selectors `[256, 512]` U8 (required iff `.hint{4,5,6}v2`).
+    down_ms: ?Tensor = null,
+    /// Down scales: `[32, 256]` F32 (`.hint8` / `.hint{4,5,6}v2`) or `[256, 128]` BF16 (`.q8g64`).
     down_s: Tensor,
     /// Affine G64 down biases `[256, 128]` BF16 (required iff `.q8g64`).
     down_b: ?Tensor = null,
@@ -384,6 +398,7 @@ pub const HcL1UnifiedArg = enum(u8) {
     h_in,
     norm_w,
     down_w,
+    down_ms,
     down_s,
     down_b,
     inj_w,
@@ -421,6 +436,18 @@ pub const L1_TABLE = [_]L1Row{
     .{ .quant = .q8g64, .with_write = false, .with_inj = true, .bundle = bundleFor("hc_unified_l1_q8g64_inj") },
     .{ .quant = .q8g64, .with_write = true, .with_inj = false, .bundle = bundleFor("hc_unified_l1_q8g64_write_noinj") },
     .{ .quant = .q8g64, .with_write = true, .with_inj = true, .bundle = bundleFor("hc_unified_l1_q8g64_write_inj") },
+    .{ .quant = .hint4v2, .with_write = false, .with_inj = false, .bundle = bundleFor("hc_unified_l1_hint4v2_noinj") },
+    .{ .quant = .hint4v2, .with_write = false, .with_inj = true, .bundle = bundleFor("hc_unified_l1_hint4v2_inj") },
+    .{ .quant = .hint4v2, .with_write = true, .with_inj = false, .bundle = bundleFor("hc_unified_l1_hint4v2_write_noinj") },
+    .{ .quant = .hint4v2, .with_write = true, .with_inj = true, .bundle = bundleFor("hc_unified_l1_hint4v2_write_inj") },
+    .{ .quant = .hint5v2, .with_write = false, .with_inj = false, .bundle = bundleFor("hc_unified_l1_hint5v2_noinj") },
+    .{ .quant = .hint5v2, .with_write = false, .with_inj = true, .bundle = bundleFor("hc_unified_l1_hint5v2_inj") },
+    .{ .quant = .hint5v2, .with_write = true, .with_inj = false, .bundle = bundleFor("hc_unified_l1_hint5v2_write_noinj") },
+    .{ .quant = .hint5v2, .with_write = true, .with_inj = true, .bundle = bundleFor("hc_unified_l1_hint5v2_write_inj") },
+    .{ .quant = .hint6v2, .with_write = false, .with_inj = false, .bundle = bundleFor("hc_unified_l1_hint6v2_noinj") },
+    .{ .quant = .hint6v2, .with_write = false, .with_inj = true, .bundle = bundleFor("hc_unified_l1_hint6v2_inj") },
+    .{ .quant = .hint6v2, .with_write = true, .with_inj = false, .bundle = bundleFor("hc_unified_l1_hint6v2_write_noinj") },
+    .{ .quant = .hint6v2, .with_write = true, .with_inj = true, .bundle = bundleFor("hc_unified_l1_hint6v2_write_inj") },
 };
 
 const L1_ROOTS = [_]fusion.tree.Root{
@@ -432,6 +459,18 @@ const L1_ROOTS = [_]fusion.tree.Root{
     ugraphs.graph_hc_unified_l1_q8g64_inj.single,
     ugraphs.graph_hc_unified_l1_q8g64_write_noinj.single,
     ugraphs.graph_hc_unified_l1_q8g64_write_inj.single,
+    ugraphs.graph_hc_unified_l1_hint4v2_noinj.single,
+    ugraphs.graph_hc_unified_l1_hint4v2_inj.single,
+    ugraphs.graph_hc_unified_l1_hint4v2_write_noinj.single,
+    ugraphs.graph_hc_unified_l1_hint4v2_write_inj.single,
+    ugraphs.graph_hc_unified_l1_hint5v2_noinj.single,
+    ugraphs.graph_hc_unified_l1_hint5v2_inj.single,
+    ugraphs.graph_hc_unified_l1_hint5v2_write_noinj.single,
+    ugraphs.graph_hc_unified_l1_hint5v2_write_inj.single,
+    ugraphs.graph_hc_unified_l1_hint6v2_noinj.single,
+    ugraphs.graph_hc_unified_l1_hint6v2_inj.single,
+    ugraphs.graph_hc_unified_l1_hint6v2_write_noinj.single,
+    ugraphs.graph_hc_unified_l1_hint6v2_write_inj.single,
 };
 
 const L1_KERNELS = kernelsFrom(L1Row, &L1_TABLE);
@@ -440,6 +479,9 @@ fn findL1Row(quant: HcQuant, with_write: bool, with_inj: bool) usize {
     const q_off: usize = switch (quant) {
         .hint8 => 0,
         .q8g64 => 4,
+        .hint4v2 => 8,
+        .hint5v2 => 12,
+        .hint6v2 => 16,
     };
     return q_off + (@as(usize, @intFromBool(with_write)) * 2) + @as(usize, @intFromBool(with_inj));
 }
@@ -481,6 +523,7 @@ fn validateL1Dims(
     }
 
     var down_w_elems: u64 = 0;
+    var down_ms_elems: u64 = 0;
     var down_s_elems: u64 = 0;
     var down_b_elems: u64 = 0;
     var inj_w_elems: u64 = 0;
@@ -491,12 +534,11 @@ fn validateL1Dims(
     var with_inj: bool = false;
 
     switch (extra.quant) {
-        .hint8 => {
+        .hint8, .hint4v2, .hint5v2, .hint6v2 => {
             if (@as(u32, @bitCast(extra.eps)) != ugraphs.SUPPORTED_EPS_BITS) return error.InvalidShape;
             if (facts.get(.down_b) != null or facts.get(.inj_s) != null or facts.get(.inj_b) != null) return error.InvalidShape;
             if (!op_contract.isByteOffsetAligned(hf, 16) or !op_contract.isByteOffsetAligned(nwf, 16) or
-                !op_contract.isByteOffsetAligned(dwf, 16) or !op_contract.isByteOffsetAligned(dsf, 16) or
-                !op_contract.isByteOffsetAligned(n4f, 16))
+                !op_contract.isByteOffsetAligned(dsf, 4) or !op_contract.isByteOffsetAligned(n4f, 16))
             {
                 return error.InvalidShape;
             }
@@ -507,9 +549,29 @@ fn validateL1Dims(
                     return error.InvalidShape;
                 }
             }
-            if (dwf.dtype != .int8) return error.InvalidDType;
-            if (dwf.shape[0] != SUPPORTED_N_DOWN or dwf.shape[1] != SUPPORTED_K) return error.InvalidShape;
-            down_w_elems = @as(u64, SUPPORTED_N_DOWN) * SUPPORTED_K;
+            if (hintFormatFor(extra.quant)) |fmt| {
+                try nax_int8.requireServedTrunkDecodeFormat(fmt);
+                const ff = fmt.facts();
+                const dmsf = facts.get(.down_ms) orelse return error.InvalidShape;
+                if (dwf.dtype != .uint8 or dmsf.dtype != ff.ms_dtype) return error.InvalidDType;
+                if (!op_contract.isByteOffsetAligned(dwf, ff.w_align_bytes) or
+                    !op_contract.isByteOffsetAligned(dmsf, ff.ms_align_bytes))
+                {
+                    return error.InvalidShape;
+                }
+                const w_cols: i32 = @intCast(fmt.weightBytesPerRow(SUPPORTED_K));
+                const ms_cols: i32 = @intCast(fmt.msLastDim(SUPPORTED_K));
+                if (dwf.shape[0] != SUPPORTED_N_DOWN or dwf.shape[1] != w_cols) return error.InvalidShape;
+                if (dmsf.shape[0] != SUPPORTED_N_DOWN or dmsf.shape[1] != ms_cols) return error.InvalidShape;
+                down_w_elems = @as(u64, SUPPORTED_N_DOWN) * @as(u64, @intCast(w_cols));
+                down_ms_elems = @as(u64, SUPPORTED_N_DOWN) * @as(u64, @intCast(ms_cols));
+            } else {
+                if (facts.get(.down_ms) != null) return error.InvalidShape;
+                if (!op_contract.isByteOffsetAligned(dwf, 16) or !op_contract.isByteOffsetAligned(dsf, 16)) return error.InvalidShape;
+                if (dwf.dtype != .int8) return error.InvalidDType;
+                if (dwf.shape[0] != SUPPORTED_N_DOWN or dwf.shape[1] != SUPPORTED_K) return error.InvalidShape;
+                down_w_elems = @as(u64, SUPPORTED_N_DOWN) * SUPPORTED_K;
+            }
 
             if (dsf.dtype != .float32) return error.InvalidDType;
             if (dsf.shape[0] != SUPPORTED_K / 256 or dsf.shape[1] != SUPPORTED_N_DOWN) return error.InvalidShape;
@@ -530,6 +592,7 @@ fn validateL1Dims(
             inj_part_elems = try op_contract.checkedMulU64(m, @as(u64, SUPPORTED_HC) * SUPPORTED_HC);
         },
         .q8g64 => {
+            if (facts.get(.down_ms) != null) return error.InvalidShape;
             if (!std.math.isFinite(extra.eps) or extra.eps <= 0.0) return error.InvalidShape;
             if (!std.math.isFinite(extra.norm_add)) return error.InvalidShape;
             if (facts.get(.inj_part) != null) return error.InvalidShape;
@@ -581,6 +644,7 @@ fn validateL1Dims(
             .h_in = k_elems,
             .norm_w = SUPPORTED_K,
             .down_w = down_w_elems,
+            .down_ms = down_ms_elems,
             .down_s = down_s_elems,
             .down_b = down_b_elems,
             .inj_w = inj_w_elems,
@@ -598,7 +662,8 @@ fn validateL1Dims(
 
 const DT_BF16 = op_contract.DTypeSet.only(.bfloat16);
 const DT_F32 = op_contract.DTypeSet.only(.float32);
-const DT_L1_W = op_contract.DTypeSet.fromSlice(&.{ .int8, .uint32 });
+const DT_U8 = op_contract.DTypeSet.only(.uint8);
+const DT_L1_W = op_contract.DTypeSet.fromSlice(&.{ .int8, .uint8, .uint32 });
 const DT_L1_S = op_contract.DTypeSet.fromSlice(&.{ .float32, .bfloat16 });
 const DT_L1_INJW = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .uint32 });
 
@@ -612,6 +677,7 @@ pub const HC_L1_UNIFIED_CONTRACT: op_contract.OpContract(
         .h_in = roArg(op_contract.Rank.range(2, 4), DT_BF16, true),
         .norm_w = roArg(op_contract.Rank.range(1, 2), DT_BF16, true),
         .down_w = roArg(op_contract.Rank.exact(2), DT_L1_W, true),
+        .down_ms = roArg(op_contract.Rank.exact(2), DT_U8, false),
         .down_s = roArg(op_contract.Rank.exact(2), DT_L1_S, true),
         .down_b = roArg(op_contract.Rank.exact(2), DT_BF16, false),
         .inj_w = roArg(op_contract.Rank.exact(2), DT_L1_INJW, false),
@@ -633,6 +699,7 @@ fn l1FactsFromSpec(spec: HcL1UnifiedSpec) op_contract.Facts(HcL1UnifiedArg) {
         .h_in = spec.h_in.facts(),
         .norm_w = spec.norm_w.facts(),
         .down_w = spec.down_w.facts(),
+        .down_ms = if (spec.down_ms) |t| t.facts() else null,
         .down_s = spec.down_s.facts(),
         .down_b = if (spec.down_b) |t| t.facts() else null,
         .inj_w = if (spec.inj_w) |t| t.facts() else null,
@@ -653,6 +720,7 @@ fn sliceL1Spec(spec: HcL1UnifiedSpec, quant: HcQuant, m0: u32, slice_m: u32) Dis
         .h_in = try sliceStreamTensor(spec.h_in, m0, slice_m),
         .norm_w = spec.norm_w,
         .down_w = spec.down_w,
+        .down_ms = spec.down_ms,
         .down_s = spec.down_s,
         .down_b = spec.down_b,
         .inj_w = spec.inj_w,
@@ -680,8 +748,11 @@ fn bindL1Variant(
     try enc.setTensorReadOnly(spec.h_in, comptime common.bufSlot(root, "h_in"));
     try enc.setTensorReadOnly(spec.norm_w, comptime common.bufSlot(root, "norm_w"));
     switch (comptime row.quant) {
-        .hint8 => {
+        .hint8, .hint4v2, .hint5v2, .hint6v2 => {
             try enc.setTensorReadOnly(spec.down_w, comptime common.bufSlot(root, "down_q"));
+            if (comptime row.quant.isHintV2()) {
+                try enc.setTensorReadOnly(spec.down_ms.?, comptime common.bufSlot(root, "down_ms"));
+            }
             try enc.setTensorReadOnly(spec.down_s, comptime common.bufSlot(root, "down_s"));
             if (comptime row.with_inj) {
                 try enc.setTensorReadOnly(spec.inj_w.?, comptime common.bufSlot(root, "inj_w"));
@@ -727,6 +798,7 @@ pub fn prewarmHcL1UnifiedFc(
     with_inj: bool,
     m_rows: u32,
 ) DispatchError!qs.Pipeline {
+    if (hintFormatFor(quant)) |fmt| try nax_int8.requireServedTrunkDecodeFormat(fmt);
     const fc = try buildL1FnConstants(quant, m_rows);
     const sched = l1Schedule(quant, with_inj, m_rows);
     const row = L1_TABLE[findL1Row(quant, with_write, with_inj)];
@@ -835,10 +907,13 @@ pub const HcL2UnifiedSpec = struct {
     /// Down partials: `[M, 4, 256]` F32 (`.hint8`) or `[M, 4, 260]` F32 (`.q8g64`).
     down_part: Tensor,
     /// Up weights:
-    ///   - `.hint8`: JHS `[2048, 4, 256]` I8 (also used by HINT4L checkpoints, whose 81 HC blocks are INT8 on disk)
+    ///   - `.hint8`: JHS `[2048, 4, 256]` I8
+    ///   - `.hint{4,5,6}v2`: standard on-disk `[8192, 256 * B / 8]` or `[4, 2048, 256 * B / 8]` U8 (`b256-plane`, ZERO JHS transpose)
     ///   - `.q8g64`: stream-major `[8192, 64]` U32
     up_w: Tensor,
-    /// Up scales: JHS `[2048, 4]` F32 (`.hint8`) or `[8192, 4]` BF16 (`.q8g64`).
+    /// Row-major micro-scale selectors `[8192, 16]` or `[4, 2048, 16]` U8 (required iff `.hint{4,5,6}v2`).
+    up_ms: ?Tensor = null,
+    /// Up scales: JHS `[2048, 4]` F32 (`.hint8`), standard `[8192]` / `[1, 8192]` / `[4, 2048]` F32 (`.hint{4,5,6}v2`), or `[8192, 4]` BF16 (`.q8g64`).
     up_s: Tensor,
     /// Affine G64 up biases `[8192, 4]` BF16 (required iff `.q8g64`).
     up_b: ?Tensor = null,
@@ -864,6 +939,7 @@ pub const HcL2UnifiedExtra = struct {
 pub const HcL2UnifiedArg = enum(u8) {
     down_part,
     up_w,
+    up_ms,
     up_s,
     up_b,
     n4,
@@ -893,6 +969,12 @@ pub const L2_TABLE = [_]L2Row{
     .{ .quant = .q8g64, .with_inj = true, .bundle = bundleFor("hc_unified_l2_q8g64_inj") },
     .{ .quant = .q8g64, .with_inj = false, .pre243 = true, .bundle = bundleFor("hc_unified_l2_q8g64_pre243_noinj") },
     .{ .quant = .q8g64, .with_inj = true, .pre243 = true, .bundle = bundleFor("hc_unified_l2_q8g64_pre243_inj") },
+    .{ .quant = .hint4v2, .with_inj = false, .bundle = bundleFor("hc_unified_l2_hint4v2_noinj") },
+    .{ .quant = .hint4v2, .with_inj = true, .bundle = bundleFor("hc_unified_l2_hint4v2_inj") },
+    .{ .quant = .hint5v2, .with_inj = false, .bundle = bundleFor("hc_unified_l2_hint5v2_noinj") },
+    .{ .quant = .hint5v2, .with_inj = true, .bundle = bundleFor("hc_unified_l2_hint5v2_inj") },
+    .{ .quant = .hint6v2, .with_inj = false, .bundle = bundleFor("hc_unified_l2_hint6v2_noinj") },
+    .{ .quant = .hint6v2, .with_inj = true, .bundle = bundleFor("hc_unified_l2_hint6v2_inj") },
 };
 
 const L2_ROOTS = [_]fusion.tree.Root{
@@ -902,6 +984,12 @@ const L2_ROOTS = [_]fusion.tree.Root{
     ugraphs.graph_hc_unified_l2_q8g64_inj.single,
     ugraphs.graph_hc_unified_l2_q8g64_pre243_noinj.single,
     ugraphs.graph_hc_unified_l2_q8g64_pre243_inj.single,
+    ugraphs.graph_hc_unified_l2_hint4v2_noinj.single,
+    ugraphs.graph_hc_unified_l2_hint4v2_inj.single,
+    ugraphs.graph_hc_unified_l2_hint5v2_noinj.single,
+    ugraphs.graph_hc_unified_l2_hint5v2_inj.single,
+    ugraphs.graph_hc_unified_l2_hint6v2_noinj.single,
+    ugraphs.graph_hc_unified_l2_hint6v2_inj.single,
 };
 
 const L2_KERNELS = kernelsFrom(L2Row, &L2_TABLE);
@@ -942,6 +1030,7 @@ fn validateL2Dims(
     try checkMixedShape(mxf, m);
 
     var up_w_elems: u64 = 0;
+    var up_ms_elems: u64 = 0;
     var up_s_elems: u64 = 0;
     var up_b_elems: u64 = 0;
     var down_part_elems: u64 = 0;
@@ -949,22 +1038,50 @@ fn validateL2Dims(
     var with_inj: bool = false;
 
     switch (extra.quant) {
-        .hint8 => {
+        .hint8, .hint4v2, .hint5v2, .hint6v2 => {
             if (facts.get(.up_b) != null) return error.InvalidShape;
             if (dpf.shape[2] != SUPPORTED_N_DOWN) return error.InvalidShape;
-            if (!op_contract.isByteOffsetAligned(dpf, 16) or !op_contract.isByteOffsetAligned(uwf, 16) or
-                !op_contract.isByteOffsetAligned(usf, 4))
-            {
+            if (!op_contract.isByteOffsetAligned(dpf, 16) or !op_contract.isByteOffsetAligned(usf, 4)) {
                 return error.InvalidShape;
             }
-            if (uwf.dtype != .int8) return error.InvalidDType;
-            if (uwf.ndim != 3 or uwf.shape[0] != SUPPORTED_HIDDEN or uwf.shape[1] != SUPPORTED_HC or uwf.shape[2] != SUPPORTED_N_DOWN) {
-                return error.InvalidShape;
-            }
-            up_w_elems = @as(u64, SUPPORTED_HIDDEN) * SUPPORTED_HC * SUPPORTED_N_DOWN;
+            if (hintFormatFor(extra.quant)) |fmt| {
+                try nax_int8.requireServedTrunkDecodeFormat(fmt);
+                const ff = fmt.facts();
+                const umsf = facts.get(.up_ms) orelse return error.InvalidShape;
+                if (uwf.dtype != .uint8 or umsf.dtype != ff.ms_dtype) return error.InvalidDType;
+                if (!op_contract.isByteOffsetAligned(uwf, ff.w_align_bytes) or
+                    !op_contract.isByteOffsetAligned(umsf, ff.ms_align_bytes))
+                {
+                    return error.InvalidShape;
+                }
+                const w_cols: i32 = @intCast(fmt.weightBytesPerRow(SUPPORTED_N_DOWN));
+                const ms_cols: i32 = @intCast(fmt.msLastDim(SUPPORTED_N_DOWN));
+                const valid_uw = (uwf.ndim == 2 and uwf.shape[0] == SUPPORTED_K and uwf.shape[1] == w_cols) or
+                    (uwf.ndim == 3 and uwf.shape[0] == SUPPORTED_HC and uwf.shape[1] == SUPPORTED_HIDDEN and uwf.shape[2] == w_cols);
+                if (!valid_uw) return error.InvalidShape;
+                const valid_ums = (umsf.ndim == 2 and umsf.shape[0] == SUPPORTED_K and umsf.shape[1] == ms_cols) or
+                    (umsf.ndim == 3 and umsf.shape[0] == SUPPORTED_HC and umsf.shape[1] == SUPPORTED_HIDDEN and umsf.shape[2] == ms_cols);
+                if (!valid_ums) return error.InvalidShape;
+                up_w_elems = @as(u64, SUPPORTED_K) * @as(u64, @intCast(w_cols));
+                up_ms_elems = @as(u64, SUPPORTED_K) * @as(u64, @intCast(ms_cols));
 
-            if (usf.dtype != .float32) return error.InvalidDType;
-            if (usf.ndim != 2 or usf.shape[0] != SUPPORTED_HIDDEN or usf.shape[1] != SUPPORTED_HC) return error.InvalidShape;
+                if (usf.dtype != .float32) return error.InvalidDType;
+                const valid_us = (usf.ndim == 1 and usf.shape[0] == SUPPORTED_K) or
+                    (usf.ndim == 2 and usf.shape[0] == 1 and usf.shape[1] == SUPPORTED_K) or
+                    (usf.ndim == 2 and usf.shape[0] == SUPPORTED_HC and usf.shape[1] == SUPPORTED_HIDDEN);
+                if (!valid_us) return error.InvalidShape;
+            } else {
+                if (facts.get(.up_ms) != null) return error.InvalidShape;
+                if (!op_contract.isByteOffsetAligned(uwf, 16)) return error.InvalidShape;
+                if (uwf.dtype != .int8) return error.InvalidDType;
+                if (uwf.ndim != 3 or uwf.shape[0] != SUPPORTED_HIDDEN or uwf.shape[1] != SUPPORTED_HC or uwf.shape[2] != SUPPORTED_N_DOWN) {
+                    return error.InvalidShape;
+                }
+                up_w_elems = @as(u64, SUPPORTED_HIDDEN) * SUPPORTED_HC * SUPPORTED_N_DOWN;
+
+                if (usf.dtype != .float32) return error.InvalidDType;
+                if (usf.ndim != 2 or usf.shape[0] != SUPPORTED_HIDDEN or usf.shape[1] != SUPPORTED_HC) return error.InvalidShape;
+            }
             up_s_elems = @as(u64, SUPPORTED_HIDDEN) * SUPPORTED_HC;
             down_part_elems = try op_contract.checkedMulU64(m, @as(u64, SUPPORTED_HC) * SUPPORTED_N_DOWN);
 
@@ -981,6 +1098,7 @@ fn validateL2Dims(
             }
         },
         .q8g64 => {
+            if (facts.get(.up_ms) != null) return error.InvalidShape;
             if (!std.math.isFinite(extra.inv_hc) or extra.inv_hc <= 0.0) return error.InvalidShape;
             if (facts.get(.inj_part) != null) return error.InvalidShape;
             if (dpf.shape[2] != ugraphs.AFFINE_PARTS_COLS) return error.InvalidShape;
@@ -1016,6 +1134,7 @@ fn validateL2Dims(
         .elems = .init(.{
             .down_part = down_part_elems,
             .up_w = up_w_elems,
+            .up_ms = up_ms_elems,
             .up_s = up_s_elems,
             .up_b = up_b_elems,
             .n4 = try op_contract.checkedMulU64(m, SUPPORTED_K),
@@ -1035,7 +1154,8 @@ pub const HC_L2_UNIFIED_CONTRACT: op_contract.OpContract(
     .args = .init(.{
         .down_part = roArg(op_contract.Rank.exact(3), DT_F32, true),
         .up_w = roArg(op_contract.Rank.range(2, 3), DT_L1_W, true),
-        .up_s = roArg(op_contract.Rank.exact(2), DT_L1_S, true),
+        .up_ms = roArg(op_contract.Rank.range(2, 3), DT_U8, false),
+        .up_s = roArg(op_contract.Rank.range(1, 2), DT_L1_S, true),
         .up_b = roArg(op_contract.Rank.exact(2), DT_BF16, false),
         .n4 = roArg(op_contract.Rank.range(2, 4), DT_BF16, true),
         .inj_part = roArg(op_contract.Rank.exact(3), DT_F32, false),
@@ -1050,6 +1170,7 @@ fn l2FactsFromSpec(spec: HcL2UnifiedSpec) op_contract.Facts(HcL2UnifiedArg) {
     return .init(.{
         .down_part = spec.down_part.facts(),
         .up_w = spec.up_w.facts(),
+        .up_ms = if (spec.up_ms) |t| t.facts() else null,
         .up_s = spec.up_s.facts(),
         .up_b = if (spec.up_b) |t| t.facts() else null,
         .n4 = spec.n4.facts(),
@@ -1064,6 +1185,7 @@ fn sliceL2Spec(spec: HcL2UnifiedSpec, quant: HcQuant, m0: u32, slice_m: u32) Dis
         .quant = spec.quant,
         .down_part = try slicePartTensor(spec.down_part, m0, slice_m, if (quant == .q8g64) ugraphs.AFFINE_PARTS_COLS else SUPPORTED_N_DOWN),
         .up_w = spec.up_w,
+        .up_ms = spec.up_ms,
         .up_s = spec.up_s,
         .up_b = spec.up_b,
         .n4 = try sliceStreamTensor(spec.n4, m0, slice_m),
@@ -1083,9 +1205,12 @@ fn bindL2Variant(
     const root = L2_ROOTS[idx];
     const row = L2_TABLE[idx];
     switch (comptime row.quant) {
-        .hint8 => {
+        .hint8, .hint4v2, .hint5v2, .hint6v2 => {
             try enc.setTensorReadOnly(spec.down_part, comptime common.bufSlot(root, "down_part"));
             try enc.setTensorReadOnly(spec.up_w, comptime common.bufSlot(root, "up_q"));
+            if (comptime row.quant.isHintV2()) {
+                try enc.setTensorReadOnly(spec.up_ms.?, comptime common.bufSlot(root, "up_ms"));
+            }
             try enc.setTensorReadOnly(spec.up_s, comptime common.bufSlot(root, "up_s"));
             try enc.setTensorReadOnly(spec.n4, comptime common.bufSlot(root, "n4"));
             if (comptime row.with_inj) {
@@ -1121,12 +1246,43 @@ pub fn prewarmHcL2UnifiedFc(
     with_inj: bool,
     m_rows: u32,
 ) DispatchError!qs.Pipeline {
+    if (hintFormatFor(quant)) |fmt| try nax_int8.requireServedTrunkDecodeFormat(fmt);
     const tidx = findL2Row(quant, with_inj, m_rows) orelse return error.InvalidShape;
     const sched = l2Schedule(quant, m_rows);
     const fc = try buildL2FnConstants(quant, m_rows);
     const pso = try fc_pipeline.compileStaticFc(dev, cache, L2_TABLE[tidx].bundle, &fc);
     if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < sched.tg[0]) return error.OccupancyFloorFailed;
     return pso;
+}
+
+/// Single-owner prewarm of the full served Unified HC pipeline set for `quant` across every
+/// `(with_write, with_inj, m_rows in 1..MAX_KERNEL_M_ROWS)` specialization (`L1` + `L2`), so
+/// downstream engines (`qwen4`) and parity gates cover `M = 1..16` with `rt_jit == 0` without
+/// duplicating the M-to-function-constant map.
+pub fn prewarmHcUnifiedAll(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    quant: HcQuant,
+) DispatchError!usize {
+    if (hintFormatFor(quant)) |fmt| try nax_int8.requireServedTrunkDecodeFormat(fmt);
+    var count: usize = 0;
+    for ([_]bool{ false, true }) |with_write| {
+        for ([_]bool{ false, true }) |with_inj| {
+            var m: u32 = 1;
+            while (m <= MAX_KERNEL_M_ROWS) : (m += 1) {
+                _ = try prewarmHcL1UnifiedFc(dev, cache, quant, with_write, with_inj, m);
+                count += 1;
+            }
+        }
+    }
+    for ([_]bool{ false, true }) |with_inj| {
+        var m: u32 = 1;
+        while (m <= MAX_KERNEL_M_ROWS) : (m += 1) {
+            _ = try prewarmHcL2UnifiedFc(dev, cache, quant, with_inj, m);
+            count += 1;
+        }
+    }
+    return count;
 }
 
 pub fn encodeHcL2UnifiedWithPso(
@@ -1219,8 +1375,8 @@ pub fn encodeHcL2Unified(
 }
 
 comptime {
-    if (L1_TABLE.len != 8 or L2_TABLE.len != 6 or ugraphs.GRAPHS.len != 14) {
-        @compileError("hc_unified must register exactly 14 served HC graphs (8 L1 + 6 L2)");
+    if (L1_TABLE.len != 20 or L2_TABLE.len != 12 or ugraphs.GRAPHS.len != 32) {
+        @compileError("hc_unified must register exactly 32 served HC graphs (20 L1 + 12 L2)");
     }
     if (L1_TABLE.len + L2_TABLE.len != ugraphs.GRAPHS.len) {
         @compileError("hc_unified dispatch tables must cover 100% of unified_graphs.GRAPHS");
@@ -1241,6 +1397,7 @@ test "hc_unified L1 contract: validates HINT8 and oQ4e across M=1..16 (8-row chu
         .h_in = common.makeFakeFacts(&.{ 1, 8, 8192 }, .bfloat16, 1),
         .norm_w = common.makeFakeFacts(&.{ 4, 2048 }, .bfloat16, 2),
         .down_w = common.makeFakeFacts(&.{ 256, 8192 }, .int8, 3),
+        .down_ms = null,
         .down_s = common.makeFakeFacts(&.{ 32, 256 }, .float32, 4),
         .down_b = null,
         .inj_w = common.makeFakeFacts(&.{ 8192, 4 }, .bfloat16, 5),
@@ -1263,6 +1420,7 @@ test "hc_unified L1 contract: validates HINT8 and oQ4e across M=1..16 (8-row chu
             .h_in = common.makeFakeFacts(&.{ 1, m_chunked, 8192 }, .bfloat16, 1),
             .norm_w = common.makeFakeFacts(&.{ 4, 2048 }, .bfloat16, 2),
             .down_w = common.makeFakeFacts(&.{ 256, 8192 }, .int8, 3),
+            .down_ms = null,
             .down_s = common.makeFakeFacts(&.{ 32, 256 }, .float32, 4),
             .down_b = null,
             .inj_w = common.makeFakeFacts(&.{ 8192, 4 }, .bfloat16, 5),
@@ -1305,6 +1463,7 @@ test "hc_unified L1 contract: validates HINT8 and oQ4e across M=1..16 (8-row chu
         .h_in = common.makeFakeFacts(&.{ 1, 5, 8192 }, .bfloat16, 1),
         .norm_w = common.makeFakeFacts(&.{8192}, .bfloat16, 2),
         .down_w = common.makeFakeFacts(&.{ 256, 2048 }, .uint32, 3),
+        .down_ms = null,
         .down_s = common.makeFakeFacts(&.{ 256, 128 }, .bfloat16, 4),
         .down_b = common.makeFakeFacts(&.{ 256, 128 }, .bfloat16, 5),
         .inj_w = common.makeFakeFacts(&.{ 4, 2048 }, .uint32, 6),
@@ -1384,6 +1543,7 @@ test "hc_unified L2 contract: validates HINT8 and oQ4e across M=1..16 (128 TGs f
     const h8_base: op_contract.Facts(HcL2UnifiedArg) = .init(.{
         .down_part = common.makeFakeFacts(&.{ 8, 4, 256 }, .float32, 1),
         .up_w = common.makeFakeFacts(&.{ 2048, 4, 256 }, .int8, 2),
+        .up_ms = null,
         .up_s = common.makeFakeFacts(&.{ 2048, 4 }, .float32, 3),
         .up_b = null,
         .n4 = common.makeFakeFacts(&.{ 1, 8, 4, 2048 }, .bfloat16, 4),
@@ -1401,6 +1561,7 @@ test "hc_unified L2 contract: validates HINT8 and oQ4e across M=1..16 (128 TGs f
         const h8_m: op_contract.Facts(HcL2UnifiedArg) = .init(.{
             .down_part = common.makeFakeFacts(&.{ m_chunked, 4, 256 }, .float32, 1),
             .up_w = common.makeFakeFacts(&.{ 2048, 4, 256 }, .int8, 2),
+            .up_ms = null,
             .up_s = common.makeFakeFacts(&.{ 2048, 4 }, .float32, 3),
             .up_b = null,
             .n4 = common.makeFakeFacts(&.{ 1, m_chunked, 4, 2048 }, .bfloat16, 4),
@@ -1429,6 +1590,7 @@ test "hc_unified L2 contract: validates HINT8 and oQ4e across M=1..16 (128 TGs f
     const q8_base: op_contract.Facts(HcL2UnifiedArg) = .init(.{
         .down_part = common.makeFakeFacts(&.{ 4, 4, 260 }, .float32, 1),
         .up_w = common.makeFakeFacts(&.{ 8192, 64 }, .uint32, 2),
+        .up_ms = null,
         .up_s = common.makeFakeFacts(&.{ 8192, 4 }, .bfloat16, 3),
         .up_b = common.makeFakeFacts(&.{ 8192, 4 }, .bfloat16, 4),
         .n4 = common.makeFakeFacts(&.{ 1, 4, 4, 2048 }, .bfloat16, 5),
@@ -1563,7 +1725,7 @@ test "hc_unified TG floor: unified_tgs >= main_tgs across every (pack, stage, M 
             while (m <= MAX_KERNEL_M_ROWS) : (m += 1) {
                 // ── Stage L1 ──
                 const main_l1_tgs: u32 = switch (quant) {
-                    .hint8 => ugraphs.L1_HINT_TGS * m,
+                    .hint8, .hint4v2, .hint5v2, .hint6v2 => ugraphs.L1_HINT_TGS * m,
                     .q8g64 => blk: {
                         const rps = mainAutoRps(m);
                         const ndg = SUPPORTED_N_DOWN / (8 * rps);
@@ -1588,7 +1750,7 @@ test "hc_unified TG floor: unified_tgs >= main_tgs across every (pack, stage, M 
 
                 // ── Stage L2 ──
                 const main_l2_tgs: u32 = switch (quant) {
-                    .hint8 => ugraphs.L2_ID_TGS,
+                    .hint8, .hint4v2, .hint5v2, .hint6v2 => ugraphs.L2_ID_TGS,
                     .q8g64 => (SUPPORTED_K / mainAutoNo(m)) * m,
                 };
                 const uni_l2 = l2Schedule(quant, m);
@@ -1596,5 +1758,83 @@ test "hc_unified TG floor: unified_tgs >= main_tgs across every (pack, stage, M 
                 try std.testing.expect(uni_l2_tgs >= main_l2_tgs);
             }
         }
+    }
+}
+
+test "hc_unified HINT4/5/6v2 L1 & L2 contracts: row-major m_scales, standard on-disk up_w (zero JHS transpose), and fail-closed refusals" {
+    for ([_]HcQuant{ .hint4v2, .hint5v2, .hint6v2 }) |q| {
+        const fmt = hintFormatFor(q).?;
+        const l1_w_cols: usize = fmt.weightBytesPerRow(SUPPORTED_K);
+        const l1_ms_cols: usize = fmt.msLastDim(SUPPORTED_K);
+        const l1_ok: op_contract.Facts(HcL1UnifiedArg) = .init(.{
+            .h_in = common.makeFakeFacts(&.{ 1, 8, 8192 }, .bfloat16, 1),
+            .norm_w = common.makeFakeFacts(&.{ 4, 2048 }, .bfloat16, 2),
+            .down_w = common.makeFakeFacts(&.{ 256, l1_w_cols }, .uint8, 3),
+            .down_ms = common.makeFakeFacts(&.{ 256, l1_ms_cols }, .uint8, 4),
+            .down_s = common.makeFakeFacts(&.{ 32, 256 }, .float32, 5),
+            .down_b = null,
+            .inj_w = common.makeFakeFacts(&.{ 8192, 4 }, .bfloat16, 6),
+            .inj_s = null,
+            .inj_b = null,
+            .prev_out = common.makeFakeFacts(&.{ 1, 8, 2048 }, .bfloat16, 7),
+            .prev_inj = common.makeFakeFacts(&.{ 1, 8, 4, 1 }, .bfloat16, 8),
+            .h_next = common.makeFakeFacts(&.{ 1, 8, 8192 }, .bfloat16, 9),
+            .n4_out = common.makeFakeFacts(&.{ 1, 8, 4, 2048 }, .bfloat16, 10),
+            .down_part = common.makeFakeFacts(&.{ 8, 4, 256 }, .float32, 11),
+            .inj_part = common.makeFakeFacts(&.{ 8, 4, 4 }, .float32, 12),
+        });
+        const v1 = try op_contract.validate(&HC_L1_UNIFIED_CONTRACT, .metal, &l1_ok, .{ .quant = q });
+        try std.testing.expectEqual(@as(u32, 8), v1.dims.m_rows);
+        try std.testing.expectEqual(q, L1_TABLE[v1.dims.table_idx].quant);
+
+        // Transposed [K/16, N] = [512, 256] down_ms MUST be refused fail-closed!
+        var l1_bad_ms = l1_ok;
+        l1_bad_ms.set(.down_ms, common.makeFakeFacts(&.{ l1_ms_cols, 256 }, .uint8, 4));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_L1_UNIFIED_CONTRACT, .metal, &l1_bad_ms, .{ .quant = q }));
+
+        // Missing down_ms or 8 B misalignment refused!
+        var l1_no_ms = l1_ok;
+        l1_no_ms.set(.down_ms, null);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_L1_UNIFIED_CONTRACT, .metal, &l1_no_ms, .{ .quant = q }));
+        var l1_al = l1_ok;
+        var ms_mis = common.makeFakeFacts(&.{ 256, l1_ms_cols }, .uint8, 4);
+        ms_mis.byte_offset = 8;
+        l1_al.set(.down_ms, ms_mis);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_L1_UNIFIED_CONTRACT, .metal, &l1_al, .{ .quant = q }));
+
+        // L2: standard on-disk [8192, 256*B/8] / [4, 2048, ...] + [8192, 16] + [1, 8192]/[8192]/[4, 2048] scales
+        const l2_w_cols: usize = fmt.weightBytesPerRow(SUPPORTED_N_DOWN);
+        const l2_ms_cols: usize = fmt.msLastDim(SUPPORTED_N_DOWN);
+        const l2_ok: op_contract.Facts(HcL2UnifiedArg) = .init(.{
+            .down_part = common.makeFakeFacts(&.{ 8, 4, 256 }, .float32, 1),
+            .up_w = common.makeFakeFacts(&.{ 8192, l2_w_cols }, .uint8, 2),
+            .up_ms = common.makeFakeFacts(&.{ 8192, l2_ms_cols }, .uint8, 3),
+            .up_s = common.makeFakeFacts(&.{ 1, 8192 }, .float32, 4),
+            .up_b = null,
+            .n4 = common.makeFakeFacts(&.{ 1, 8, 4, 2048 }, .bfloat16, 5),
+            .inj_part = common.makeFakeFacts(&.{ 8, 4, 4 }, .float32, 6),
+            .mixed = common.makeFakeFacts(&.{ 1, 8, 2048 }, .bfloat16, 7),
+            .inj = common.makeFakeFacts(&.{ 1, 8, 4, 1 }, .bfloat16, 8),
+        });
+        const v2 = try op_contract.validate(&HC_L2_UNIFIED_CONTRACT, .metal, &l2_ok, .{ .quant = q });
+        try std.testing.expectEqual(@as(u32, 8), v2.dims.m_rows);
+        try std.testing.expectEqual(q, L2_TABLE[v2.dims.table_idx].quant);
+
+        // Also accept [8192] and [4, 2048] up_s and [4, 2048, ...] up_w/up_ms
+        var l2_alt = l2_ok;
+        l2_alt.set(.up_w, common.makeFakeFacts(&.{ 4, 2048, l2_w_cols }, .uint8, 2));
+        l2_alt.set(.up_ms, common.makeFakeFacts(&.{ 4, 2048, l2_ms_cols }, .uint8, 3));
+        l2_alt.set(.up_s, common.makeFakeFacts(&.{8192}, .float32, 4));
+        _ = try op_contract.validate(&HC_L2_UNIFIED_CONTRACT, .metal, &l2_alt, .{ .quant = q });
+        l2_alt.set(.up_s, common.makeFakeFacts(&.{ 4, 2048 }, .float32, 4));
+        _ = try op_contract.validate(&HC_L2_UNIFIED_CONTRACT, .metal, &l2_alt, .{ .quant = q });
+
+        // Transposed [16, 8192] up_ms and JHS [2048, 4, ...] up_w MUST be refused fail-closed!
+        var l2_bad_ms = l2_ok;
+        l2_bad_ms.set(.up_ms, common.makeFakeFacts(&.{ l2_ms_cols, 8192 }, .uint8, 3));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_L2_UNIFIED_CONTRACT, .metal, &l2_bad_ms, .{ .quant = q }));
+        var l2_bad_jhs = l2_ok;
+        l2_bad_jhs.set(.up_w, common.makeFakeFacts(&.{ 2048, 4, l2_w_cols }, .uint8, 2));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_L2_UNIFIED_CONTRACT, .metal, &l2_bad_jhs, .{ .quant = q }));
     }
 }

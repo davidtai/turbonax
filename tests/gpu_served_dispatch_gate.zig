@@ -30,6 +30,7 @@ const qsa = @import("turbonax_qsa");
 const qsa_gate = @import("qsa_served_gate.zig");
 const gdn_gate = @import("gpu_gdn_gate.zig");
 const router_sort_gate = @import("gpu_router_sort_gate.zig");
+const router_ek_gate = @import("gpu_router_ek_gate.zig");
 const prefill_rs_gate = @import("gpu_prefill_router_sort_gate.zig");
 const hc_gate = @import("gpu_hc_gate.zig");
 const dense_int8_gate = @import("gpu_dense_int8_gate.zig");
@@ -1927,6 +1928,18 @@ test "gpu-qsa-parity: served-dispatch QSA 15-row bit-exact (distinct sentinels +
 
 test "gpu-qsa-abba: served-dispatch QSA 15-row bit-exact + count-weighted A/B/B/A + f64 oracles + 9 GPU mutants" {
     try qsa_gate.runQsaPerRowVerification(true);
+}
+
+test "gpu-router-ek-parity: the stored [E, K] router writes the bits of the transposed one for M = 1..16" {
+    try router_ek_gate.runParity();
+}
+
+test "gpu-router-ek-parity: a row has the same bits in a launch of 1 to 16 rows" {
+    try router_ek_gate.runRowInvariance();
+}
+
+test "gpu-router-ek-parity: a changed order of adding, sign or bound shows in the output it belongs to" {
+    try router_ek_gate.runMutants();
 }
 
 test "gpu-router-sort-parity: served-dispatch PR7 decode router/sort 3-row bit-exact (distinct sentinels + guard) + oracles + GPU mutants" {

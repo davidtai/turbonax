@@ -266,7 +266,7 @@ RECIPE_QUANTIZED = (  # the tensors the recipe quantizes in recipe_inputs' check
     "model.layers.0.self_attn.q_proj.weight",
     "lm_head.weight",
     "model.layers.0.mlp.experts.gate_up_proj",
-    "model.layers.0.block_sparse_moe.experts.0.w1.weight",
+    "model.layers.1.block_sparse_moe.experts.0.w1.weight",
     "mtp.layers.0.self_attn.q_proj.weight",
     "mtp.layers.0.mlp.experts.gate_up_proj",
 )
@@ -307,7 +307,7 @@ def recipe_inputs(root):
     h1.mkdir(parents=True)
     np.save(h1 / "layers.0.self_attn.q_proj.npy", blocks(2))
     np.save(h1 / "lm_head.npy", blocks(2))
-    np.save(h1 / "layers.0.block_sparse_moe.experts.0.w1.npy", blocks(2))
+    np.save(h1 / "layers.1.block_sparse_moe.experts.0.w1.npy", blocks(2))
     bank = "layers.0.mlp.experts.gate_up_proj"
     np.save(h1 / f"{bank}.npy", np.stack([blocks(2) for _ in range(4)]))
     np.save(h1 / f"{bank}.bank.npy", blocks(2))
@@ -450,7 +450,7 @@ def ngram_table(root):
     tfile = "model-ple-ngram-hint4xl-00001-of-00001.safetensors"
     qn.write_safetensors(table / tfile, [(ng, "U8", [3, 76], bytes(3 * 76))])
     (table / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {ng: tfile}}))
-    manifest = {"repo": "test/ngram", "format": {"format": "L4G16M8-B128F", "row_bytes": 76}, "rows": 3, "shards": 1,
+    manifest = {"repo": "test/ngram", "format": qn.fmt_of("hint4xl").marker(), "rows": 3, "shards": 1,
                 "files_sha256": {tfile: "0" * 64}, "total_size": 3 * 76}
     raw = json.dumps(manifest, indent=1).encode()
     (table / qn.TABLE_MANIFEST).write_bytes(raw)

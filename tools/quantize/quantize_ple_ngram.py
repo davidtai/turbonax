@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The Qwen4 PLE n-gram table ("engrams") as HINT4L or HINT4XL rows, rounded by GPTQ on the PLE projection's Gram.
+"""Quantize, package, assemble, and expand Qwen4 PLE n-gram tables ("engrams") as HINT4L, HINT4XL, or HINT4 v2 rows.
 
 The row formats (--format), each one table row of 128 values in one block, no rotation:
 
@@ -12,14 +12,14 @@ The row formats (--format), each one table row of 128 values in one block, no ro
     bytes  0..63  codes, as above
     bytes 64..71  selectors, one u8 per group: byte 64 + g is the table row of values 16g..16g+15
     bytes 72..75  scale s, f32 little-endian
-    hint4v2  L4G16M8-B128F-V2, 76 bytes (4.75 bits per value), locked 16s x 16d half-bits formula
-             (formats/formula_lut.py HINT4V2_TABLE, identical to the experts' HINT4 v2 levels, zero lookup table)
+  hint4v2  L4G16M8-B128F-V2, 76 bytes (4.75 bits per value), locked 16s x 16d half-bits formula
+           (formats/formula_lut.py HINT4V2_TABLE, identical to the experts' HINT4 v2 levels, zero lookup table)
   value k = bf16_rne(f32(s) * f32(TABLE[selector of k // 16][code k]))
 
-Objective. The PLE reads the gathered embedding e (16 heads x 128 values) only through key = Wk e and value = Wv e
-(oMLX mlx_vlm/models/qwen4_exp/language.py:1493-1496; the plugin's joined_kv matmul, CommunityServe
-plugins/qwen4_hint8/src/ple.zig forwardWithEmb). The rounding error d of a row of head h moves [key; value] by W_h d,
-W_h = [Wk; Wv][:, 128h : 128h + 128]. Each row owns its scale, selectors and codes, so the objective separates by row:
+Objective. Qwen4's per-layer embedding (PLE) reads the gathered embedding e (16 heads x 128 values) only through
+key = Wk e and value = Wv e (the joined [key; value] projection). The rounding error d of a row of head h moves
+[key; value] by W_h d, W_h = [Wk; Wv][:, 128h : 128h + 128]. Each row owns its scale, selectors and codes, so the
+objective separates by row:
 
     minimise  d^T G_h d,   G_h = W_h^T W_h  (+ 0.01 x mean diagonal, GPTQ's damping)
 
@@ -31,24 +31,17 @@ Two Grams (--gram): `raw` is W_h^T W_h of the joined [key; value] projection, so
 alike (for isotropic rows E|W e|^2 is proportional to |W|_F^2). The key is RMS-normed before the gate and the value
 is used as it is, so neither output's raw scale is the right weight; the proxy picks between the two.
 
-Subcommands (box only; the rounding on the GPU, formats/gpu_lut.round_tensor):
-    selftest                                       round trip of each row format; GPTQ beats RTN on its objective
+Subcommands (GPU rounding requires Apple Silicon MLX via formats/gpu_lut.round_tensor; `table` and `assemble` run on CPU):
+    selftest                                       round trip of each row format; GPTQ beats RTN on its objective (GPU/MLX)
     proxy    --src BF16 --calib X.npy --seqs a:b   held-out output error of RTN vs GPTQ on calibration n-grams, per
-             [--gram G] [--formats hint4l,hint4xl] format (and HINT4XL against HINT4L when both run)
-    convert  --src BF16 --out ARTIFACT [--gram G] [--format F]   the whole table -> ARTIFACT (8 files + marker +
-             report); defaults --gram balanced --format hint4xl, the published table's settings (rebuild only: the
-             standard recipe assembles the published table, README.md "Standard recipe")
-    expand   --artifact A --pack PACK --dst NEW    NEW = PACK with the table decoded to BF16 inside it (large; for measuring
-                                                   a new row format on an engine that cannot read it yet)
-    assemble --pack PACK --artifact A --dst NEW    NEW = PACK with the table replaced (hard links, no copies)
-    table    --artifact A --dst TABLEDIR --repo ID the table as its own directory (its own HF repo): the artifact's files
-                                                   (hard links), their index, and ple_ngram_table.json (format, rows,
-                                                   files); prints the manifest's sha256
-    assemble --pack PACK --table TABLEDIR --dst NEW  NEW = PACK without the table: config.json names TABLEDIR's repo, its
-             [--expect-sha256 SHA]                 directory name and the manifest's sha256 (ple_ngram_table), and its
-                                                   format (ple_ngram_quant); the plugin finds the table next to NEW.
-                                                   --expect-sha256: a manifest with another sha256 is refused, and
-                                                   nothing is written
+             [--gram G] [--formats hint4l,hint4xl] format (GPU/MLX)
+    convert  --src BF16 --out ARTIFACT [--gram G] [--format F]   quantize the full table -> ARTIFACT (8 files + marker +
+             report); defaults --gram balanced --format hint4xl (use --format hint4v2 for table-free HINT4 v2) (GPU/MLX)
+    expand   --artifact A --pack PACK --dst NEW    NEW = PACK with the table decoded to BF16 inside it (GPU/MLX)
+    assemble --pack PACK --artifact A --dst NEW    NEW = PACK with the table replaced (hard links, CPU)
+    table    --artifact A --dst TABLEDIR --repo ID package the table as its own directory with ple_ngram_table.json (CPU)
+    assemble --pack PACK --table TABLEDIR --dst NEW  attach TABLEDIR beside NEW and record its manifest sha256 in
+             [--expect-sha256 SHA]                   config.json; refuses mismatched --expect-sha256 before writing (CPU)
 """
 
 from __future__ import annotations
@@ -63,14 +56,25 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-import numpy as np
+try:
+    import numpy as np
+except ModuleNotFoundError as exc:
+    raise SystemExit(
+        f"Missing required dependency ({exc}). Install requirements first:\n"
+        f"  pip install -r {Path(__file__).resolve().parent / 'requirements.txt'}"
+    ) from None
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from format_records import NGRAM_SHARD_MARK as SHARD_MARK  # noqa: E402
+from format_records import NGRAM_TABLE_MANIFEST as TABLE_MANIFEST  # noqa: E402
+from format_records import pack_headers, write_format_records  # noqa: E402
 from formats.block_lut import HINT4_LUT_G16, _get_sym_pos_tables, nearest_level_tables  # noqa: E402
 from formats.common import bf16_round  # noqa: E402
-from formats.gpu_lut import RoundForm, round_tensor  # noqa: E402
+from formats.gpu_lut import RoundForm, is_gpu_available, round_tensor  # noqa: E402
 from formats.job_memory import admit, read_range, read_safetensors_header, sha256_file, tensor_bill  # noqa: E402
+from formats.staging import atomic_write_text  # noqa: E402
+from formats.mlx_f32 import mx as _mx  # noqa: E402
 
 ROW = 128
 GROUP = 16
@@ -79,7 +83,6 @@ DAMP = 0.01
 ALPHAS = (0.82, 0.88, 0.94, 1.00, 1.06, 1.12)  # pack_lut_gptq_b256f's start-scale search
 M8_ALPHAS = (0.94, 1.00, 1.06)  # the 256-row table: each assign tries 16x the rows; the sweep and the refit still run
 RTN_ALPHAS = (0.90, 1.00, 1.10)  # quantize_hint4l.py's RTN default (round_settings), two passes
-SHARD_MARK = ".ple.ple_embedding.ngram_embedding.shard_"
 ART_FILES = 8
 CHUNK = 16384
 
@@ -231,6 +234,9 @@ def gptq_rows_gpu(w: np.ndarray, gram: np.ndarray, fmt: Fmt) -> np.ndarray:
     return fmt.pack(idx, sel, sc)
 
 
+_DEFAULT_GPTQ_ROWS_GPU = gptq_rows_gpu
+
+
 def row_objective(w: np.ndarray, v: np.ndarray, gram: np.ndarray) -> np.ndarray:
     d = np.asarray(v, dtype=np.float64) - np.asarray(w, dtype=np.float64)
     return np.einsum("rk,rk->r", d @ gram, d)
@@ -243,7 +249,10 @@ def row_objective(w: np.ndarray, v: np.ndarray, gram: np.ndarray) -> np.ndarray:
 class Source:
     def __init__(self, src: Path):
         self.src = src
-        self.wm = json.loads((src / "model.safetensors.index.json").read_text())["weight_map"]
+        idx_path = src / "model.safetensors.index.json"
+        if not idx_path.is_file():
+            raise SystemExit(f"STOP {src}: missing model.safetensors.index.json")
+        self.wm = json.loads(idx_path.read_text())["weight_map"]
         shards = {}
         for k, fname in self.wm.items():
             if SHARD_MARK in k and k.endswith(".weight"):
@@ -353,6 +362,11 @@ def ngram_rows(tokens: np.ndarray, mult: np.ndarray, vocab: np.ndarray, offs: np
 
 
 def cmd_selftest(_args) -> int:
+    if not is_gpu_available():
+        raise SystemExit(
+            "selftest requires an Apple Silicon Metal GPU with MLX installed "
+            "(pip install -r tools/quantize/requirements.txt)."
+        )
     from tests.reference.ngram_ref import rtn_rows  # RTN, the comparison arm (a check, not the table's rounder)
 
     ok = True
@@ -419,6 +433,11 @@ def _proxy_head(args):
 
 
 def cmd_proxy(args) -> int:
+    if not is_gpu_available():
+        raise SystemExit(
+            "proxy requires an Apple Silicon Metal GPU with MLX installed "
+            "(pip install -r tools/quantize/requirements.txt)."
+        )
     keys = tuple(args.formats.split(","))
     for k in keys:
         fmt_of(k)
@@ -509,8 +528,7 @@ def cmd_proxy(args) -> int:
               f"row dGd GPTQ {o['gptq']:.4e} RTN {o['rtn']:.4e}; GPTQ {out['gptq_rows_per_s'][k]:.0f} rows/s "
               f"on the GPU, full table {src.rows} rows ~ {src.rows / out['gptq_rows_per_s'][k] / 3600:.2f} hours")
     if set(keys) >= {"hint4l", "hint4xl"}:
-        # HINT4XL against HINT4L (both GPTQ on this Gram). "Clearly lower" (the coordinator for David 2026-12-12: "if
-        # HINT4XL's error isn't clearly lower than HINT4L's, stop"): key, value and normed key each at most 0.95 of HINT4L's.
+        # HINT4XL against HINT4L (both GPTQ on this Gram): require <= 0.95 relative error on key, value, and keynorm.
         xl = {m: rel["gptq-hint4xl"][m] / rel["gptq-hint4l"][m] for m in metrics}
         clear = all(xl[m] <= 0.95 for m in ("key", "value", "keynorm"))
         out["hint4xl_over_hint4l"] = xl
@@ -560,7 +578,7 @@ def _convert_shard(i: int, dst_file: str, data_off: int, work: str, src: "Source
     out.flush()
     del out
     st = dict(seconds=time.time() - t0, obj_q=obj_q, obj_w=obj_w)
-    done.write_text(json.dumps(st))
+    atomic_write_text(done, json.dumps(st))
     return i, st
 
 
@@ -589,7 +607,39 @@ def _layout(src: Source, fmt: Fmt) -> Tuple[Dict[str, str], Dict[str, List[Tuple
     return idx, files
 
 
+def _convert_spec(args, src: Source, fmt: Fmt, n_heads: int, grams: List[np.ndarray]) -> Dict:
+    """Canonical settings + source digest written into work/convert_spec.json so a resume with different
+    settings or a different source checkpoint fails closed before touching any shard or marker."""
+    g_h = hashlib.sha256()
+    for g in grams:
+        g_h.update(np.ascontiguousarray(g, dtype=np.float64).tobytes())
+    idx_path = args.src / "model.safetensors.index.json"
+    spec = {
+        "format": fmt.key,
+        "format_name": fmt.name,
+        "row_bytes": fmt.row_bytes,
+        "lut_sha256": fmt.marker()["lut_sha256"],
+        "gram": args.gram,
+        "damp": DAMP,
+        "alphas": list(fmt.alphas),
+        "rows": src.rows,
+        "shards": len(src.names),
+        "n_heads": n_heads,
+        "source_config_sha256": sha256_file(args.src / "config.json"),
+        "source_index_sha256": sha256_file(idx_path) if idx_path.exists() else None,
+        "grams_sha256": g_h.hexdigest(),
+    }
+    spec["digest"] = hashlib.sha256(json.dumps(spec, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return spec
+
+
 def cmd_convert(args) -> int:
+    if gptq_rows_gpu is _DEFAULT_GPTQ_ROWS_GPU and not is_gpu_available():
+        raise SystemExit(
+            "convert requires an Apple Silicon Metal GPU with MLX installed "
+            "(pip install -r tools/quantize/requirements.txt). "
+            "Use `table` or `assemble` on CPU-only machines."
+        )
     src = Source(args.src)
     admit(tensor_bill((CHUNK, ROW), ROW) + 3 * int(src.shard_rows.max()) * ROW * 2, f"ple n-gram convert {args.out}")
     cfg = json.loads((args.src / "config.json").read_text())
@@ -599,8 +649,36 @@ def cmd_convert(args) -> int:
     grams = head_grams(wk, wv, n_heads, args.gram)
     fmt = fmt_of(args.format)
     out = args.out
+    if out.resolve() == args.src.resolve():
+        raise SystemExit(f"STOP: --out ({out}) must not be the same directory as --src ({args.src})")
     work = out / "work"
-    work.mkdir(parents=True, exist_ok=True)
+    spec = _convert_spec(args, src, fmt, n_heads, grams)
+    spec_path = work / "convert_spec.json"
+    if spec_path.exists():
+        try:
+            prev = json.loads(spec_path.read_text())
+        except (OSError, ValueError) as e:
+            raise SystemExit(f"STOP {out}: unreadable {spec_path} ({e}); use a fresh --out") from None
+        if not isinstance(prev, dict) or prev.get("digest") != spec["digest"]:
+            diffs = [
+                f"{k}: existing={prev.get(k) if isinstance(prev, dict) else None!r} != requested={spec[k]!r}"
+                for k in sorted(spec)
+                if k != "digest" and (not isinstance(prev, dict) or prev.get(k) != spec[k])
+            ]
+            raise SystemExit(
+                f"STOP {out}: resume settings mismatch ({'; '.join(diffs) or 'digest mismatch'}); use a fresh --out"
+            )
+    else:
+        has_prior = (
+            (work.exists() and any(work.glob("shard_*.done")))
+            or (out.exists() and (any(out.glob("model-ple-ngram-*.safetensors")) or (out / "ple_ngram_quant.json").exists()))
+        )
+        if has_prior:
+            raise SystemExit(
+                f"STOP {out}: existing unlabelled conversion files without work/convert_spec.json; use a fresh --out"
+            )
+        work.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(spec_path, json.dumps(spec, indent=1, sort_keys=True) + "\n")
     art_index, files = _layout(src, fmt)
     tasks = []
     for fname, items in files.items():
@@ -679,9 +757,6 @@ def verify_artifact(out: Path, src: Source, fmt: Fmt, sample: int = 2048) -> Non
 # assemble
 
 
-TABLE_MANIFEST = "ple_ngram_table.json"
-
-
 def cmd_table(args) -> int:
     art, dst = args.artifact, args.dst
     if dst.exists():
@@ -720,7 +795,10 @@ def cmd_assemble(args) -> int:
     if expect is not None and args.table is None:
         raise SystemExit(f"STOP --expect-sha256 checks the {TABLE_MANIFEST} of --table; --artifact has no manifest")
     if args.table is not None:
-        raw = (args.table / TABLE_MANIFEST).read_bytes()
+        manifest_path = args.table / TABLE_MANIFEST
+        if not manifest_path.is_file():
+            raise SystemExit(f"STOP {args.table}: missing {TABLE_MANIFEST}")
+        raw = manifest_path.read_bytes()
         got = hashlib.sha256(raw).hexdigest()
         if expect is not None and got != expect.strip().lower():
             raise SystemExit(f"STOP {args.table / TABLE_MANIFEST} sha256 {got}, --expect-sha256 {expect}: refused "
@@ -809,9 +887,8 @@ def cmd_assemble(args) -> int:
     out_index["weight_map"] = dict(sorted(new_wm.items()))
     (dst / "model.safetensors.index.json").write_text(json.dumps(out_index, indent=2))
     cfg = json.loads((pack / "config.json").read_text())
-    cfg["ple_ngram_quant"] = marker
-    if ext is not None:
-        cfg["ple_ngram_table"] = ext
+    cfg, _notes = write_format_records(cfg, pack_headers(dst, new_wm), {"ple_ngram": {"record": marker, "table": ext}},
+                                       args.table)
     (dst / "config.json").write_text(json.dumps(cfg, indent=2))
     where = (f"table beside it: {ext['dir']} ({ext['repo']}, {TABLE_MANIFEST} sha256 {ext['sha256'][:16]})" if ext
              else f"table files {sorted(set(art_idx.values()))[0]}..")
@@ -820,7 +897,12 @@ def cmd_assemble(args) -> int:
 
 
 def cmd_expand(args) -> int:
-    import mlx.core as mx
+    mx = _mx
+    if mx is None or not is_gpu_available():
+        raise SystemExit(
+            "expand requires an Apple Silicon Metal GPU with MLX installed "
+            "(pip install -r tools/quantize/requirements.txt)."
+        )
 
     art, pack, dst = args.artifact, args.pack, args.dst
     if dst.exists():
@@ -872,9 +954,7 @@ def cmd_expand(args) -> int:
                 wm["weight_map"][k] = out_name
         mx.clear_cache()
         print(f"[expand] {out_name} {off / 1e9:.2f} GB", flush=True)
-    for k in ("ple_ngram_table", "ple_ngram_quant"):
-        cfg.pop(k, None)
-    cfg["ple_ngram_expanded_from"] = marker
+    cfg, _notes = write_format_records(cfg, pack_headers(dst, wm["weight_map"]), {"ple_ngram": {"record": None, "origin": marker}})
     wm["weight_map"] = dict(sorted(wm["weight_map"].items()))
     (dst / "model.safetensors.index.json").write_text(json.dumps(wm, indent=2))
     (dst / "config.json").write_text(json.dumps(cfg, indent=2))
@@ -887,37 +967,37 @@ def build_parser() -> argparse.ArgumentParser:
     convert's defaults are the published table's settings: --gram balanced, --format hint4xl."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("selftest")
-    p = sub.add_parser("proxy")
-    p.add_argument("--src", type=Path, required=True)
-    p.add_argument("--calib", type=Path, required=True)
-    p.add_argument("--seqs", default="2016:2048")
-    p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--gram", choices=GRAMS, default="balanced")
-    p.add_argument("--formats", default="hint4l,hint4xl")
-    p = sub.add_parser("convert")
-    p.add_argument("--src", type=Path, required=True)
-    p.add_argument("--source-name", help="the checkpoint's public name for the marker (default: the --src path)")
-    p.add_argument("--out", type=Path, required=True)
+    sub.add_parser("selftest", help="Verify round-trip decode and GPTQ vs RTN objective on all row formats (GPU/MLX)")
+    p = sub.add_parser("proxy", help="Evaluate held-out PLE output error across candidate row formats (GPU/MLX)")
+    p.add_argument("--src", type=Path, required=True, help="16-bit BF16 Qwen4 source checkpoint directory")
+    p.add_argument("--calib", type=Path, required=True, help="2D int32/int64 .npy calibration token-ID file")
+    p.add_argument("--seqs", default="2016:2048", help="Held-out sequence slice start:end (default: 2016:2048)")
+    p.add_argument("--out", type=Path, required=True, help="Output directory for proxy.json")
+    p.add_argument("--gram", choices=GRAMS, default="balanced", help="Projection Gram weighting (default: balanced)")
+    p.add_argument("--formats", default="hint4l,hint4xl", help="Comma-separated formats to evaluate (default: hint4l,hint4xl)")
+    p = sub.add_parser("convert", help="Quantize the full PLE n-gram table into an 8-file artifact (GPU/MLX)")
+    p.add_argument("--src", type=Path, required=True, help="16-bit BF16 Qwen4 source checkpoint directory")
+    p.add_argument("--source-name", help="Public checkpoint name recorded in the marker (default: --src path)")
+    p.add_argument("--out", type=Path, required=True, help="Output artifact directory (supports resumable shards)")
     p.add_argument("--gram", choices=GRAMS, default="balanced",
-                   help="default balanced, the published table's (OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL)")
+                   help="Projection Gram weighting (default: balanced)")
     p.add_argument("--format", choices=FORMAT_KEYS, default="hint4xl",
-                   help="default hint4xl, the published table's")
-    p = sub.add_parser("assemble")
-    p.add_argument("--pack", type=Path, required=True)
-    p.add_argument("--artifact", type=Path)
-    p.add_argument("--table", type=Path)
+                   help="Row format: hint4l (72 B/row), hint4xl (76 B/row, default), or hint4v2 (76 B/row, table-free)")
+    p = sub.add_parser("assemble", help="Attach a quantized PLE table directory or artifact to a pack (CPU)")
+    p.add_argument("--pack", type=Path, required=True, help="Input quantized pack directory")
+    p.add_argument("--artifact", type=Path, help="Converted artifact directory (embeds table files inside --dst)")
+    p.add_argument("--table", type=Path, help="Standalone table directory from `table` (placed beside --dst)")
     p.add_argument("--expect-sha256", default=None,
-                   help=f"with --table: the sha256 the table's {TABLE_MANIFEST} must have; any other is refused before "
-                        "anything is written")
-    p.add_argument("--dst", type=Path, required=True)
-    p = sub.add_parser("expand")
-    for x in ("artifact", "pack", "dst"):
-        p.add_argument(f"--{x}", type=Path, required=True)
-    p = sub.add_parser("table")
-    p.add_argument("--artifact", type=Path, required=True)
-    p.add_argument("--dst", type=Path, required=True)
-    p.add_argument("--repo", required=True)
+                   help=f"With --table: required sha256 of {TABLE_MANIFEST}; mismatches are refused before writing")
+    p.add_argument("--dst", type=Path, required=True, help="Destination pack directory (must not exist)")
+    p = sub.add_parser("expand", help="Decode a quantized PLE n-gram artifact back to BF16 inside a pack (GPU/MLX)")
+    p.add_argument("--artifact", type=Path, required=True, help="Converted PLE n-gram artifact directory")
+    p.add_argument("--pack", type=Path, required=True, help="Pack directory whose table lies beside it")
+    p.add_argument("--dst", type=Path, required=True, help="Destination pack directory with BF16 PLE shards (must not exist)")
+    p = sub.add_parser("table", help="Package a converted artifact into a publishable table directory + manifest (CPU)")
+    p.add_argument("--artifact", type=Path, required=True, help="Converted PLE n-gram artifact directory")
+    p.add_argument("--dst", type=Path, required=True, help="Destination standalone table directory (must not exist)")
+    p.add_argument("--repo", required=True, help="HuggingFace repo ID recorded in ple_ngram_table.json")
     return ap
 
 

@@ -24,19 +24,20 @@ from .block_lut import (
 
 # Width-matched initial scale factor (Gaussian Lloyd-Max max-level / 127); bits == 4 is LM16_SIGMA_SCALE bit-for-bit.
 HINT_SIGMA_SCALE: Dict[int, float] = {
+    2: 1.5104 / 127.0,
     3: 2.152 / 127.0,
     4: LM16_SIGMA_SCALE,
     5: 3.263 / 127.0,
     6: 3.750 / 127.0,
 }
 
-_LEVELS_TO_BITS: Dict[int, int] = {8: 3, 16: 4, 32: 5, 64: 6}
-_HINT_FMT_BITS: Dict[str, int] = {"hint3": 3, "hint4": 4, "hint5": 5, "hint6": 6}
+_LEVELS_TO_BITS: Dict[int, int] = {4: 2, 8: 3, 16: 4, 32: 5, 64: 6}
+_HINT_FMT_BITS: Dict[str, int] = {"hint2": 2, "hint3": 3, "hint4": 4, "hint5": 5, "hint6": 6}
 
 
 def _lut_bits(lut_i8: np.ndarray) -> int:
     if lut_i8.ndim != 2 or int(lut_i8.shape[1]) not in _LEVELS_TO_BITS:
-        raise ValueError(f"LUT shape {list(lut_i8.shape)} must be [N_LUT, 2**bits] with bits in {{3, 4, 5, 6}}")
+        raise ValueError(f"LUT shape {list(lut_i8.shape)} must be [N_LUT, 2**bits] with bits in {{2, 3, 4, 5, 6}}")
     return _LEVELS_TO_BITS[int(lut_i8.shape[1])]
 
 
@@ -104,7 +105,10 @@ def is_gpu_available() -> bool:
 
 def _require_gpu():
     if not is_gpu_available():
-        raise RuntimeError("MLX Metal GPU is not available (run under a Python with MLX on Apple silicon)")
+        raise RuntimeError(
+            "MLX Metal GPU is not available. GPU quantization requires macOS on Apple Silicon "
+            "with MLX installed (pip install -r tools/quantize/requirements.txt)."
+        )
     check_f32_matmul()
 
 
@@ -383,7 +387,7 @@ def _hint8_gptq_sweep_gpu(Wp, R: np.ndarray, blk: np.ndarray, s_t, inv_t, chunk:
     later outer block when that block starts (left-looking: one [outer, rows] update per earlier block). Every buffer
     is [outer, rows] or smaller and the same sizes recur in every outer block, so MLX's cache reuses them: a shrinking
     buffer per chunk (the form before) left a new size each time and held about 965 GiB of freed buffers on a
-    262,144-row head (the m2 panic, 2026-12-20). Returns the codes [n, rows] int8 in processing order (an MLX array)."""
+    262,144-row head. Returns the codes [n, rows] int8 in processing order (an MLX array)."""
     n = Wp.shape[0]
     Rf = R.astype(mx.float32) if isinstance(R, mx.array) else mx.array(np.asarray(R, dtype=np.float32))
     lo, hi = mx.array(-127.0, dtype=mx.float32), mx.array(127.0, dtype=mx.float32)
@@ -499,8 +503,9 @@ def _get_init_scales_kernel(return_assign: bool):
     constexpr uint W_PER_LANE = OUTER_BLK / 32;
     constexpr uint N_SUB = OUTER_BLK / GROUP_SIZE;
     constexpr uint LANES_PER_SB = GROUP_SIZE / W_PER_LANE;
-    static_assert(BITS >= 3 && BITS <= 6 && N_LEVELS == (1u << BITS), "width");
+    static_assert(BITS >= 2 && BITS <= 6 && N_LEVELS == (1u << BITS), "width");
     constexpr float SIGMA_SCALE =
+        (BITS == 2) ? {HINT_SIGMA_SCALE[2]:.12f}f :
         (BITS == 3) ? {HINT_SIGMA_SCALE[3]:.12f}f :
         (BITS == 4) ? {HINT_SIGMA_SCALE[4]:.12f}f :
         (BITS == 5) ? {HINT_SIGMA_SCALE[5]:.12f}f :
@@ -668,7 +673,7 @@ def _get_ldlq_sweep_kernel(write_err: bool):
     constexpr uint N_SUB = OUTER_BLK / GROUP_SIZE;
     constexpr uint LANES_PER_SB = GROUP_SIZE / W_PER_LANE;
     static_assert(LANES_PER_SB >= 1 && LANES_PER_SB <= 8 && LANES_PER_SB * W_PER_LANE == GROUP_SIZE, "chunk shape");
-    static_assert(BITS >= 3 && BITS <= 6 && N_LEVELS == (1u << BITS), "width");
+    static_assert(BITS >= 2 && BITS <= 6 && N_LEVELS == (1u << BITS), "width");
 
     uint lane = thread_index_in_simdgroup;
     uint r_loc = thread_position_in_grid.y;
@@ -815,7 +820,7 @@ def _get_cd_kernel(write_dw: bool):
     constexpr uint N_SUB = OUTER_BLK / GROUP_SIZE;
     constexpr uint LANES_PER_SB = GROUP_SIZE / W_PER_LANE;
     static_assert(LANES_PER_SB >= 1 && LANES_PER_SB <= 8 && LANES_PER_SB * W_PER_LANE == GROUP_SIZE, "chunk shape");
-    static_assert(BITS >= 3 && BITS <= 6 && N_LEVELS == (1u << BITS), "width");
+    static_assert(BITS >= 2 && BITS <= 6 && N_LEVELS == (1u << BITS), "width");
 
     uint lane = thread_index_in_simdgroup;
     uint sg_id = thread_position_in_threadgroup.y;
@@ -1359,7 +1364,9 @@ def pack_codes_b256_plane_gpu(codes_mx, bits: int):
     lead = arr.shape[:-1]
     n_blk = arr.shape[-1] // 256
     c = arr.astype(mx.uint8).reshape(*lead, n_blk, 16, 16)
-    if bits == 4:
+    if bits == 2:
+        out = _pack_2b_pair_interleaved_mx(mx.bitwise_and(c, mx.array(0x03, dtype=mx.uint8)))
+    elif bits == 4:
         out = _pack_4b_nibble_mx(mx.bitwise_and(c, mx.array(0x0F, dtype=mx.uint8)))
     elif bits == 3:
         lo = _pack_2b_pair_interleaved_mx(mx.bitwise_and(c, mx.array(0x03, dtype=mx.uint8)))
@@ -1388,7 +1395,9 @@ def unpack_codes_b256_plane_gpu(packed_mx, bits: int):
     lead = arr.shape[:-1]
     n_blk = arr.shape[-1] // blk_bytes
     blk = arr.astype(mx.uint8).reshape(*lead, n_blk, blk_bytes)
-    if bits == 4:
+    if bits == 2:
+        codes = _unpack_2b_pair_interleaved_mx(blk)
+    elif bits == 4:
         codes = _unpack_4b_nibble_mx(blk)
     elif bits == 3:
         lo = _unpack_2b_pair_interleaved_mx(blk[..., :64])
@@ -1447,7 +1456,17 @@ def _pack_outputs_on_gpu(
         )
 
     n_sub = outer_blk // group_size
-    if n_lut > 16:
+    if n_lut == 32 and group_size == 8 and outer_blk == 256:
+        # HINT2 G8 4s x 8d (5-bit selector/8w -> split-plane 20 B/256w: lo[0..16) u4 nibbles || hi[16..20) u32 LE mask).
+        m_dtype_np = np.uint8
+        s = m_mx.reshape(rows, n_blk, 32).astype(mx.uint8)
+        lo_p = mx.bitwise_and(s, mx.array(0x0F, dtype=mx.uint8)).reshape(rows, n_blk, 16, 2)
+        lo = mx.bitwise_or(lo_p[..., 0], mx.left_shift(lo_p[..., 1], mx.array(4, dtype=mx.uint8)))
+        hi_b = mx.bitwise_and(mx.right_shift(s, mx.array(4, dtype=mx.uint8)), mx.array(1, dtype=mx.uint8)).reshape(rows, n_blk, 4, 8)
+        sh = mx.arange(8, dtype=mx.uint8)[None, None, None, :]
+        hi = mx.sum(mx.left_shift(hi_b, sh), axis=-1).astype(mx.uint8)
+        msc_bm_mx = mx.transpose(mx.concatenate([lo, hi], axis=-1).reshape(rows, n_blk * 20))
+    elif n_lut > 16:
         m_dtype_np = np.uint8
         msc_bm_mx = mx.transpose(m_mx.reshape(rows, n_blk * n_sub).astype(mx.uint8))
     elif group_size == 8 and outer_blk == 256:
@@ -1620,7 +1639,7 @@ def gpu_gptq_sweep(
             c0, c1 = c * outer_blk, (c + 1) * outer_blk
             # GPTQ's lazy batch, left-looking: chunk c's targets take each earlier chunk's errors through R in one
             # f32 matmul each, every buffer [rows, 256] (a shrinking trailing buffer per chunk left MLX's cache a new
-            # size each time: the m2 panic's pattern)
+            # size each time, exhausting Metal buffer cache)
             t_c = W3[:, :, c0:c1]
             for j, e_j in enumerate(errs):
                 t_c = t_c - mx.matmul(e_j, R[:, j * outer_blk:(j + 1) * outer_blk, c0:c1])
@@ -1866,7 +1885,10 @@ def _dispatch_chunked_2d(
     n_blk = K // outer_blk
     n_lut = int(lut_i8.shape[0])
     packed_k = (K * bits) // 8
-    if (not is_g16b) and n_lut > 16:
+    if (not is_g16b) and n_lut == 32 and group_size == 8 and outer_blk == 256:
+        n_ms = n_blk * 20
+        m_dtype = np.uint8
+    elif (not is_g16b) and n_lut > 16:
         n_ms = K // group_size
         m_dtype = np.uint8
     else:
@@ -2000,7 +2022,10 @@ def pack_lut_moe_gpu(
     n_lut = int(lut_i8.shape[0])
     bits = _lut_bits(lut_i8)
     packed_k = (K * bits) // 8
-    if n_lut > 16:
+    if n_lut == 32 and group_size == 8 and outer_blk == 256:
+        n_ms = n_blk * 20
+        m_dtype = np.uint8
+    elif n_lut > 16:
         n_ms = n_blk * n_sub
         m_dtype = np.uint8
     else:

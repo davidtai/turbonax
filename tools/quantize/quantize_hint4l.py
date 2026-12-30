@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Streaming safetensors quantizer for hybrid HINT8-trunk + HINT4-expert checkpoints.
 
-Defaults (the standard HINT4L recipe, README.md "Standard recipe"; convert_settings is the one owner):
+Defaults (the legacy v1 HINT4L recipe, README.md "Workflow A"; convert_settings is the one owner):
   - Trunk linears (attention, dense MLP, shared_expert, hc, ple, lm_head): HINT8 (I8-H256-B256F / RF)
   - MoE experts (3D stacked or 2D per-expert): HINT4L (L4G16-H256-B256F, 4.375 bpw)
   - --hessians is required: GPTQ on collect_h1.py's Hessians, 3 start-scale alphas, 2 passes, 2 rounds of coordinate
@@ -13,9 +13,9 @@ Defaults (the standard HINT4L recipe, README.md "Standard recipe"; convert_setti
   - Expert banks with --hessians: each expert is rounded on its own H by default (resolve_bank_hessian: the collector's
     per-expert files, with the bank H for experts below --min-expert-tokens, every fallback counted in
     hint4l_report.json); a shared bank H is refused unless --shared-bank-hessian (warned, recorded in the report);
-    shrinkage toward the bank H is off unless --expert-h-shrink. README.md, "GPTQ Hessians for expert banks".
+    shrinkage toward the bank H is off unless --expert-h-shrink. README.md, "Workflow C".
   - Rounding: --rounding gptq (default: GPTQ/LDLQ with --hessians, RTN with --no-hessians) or --rounding yaqa --sketch <dir>
-    (YAQA, formats/yaqa.py: two-sided LDLQ on a Kronecker-factored Hessian sketched by yaqa_sketch.py).
+    (YAQA, formats/yaqa.py: two-sided LDLQ on a Kronecker-factored Hessian from an external sketch store).
     --rounding gptq --sketch <dir> is GPTQ with the sketch's own H1 (sum x^T x on the same tokens, per expert).
     A sketch rounds the expert tensors only (formats/yaqa_gpu.py, 256-block or full input factors); the HINT8 trunk is
     the F quantizer (docs/formats/hint8.md), its scale a / 127 correctly rounded.
@@ -36,7 +36,13 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import numpy as np
+try:
+    import numpy as np
+except ModuleNotFoundError as exc:
+    raise SystemExit(
+        f"Missing required dependency ({exc}). Install requirements first:\n"
+        f"  pip install -r {Path(__file__).resolve().parent / 'requirements.txt'}"
+    ) from None
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -55,9 +61,11 @@ from formats.block_lut import (
 from formats.common import eval_metrics, rotate_h256
 from formats.yaqa import SketchStore
 import hint_spec
+from format_records import format_layout, is_mtp_tensor, layer_index as _layer_idx_of, pack_headers, write_format_records
 from formats.gpu_lut import RoundForm, YaqaFactors, is_gpu_available, rotate_h256_gpu, round_tensor
 from formats.job_memory import admit, read_file, read_npy, read_range, tensor_bill
 from formats.job_memory import read_safetensors_header as read_safetensors_header_nocache
+from formats.staging import begin_pack_dir, check_pack_dir, commit_pack_dir
 
 MAX_I8 = np.float32(127.0)
 SCALE_FLOOR = np.float32(1e-20)
@@ -354,11 +362,6 @@ def _parse_layer_set(spec: str) -> set[int]:
     return out
 
 
-def _layer_idx_of(name: str) -> Optional[int]:
-    m = re.search(r"(?:^|\.)layers\.(\d+)\.", name)
-    return int(m.group(1)) if m else None
-
-
 def _hessian_keys(tensor_name: str) -> List[str]:
     """The file stems a tensor's Hessian may be stored under (the collector writes layers.N.mlp.experts.<proj>)."""
     base = base_name_of(tensor_name)
@@ -507,11 +510,6 @@ def resolve_bank_hessian(
 RTN_WITHOUT_HESSIAN = ("none", "mtp", "any")
 
 
-def is_mtp_tensor(name: str) -> bool:
-    """True for a tensor of the MTP head (the names _hessian_keys keeps apart from the trunk's layers.N)."""
-    return "mtp." in name
-
-
 def tensor_hessian(
     hessians_path: Optional[Path], npz_cache: Optional[Dict[str, np.ndarray]], k: str, kind: str, sh: List[int], *,
     shared_bank_hessian: bool, min_expert_tokens: Optional[int], expert_h_shrink: bool,
@@ -576,7 +574,7 @@ def discover_shards(src: Path) -> Tuple[Path, List[str], Dict[str, str], bool]:
 def target_bpw(fmt: str, k: int) -> float:
     if fmt == "hint4l-g8":
         return 4.625
-    if fmt in ("hint4l-g16b", "hint4l-g16-m6"):
+    if fmt == "hint4l-g16b":
         return 4.500
     if fmt == "hint4l-g16-m8":
         return 4.625
@@ -646,8 +644,6 @@ def _convert_one_shard(
 
     is_pure_ple = bool(keys) and all(".ngram_embedding.shard_" in k for k in keys)
     if is_pure_ple:
-        if dst_file.exists():
-            dst_file.unlink()
         os.link(src_file, dst_file)
         for k in keys:
             shard_wm[k] = out_fname
@@ -920,7 +916,7 @@ def _tool_commit() -> str:
                                capture_output=True, text=True, check=True).stdout.strip()
         return sha + ("-dirty" if dirty else "")
     except Exception:
-        # an installed copy without .git (a box folder rsynced from a commit) carries the commit in TOOL_COMMIT
+        # an installed copy without .git (a source export) carries the commit in TOOL_COMMIT
         p = Path(here) / "TOOL_COMMIT"
         return p.read_text().strip() if p.exists() else "unknown"
 
@@ -928,16 +924,6 @@ def _tool_commit() -> str:
 # The HINT8 scale rule this tool writes (docs/formats/hint8.md, "Quantization (F)"), on the GPU. Older
 # --gpu packs recorded "gpu": true with a x f32(1/127) scales and no such field; this one tells the two apart.
 HINT8_SCALE_RULE = "s = max(a / 127, f32(1e-20)), correctly rounded f32 division (standard 2.2 rule 4)"
-
-# The standard layout name of each --trunk-format / --expert-format value (README.md, the format table); the marker
-# records it beside the format. A format without a standard name (g16b, g16-m6) and raw record None.
-FORMAT_LAYOUTS = {
-    "hint8": "I8-H256-B256F",
-    "hint4l-g16": "L4G16-H256-B256F",
-    "hint4l-g32": "L4G32-H256-B256F",
-    "hint4l-g16-m8": "L4G16M8-H256-B256F",
-    "hint4l-g8": "L4G8-H256-B256F",
-}
 
 
 def rotated_f32(raw: bytes | memoryview, dt: str, sh: List[int]) -> np.ndarray:
@@ -982,6 +968,10 @@ def round_settings(args: argparse.Namespace, in_memory_sketch: bool = False
         if a.sketch is not None or in_memory_sketch:
             raise ValueError("--sweep-only with a sketch (--sketch or an in-memory sketch store): the sketch rounder "
                              "(yaqa_round_bank) has no sweep-only form; refused")
+        if bool(a.no_hessians):
+            raise ValueError("--sweep-only with --no-hessians: RTN runs no GPTQ sweep; refused")
+        if a.expert_format == "hint4l-g16b" or a.trunk_format == "hint4l-g16b":
+            raise ValueError("--sweep-only with hint4l-g16b (L4G16B): no sweep-only form for L4G16B; refused")
         cd_iters: Optional[int] = None
     else:
         cd_iters = 2 if a.cd_iters is None else int(a.cd_iters)
@@ -1026,6 +1016,8 @@ def convert_settings(args: argparse.Namespace, in_memory_sketch: bool = False) -
     if hessians is None and sketch_use is None and not no_hessians and not bool(a.dry_run):
         raise ValueError("no Hessian source. Refused: the standard recipe rounds by GPTQ on collect_h1.py's Hessians: "
                          "give --hessians <collect_h1.py --out>/h1, or --no-hessians to round RTN (experimental)")
+    if a.lut_npy is not None and a.expert_format != "hint4l-g16-m8":
+        raise ValueError(f"--lut-npy is only valid with --expert-format hint4l-g16-m8 (got {a.expert_format!r})")
     return {
         "src": a.src,
         "dst": a.dst,
@@ -1068,11 +1060,10 @@ def convert_settings(args: argparse.Namespace, in_memory_sketch: bool = False) -
 
 def hint4l_group_lut(fmt: str, lut_npy: Optional[Path]) -> Tuple[int, np.ndarray, str]:
     """(group size, LUT, selector dtype) of a HINT4 format: the one owner, for convert and yaqa_sketch.py group."""
-    if fmt in ("hint4l-g16-m6", "hint4l-g16-m8"):
+    if fmt == "hint4l-g16-m8":
         if lut_npy is None:
             raise ValueError(f"--lut-npy is required for {fmt}")
-        lut = load_m8_lut(lut_npy) if fmt == "hint4l-g16-m8" else np.load(lut_npy).astype(np.int8)
-        return 16, lut, "U8"
+        return 16, load_m8_lut(lut_npy), "U8"
     group_size = 8 if fmt == "hint4l-g8" else (16 if fmt == "hint4l-g16" else 32)
     return group_size, default_lut_for_group(group_size), ("U32" if group_size == 32 else "U64")
 
@@ -1184,6 +1175,33 @@ def convert_peak_bytes(src_root: Path, shards: List[str], by_file: Dict[str, Lis
     return peak + max((os.path.getsize(src_root / f) for f in shards), default=0)
 
 
+def _validate_source_shards(
+    src: Path, src_root: Path, shards: List[str], wm: Dict[str, str], by_file: Dict[str, List[str]]
+) -> None:
+    """Fail closed with named SystemExit on empty weight_map, missing shards/tensors, or truncated shards."""
+    if not wm or not shards:
+        raise SystemExit(f"STOP: source {src} has no tensors (empty weight_map)")
+    for fname in shards:
+        sfile = src_root / fname
+        if not sfile.is_file():
+            raise SystemExit(f"STOP: source shard missing: {fname} (under {src_root})")
+        fsize = sfile.stat().st_size
+        try:
+            hdr, base = read_safetensors_header(sfile)
+        except Exception as e:
+            raise SystemExit(f"STOP: source shard {fname} unreadable or truncated ({e})") from None
+        for k in by_file.get(fname, ()):
+            meta = hdr.get(k)
+            if not isinstance(meta, dict) or "data_offsets" not in meta:
+                raise SystemExit(f"STOP: source tensor {k!r} listed in index is missing from shard {fname}")
+            o0, o1 = meta["data_offsets"]
+            if o0 < 0 or o1 < o0 or base + o1 > fsize:
+                raise SystemExit(
+                    f"STOP: source shard {fname} is truncated for tensor {k!r} "
+                    f"(end {base + o1} > file size {fsize})"
+                )
+
+
 def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None) -> Dict[str, Any]:
     """sketch_store: an in-memory SketchStore (yaqa_sketch.py run) instead of --sketch <dir>; its use must match
     --rounding (yaqa: "yaqa", gptq: "h1"), and the shards then run in this process."""
@@ -1200,6 +1218,7 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
     by_file: Dict[str, List[str]] = {f: [] for f in shards}
     for k, fname in wm.items():
         by_file.setdefault(fname, []).append(k)
+    _validate_source_shards(src, src_root, shards, wm, by_file)
 
     includes = [re.compile(p) for p in include_pats] if include_pats else None
     excludes = [re.compile(p) for p in exclude_pats] if exclude_pats else None
@@ -1231,7 +1250,7 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
         # A sketch-rounded pack holds conforming schema v1 tensors only: every option that breaks a rule is refused.
         refusals = []
         if sketch_path is None and sketch_store is None:
-            refusals.append("--rounding yaqa needs --sketch <dir> (yaqa_sketch.py's output)")
+            refusals.append("--rounding yaqa needs --sketch <dir> (an external YAQA sketch store; see formats/yaqa.py)")
         if hessians is not None:
             refusals.append("--hessians and --sketch are two Hessian sources; give one")
         if emit_as_hint8:
@@ -1300,8 +1319,14 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
 
     if dst is None:
         raise ValueError("--dst is required unless --dry-run or --oracle is set")
+    check_pack_dir(dst, src=src)
+    if (trunk_format != "raw" or expert_format != "raw") and not is_gpu_available():
+        raise SystemExit(
+            "MLX Metal GPU is not available. GPU quantization requires macOS on Apple Silicon with MLX installed "
+            "(pip install -r tools/quantize/requirements.txt). Use --dry-run on CPU-only machines to inspect the plan."
+        )
     admit(convert_peak_bytes(src_root, shards, by_file, st), f"convert {src}")
-    dst.mkdir(parents=True, exist_ok=True)
+    part = begin_pack_dir(dst, src=src)
 
     new_wm: Dict[str, str] = {}
     report_tensors: List[Dict[str, Any]] = []
@@ -1315,7 +1340,7 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
             len(shards),
             fname,
             src_root / fname,
-            dst / (fname if not src.is_file() else "model.safetensors"),
+            part / (fname if not src.is_file() else "model.safetensors"),
             sorted(by_file[fname]),
             expert_format,
             trunk_format,
@@ -1367,7 +1392,7 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
 
 
     if is_sharded:
-        (dst / "model.safetensors.index.json").write_text(
+        (part / "model.safetensors.index.json").write_text(
             json.dumps(
                 {
                     "metadata": {
@@ -1387,11 +1412,6 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
     if cfg_path.exists():
         cfg = json.loads(cfg_path.read_text())
         cfg["hint4l_quant"] = {
-            "trunk_format": trunk_format,
-            "expert_format": expert_format,
-            "trunk_layout": FORMAT_LAYOUTS.get(trunk_format),
-            "expert_layout": FORMAT_LAYOUTS.get(expert_format),
-            "emit_as_hint8": emit_as_hint8,
             "hadamard": 256,
             "block_size": 256,
             "passes": passes,
@@ -1401,7 +1421,6 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
             "gpu": True,
             "hint8_scale": HINT8_SCALE_RULE,
             "tool_commit": _tool_commit(),
-            "counts": counts,
             "rounding": st["rounding_record"],
             "hint8_rounding": hint8_rounding_summary(report_tensors, hessians, hint8_rounding),
         }
@@ -1409,18 +1428,24 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
             cfg["hint4l_quant"]["pack_name"] = st["pack_name"]
         if yaqa_info is not None:
             cfg["hint4l_quant"]["sketch_rounding"] = yaqa_info
-        (dst / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
+        built: Dict[str, Any] = {}
+        for scope, fmt in (("experts", expert_format), ("trunk", trunk_format)):
+            built[scope] = {"format": fmt}
+            if emit_as_hint8 and fmt.startswith("hint4l"):
+                built[scope] = {"format": "hint8", "record": {"format": fmt, "layout": format_layout(fmt, scope)}}
+        if mixed_hint8_layers:
+            built["mixed_layers"] = {
+                _layer_idx_of(t["name"]): "hint8" for t in report_tensors
+                if t["kind"].startswith("expert") and t["format"] == "hint8" and not is_mtp_tensor(t["name"])}
+        cfg, _notes = write_format_records(cfg, pack_headers(part, new_wm), built)
+        (part / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
 
     for name in AUX_COPY_ITEMS:
         sp = src_root / name
-        dp = dst / name
+        dp = part / name
         if sp.is_symlink():
-            if dp.exists() or dp.is_symlink():
-                dp.unlink()
             shutil.copy2(sp, dp, follow_symlinks=False)
         elif sp.is_dir():
-            if dp.exists():
-                shutil.rmtree(dp)
             shutil.copytree(sp, dp)
         elif sp.exists():
             shutil.copy2(sp, dp)
@@ -1446,7 +1471,8 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
         "elapsed_sec": round(time.perf_counter() - t0, 3),
         "tensors": report_tensors,
     }
-    (dst / "hint4l_report.json").write_text(json.dumps(report, indent=2) + "\n")
+    (part / "hint4l_report.json").write_text(json.dumps(report, indent=2) + "\n")
+    commit_pack_dir(part, dst)
     return report
 
 
@@ -1463,7 +1489,8 @@ ORACLE_SHARDS = ("model-00001-of-00002.safetensors", "model-00002-of-00002.safet
 def oracle_checkpoint(src_dir: Path, rng: np.random.Generator) -> Dict[str, np.ndarray]:
     """The oracle's synthetic 16-bit checkpoint, written into src_dir (which must exist): two BF16 shards
     (ORACLE_SHARDS), the index and a config.json. Shard 1: a trunk q_proj [64, 512], a K = 300 tensor (skipped), a norm
-    and lm_head [128, 512]; shard 2: a stacked expert bank gate_up_proj [4, 32, 512] and a 2-D expert w1 [32, 512].
+    and lm_head [128, 512]; shard 2: a stacked expert bank gate_up_proj [4, 32, 512] in layer 0 and a 2-D expert w1
+    [32, 512] in layer 1 (a layer's experts have one format, and the donor splice replaces only stacked banks).
     Draws from rng in a fixed order; returns the f32 weights by tensor name (before the BF16 rounding). The one
     builder, for run_oracle and tests/standard_recipe_test.py."""
     w_q = rng.normal(0.0, 0.25, (64, 512)).astype(np.float32)
@@ -1482,7 +1509,7 @@ def oracle_checkpoint(src_dir: Path, rng: np.random.Generator) -> Dict[str, np.n
         ],
         shard2: [
             ("model.layers.0.mlp.experts.gate_up_proj", w_exp3d),
-            ("model.layers.0.block_sparse_moe.experts.0.w1.weight", w_exp2d),
+            ("model.layers.1.block_sparse_moe.experts.0.w1.weight", w_exp2d),
         ],
     }
     for shard, tensors in by_shard.items():
@@ -1802,7 +1829,7 @@ def run_oracle() -> int:
         err_g8 = float(np.sum((y_ref8 - Xc_rot @ dequantize_hint8(q_c8, s_c8).T) ** 2))
         assert err_g8 < 0.9 * err_rtn8, f"HINT8 GPTQ output error {err_g8:.4e} not below RTN {err_rtn8:.4e}"
         # The record names source tensors; both pack checks must read an expert bank left at RTN (no H; its source name
-        # has no ".weight", its stored key has) as RTN, through hint_spec.stored_weight_key (ticket 861's C1 stop).
+        # has no ".weight", its stored key has) as RTN, through hint_spec.stored_weight_key.
         import splice_trunk as splice_mod
         sys.path.insert(0, str(Path(__file__).resolve().parent / "tests"))
         import v1_check as v1_mod
@@ -1832,7 +1859,7 @@ def run_oracle() -> int:
             _read_tensor(dst_rtn8e / shard2, "model.layers.0.mlp.experts.gate_up_proj.weight"), "donor: not the HINT8 pack's bank"
         assert _read_tensor(dst_dnbf / shard2, "model.layers.0.mlp.experts.gate_up_proj.weight")[2] == \
             _read_tensor(src_dir / shard2, "model.layers.0.mlp.experts.gate_up_proj")[2], "donor: not the BF16 release's bank"
-        # A bank decoded from a pack (splice_trunk.decode_bank, for alloc_sens.py score): a HINT4L bank is case 1's
+        # A bank decoded from a pack (splice_trunk.decode_bank): a HINT4L bank is case 1's
         # decode, a HINT8 bank its dequantized codes.
         dec4, f4 = splice_mod.decode_bank(splice_mod.Source(dst1), "model.layers.0.mlp.experts.gate_up_proj", None)
         assert f4 == "hint4l-g16" and np.array_equal(dec4, deq_e3d), "decode_bank: HINT4L"
@@ -1937,12 +1964,24 @@ def run_oracle() -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Quantize safetensors weights to hybrid HINT8 trunk + HINT4 experts.")
+    ap = argparse.ArgumentParser(
+        description="Quantize 16-bit safetensors checkpoints to hybrid HINT8 trunk + HINT4 experts (GPU/MLX).",
+        epilog=(
+            "Examples (for new 4-bit or mixed-width packs, build a HINT8 base here and use hint_v2.py for HINT4 v2):\n"
+            "  # Inspect the conversion plan on CPU (no GPU or Hessians required)\n"
+            "  python3 tools/quantize/quantize_hint4l.py --src ./model-bf16 --dry-run\n\n"
+            "  # Full HINT8 base pack (for Workflow B HINT v2 builds or dense models)\n"
+            "  python3 tools/quantize/quantize_hint4l.py --src ./model-bf16 --dst ./pack-hint8 --trunk-format hint8 --expert-format hint8 --no-hessians\n\n"
+            "  # Legacy v1 HINT4L GPTQ build using collected Hessians (prefer hint_v2.py for HINT4 v2)\n"
+            "  python3 tools/quantize/quantize_hint4l.py --src ./model-bf16 --dst ./pack-gptq --hessians ./h1-out/h1"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     ap.add_argument("--src", type=Path, help="Source HF safetensors directory or .safetensors file")
     ap.add_argument("--dst", type=Path, help="Destination output directory")
     ap.add_argument(
         "--expert-format",
-        choices=("hint4l-g8", "hint4l-g16b", "hint4l-g16-m6", "hint4l-g16-m8", "hint4l-g16", "hint4l-g32", "hint8", "raw"),
+        choices=("hint4l-g8", "hint4l-g16b", "hint4l-g16-m8", "hint4l-g16", "hint4l-g32", "hint8", "raw"),
         default="hint4l-g16",
         help="Format for MoE expert weights (default: hint4l-g16)",
     )
@@ -1995,22 +2034,22 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--verify", action=argparse.BooleanOptionalAction, default=True,
                     help="Verify the bit-exact unpack round trip of every quantized tensor (on by default; --no-verify "
                          "skips it)")
-    ap.add_argument("--lut-npy", type=Path, default=None, help="Path to custom int8 LUT .npy for hint4l-g16-m6 or hint4l-g16-m8 (HINT4XL)")
+    ap.add_argument("--lut-npy", type=Path, default=None, help="Path to the HINT4XL (hint4l-g16-m8) int8 LUT .npy")
     ap.add_argument("--rounding", choices=("gptq", "yaqa"), default="gptq",
                     help="gptq: GPTQ/LDLQ with --hessians (the default, the standard recipe), RTN with --no-hessians; "
                          "yaqa: two-sided LDLQ from --sketch "
                          "(opt-in research option: it lost to GPTQ on the held-out Fisher gate, see README)")
     ap.add_argument("--sketch", type=Path, default=None,
-                    help="sketch directory (yaqa_sketch.py collect's --out): with --rounding yaqa its H_I and H_O, "
-                         "with --rounding gptq its H1 (GPTQ on the sketch's own tokens)")
+                    help="external YAQA sketch directory (see formats/yaqa.py): with --rounding yaqa uses H_I and H_O, "
+                         "with --rounding gptq uses the sketch's H1")
     ap.add_argument("--yaqa-row-block", type=int, default=64,
                     help="YAQA output-side block: rows swept together, no feedback inside a block (default 64; 1 is the "
                          "paper's g_x = 1, exact Kronecker LDLQ, an option until measured)")
     ap.add_argument("--yaqa-damp-out", type=float, default=None,
                     help="YAQA H_O damping fraction (default: --gptq-damp)")
     ap.add_argument("--sketch-truncated-ok", action="store_true",
-                    help="accept a TRUNCATED sketch store (yaqa_sketch.py run's crash fallback: down H_O at rank 256): "
-                         "only to restart a quantize; the pack's marker records it")
+                    help="accept a TRUNCATED sketch store (down H_O at rank 256) when restarting a YAQA quantization; "
+                         "recorded in the pack marker")
     ap.add_argument("--oracle", action="store_true", help="Run self-contained end-to-end safetensors + GPTQ oracle")
     return ap
 

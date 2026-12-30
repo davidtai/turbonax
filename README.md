@@ -2,7 +2,7 @@
 
 <a id="what-it-holds"></a>
 
-[Start here](docs/README.md#start-here) · [Kernel catalog](docs/kernels/README.md) · [Mode reference](docs/kernels/modes.md) · [Format specifications](docs/README.md#the-formats) · [Research report](docs/paper/README.md) · [Contributing](CONTRIBUTING.md)
+[Start here](docs/README.md#start-here) · [Kernel catalog](docs/kernels/README.md) · [Mode reference](docs/kernels/modes.md) · [Format specifications](docs/README.md#the-formats) · [Quantizer](tools/quantize/README.md) · [Research report](docs/paper/README.md) · [Contributing](CONTRIBUTING.md)
 
 TurboNAX is a Zig library of composable Metal 4.0 kernel groups (`groups/`) for Apple's M5-class GPUs
 (NAX matrix units), built on Quicksilver. Existing v1 MLX-array consumers stay on tag `v1.0.0` (or their pinned v1 commit).
@@ -12,11 +12,13 @@ it just one row. This difference shapes the choice between matrix multiplication
 multiplication (GEMV). The [walkthrough](docs/README.md#start-here) follows one layer through both cases.
 
 [HINT8](docs/formats/hint8.md) stores signed 8-bit weights. [HINT4](docs/formats/hint4.md) stores 4-bit indices
-and selectors that recover signed 8-bit values from a table. Both use a Hadamard transform to spread large
-values across a block before quantization.
+and selectors that recover signed 8-bit values from a table. The table-free [HINT v2 family](docs/formats/hint-v2.md)
+extends this across 2 to 6 bits (`HINT2–HINT6 v2`, including the locked [HINT4 v2](docs/formats/hint4-v2.md) format)
+using an IEEE-half register formula with zero lookup table. All use a Hadamard transform to spread large values across
+a block before quantization.
 
-For integration, read [Requirements](#requirements), [Using it](#using-it) and [Tests](#tests).
-TurboNAX shares its package layout with [TurboEXL3](https://github.com/davidtai/turboexl3).
+For integration, read [Requirements](#requirements), [Using it](#using-it), [Quantizing checkpoints](#quantizing-checkpoints)
+and [Tests](#tests). TurboNAX shares its package layout with [TurboEXL3](https://github.com/davidtai/turboexl3).
 
 ## Why int8
 
@@ -48,6 +50,23 @@ from `main` after v2 parity; consumers that still need v1 stay on tag `v1.0.0`.
     .hash = "<the hash that zig fetch prints>",
 },
 ```
+
+## Quantizing checkpoints
+
+[`tools/quantize/`](tools/quantize/README.md) ships the Python/MLX quantizer suite for `HINT8`, `HINT4` (`HINT4M`/`HINT4L`/`HINT4XL`),
+and the table-free `HINT2–HINT6 v2` family (including one-pass mixed-width builds such as `HINT4/2`, `HINT5+3`,
+`HINT6+4`, and `--down-bits` projection splits, plus Qwen4 PLE n-gram tables and a CPU-only post-`H256` SQNR shootout):
+
+```bash
+pip install -r tools/quantize/requirements.txt
+# CPU-only: inspect a checkpoint's conversion plan or run the synthetic H256 SQNR shootout
+python3 tools/quantize/quantize_hint4l.py --src /path/to/model-bf16 --dry-run
+python3 tools/quantize/hint_v2_shootout.py
+```
+
+See [tools/quantize/README.md](tools/quantize/README.md) for prerequisites, format selection, end-to-end RTN/GPTQ and
+`HINT v2` workflows, model compatibility, and troubleshooting, and [docs/formats/hint-v2.md](docs/formats/hint-v2.md)
+for the full `HINT2–HINT6 v2` bit-packing and formula specification.
 
 ## The tuning table
 

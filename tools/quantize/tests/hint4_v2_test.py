@@ -6,6 +6,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import hint4_v2 as v2  # noqa: E402
+import hint_v2 as hv2  # noqa: E402
 import quantize_ple_ngram as qn  # noqa: E402
 import splice_trunk as st  # noqa: E402
 from formats.block_lut import HINT4_LUT_G16, unpack_lut_moe  # noqa: E402
@@ -113,8 +114,11 @@ def packs():
         for s, r in (("a.safetensors", {b: [(f"{b}.weight", "U8", list(c8.shape), c8.tobytes()), (f"{b}.mscales", "U8", list(ms8.shape), ms8.tobytes()),
                                             (f"{b}.scales", "F32", list(sc.shape), sc.tobytes())]}), ("b.safetensors", {})):
             v2.new_shard(base, s, part8, r)
-        v2.finish(base, part8, pack8, {"expert_format": v2.V2_M8_FORMAT}, {"table": f8.name, "levels": lut8.tolist()}, wm)
+        hv2.finish(base, part8, pack8, {"experts": {"format": v2.V2_M8_FORMAT, "record": hv2.table_record(4, "experts", [b])}}, wm)
         cfg8 = json.loads((pack8 / "config.json").read_text())
+        assert cfg8["hint4_v2"] == {"table": f8.name, "levels": lut8.tolist()}
+        del cfg8["hint_v2"]  # the published HINT4 v2 packs have hint4_v2 only
+        (pack8 / "config.json").write_text(json.dumps(cfg8))
         assert cfg8["hint4l_quant"]["expert_format"] == "hint4v2-g16-m8" and np.array_equal(v2.table_of(cfg8), lut8)
         x8 = Path(d) / "v2-m8-i8"
         assert v2.expand(argparse.Namespace(pack=pack8, dst=x8)) == 0

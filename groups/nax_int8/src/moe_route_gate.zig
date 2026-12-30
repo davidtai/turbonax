@@ -2,7 +2,8 @@
 //! Fail-closed Quicksilver CBC runtime dispatch for composable MoE route/prologue/router kernels:
 //!   - `encodeMoeRotRouterGate`:     `hint8_moe_rot_router_gate` (`K = SUPPORTED_K_OUT`,
 //!     `E = SUPPORTED_EXPERTS`, BF16, `1 <= M <= ROUTER_MAX_M`)
-//!   - `encodeMoeRouterSoftmax`:     `mlxserve_moe_router_softmax` (`L29`, `E = 256, K = 8, BF16`,
+//!   - `encodeMoeRotRouterGateEk`:   the same outputs from the router matrix as stored (`[E, K]`)
+//!   - `encodeMoeRouterSoftmax`:    `mlxserve_moe_router_softmax` (`L29`, `E = 256, K = 8, BF16`,
 //!     `1 <= M <= ROUTER_MAX_M`)
 //!   - `encodeMoeRouterSoftmaxGate`: `mlxserve_moe_router_softmax_gate` (`L12`, adds `GK = 2048`
 //!     shared-expert gate dot product, `1 <= M <= ROUTER_MAX_M`)
@@ -10,7 +11,7 @@
 //!     `1 <= total_pairs <= ROUTE_HYBRID_MAX_PAIRS`)
 //!
 //! ## Ordering contracts
-//! All four encoders run on a caller-owned single-CommandBuffer `qs.Encoder`. Whenever any input
+//! All encoders run on a caller-owned single-CommandBuffer `qs.Encoder`. Whenever any input
 //! tensor (`inds`, `x_in`, `w_r`, `w_sg`, `logits`, `gx`, `gw`) was produced earlier in the same
 //! compute encoder, the caller MUST issue `enc.memoryBarrierBuffers()` before calling the encoder,
 //! and again before any downstream kernel reads its outputs.
@@ -67,7 +68,8 @@ fn graphNameFromBundle(bundle: qs.KernelBundle) []const u8 {
 pub const RotRouterGateSpec = struct {
     /// Input hidden rows `[M, ROUTER_K_DIM]`, BF16, row-contiguous (`1 <= M <= ROUTER_MAX_M`).
     x_in: qs.Tensor,
-    /// Pre-transposed router weight `[ROUTER_K_DIM, ROUTER_E_DIM]`, BF16, row-contiguous.
+    /// Router weight, BF16, row-contiguous: pre-transposed `[ROUTER_K_DIM, ROUTER_E_DIM]` for
+    /// `encodeMoeRotRouterGate`, stored `[ROUTER_E_DIM, ROUTER_K_DIM]` for `encodeMoeRotRouterGateEk`.
     w_r: qs.Tensor,
     /// Shared expert gate weight `[ROUTER_K_DIM]` or `[ROUTER_K_DIM, 1]`, BF16, row-contiguous.
     w_sg: qs.Tensor,
@@ -89,6 +91,22 @@ fn validateRotRouterGateDims(
     facts: *const op_contract.Facts(RotRouterGateArg),
     _: void,
 ) op_contract.Error!op_contract.Need(RotRouterGateArg, RotRouterGateDims) {
+    return rotRouterGateNeed(facts, .{ ROUTER_K_DIM, ROUTER_E_DIM });
+}
+
+fn validateRotRouterGateEkDims(
+    facts: *const op_contract.Facts(RotRouterGateArg),
+    _: void,
+) op_contract.Error!op_contract.Need(RotRouterGateArg, RotRouterGateDims) {
+    const wrf = facts.get(.w_r) orelse return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(wrf, 16)) return error.InvalidShape;
+    return rotRouterGateNeed(facts, .{ ROUTER_E_DIM, ROUTER_K_DIM });
+}
+
+fn rotRouterGateNeed(
+    facts: *const op_contract.Facts(RotRouterGateArg),
+    w_r_shape: [2]u32,
+) op_contract.Error!op_contract.Need(RotRouterGateArg, RotRouterGateDims) {
     const xf = facts.get(.x_in) orelse return error.InvalidShape;
     const wrf = facts.get(.w_r) orelse return error.InvalidShape;
     const wsf = facts.get(.w_sg) orelse return error.InvalidShape;
@@ -100,8 +118,8 @@ fn validateRotRouterGateDims(
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
     if (m > ROUTER_MAX_M or k != ROUTER_K_DIM) return error.InvalidShape;
 
-    if (try op_contract.checkedPosDimU32(wrf.shape[0]) != ROUTER_K_DIM or
-        try op_contract.checkedPosDimU32(wrf.shape[1]) != ROUTER_E_DIM)
+    if (try op_contract.checkedPosDimU32(wrf.shape[0]) != w_r_shape[0] or
+        try op_contract.checkedPosDimU32(wrf.shape[1]) != w_r_shape[1])
     {
         return error.InvalidShape;
     }
@@ -207,6 +225,92 @@ pub fn encodeMoeRotRouterGate(
 
     return .{
         .graph_name = graphNameFromBundle(ROT_ROUTER_GATE_BUNDLE),
+        .grid = grid,
+        .tg = tg,
+        .metrics = .{
+            .max_total_threads_per_threadgroup = pso.max_tg_threads,
+            .thread_execution_width = pso.simd_width,
+            .static_tg_memory_bytes = 0,
+        },
+    };
+}
+
+/// `ROT_ROUTER_GATE_CONTRACT` with `w_r` as the checkpoint stores it: `[ROUTER_E_DIM, ROUTER_K_DIM]`, base offset
+/// aligned to 16 bytes.
+pub const ROT_ROUTER_GATE_EK_CONTRACT: op_contract.OpContract(RotRouterGateArg, dispatch.Route, void, RotRouterGateDims) = .{
+    .args = ROT_ROUTER_GATE_CONTRACT.args,
+    .kernels = .init(.{ .metal = &.{ROT_ROUTER_GATE_EK_BUNDLE.fn_name_z} }),
+    .dims = validateRotRouterGateEkDims,
+};
+
+pub const ROT_ROUTER_GATE_EK_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16_metal_fn,
+    .msl_source = fusion_gen.nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16_metal_msl,
+    .math_mode = fusion_gen.nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16_metal_math_mode,
+};
+
+pub const RotRouterGateRoute = enum {
+    /// `encodeMoeRotRouterGateEk` on the stored `[E, K]` matrix.
+    stored,
+    /// `encodeMoeRotRouterGate` on the transposed `[K, E]` matrix.
+    transposed,
+};
+
+/// The router matrices that the caller holds.
+pub const RouterLayouts = struct { stored: bool, transposed: bool };
+
+/// Single owner of the kernel choice for `m_rows` input rows: ask it for the launch and for the prewarm at load.
+/// The stored matrix wins when the caller holds both: its kernel was faster at 1, 2, 3, 4, 8 and 16 rows (M5 Ultra).
+pub fn selectRotRouterGate(have: RouterLayouts, m_rows: u32) error{ InvalidShape, UnservedRouterLayout }!RotRouterGateRoute {
+    if (m_rows == 0 or m_rows > ROUTER_MAX_M) return error.InvalidShape;
+    if (have.stored) return .stored;
+    if (have.transposed) return .transposed;
+    return error.UnservedRouterLayout;
+}
+
+/// Compiles the pipeline of `encodeMoeRotRouterGateEk` into `cache`; call it at load for `rt_jit == 0`.
+pub fn prewarmMoeRotRouterGateEk(dev: qs.Device, cache: *qs.PipelineCache) dispatch.DispatchError!qs.Pipeline {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const pso = try cache.getOrCompileBundle(dev, ROT_ROUTER_GATE_EK_BUNDLE);
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < SIMD_WIDTH) return error.OccupancyFloorFailed;
+    return pso;
+}
+
+/// `encodeMoeRotRouterGate` on the stored `[ROUTER_E_DIM, ROUTER_K_DIM]` router matrix: the same outputs bit for
+/// bit, and the same ordering contract. One threadgroup of 32 threads reads one matrix row, so one input row
+/// launches 265 threadgroups instead of 33.
+pub fn encodeMoeRotRouterGateEk(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: RotRouterGateSpec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    const facts: op_contract.Facts(RotRouterGateArg) = .init(.{
+        .x_in = spec.x_in.facts(),
+        .w_r = spec.w_r.facts(),
+        .w_sg = spec.w_sg.facts(),
+        .x_rot = spec.x_rot.facts(),
+        .r_logits = spec.r_logits.facts(),
+        .sg_logit = spec.sg_logit.facts(),
+    });
+    const v = try op_contract.validate(&ROT_ROUTER_GATE_EK_CONTRACT, .metal, &facts, {});
+    const pso = try prewarmMoeRotRouterGateEk(dev, cache);
+
+    const root = graphs.graph_nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16.single;
+    const grid = [3]u32{ ROUTER_K_DIM / 256 + 1 + ROUTER_E_DIM, v.dims.m_rows, 1 };
+    const tg = [3]u32{ SIMD_WIDTH, 1, 1 };
+
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(spec.x_in, comptime bufSlot(root, "x_in"));
+    try enc.setTensorReadOnly(spec.w_r, comptime bufSlot(root, "w_r"));
+    try enc.setTensorReadOnly(spec.w_sg, comptime bufSlot(root, "w_sg"));
+    try enc.setTensor(spec.x_rot, comptime bufSlot(root, "x_rot"));
+    try enc.setTensor(spec.r_logits, comptime bufSlot(root, "r_logits"));
+    try enc.setTensor(spec.sg_logit, comptime bufSlot(root, "sg_logit"));
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+
+    return .{
+        .graph_name = graphNameFromBundle(ROT_ROUTER_GATE_EK_BUNDLE),
         .grid = grid,
         .tg = tg,
         .metrics = .{
@@ -721,6 +825,78 @@ test "moe_route_gate: ROT_ROUTER_GATE_CONTRACT accepts M=1..16 K=2048 E=256 bf16
     var bad_align_xrot = ok_facts;
     bad_align_xrot.set(.x_rot, xrot_unaligned);
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&ROT_ROUTER_GATE_CONTRACT, .metal, &bad_align_xrot, {}));
+}
+
+test "moe_route_gate: ROT_ROUTER_GATE_EK_CONTRACT takes the stored [E, K] matrix and refuses the transposed one" {
+    const root = graphs.graph_nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16.single;
+    const abi = comptime fusion.params.deriveRootAbiLayout(root, .metal);
+    try std.testing.expect(!abi.hasParamsBinding());
+    try std.testing.expectEqual(@as(usize, 6), abi.buffers.len);
+
+    for ([_]u32{ 1, ROUTER_MAX_M }) |m| {
+        const ok: op_contract.Facts(RotRouterGateArg) = .init(.{
+            .x_in = fakeFacts(1, &.{ m, ROUTER_K_DIM }, .bfloat16),
+            .w_r = fakeFacts(2, &.{ ROUTER_E_DIM, ROUTER_K_DIM }, .bfloat16),
+            .w_sg = fakeFacts(3, &.{ ROUTER_K_DIM, 1 }, .bfloat16),
+            .x_rot = fakeFacts(4, &.{ m, ROUTER_K_DIM }, .bfloat16),
+            .r_logits = fakeFacts(5, &.{ m, ROUTER_E_DIM }, .bfloat16),
+            .sg_logit = fakeFacts(6, &.{ m, 1 }, .bfloat16),
+        });
+        const v = try op_contract.validate(&ROT_ROUTER_GATE_EK_CONTRACT, .metal, &ok, {});
+        try std.testing.expectEqual(m, v.dims.m_rows);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&ROT_ROUTER_GATE_CONTRACT, .metal, &ok, {}));
+
+        var transposed = ok;
+        transposed.set(.w_r, fakeFacts(2, &.{ ROUTER_K_DIM, ROUTER_E_DIM }, .bfloat16));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&ROT_ROUTER_GATE_EK_CONTRACT, .metal, &transposed, {}));
+
+        var w_r_unaligned = fakeFacts(2, &.{ ROUTER_E_DIM, ROUTER_K_DIM }, .bfloat16);
+        w_r_unaligned.byte_offset = 8;
+        var unaligned = ok;
+        unaligned.set(.w_r, w_r_unaligned);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&ROT_ROUTER_GATE_EK_CONTRACT, .metal, &unaligned, {}));
+
+        var aliased = ok;
+        aliased.set(.r_logits, fakeFacts(1, &.{ m, ROUTER_E_DIM }, .bfloat16));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&ROT_ROUTER_GATE_EK_CONTRACT, .metal, &aliased, {}));
+    }
+
+    for ([_]u32{ 0, ROUTER_MAX_M + 1 }) |m| {
+        const bad_m: op_contract.Facts(RotRouterGateArg) = .init(.{
+            .x_in = fakeFacts(1, &.{ m, ROUTER_K_DIM }, .bfloat16),
+            .w_r = fakeFacts(2, &.{ ROUTER_E_DIM, ROUTER_K_DIM }, .bfloat16),
+            .w_sg = fakeFacts(3, &.{ ROUTER_K_DIM, 1 }, .bfloat16),
+            .x_rot = fakeFacts(4, &.{ m, ROUTER_K_DIM }, .bfloat16),
+            .r_logits = fakeFacts(5, &.{ m, ROUTER_E_DIM }, .bfloat16),
+            .sg_logit = fakeFacts(6, &.{ m, 1 }, .bfloat16),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&ROT_ROUTER_GATE_EK_CONTRACT, .metal, &bad_m, {}));
+    }
+
+    var bad_dtype: op_contract.Facts(RotRouterGateArg) = .init(.{
+        .x_in = fakeFacts(1, &.{ 1, ROUTER_K_DIM }, .bfloat16),
+        .w_r = fakeFacts(2, &.{ ROUTER_E_DIM, ROUTER_K_DIM }, .float16),
+        .w_sg = fakeFacts(3, &.{ ROUTER_K_DIM, 1 }, .bfloat16),
+        .x_rot = fakeFacts(4, &.{ 1, ROUTER_K_DIM }, .bfloat16),
+        .r_logits = fakeFacts(5, &.{ 1, ROUTER_E_DIM }, .bfloat16),
+        .sg_logit = fakeFacts(6, &.{ 1, 1 }, .bfloat16),
+    });
+    try std.testing.expectError(error.InvalidDType, op_contract.validate(&ROT_ROUTER_GATE_EK_CONTRACT, .metal, &bad_dtype, {}));
+}
+
+test "moe_route_gate: selectRotRouterGate prefers the stored matrix for every row count" {
+    const both: RouterLayouts = .{ .stored = true, .transposed = true };
+    const only_stored: RouterLayouts = .{ .stored = true, .transposed = false };
+    const only_transposed: RouterLayouts = .{ .stored = false, .transposed = true };
+
+    for (1..ROUTER_MAX_M + 1) |m| {
+        try std.testing.expectEqual(RotRouterGateRoute.transposed, try selectRotRouterGate(only_transposed, @intCast(m)));
+        try std.testing.expectEqual(RotRouterGateRoute.stored, try selectRotRouterGate(both, @intCast(m)));
+        try std.testing.expectEqual(RotRouterGateRoute.stored, try selectRotRouterGate(only_stored, @intCast(m)));
+    }
+    try std.testing.expectError(error.UnservedRouterLayout, selectRotRouterGate(.{ .stored = false, .transposed = false }, 1));
+    try std.testing.expectError(error.InvalidShape, selectRotRouterGate(both, 0));
+    try std.testing.expectError(error.InvalidShape, selectRotRouterGate(both, ROUTER_MAX_M + 1));
 }
 
 test "moe_route_gate: ROUTER_SOFTMAX_CONTRACT & ROUTER_SOFTMAX_GATE_CONTRACT fail-closed boundaries" {
