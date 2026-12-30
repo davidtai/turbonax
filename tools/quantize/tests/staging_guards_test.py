@@ -341,7 +341,7 @@ def test_f4_hint_v2_finish_drops_stale_hint4l_report() -> None:
 
         dst = root / "dst"
         part = hv2.begin(dst)
-        hv2.finish(base, part, dst, {"expert_format": "hint5v2-g16-m8"}, None, {})
+        hv2.finish(base, part, dst, {}, {})
         assert not (dst / "hint4l_report.json").exists(), "hint_v2.finish copied stale hint4l_report.json!"
         assert (dst / "tokenizer.json").is_file()
     print("PASS test_f4_hint_v2_finish_drops_stale_hint4l_report")

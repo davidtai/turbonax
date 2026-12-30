@@ -55,6 +55,7 @@ from formats.block_lut import (
 from formats.common import eval_metrics, rotate_h256
 from formats.yaqa import SketchStore
 import hint_spec
+from format_records import format_layout, is_mtp_tensor, layer_index as _layer_idx_of, pack_headers, write_format_records
 from formats.gpu_lut import RoundForm, YaqaFactors, is_gpu_available, rotate_h256_gpu, round_tensor
 from formats.job_memory import admit, read_file, read_npy, read_range, tensor_bill
 from formats.job_memory import read_safetensors_header as read_safetensors_header_nocache
@@ -355,11 +356,6 @@ def _parse_layer_set(spec: str) -> set[int]:
     return out
 
 
-def _layer_idx_of(name: str) -> Optional[int]:
-    m = re.search(r"(?:^|\.)layers\.(\d+)\.", name)
-    return int(m.group(1)) if m else None
-
-
 def _hessian_keys(tensor_name: str) -> List[str]:
     """The file stems a tensor's Hessian may be stored under (the collector writes layers.N.mlp.experts.<proj>)."""
     base = base_name_of(tensor_name)
@@ -506,11 +502,6 @@ def resolve_bank_hessian(
 
 
 RTN_WITHOUT_HESSIAN = ("none", "mtp", "any")
-
-
-def is_mtp_tensor(name: str) -> bool:
-    """True for a tensor of the MTP head (the names _hessian_keys keeps apart from the trunk's layers.N)."""
-    return "mtp." in name
 
 
 def tensor_hessian(
@@ -927,16 +918,6 @@ def _tool_commit() -> str:
 # The HINT8 scale rule this tool writes (docs/formats/hint8.md, "Quantization (F)"), on the GPU. Older
 # --gpu packs recorded "gpu": true with a x f32(1/127) scales and no such field; this one tells the two apart.
 HINT8_SCALE_RULE = "s = max(a / 127, f32(1e-20)), correctly rounded f32 division (standard 2.2 rule 4)"
-
-# The standard layout name of each --trunk-format / --expert-format value (README.md, the format table); the marker
-# records it beside the format. A format without a standard name (g16b, g16-m6) and raw record None.
-FORMAT_LAYOUTS = {
-    "hint8": "I8-H256-B256F",
-    "hint4l-g16": "L4G16-H256-B256F",
-    "hint4l-g32": "L4G32-H256-B256F",
-    "hint4l-g16-m8": "L4G16M8-H256-B256F",
-    "hint4l-g8": "L4G8-H256-B256F",
-}
 
 
 def rotated_f32(raw: bytes | memoryview, dt: str, sh: List[int]) -> np.ndarray:
@@ -1415,11 +1396,6 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
     if cfg_path.exists():
         cfg = json.loads(cfg_path.read_text())
         cfg["hint4l_quant"] = {
-            "trunk_format": trunk_format,
-            "expert_format": expert_format,
-            "trunk_layout": FORMAT_LAYOUTS.get(trunk_format),
-            "expert_layout": FORMAT_LAYOUTS.get(expert_format),
-            "emit_as_hint8": emit_as_hint8,
             "hadamard": 256,
             "block_size": 256,
             "passes": passes,
@@ -1429,7 +1405,6 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
             "gpu": True,
             "hint8_scale": HINT8_SCALE_RULE,
             "tool_commit": _tool_commit(),
-            "counts": counts,
             "rounding": st["rounding_record"],
             "hint8_rounding": hint8_rounding_summary(report_tensors, hessians, hint8_rounding),
         }
@@ -1437,6 +1412,16 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
             cfg["hint4l_quant"]["pack_name"] = st["pack_name"]
         if yaqa_info is not None:
             cfg["hint4l_quant"]["sketch_rounding"] = yaqa_info
+        built: Dict[str, Any] = {}
+        for scope, fmt in (("experts", expert_format), ("trunk", trunk_format)):
+            built[scope] = {"format": fmt}
+            if emit_as_hint8 and fmt.startswith("hint4l"):
+                built[scope] = {"format": "hint8", "record": {"format": fmt, "layout": format_layout(fmt, scope)}}
+        if mixed_hint8_layers:
+            built["mixed_layers"] = {
+                _layer_idx_of(t["name"]): "hint8" for t in report_tensors
+                if t["kind"].startswith("expert") and t["format"] == "hint8" and not is_mtp_tensor(t["name"])}
+        cfg, _notes = write_format_records(cfg, pack_headers(part, new_wm), built)
         (part / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
 
     for name in AUX_COPY_ITEMS:
@@ -1488,7 +1473,8 @@ ORACLE_SHARDS = ("model-00001-of-00002.safetensors", "model-00002-of-00002.safet
 def oracle_checkpoint(src_dir: Path, rng: np.random.Generator) -> Dict[str, np.ndarray]:
     """The oracle's synthetic 16-bit checkpoint, written into src_dir (which must exist): two BF16 shards
     (ORACLE_SHARDS), the index and a config.json. Shard 1: a trunk q_proj [64, 512], a K = 300 tensor (skipped), a norm
-    and lm_head [128, 512]; shard 2: a stacked expert bank gate_up_proj [4, 32, 512] and a 2-D expert w1 [32, 512].
+    and lm_head [128, 512]; shard 2: a stacked expert bank gate_up_proj [4, 32, 512] in layer 0 and a 2-D expert w1
+    [32, 512] in layer 1 (a layer's experts have one format, and the donor splice replaces only stacked banks).
     Draws from rng in a fixed order; returns the f32 weights by tensor name (before the BF16 rounding). The one
     builder, for run_oracle and tests/standard_recipe_test.py."""
     w_q = rng.normal(0.0, 0.25, (64, 512)).astype(np.float32)
@@ -1507,7 +1493,7 @@ def oracle_checkpoint(src_dir: Path, rng: np.random.Generator) -> Dict[str, np.n
         ],
         shard2: [
             ("model.layers.0.mlp.experts.gate_up_proj", w_exp3d),
-            ("model.layers.0.block_sparse_moe.experts.0.w1.weight", w_exp2d),
+            ("model.layers.1.block_sparse_moe.experts.0.w1.weight", w_exp2d),
         ],
     }
     for shard, tensors in by_shard.items():

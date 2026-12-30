@@ -67,6 +67,9 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from format_records import NGRAM_SHARD_MARK as SHARD_MARK  # noqa: E402
+from format_records import NGRAM_TABLE_MANIFEST as TABLE_MANIFEST  # noqa: E402
+from format_records import pack_headers, write_format_records  # noqa: E402
 from formats.block_lut import HINT4_LUT_G16, _get_sym_pos_tables, nearest_level_tables  # noqa: E402
 from formats.common import bf16_round  # noqa: E402
 from formats.gpu_lut import RoundForm, round_tensor  # noqa: E402
@@ -80,7 +83,6 @@ DAMP = 0.01
 ALPHAS = (0.82, 0.88, 0.94, 1.00, 1.06, 1.12)  # pack_lut_gptq_b256f's start-scale search
 M8_ALPHAS = (0.94, 1.00, 1.06)  # the 256-row table: each assign tries 16x the rows; the sweep and the refit still run
 RTN_ALPHAS = (0.90, 1.00, 1.10)  # quantize_hint4l.py's RTN default (round_settings), two passes
-SHARD_MARK = ".ple.ple_embedding.ngram_embedding.shard_"
 ART_FILES = 8
 CHUNK = 16384
 
@@ -734,9 +736,6 @@ def verify_artifact(out: Path, src: Source, fmt: Fmt, sample: int = 2048) -> Non
 # assemble
 
 
-TABLE_MANIFEST = "ple_ngram_table.json"
-
-
 def cmd_table(args) -> int:
     art, dst = args.artifact, args.dst
     if dst.exists():
@@ -864,9 +863,8 @@ def cmd_assemble(args) -> int:
     out_index["weight_map"] = dict(sorted(new_wm.items()))
     (dst / "model.safetensors.index.json").write_text(json.dumps(out_index, indent=2))
     cfg = json.loads((pack / "config.json").read_text())
-    cfg["ple_ngram_quant"] = marker
-    if ext is not None:
-        cfg["ple_ngram_table"] = ext
+    cfg, _notes = write_format_records(cfg, pack_headers(dst, new_wm), {"ple_ngram": {"record": marker, "table": ext}},
+                                       args.table)
     (dst / "config.json").write_text(json.dumps(cfg, indent=2))
     where = (f"table beside it: {ext['dir']} ({ext['repo']}, {TABLE_MANIFEST} sha256 {ext['sha256'][:16]})" if ext
              else f"table files {sorted(set(art_idx.values()))[0]}..")
@@ -927,9 +925,7 @@ def cmd_expand(args) -> int:
                 wm["weight_map"][k] = out_name
         mx.clear_cache()
         print(f"[expand] {out_name} {off / 1e9:.2f} GB", flush=True)
-    for k in ("ple_ngram_table", "ple_ngram_quant"):
-        cfg.pop(k, None)
-    cfg["ple_ngram_expanded_from"] = marker
+    cfg, _notes = write_format_records(cfg, pack_headers(dst, wm["weight_map"]), {"ple_ngram": {"record": None, "origin": marker}})
     wm["weight_map"] = dict(sorted(wm["weight_map"].items()))
     (dst / "model.safetensors.index.json").write_text(json.dumps(wm, indent=2))
     (dst / "config.json").write_text(json.dumps(cfg, indent=2))
