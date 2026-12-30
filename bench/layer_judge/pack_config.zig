@@ -252,6 +252,7 @@ pub const JudgeConfig = struct {
     use_gdn_1disp: bool,
     use_mid_in_s2: bool,
     run_solo: bool,
+    per_role: bool = false,
     allow_identical: bool,
     roles_override: ?RoleSet,
     extra_rows: ExtraRowSet = .{},
@@ -274,6 +275,7 @@ pub const JudgeConfig = struct {
         const gdn_2disp = envFlag("JUDGE_GDN_2DISP");
         const mid_unfused = envFlag("JUDGE_MID_UNFUSED");
         const solo = !envFlagEq("JUDGE_SOLO", "0");
+        const per_role = envFlag("JUDGE_PER_ROLE");
         const allow_ident = envFlag("JUDGE_ALLOW_IDENTICAL");
 
         const use_gdn_1disp = (mode == .gdn) and !gdn_2disp;
@@ -341,6 +343,7 @@ pub const JudgeConfig = struct {
             .use_gdn_1disp = use_gdn_1disp,
             .use_mid_in_s2 = use_mid_in_s2,
             .run_solo = solo,
+            .per_role = per_role,
             .allow_identical = allow_ident,
             .roles_override = roles_override,
             .extra_rows = extra_rows,
@@ -493,6 +496,36 @@ pub const StubCapture = struct {
             .grid = cmd.grid,
             .tg = cmd.tg,
         };
+    }
+
+    pub fn runFirstKernelId(allocator: std.mem.Allocator, ctx: anytype, comptime func: anytype) !u64 {
+        count = 0;
+        next_ptr = 0x100000;
+        var vt = qs.backend.stubVTable(.metal);
+        vt.kernelCompile = compile;
+        vt.kernelCompileFc = compileFc;
+        qs.backend.setTestEncoderHooksForTest(&vt, .{
+            .encSetKernel = noopKernel,
+            .encBarrier = noopBarrier,
+            .encLaunchBlocks = noopLaunch,
+        });
+        const fake_dev: qs.Device = .{
+            .vt = &vt,
+            .raw = @ptrFromInt(0x200000),
+            .info = .{},
+            .env = try qs.config.snapshot(),
+            .facts = null,
+        };
+        var fake_pc = qs.PipelineCache.init(allocator);
+        defer fake_pc.deinit();
+        var rg = qs.ReplayGraph.init(allocator);
+        defer rg.deinit();
+        var enc: qs.Encoder = .{ .vt = &vt, .raw = null };
+        try enc.attachRecorder(&rg);
+        try func(ctx, fake_dev, &fake_pc, &enc);
+        try enc.attachRecorder(null);
+        if (rg.cmdCount() == 0) return error.NoDispatchCaptured;
+        return rg.cmdSummary(0).?.kernel_id;
     }
 };
 

@@ -315,14 +315,24 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
             });
         }
 
+        const GeomOverride = struct { grid: [3]u32, tg: [3]u32 };
+
         fn encodeGdnAbWithPso(enc: *qs.Encoder, pso: qs.Pipeline, pack: PackId, m_rows: u32, x: qs.Tensor, w_ab: qs.Tensor, x_rot: qs.Tensor, a_out: qs.Tensor, b_out: qs.Tensor) !void {
+            try encodeGdnAbWithPsoGeom(enc, pso, pack, m_rows, x, w_ab, x_rot, a_out, b_out, null);
+        }
+
+        fn encodeGdnAbWithPsoGeom(enc: *qs.Encoder, pso: qs.Pipeline, pack: PackId, m_rows: u32, x: qs.Tensor, w_ab: qs.Tensor, x_rot: qs.Tensor, a_out: qs.Tensor, b_out: qs.Tensor, geom_override: ?GeomOverride) !void {
             const r = gdn.rot_and_ab;
             const p: gdn.graphs.RotAndAbParams = .{ .m_rows = m_rows };
-            const grid: [3]u32 = if (pack == .hint8)
+            const grid: [3]u32 = if (geom_override) |ov| ov.grid else if (pack == .hint8)
                 .{ (2 * r.SUPPORTED_HV) / 16, m_rows, 1 }
             else
                 .{ 1 + (2 * r.SUPPORTED_HV) / 16, m_rows, 1 };
-            const tg: [3]u32 = .{ r.TG_THREADS, 1, 1 };
+            const default_tg_x: u32 = if (pack == .hint8 and comptime @hasDecl(r, "AB_ONLY_TG_THREADS"))
+                r.AB_ONLY_TG_THREADS
+            else
+                r.TG_THREADS;
+            const tg: [3]u32 = if (geom_override) |ov| ov.tg else .{ default_tg_x, 1, 1 };
             if (pack == .hint8) {
                 const facts: qs.op_contract.Facts(r.AbOnlyArg) = .init(.{
                     .x = x.facts(),
@@ -361,6 +371,10 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
         }
 
         fn encodeGdnInWithPso(enc: *qs.Encoder, pso: qs.Pipeline, fc: *const qs.FnConstants, pack: PackId, x: qs.Tensor, w_q: qs.Tensor, w_ms: ?qs.Tensor, w_s: qs.Tensor, y_out: qs.Tensor) !void {
+            try encodeGdnInWithPsoGeom(enc, pso, fc, pack, x, w_q, w_ms, w_s, y_out, null);
+        }
+
+        fn encodeGdnInWithPsoGeom(enc: *qs.Encoder, pso: qs.Pipeline, fc: *const qs.FnConstants, pack: PackId, x: qs.Tensor, w_q: qs.Tensor, w_ms: ?qs.Tensor, w_s: qs.Tensor, y_out: qs.Tensor, geom_override: ?GeomOverride) !void {
             const d = nax.dispatch;
             if (pack == .hint8) {
                 const facts: qs.op_contract.Facts(d.GemvArg) = .init(.{
@@ -372,8 +386,14 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
                 const v = try qs.op_contract.validate(&d.GEMV_INLROT_M1_CONTRACT, .metal, &facts, {});
                 const root = nax.graphs.graph_nax_int8_gemv_inlrot_i8_b256f_fast1_m1_bf16.single;
                 const p: nax.graphs.GemvParams = .{ .m_dim = v.dims.m, .n_dim = v.dims.n, .k_dim = v.dims.k };
-                const grid: [3]u32 = .{ (v.dims.n + d.GEMV_FAST1_BN - 1) / d.GEMV_FAST1_BN, 1, 1 };
-                const tg: [3]u32 = .{ d.SIMD_WIDTH, d.GEMV_NSG, 1 };
+                const inlrot_bn: u32 = if (comptime @hasDecl(d, "GEMV_FAST1_BN"))
+                    d.GEMV_FAST1_BN
+                else if (comptime @hasDecl(nax.graphs, "GEMV_INLROT_BN"))
+                    nax.graphs.GEMV_INLROT_BN
+                else
+                    16;
+                const grid: [3]u32 = if (geom_override) |ov| ov.grid else .{ (v.dims.n + inlrot_bn - 1) / inlrot_bn, 1, 1 };
+                const tg: [3]u32 = if (geom_override) |ov| ov.tg else .{ d.SIMD_WIDTH, d.GEMV_NSG, 1 };
                 try enc.bindSpecializedPipeline(v.ticket(), pso, fc);
                 try enc.setValue(nax.graphs.GemvParams, &p, comptime d.paramsSlot(root));
                 try enc.setTensorReadOnly(x, comptime d.bufSlot(root, "x_in"));
@@ -393,8 +413,8 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
                 const v = try qs.op_contract.validate(&d.HINT_GEMV_CONTRACT, .metal, &facts, fmt);
                 const root = nax.graphs.graph_nax_int8_gemv_hint4v2_b256f_m1_bf16.single;
                 const p: nax.graphs.GemvParams = .{ .m_dim = v.dims.m, .n_dim = v.dims.n, .k_dim = v.dims.k };
-                const grid: [3]u32 = .{ (v.dims.n + d.GEMV_BN - 1) / d.GEMV_BN, 1, 1 };
-                const tg: [3]u32 = .{ d.SIMD_WIDTH, d.GEMV_NSG, 1 };
+                const grid: [3]u32 = if (geom_override) |ov| ov.grid else .{ (v.dims.n + d.GEMV_BN - 1) / d.GEMV_BN, 1, 1 };
+                const tg: [3]u32 = if (geom_override) |ov| ov.tg else .{ d.SIMD_WIDTH, d.GEMV_NSG, 1 };
                 try enc.bindSpecializedPipeline(v.ticket(), pso, fc);
                 try enc.setValue(nax.graphs.GemvParams, &p, comptime d.paramsSlot(root));
                 try enc.setTensorReadOnly(x, comptime d.bufSlot(root, "x_in"));
@@ -407,6 +427,10 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
         }
 
         fn encodeGdnOutWithPso(enc: *qs.Encoder, pso: qs.Pipeline, fc: *const qs.FnConstants, pack: PackId, x: qs.Tensor, w_q: qs.Tensor, w_ms: ?qs.Tensor, w_s: qs.Tensor, y_out: qs.Tensor) !void {
+            try encodeGdnOutWithPsoGeom(enc, pso, fc, pack, x, w_q, w_ms, w_s, y_out, null);
+        }
+
+        fn encodeGdnOutWithPsoGeom(enc: *qs.Encoder, pso: qs.Pipeline, fc: *const qs.FnConstants, pack: PackId, x: qs.Tensor, w_q: qs.Tensor, w_ms: ?qs.Tensor, w_s: qs.Tensor, y_out: qs.Tensor, geom_override: ?GeomOverride) !void {
             const d = nax.dispatch;
             if (pack == .hint8) {
                 const facts: qs.op_contract.Facts(d.GemvArg) = .init(.{
@@ -418,8 +442,8 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
                 const v = try qs.op_contract.validate(&d.GEMV_CONTRACT, .metal, &facts, {});
                 const root = nax.graphs.graph_nax_int8_gemv_i8_b256f_m1_bf16.single;
                 const p: nax.graphs.GemvParams = .{ .m_dim = v.dims.m, .n_dim = v.dims.n, .k_dim = v.dims.k };
-                const grid: [3]u32 = .{ (v.dims.n + d.GEMV_BN - 1) / d.GEMV_BN, 1, 1 };
-                const tg: [3]u32 = .{ d.SIMD_WIDTH, d.GEMV_NSG, 1 };
+                const grid: [3]u32 = if (geom_override) |ov| ov.grid else .{ (v.dims.n + d.GEMV_BN - 1) / d.GEMV_BN, 1, 1 };
+                const tg: [3]u32 = if (geom_override) |ov| ov.tg else .{ d.SIMD_WIDTH, d.GEMV_NSG, 1 };
                 try enc.bindSpecializedPipeline(v.ticket(), pso, fc);
                 try enc.setValue(nax.graphs.GemvParams, &p, comptime d.paramsSlot(root));
                 try enc.setTensorReadOnly(x, comptime d.bufSlot(root, "x_in"));
@@ -428,8 +452,44 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
                 try enc.setTensor(y_out, comptime d.bufSlot(root, "y_out"));
                 try enc.launchThreadgroups(v.ticket(), grid, tg);
             } else {
-                try encodeGdnInWithPso(enc, pso, fc, pack, x, w_q, w_ms, w_s, y_out);
+                try encodeGdnInWithPsoGeom(enc, pso, fc, pack, x, w_q, w_ms, w_s, y_out, geom_override);
             }
+        }
+
+        fn detectGdnAbFirst(allocator: std.mem.Allocator, x: qs.Tensor, w_q: qs.Tensor, w_s: qs.Tensor, w_ab: qs.Tensor, qkvz_out: qs.Tensor, a_out: qs.Tensor, b_out: qs.Tensor) !bool {
+            const Ctx = struct {
+                x: qs.Tensor,
+                w_q: qs.Tensor,
+                w_s: qs.Tensor,
+                w_ab: qs.Tensor,
+                qkvz_out: qs.Tensor,
+                a_out: qs.Tensor,
+                b_out: qs.Tensor,
+            };
+            const first_id = try pc.StubCapture.runFirstKernelId(allocator, Ctx{
+                .x = x,
+                .w_q = w_q,
+                .w_s = w_s,
+                .w_ab = w_ab,
+                .qkvz_out = qkvz_out,
+                .a_out = a_out,
+                .b_out = b_out,
+            }, struct {
+                fn f(c: Ctx, dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder) !void {
+                    try gdn.rot_and_ab.prewarmGdnInInlineRotM1Fc(dev, cache, pc.HINT_GDN_N, pc.HIDDEN);
+                    _ = try gdn.rot_and_ab.encodeGdnInInlineRotM1Fc(dev, cache, enc, .{
+                        .x = c.x,
+                        .w_q = c.w_q,
+                        .w_s = c.w_s,
+                        .w_ab = c.w_ab,
+                        .qkvz_out = c.qkvz_out,
+                        .a_out = c.a_out,
+                        .b_out = c.b_out,
+                    });
+                }
+            }.f);
+            const ab_id = qs.op_contract.kernelId(gdnAbBundle(.hint8).fn_name_z);
+            return first_id == ab_id;
         }
 
         fn encodeGdnStep2DispWithPso(
@@ -777,7 +837,7 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
             inds: qs.Tensor,
             scores: qs.Tensor,
             sw_f32: qs.Tensor,
-            geom_override: ?struct { grid: [3]u32, tg: [3]u32 },
+            geom_override: ?GeomOverride,
         ) !void {
             const g = nax.moe_unified_graphs;
             const ticket = try moeTicket(sw_f32);
@@ -845,6 +905,25 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
             sg_logit: qs.Tensor,
             br_out: qs.Tensor,
         ) !void {
+            try encodeMoeS2WithPsoGeom(enc, pso, fc, pack, use_mid_in_s2, lw, bank, sw_f32, act_out, inds, scores, sg_logit, br_out, null);
+        }
+
+        fn encodeMoeS2WithPsoGeom(
+            enc: *qs.Encoder,
+            pso: qs.Pipeline,
+            fc: *const qs.FnConstants,
+            pack: PackId,
+            use_mid_in_s2: bool,
+            lw: *const LayerWeights,
+            bank: *const MoeBank,
+            sw_f32: qs.Tensor,
+            act_out: qs.Tensor,
+            inds: qs.Tensor,
+            scores: qs.Tensor,
+            sg_logit: qs.Tensor,
+            br_out: qs.Tensor,
+            geom_override: ?GeomOverride,
+        ) !void {
             const g = nax.moe_unified_graphs;
             const ticket = try moeTicket(br_out);
             try enc.bindSpecializedPipeline(ticket, pso, fc);
@@ -886,8 +965,8 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
                 try enc.setTensorReadOnly(lw.sdn_s, comptime nax.dispatch.bufSlot(root, "ws_sdn"));
                 try enc.setTensor(br_out, comptime nax.dispatch.bufSlot(root, "out"));
             }
-            const grid: [3]u32 = .{ 1, (pc.HIDDEN + g.S2_HINT4L_DECODE_COLS_PER_TG - 1) / g.S2_HINT4L_DECODE_COLS_PER_TG, 1 };
-            const tg: [3]u32 = .{ 32, g.S2_HINT4L_DECODE_TG / 32, 1 };
+            const grid: [3]u32 = if (geom_override) |ov| ov.grid else .{ 1, (pc.HIDDEN + g.S2_HINT4L_DECODE_COLS_PER_TG - 1) / g.S2_HINT4L_DECODE_COLS_PER_TG, 1 };
+            const tg: [3]u32 = if (geom_override) |ov| ov.tg else .{ 32, g.S2_HINT4L_DECODE_TG / 32, 1 };
             try enc.launchThreadgroups(ticket, grid, tg);
         }
     };
@@ -988,6 +1067,8 @@ const Bench = struct {
 
     base_use_mid_in_s2: bool = false,
     cand_use_mid_in_s2: bool = false,
+    base_ab_first: bool = false,
+    cand_ab_first: bool = false,
     base_caps: TreeCaps = .{},
     cand_caps: TreeCaps = .{},
 
@@ -1061,6 +1142,10 @@ const Bench = struct {
             if (!pc.CapturedDispatch.equal(p.base_caps.hc_l2, p.cand_caps.hc_l2)) set.add(.hc_l2);
             if (!pc.CapturedDispatch.equal(p.base_caps.gdn_ab, p.cand_caps.gdn_ab)) set.add(.gdn_ab);
             if (!pc.CapturedDispatch.equal(p.base_caps.gdn_in, p.cand_caps.gdn_in)) set.add(.gdn_in);
+            if (p.base_ab_first != p.cand_ab_first) {
+                set.add(.gdn_ab);
+                set.add(.gdn_in);
+            }
             const step_diff = !pc.bundlesEqual(BaseApi.gdnStepBundleA(cfg), CandApi.gdnStepBundleA(cfg)) or
                 (!cfg.use_gdn_1disp and !pc.bundlesEqual(BaseApi.gdnStepBundleB(), CandApi.gdnStepBundleB()));
             if (step_diff) set.add(.gdn_step);
@@ -1386,8 +1471,11 @@ const Bench = struct {
             },
             .gdn_ab => {
                 if (is_cand) {
+                    const base_b = BaseApi.gdnAbBundle(pack);
+                    const cb = p.cand_caps.gdn_ab.bundle;
+                    const b = if (pc.bundlesEqual(base_b, cb)) try p.makeTaggedBundle(cb, "cand_gdn_ab") else cb;
                     const fc_ptr: ?*const qs.FnConstants = if (p.cand_caps.gdn_ab.fc.len > 0) &p.cand_caps.gdn_ab.fc else null;
-                    out.gdn_ab = try pc.compileBundleStaticFc(p.ctx.dev, cache, p.cand_caps.gdn_ab.bundle, fc_ptr);
+                    out.gdn_ab = try pc.compileBundleStaticFc(p.ctx.dev, cache, b, fc_ptr);
                 } else {
                     const base_b = BaseApi.gdnAbBundle(pack);
                     const b = if (is_copy) try p.makeTaggedBundle(base_b, "copy_gdn_ab") else base_b;
@@ -1396,8 +1484,15 @@ const Bench = struct {
             },
             .gdn_in => {
                 if (is_cand) {
+                    const base_b = BaseApi.gdnInBundle(pack);
+                    const cb = p.cand_caps.gdn_in.bundle;
+                    const b = if (pc.bundlesEqual(base_b, cb)) try p.makeTaggedBundle(cb, "cand_gdn_in") else cb;
                     const fc_ptr: ?*const qs.FnConstants = if (p.cand_caps.gdn_in.fc.len > 0) &p.cand_caps.gdn_in.fc else null;
-                    out.gdn_in = try pc.compileBundleStaticFc(p.ctx.dev, cache, p.cand_caps.gdn_in.bundle, fc_ptr);
+                    out.gdn_in = try pc.compileBundleStaticFc(p.ctx.dev, cache, b, fc_ptr);
+                    if (pack.isPackedTrunk() and pc.bundlesEqual(cb, p.cand_caps.gdn_out.bundle)) {
+                        const out_fc: ?*const qs.FnConstants = if (p.cand_caps.gdn_out.fc.len > 0) &p.cand_caps.gdn_out.fc else null;
+                        out.gdn_out = try pc.compileBundleStaticFc(p.ctx.dev, cache, b, out_fc);
+                    }
                 } else {
                     const base_b = BaseApi.gdnInBundle(pack);
                     const b = if (is_copy) try p.makeTaggedBundle(base_b, "copy_gdn_in") else base_b;
@@ -1409,8 +1504,12 @@ const Bench = struct {
             },
             .gdn_out => {
                 if (is_cand) {
+                    if (pack.isPackedTrunk() and pc.bundlesEqual(p.cand_caps.gdn_in.bundle, p.cand_caps.gdn_out.bundle)) return;
+                    const base_b = BaseApi.gdnOutBundle(pack);
+                    const cb = p.cand_caps.gdn_out.bundle;
+                    const b = if (pc.bundlesEqual(base_b, cb)) try p.makeTaggedBundle(cb, "cand_gdn_out") else cb;
                     const fc_ptr: ?*const qs.FnConstants = if (p.cand_caps.gdn_out.fc.len > 0) &p.cand_caps.gdn_out.fc else null;
-                    out.gdn_out = try pc.compileBundleStaticFc(p.ctx.dev, cache, p.cand_caps.gdn_out.bundle, fc_ptr);
+                    out.gdn_out = try pc.compileBundleStaticFc(p.ctx.dev, cache, b, fc_ptr);
                 } else {
                     if (pack.isPackedTrunk()) return; // compiled alongside `gdn_in` from shared packed GEMV MSL
                     const base_b = BaseApi.gdnOutBundle(pack);
@@ -1478,8 +1577,11 @@ const Bench = struct {
             },
             .moe_s2 => {
                 if (is_cand) {
+                    const base_b = BaseApi.moeS2BundleFor(pack, p.base_use_mid_in_s2);
+                    const cb = p.cand_caps.moe_s2.bundle;
+                    const b = if (pc.bundlesEqual(base_b, cb)) try p.makeTaggedBundle(cb, "cand_moe_s2") else cb;
                     const fc_ptr: ?*const qs.FnConstants = if (p.cand_caps.moe_s2.fc.len > 0) &p.cand_caps.moe_s2.fc else null;
-                    out.moe_s2 = try pc.compileBundleStaticFc(p.ctx.dev, cache, p.cand_caps.moe_s2.bundle, fc_ptr);
+                    out.moe_s2 = try pc.compileBundleStaticFc(p.ctx.dev, cache, b, fc_ptr);
                 } else {
                     const base_b = BaseApi.moeS2BundleFor(pack, p.base_use_mid_in_s2);
                     const b = if (is_copy) try p.makeTaggedBundle(base_b, "copy_moe_s2") else base_b;
@@ -1534,10 +1636,32 @@ const Bench = struct {
         };
     }
 
+    const SwapMask = union(enum) {
+        all,
+        role: Role,
+        ab_order_only,
+
+        fn usesCandRole(self: SwapMask, r: Role) bool {
+            return switch (self) {
+                .all => true,
+                .role => |tr| tr == r,
+                .ab_order_only => false,
+            };
+        }
+
+        fn usesCandAbOrder(self: SwapMask) bool {
+            return switch (self) {
+                .all, .ab_order_only => true,
+                .role => false,
+            };
+        }
+    };
+
     fn encodeOneRole(
         p: *Bench,
         enc: *qs.Encoder,
         arm: ArmKind,
+        swap: SwapMask,
         r: Role,
         lw: *const LayerWeights,
         bank: *const MoeBank,
@@ -1547,8 +1671,8 @@ const Bench = struct {
         inj_out: qs.Tensor,
         hc_idx: usize,
     ) !void {
-        const psos = p.armPsos(arm);
-        const use_cand = (arm == .cand and p.replaced.has(r));
+        const use_cand = (arm == .cand and p.replaced.has(r) and swap.usesCandRole(r));
+        const psos = if (use_cand) &p.cand_psos else if (arm == .copy) &p.copy_psos else &p.base_psos;
         switch (r) {
             .hc_l1 => {
                 if (use_cand) {
@@ -1566,7 +1690,11 @@ const Bench = struct {
             },
             .gdn_ab => {
                 if (use_cand) {
-                    try CandApi.encodeGdnAbPublic(p.ctx.dev, p.pc_cand, enc, p.cfg.pack, p.mixed, lw.w_ab, p.x_rot, p.a_out, p.b_out);
+                    if (pc.bundlesEqual(BaseApi.gdnAbBundle(p.cfg.pack), p.cand_caps.gdn_ab.bundle)) {
+                        try CandApi.encodeGdnAbWithPsoGeom(enc, psos.gdn_ab, p.cfg.pack, 1, p.mixed, lw.w_ab, p.x_rot, p.a_out, p.b_out, .{ .grid = p.cand_caps.gdn_ab.grid, .tg = p.cand_caps.gdn_ab.tg });
+                    } else {
+                        try CandApi.encodeGdnAbPublic(p.ctx.dev, p.pc_cand, enc, p.cfg.pack, p.mixed, lw.w_ab, p.x_rot, p.a_out, p.b_out);
+                    }
                 } else {
                     try BaseApi.encodeGdnAbWithPso(enc, psos.gdn_ab, p.cfg.pack, 1, p.mixed, lw.w_ab, p.x_rot, p.a_out, p.b_out);
                 }
@@ -1574,7 +1702,11 @@ const Bench = struct {
             .gdn_in => {
                 const x_src = if (p.cfg.pack == .hint8) p.mixed else p.x_rot;
                 if (use_cand) {
-                    try CandApi.encodeGdnInPublic(p.ctx.dev, p.pc_cand, enc, p.cfg.pack, false, x_src, lw.qkvz_w, lw.qkvz_ms, lw.qkvz_s, p.qkvz);
+                    if (pc.bundlesEqual(BaseApi.gdnInBundle(p.cfg.pack), p.cand_caps.gdn_in.bundle)) {
+                        try CandApi.encodeGdnInWithPsoGeom(enc, psos.gdn_in, &p.cand_caps.gdn_in.fc, p.cfg.pack, x_src, lw.qkvz_w, lw.qkvz_ms, lw.qkvz_s, p.qkvz, .{ .grid = p.cand_caps.gdn_in.grid, .tg = p.cand_caps.gdn_in.tg });
+                    } else {
+                        try CandApi.encodeGdnInPublic(p.ctx.dev, p.pc_cand, enc, p.cfg.pack, false, x_src, lw.qkvz_w, lw.qkvz_ms, lw.qkvz_s, p.qkvz);
+                    }
                 } else {
                     try BaseApi.encodeGdnInWithPso(enc, psos.gdn_in, &p.fc_gdn_in, p.cfg.pack, x_src, lw.qkvz_w, lw.qkvz_ms, lw.qkvz_s, p.qkvz);
                 }
@@ -1632,7 +1764,11 @@ const Bench = struct {
             },
             .gdn_out => {
                 if (use_cand) {
-                    try CandApi.encodeGdnOutPublic(p.ctx.dev, p.pc_cand, enc, p.cfg.pack, false, p.y_rot, lw.out_w, lw.out_ms, lw.out_s, p.br_out);
+                    if (pc.bundlesEqual(BaseApi.gdnOutBundle(p.cfg.pack), p.cand_caps.gdn_out.bundle)) {
+                        try CandApi.encodeGdnOutWithPsoGeom(enc, psos.gdn_out, &p.cand_caps.gdn_out.fc, p.cfg.pack, p.y_rot, lw.out_w, lw.out_ms, lw.out_s, p.br_out, .{ .grid = p.cand_caps.gdn_out.grid, .tg = p.cand_caps.gdn_out.tg });
+                    } else {
+                        try CandApi.encodeGdnOutPublic(p.ctx.dev, p.pc_cand, enc, p.cfg.pack, false, p.y_rot, lw.out_w, lw.out_ms, lw.out_s, p.br_out);
+                    }
                 } else {
                     try BaseApi.encodeGdnOutWithPso(enc, psos.gdn_out, &p.fc_gdn_out, p.cfg.pack, p.y_rot, lw.out_w, lw.out_ms, lw.out_s, p.br_out);
                 }
@@ -1660,7 +1796,11 @@ const Bench = struct {
             },
             .moe_s2 => {
                 if (use_cand) {
-                    try CandApi.encodeMoeS2Public(p.ctx.dev, p.pc_cand, enc, p.cfg.pack, p.cand_use_mid_in_s2, false, lw, bank, p.sw_f32, p.act_out, p.inds, p.scores, p.sg_logit, p.br_out);
+                    if (pc.bundlesEqual(BaseApi.moeS2BundleFor(p.cfg.pack, p.base_use_mid_in_s2), p.cand_caps.moe_s2.bundle) and p.base_use_mid_in_s2 == p.cand_use_mid_in_s2) {
+                        try CandApi.encodeMoeS2WithPsoGeom(enc, psos.moe_s2, &p.cand_caps.moe_s2.fc, p.cfg.pack, p.cand_use_mid_in_s2, lw, bank, p.sw_f32, p.act_out, p.inds, p.scores, p.sg_logit, p.br_out, .{ .grid = p.cand_caps.moe_s2.grid, .tg = p.cand_caps.moe_s2.tg });
+                    } else {
+                        try CandApi.encodeMoeS2Public(p.ctx.dev, p.pc_cand, enc, p.cfg.pack, p.cand_use_mid_in_s2, false, lw, bank, p.sw_f32, p.act_out, p.inds, p.scores, p.sg_logit, p.br_out);
+                    }
                 } else {
                     try BaseApi.encodeMoeS2WithPso(enc, psos.moe_s2, &p.fc_moe_s2, p.cfg.pack, p.base_use_mid_in_s2, lw, bank, p.sw_f32, p.act_out, p.inds, p.scores, p.sg_logit, p.br_out);
                 }
@@ -1669,7 +1809,7 @@ const Bench = struct {
         }
     }
 
-    fn encodeLayerSteps(p: *Bench, enc: *qs.Encoder, arm: ArmKind, n_layers: usize) !void {
+    fn encodeLayerSteps(p: *Bench, enc: *qs.Encoder, arm: ArmKind, swap: SwapMask, n_layers: usize) !void {
         for (0..n_layers) |step| {
             const li = step % pc.N_LAYERS;
             const lw = &p.layers[li];
@@ -1680,64 +1820,116 @@ const Bench = struct {
 
             // 1. HC1 L1 -> bar -> HC1 L2 -> bar
             if (step == 0) {
-                const use_cand = (arm == .cand and p.replaced.has(.hc_l1));
-                const pso = p.armPsos(arm).hc_l1;
+                const use_cand = (arm == .cand and p.replaced.has(.hc_l1) and swap.usesCandRole(.hc_l1));
+                const pso = (if (use_cand) &p.cand_psos else if (arm == .copy) &p.copy_psos else &p.base_psos).hc_l1;
                 if (use_cand) {
                     try CandApi.encodeHcL1(enc, pso, p.cfg.pack, lw.hc[0], h_in, prev_br, prev_inj, p.h_b, p.n4, p.down_part, p.inj_part);
                 } else {
                     try BaseApi.encodeHcL1(enc, pso, p.cfg.pack, lw.hc[0], h_in, prev_br, prev_inj, p.h_b, p.n4, p.down_part, p.inj_part);
                 }
             } else {
-                try p.encodeOneRole(enc, arm, .hc_l1, lw, bank, h_in, p.h_b, prev_inj, p.inj_b, 0);
+                try p.encodeOneRole(enc, arm, swap, .hc_l1, lw, bank, h_in, p.h_b, prev_inj, p.inj_b, 0);
             }
             enc.memoryBarrierBuffers();
-            try p.encodeOneRole(enc, arm, .hc_l2, lw, bank, p.h_b, p.h_a, prev_inj, p.inj_b, 0);
+            try p.encodeOneRole(enc, arm, swap, .hc_l2, lw, bank, p.h_b, p.h_a, prev_inj, p.inj_b, 0);
             enc.memoryBarrierBuffers();
 
-            // 2. GDN input: HINT8 runs gemv_inlrot || ab_only concurrently (0 bar between); packed runs rot_ab -> bar -> gemv
+            // 2. GDN input: HINT8 runs gemv_inlrot || ab_only concurrently (0 bar between, order captured from encodeGdnInInlineRotM1Fc); packed runs rot_ab -> bar -> gemv
             if (p.cfg.pack == .hint8) {
-                try p.encodeOneRole(enc, arm, .gdn_in, lw, bank, p.h_b, p.h_a, p.inj_b, p.inj_a, 0);
-                try p.encodeOneRole(enc, arm, .gdn_ab, lw, bank, p.h_b, p.h_a, p.inj_b, p.inj_a, 0);
+                const use_ab_first = if (arm == .cand and swap.usesCandAbOrder()) p.cand_ab_first else p.base_ab_first;
+                if (use_ab_first) {
+                    try p.encodeOneRole(enc, arm, swap, .gdn_ab, lw, bank, p.h_b, p.h_a, p.inj_b, p.inj_a, 0);
+                    try p.encodeOneRole(enc, arm, swap, .gdn_in, lw, bank, p.h_b, p.h_a, p.inj_b, p.inj_a, 0);
+                } else {
+                    try p.encodeOneRole(enc, arm, swap, .gdn_in, lw, bank, p.h_b, p.h_a, p.inj_b, p.inj_a, 0);
+                    try p.encodeOneRole(enc, arm, swap, .gdn_ab, lw, bank, p.h_b, p.h_a, p.inj_b, p.inj_a, 0);
+                }
             } else {
-                try p.encodeOneRole(enc, arm, .gdn_ab, lw, bank, p.h_b, p.h_a, p.inj_b, p.inj_a, 0);
+                try p.encodeOneRole(enc, arm, swap, .gdn_ab, lw, bank, p.h_b, p.h_a, p.inj_b, p.inj_a, 0);
                 enc.memoryBarrierBuffers();
-                try p.encodeOneRole(enc, arm, .gdn_in, lw, bank, p.h_b, p.h_a, p.inj_b, p.inj_a, 0);
+                try p.encodeOneRole(enc, arm, swap, .gdn_in, lw, bank, p.h_b, p.h_a, p.inj_b, p.inj_a, 0);
             }
             enc.memoryBarrierBuffers();
 
             // 3. GDN step (1-disp or 2-disp) -> bar -> GDN out -> bar
-            try p.encodeOneRole(enc, arm, .gdn_step, lw, bank, p.h_b, p.h_a, p.inj_b, p.inj_a, 0);
+            try p.encodeOneRole(enc, arm, swap, .gdn_step, lw, bank, p.h_b, p.h_a, p.inj_b, p.inj_a, 0);
             enc.memoryBarrierBuffers();
-            try p.encodeOneRole(enc, arm, .gdn_out, lw, bank, p.h_b, p.h_a, p.inj_b, p.inj_a, 0);
+            try p.encodeOneRole(enc, arm, swap, .gdn_out, lw, bank, p.h_b, p.h_a, p.inj_b, p.inj_a, 0);
             enc.memoryBarrierBuffers();
 
             // 4. HC2 L1 -> bar -> HC2 L2 -> bar
-            try p.encodeOneRole(enc, arm, .hc_l1, lw, bank, p.h_b, p.h_a, p.inj_b, p.inj_a, 1);
+            try p.encodeOneRole(enc, arm, swap, .hc_l1, lw, bank, p.h_b, p.h_a, p.inj_b, p.inj_a, 1);
             enc.memoryBarrierBuffers();
-            try p.encodeOneRole(enc, arm, .hc_l2, lw, bank, p.h_a, p.h_b, p.inj_b, p.inj_a, 1);
+            try p.encodeOneRole(enc, arm, swap, .hc_l2, lw, bank, p.h_a, p.h_b, p.inj_b, p.inj_a, 1);
             enc.memoryBarrierBuffers();
 
             // 5. Router -> bar -> MoE S1 (-> bar -> Mid) -> bar -> MoE S2 -> bar
-            try p.encodeOneRole(enc, arm, .router, lw, bank, p.h_a, p.h_b, p.inj_a, p.inj_b, 1);
+            try p.encodeOneRole(enc, arm, swap, .router, lw, bank, p.h_a, p.h_b, p.inj_a, p.inj_b, 1);
             enc.memoryBarrierBuffers();
-            try p.encodeOneRole(enc, arm, .moe_s1, lw, bank, p.h_a, p.h_b, p.inj_a, p.inj_b, 1);
-            const arm_mid_fused = if (arm == .cand) p.cand_use_mid_in_s2 else p.base_use_mid_in_s2;
+            try p.encodeOneRole(enc, arm, swap, .moe_s1, lw, bank, p.h_a, p.h_b, p.inj_a, p.inj_b, 1);
+            const arm_mid_fused = if (arm == .cand and swap.usesCandRole(.moe_s2)) p.cand_use_mid_in_s2 else p.base_use_mid_in_s2;
             if (!arm_mid_fused) {
                 enc.memoryBarrierBuffers();
-                try p.encodeOneRole(enc, arm, .moe_mid, lw, bank, p.h_a, p.h_b, p.inj_a, p.inj_b, 1);
+                try p.encodeOneRole(enc, arm, swap, .moe_mid, lw, bank, p.h_a, p.h_b, p.inj_a, p.inj_b, 1);
             }
             enc.memoryBarrierBuffers();
-            try p.encodeOneRole(enc, arm, .moe_s2, lw, bank, p.h_a, p.h_b, p.inj_a, p.inj_b, 1);
+            try p.encodeOneRole(enc, arm, swap, .moe_s2, lw, bank, p.h_a, p.h_b, p.inj_a, p.inj_b, 1);
             enc.memoryBarrierBuffers();
         }
     }
 
-    fn runLayerBatch(p: *Bench, arm: ArmKind, n_layers: usize) !void {
+    fn runLayerBatchSwap(p: *Bench, arm: ArmKind, swap: SwapMask, n_layers: usize) !void {
         var cb = try p.ctx.beginCommandBuffer(true);
         var enc = try cb.beginComputeConcurrent();
-        try p.encodeLayerSteps(&enc, arm, n_layers);
+        try p.encodeLayerSteps(&enc, arm, swap, n_layers);
         enc.end();
         _ = try cb.commitAndWait();
+    }
+
+    fn runLayerBatch(p: *Bench, arm: ArmKind, n_layers: usize) !void {
+        try p.runLayerBatchSwap(arm, .all, n_layers);
+    }
+
+    fn perRoleEligible(p: *const Bench, r: Role) bool {
+        if (!p.replaced.has(r)) return false;
+        if (r == .moe_mid and !p.base_use_mid_in_s2 and p.cand_use_mid_in_s2) return false;
+        // If a role was only marked replaced due to ab_first order swap, skip it as a kernel-only swap.
+        if (r == .gdn_ab and pc.CapturedDispatch.equal(p.base_caps.gdn_ab, p.cand_caps.gdn_ab)) return false;
+        if (r == .gdn_in and pc.CapturedDispatch.equal(p.base_caps.gdn_in, p.cand_caps.gdn_in)) return false;
+        return true;
+    }
+
+    fn perRoleTotalParts(p: *const Bench) usize {
+        var n: usize = 0;
+        for (Role.ALL) |r| {
+            if (p.perRoleEligible(r)) n += 1;
+        }
+        if (p.base_ab_first != p.cand_ab_first) n += 1;
+        return n;
+    }
+
+    fn makeSubLayerRole(comptime r: Role) fn (*Bench, usize) anyerror!void {
+        return struct {
+            fn call(p: *Bench, n: usize) anyerror!void {
+                try p.runLayerBatchSwap(.cand, .{ .role = r }, n);
+            }
+        }.call;
+    }
+
+    fn makeOneLayerRole(comptime r: Role) fn (*Bench) anyerror!void {
+        return struct {
+            fn call(p: *Bench) anyerror!void {
+                try p.runLayerBatchSwap(.cand, .{ .role = r }, 1);
+            }
+        }.call;
+    }
+
+    fn subLayerAbOrderOnly(p: *Bench, n: usize) anyerror!void {
+        try p.runLayerBatchSwap(.cand, .ab_order_only, n);
+    }
+
+    fn oneLayerAbOrderOnly(p: *Bench) anyerror!void {
+        try p.runLayerBatchSwap(.cand, .ab_order_only, 1);
     }
 
     const ExpectedLaunch = struct {
@@ -1756,7 +1948,7 @@ const Bench = struct {
         defer rg.deinit();
         var enc: qs.Encoder = .{ .vt = p.ctx.dev.vt, .raw = null };
         try enc.attachRecorder(&rg);
-        try p.encodeLayerSteps(&enc, arm, 2);
+        try p.encodeLayerSteps(&enc, arm, .all, 2);
         try enc.attachRecorder(null);
 
         const pack = p.cfg.pack;
@@ -1827,8 +2019,14 @@ const Bench = struct {
         push(&exp_buf, &n_exp, l1_fn, l1_g, l1_t, true);
         push(&exp_buf, &n_exp, l2_fn, l2_g, l2_t, true);
         if (pack == .hint8) {
-            push(&exp_buf, &n_exp, in_fn, in_g, in_t, true);
-            push(&exp_buf, &n_exp, ab_fn, ab_g, ab_t, false);
+            const use_ab_first = if (is_cand) p.cand_ab_first else p.base_ab_first;
+            if (use_ab_first) {
+                push(&exp_buf, &n_exp, ab_fn, ab_g, ab_t, true);
+                push(&exp_buf, &n_exp, in_fn, in_g, in_t, false);
+            } else {
+                push(&exp_buf, &n_exp, in_fn, in_g, in_t, true);
+                push(&exp_buf, &n_exp, ab_fn, ab_g, ab_t, false);
+            }
         } else {
             push(&exp_buf, &n_exp, ab_fn, ab_g, ab_t, true);
             push(&exp_buf, &n_exp, in_fn, in_g, in_t, true);
@@ -1892,7 +2090,7 @@ const Bench = struct {
             for (Role.ALL) |r| {
                 if (r == .moe_mid and arm_mid_fused) continue;
                 if (p.replaced.has(r)) {
-                    try p.encodeOneRole(&enc, arm, r, lw, bank, p.h_init, p.h_b, p.inj_init, p.inj_b, 0);
+                    try p.encodeOneRole(&enc, arm, .all, r, lw, bank, p.h_init, p.h_b, p.inj_init, p.inj_b, 0);
                     enc.memoryBarrierBuffers();
                 }
             }
@@ -2016,6 +2214,10 @@ const Bench = struct {
             .pc_cand = pc_cand,
         };
         try b.initWeightsAndScratch();
+        if (cfg.pack == .hint8) {
+            b.base_ab_first = try BaseApi.detectGdnAbFirst(allocator, b.mixed, b.layers[0].qkvz_w, b.layers[0].qkvz_s, b.layers[0].w_ab, b.qkvz, b.a_out, b.b_out);
+            b.cand_ab_first = try CandApi.detectGdnAbFirst(allocator, b.mixed, b.layers[0].qkvz_w, b.layers[0].qkvz_s, b.layers[0].w_ab, b.qkvz, b.a_out, b.b_out);
+        }
         b.base_caps = try b.captureTreeCaps(BaseApi, base_mid);
         b.cand_caps = try b.captureTreeCaps(CandApi, cand_mid);
         const det = try b.detectReplacedRoles();
@@ -2384,6 +2586,16 @@ pub fn runPaired() !void {
         };
         try mb.verifySameBufferParitySubmit(allocator, &b, Sub.oneBase, Sub.oneCopy, &p_outs, "build_only_ctrl", .{});
         try mb.verifySameBufferParitySubmit(allocator, &b, Sub.oneBase, Sub.oneCand, &p_outs, "build_only_cand", .{});
+        if (cfg.per_role and b.perRoleTotalParts() > 1) {
+            inline for (Role.ALL) |r| {
+                if (b.perRoleEligible(r)) {
+                    try mb.verifySameBufferParitySubmit(allocator, &b, Sub.oneBase, Bench.makeOneLayerRole(r), &p_outs, "build_only_role_" ++ @tagName(r), .{});
+                }
+            }
+            if (b.base_ab_first != b.cand_ab_first) {
+                try mb.verifySameBufferParitySubmit(allocator, &b, Sub.oneBase, Bench.oneLayerAbOrderOnly, &p_outs, "build_only_role_ab_order", .{});
+            }
+        }
         if (cfg.run_solo) {
             try b.runAloneBatch(.base, pc.N_LAYERS);
             try b.runAloneBatch(.cand, pc.N_LAYERS);
@@ -2436,6 +2648,23 @@ pub fn runPaired() !void {
     const jit0 = b.ctx.dev.runtimeCompileCount();
     _ = try gate.time(allocator, .control, ctrl_label, &b, Bench.subLayerBase, Bench.subLayerCopy, &p_outs, layer_cfg);
     _ = try gate.time(allocator, .pair, layer_label, &b, Bench.subLayerBase, Bench.subLayerCand, &p_outs, layer_cfg);
+    var per_role_pairs: usize = 0;
+    if (cfg.per_role and b.perRoleTotalParts() > 1) {
+        inline for (Role.ALL) |r| {
+            if (b.perRoleEligible(r)) {
+                var rl_buf: [64]u8 = undefined;
+                const rl_label = try std.fmt.bufPrint(&rl_buf, "role_{s}_{s}_cand_vs_base", .{ r.name(), cfg.pack.name() });
+                _ = try gate.time(allocator, .pair, rl_label, &b, Bench.subLayerBase, Bench.makeSubLayerRole(r), &p_outs, layer_cfg);
+                per_role_pairs += 1;
+            }
+        }
+        if (b.base_ab_first != b.cand_ab_first) {
+            var rl_buf: [64]u8 = undefined;
+            const rl_label = try std.fmt.bufPrint(&rl_buf, "role_ab_order_{s}_cand_vs_base", .{cfg.pack.name()});
+            _ = try gate.time(allocator, .pair, rl_label, &b, Bench.subLayerBase, Bench.subLayerAbOrderOnly, &p_outs, layer_cfg);
+            per_role_pairs += 1;
+        }
+    }
     if (cfg.run_solo) {
         _ = try gate.time(allocator, .control, alone_ctrl_label, &b, Bench.subAloneBase, Bench.subAloneCopy, &.{}, alone_cfg);
         _ = try gate.time(allocator, .pair, alone_label, &b, Bench.subAloneBase, Bench.subAloneCand, &.{}, alone_cfg);
@@ -2459,7 +2688,7 @@ pub fn runPaired() !void {
         }
     }
 
-    const expected_pairs: usize = 1 + @as(usize, @intFromBool(cfg.run_solo)) + cfg.extra_rows.count();
+    const expected_pairs: usize = 1 + per_role_pairs + @as(usize, @intFromBool(cfg.run_solo)) + cfg.extra_rows.count();
     try gate.finish(expected_pairs, "layer_judge");
     try std.testing.expectEqual(jit0, b.ctx.dev.runtimeCompileCount());
     try mb.done();

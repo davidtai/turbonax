@@ -1428,9 +1428,9 @@ const Bench = struct {
         };
     }
 
-    fn encodeOneRole(p: *Bench, enc: *qs.Encoder, arm: ArmKind, r: Role, lw: *const LayerWeights, kb: *const KvBank, bank: *const MoeBank, h_in: qs.Tensor, h_next: qs.Tensor, prev_br: qs.Tensor, inj_in: qs.Tensor, inj_out: qs.Tensor, hc_idx: usize) !void {
-        const psos = p.armPsos(arm);
-        const use_cand = (arm == .cand and p.replaced.has(r));
+    fn encodeOneRole(p: *Bench, enc: *qs.Encoder, arm: ArmKind, only_role: ?Role, r: Role, lw: *const LayerWeights, kb: *const KvBank, bank: *const MoeBank, h_in: qs.Tensor, h_next: qs.Tensor, prev_br: qs.Tensor, inj_in: qs.Tensor, inj_out: qs.Tensor, hc_idx: usize) !void {
+        const use_cand = (arm == .cand and p.replaced.has(r) and (only_role == null or only_role.? == r));
+        const psos = if (use_cand) &p.cand_psos else if (arm == .copy) &p.copy_psos else &p.base_psos;
         switch (r) {
             .hc_l1 => {
                 if (use_cand) {
@@ -1534,7 +1534,7 @@ const Bench = struct {
         }
     }
 
-    fn encodeLayerSteps(p: *Bench, enc: *qs.Encoder, arm: ArmKind, n_layers: usize) !void {
+    fn encodeLayerSteps(p: *Bench, enc: *qs.Encoder, arm: ArmKind, only_role: ?Role, n_layers: usize) !void {
         for (0..n_layers) |step| {
             const li = step % pc.N_ATTN_LAYERS;
             const lw = &p.layers[li];
@@ -1545,58 +1545,92 @@ const Bench = struct {
             const prev_inj = if (step == 0) p.inj_init else p.inj_a;
 
             // 1. Pre-Attn HC1 L1 -> bar -> L2 -> bar
-            try p.encodeOneRole(enc, arm, .hc_l1, lw, kb, bank, h_in, p.h_b, prev_br, prev_inj, p.inj_b, 0);
+            try p.encodeOneRole(enc, arm, only_role, .hc_l1, lw, kb, bank, h_in, p.h_b, prev_br, prev_inj, p.inj_b, 0);
             enc.memoryBarrierBuffers();
-            try p.encodeOneRole(enc, arm, .hc_l2, lw, kb, bank, p.h_b, p.h_a, prev_br, prev_inj, p.inj_b, 0);
+            try p.encodeOneRole(enc, arm, only_role, .hc_l2, lw, kb, bank, p.h_b, p.h_a, prev_br, prev_inj, p.inj_b, 0);
             enc.memoryBarrierBuffers();
 
             // 2. Hint8Rot -> bar -> qkvi -> bar
-            try p.encodeOneRole(enc, arm, .attn_rot, lw, kb, bank, p.h_b, p.h_a, p.br_out, p.inj_b, p.inj_a, 0);
+            try p.encodeOneRole(enc, arm, only_role, .attn_rot, lw, kb, bank, p.h_b, p.h_a, p.br_out, p.inj_b, p.inj_a, 0);
             enc.memoryBarrierBuffers();
-            try p.encodeOneRole(enc, arm, .qkvi, lw, kb, bank, p.h_b, p.h_a, p.br_out, p.inj_b, p.inj_a, 0);
+            try p.encodeOneRole(enc, arm, only_role, .qkvi, lw, kb, bank, p.h_b, p.h_a, p.br_out, p.inj_b, p.inj_a, 0);
             enc.memoryBarrierBuffers();
 
             // 3. QSA 16K sparse decode chain -> o_proj -> bar
-            try p.encodeOneRole(enc, arm, .qsa_prep, lw, kb, bank, p.h_b, p.h_a, p.br_out, p.inj_b, p.inj_a, 0);
+            try p.encodeOneRole(enc, arm, only_role, .qsa_prep, lw, kb, bank, p.h_b, p.h_a, p.br_out, p.inj_b, p.inj_a, 0);
             enc.memoryBarrierBuffers();
-            try p.encodeOneRole(enc, arm, .qsa_score, lw, kb, bank, p.h_b, p.h_a, p.br_out, p.inj_b, p.inj_a, 0);
+            try p.encodeOneRole(enc, arm, only_role, .qsa_score, lw, kb, bank, p.h_b, p.h_a, p.br_out, p.inj_b, p.inj_a, 0);
             enc.memoryBarrierBuffers();
-            try p.encodeOneRole(enc, arm, .qsa_select, lw, kb, bank, p.h_b, p.h_a, p.br_out, p.inj_b, p.inj_a, 0);
+            try p.encodeOneRole(enc, arm, only_role, .qsa_select, lw, kb, bank, p.h_b, p.h_a, p.br_out, p.inj_b, p.inj_a, 0);
             enc.memoryBarrierBuffers();
-            try p.encodeOneRole(enc, arm, .qsa_parts, lw, kb, bank, p.h_b, p.h_a, p.br_out, p.inj_b, p.inj_a, 0);
+            try p.encodeOneRole(enc, arm, only_role, .qsa_parts, lw, kb, bank, p.h_b, p.h_a, p.br_out, p.inj_b, p.inj_a, 0);
             enc.memoryBarrierBuffers();
-            try p.encodeOneRole(enc, arm, .qsa_merge, lw, kb, bank, p.h_b, p.h_a, p.br_out, p.inj_b, p.inj_a, 0);
+            try p.encodeOneRole(enc, arm, only_role, .qsa_merge, lw, kb, bank, p.h_b, p.h_a, p.br_out, p.inj_b, p.inj_a, 0);
             enc.memoryBarrierBuffers();
-            try p.encodeOneRole(enc, arm, .o_proj, lw, kb, bank, p.h_b, p.h_a, p.br_out, p.inj_b, p.inj_a, 0);
+            try p.encodeOneRole(enc, arm, only_role, .o_proj, lw, kb, bank, p.h_b, p.h_a, p.br_out, p.inj_b, p.inj_a, 0);
             enc.memoryBarrierBuffers();
 
             // 4. Post-Attn HC2 L1 -> bar -> L2 -> bar
-            try p.encodeOneRole(enc, arm, .hc_l1, lw, kb, bank, p.h_b, p.h_a, p.br_out, p.inj_b, p.inj_a, 1);
+            try p.encodeOneRole(enc, arm, only_role, .hc_l1, lw, kb, bank, p.h_b, p.h_a, p.br_out, p.inj_b, p.inj_a, 1);
             enc.memoryBarrierBuffers();
-            try p.encodeOneRole(enc, arm, .hc_l2, lw, kb, bank, p.h_a, p.h_b, p.br_out, p.inj_b, p.inj_a, 1);
+            try p.encodeOneRole(enc, arm, only_role, .hc_l2, lw, kb, bank, p.h_a, p.h_b, p.br_out, p.inj_b, p.inj_a, 1);
             enc.memoryBarrierBuffers();
 
             // 5. Router -> bar -> MoE S1 (-> bar -> Mid) -> bar -> MoE S2 -> bar
-            try p.encodeOneRole(enc, arm, .router, lw, kb, bank, p.h_a, p.h_b, p.br_out, p.inj_a, p.inj_b, 1);
+            try p.encodeOneRole(enc, arm, only_role, .router, lw, kb, bank, p.h_a, p.h_b, p.br_out, p.inj_a, p.inj_b, 1);
             enc.memoryBarrierBuffers();
-            try p.encodeOneRole(enc, arm, .moe_s1, lw, kb, bank, p.h_a, p.h_b, p.br_out, p.inj_a, p.inj_b, 1);
-            const arm_mid_fused = if (arm == .cand) p.cand_use_mid_in_s2 else p.base_use_mid_in_s2;
+            try p.encodeOneRole(enc, arm, only_role, .moe_s1, lw, kb, bank, p.h_a, p.h_b, p.br_out, p.inj_a, p.inj_b, 1);
+            const arm_mid_fused = if (arm == .cand and (only_role == null or only_role.? == .moe_s2)) p.cand_use_mid_in_s2 else p.base_use_mid_in_s2;
             if (!arm_mid_fused) {
                 enc.memoryBarrierBuffers();
-                try p.encodeOneRole(enc, arm, .moe_mid, lw, kb, bank, p.h_a, p.h_b, p.br_out, p.inj_a, p.inj_b, 1);
+                try p.encodeOneRole(enc, arm, only_role, .moe_mid, lw, kb, bank, p.h_a, p.h_b, p.br_out, p.inj_a, p.inj_b, 1);
             }
             enc.memoryBarrierBuffers();
-            try p.encodeOneRole(enc, arm, .moe_s2, lw, kb, bank, p.h_a, p.h_b, p.br_out, p.inj_a, p.inj_b, 1);
+            try p.encodeOneRole(enc, arm, only_role, .moe_s2, lw, kb, bank, p.h_a, p.h_b, p.br_out, p.inj_a, p.inj_b, 1);
             enc.memoryBarrierBuffers();
         }
     }
 
-    fn runLayerBatch(p: *Bench, arm: ArmKind, n_layers: usize) !void {
+    fn runLayerBatchRole(p: *Bench, arm: ArmKind, only_role: ?Role, n_layers: usize) !void {
         var cb = try p.ctx.beginCommandBuffer(true);
         var enc = try cb.beginComputeConcurrent();
-        try p.encodeLayerSteps(&enc, arm, n_layers);
+        try p.encodeLayerSteps(&enc, arm, only_role, n_layers);
         enc.end();
         _ = try cb.commitAndWait();
+    }
+
+    fn runLayerBatch(p: *Bench, arm: ArmKind, n_layers: usize) !void {
+        try p.runLayerBatchRole(arm, null, n_layers);
+    }
+
+    fn perRoleEligible(p: *const Bench, r: Role) bool {
+        if (!p.replaced.has(r)) return false;
+        if (r == .moe_mid and !p.base_use_mid_in_s2 and p.cand_use_mid_in_s2) return false;
+        return true;
+    }
+
+    fn perRoleCount(p: *const Bench) usize {
+        var n: usize = 0;
+        for (Role.ATTN_ALL) |r| {
+            if (p.perRoleEligible(r)) n += 1;
+        }
+        return n;
+    }
+
+    fn makeSubLayerRole(comptime r: Role) fn (*Bench, usize) anyerror!void {
+        return struct {
+            fn call(p: *Bench, n: usize) anyerror!void {
+                try p.runLayerBatchRole(.cand, r, n);
+            }
+        }.call;
+    }
+
+    fn makeOneLayerRole(comptime r: Role) fn (*Bench) anyerror!void {
+        return struct {
+            fn call(p: *Bench) anyerror!void {
+                try p.runLayerBatchRole(.cand, r, 1);
+            }
+        }.call;
     }
 
     const ExpectedLaunch = struct {
@@ -1613,7 +1647,7 @@ const Bench = struct {
         defer rg.deinit();
         var enc: qs.Encoder = .{ .vt = p.ctx.dev.vt, .raw = null };
         try enc.attachRecorder(&rg);
-        try p.encodeLayerSteps(&enc, arm, 2);
+        try p.encodeLayerSteps(&enc, arm, null, 2);
         try enc.attachRecorder(null);
 
         const pack = p.cfg.pack;
@@ -1732,7 +1766,7 @@ const Bench = struct {
             for (Role.ATTN_ALL) |r| {
                 if (r == .moe_mid and arm_mid_fused) continue;
                 if (p.replaced.has(r)) {
-                    try p.encodeOneRole(&enc, arm, r, lw, kb, bank, p.h_init, p.h_b, p.br_init, p.inj_init, p.inj_b, 0);
+                    try p.encodeOneRole(&enc, arm, null, r, lw, kb, bank, p.h_init, p.h_b, p.br_init, p.inj_init, p.inj_b, 0);
                     enc.memoryBarrierBuffers();
                 }
             }
@@ -2103,6 +2137,13 @@ pub fn runPaired() !void {
         };
         try mb.verifySameBufferParitySubmit(allocator, &b, Sub.oneBase, Sub.oneCopy, &outs, "build_only_attn_ctrl", .{});
         try mb.verifySameBufferParitySubmit(allocator, &b, Sub.oneBase, Sub.oneCand, &outs, "build_only_attn_cand", .{});
+        if (cfg.per_role and b.perRoleCount() > 1) {
+            inline for (Role.ATTN_ALL) |r| {
+                if (b.perRoleEligible(r)) {
+                    try mb.verifySameBufferParitySubmit(allocator, &b, Sub.oneBase, Bench.makeOneLayerRole(r), &outs, "build_only_attn_role_" ++ @tagName(r), .{});
+                }
+            }
+        }
         if (cfg.run_solo) {
             try b.runAloneBatch(.base, pc.N_ATTN_LAYERS);
             try b.runAloneBatch(.cand, pc.N_ATTN_LAYERS);
@@ -2147,12 +2188,23 @@ pub fn runPaired() !void {
     const jit0 = b.ctx.dev.runtimeCompileCount();
     _ = try gate.time(allocator, .control, ctrl_label, &b, Bench.subLayerBase, Bench.subLayerCopy, &outs, layer_cfg);
     _ = try gate.time(allocator, .pair, layer_label, &b, Bench.subLayerBase, Bench.subLayerCand, &outs, layer_cfg);
+    var per_role_pairs: usize = 0;
+    if (cfg.per_role and b.perRoleCount() > 1) {
+        inline for (Role.ATTN_ALL) |r| {
+            if (b.perRoleEligible(r)) {
+                var rl_buf: [64]u8 = undefined;
+                const rl_label = try std.fmt.bufPrint(&rl_buf, "role_attn_{s}_{s}_cand_vs_base", .{ r.name(), cfg.pack.name() });
+                _ = try gate.time(allocator, .pair, rl_label, &b, Bench.subLayerBase, Bench.makeSubLayerRole(r), &outs, layer_cfg);
+                per_role_pairs += 1;
+            }
+        }
+    }
     if (cfg.run_solo) {
         _ = try gate.time(allocator, .control, alone_ctrl_label, &b, Bench.subAloneBase, Bench.subAloneCopy, &.{}, alone_cfg);
         _ = try gate.time(allocator, .pair, alone_label, &b, Bench.subAloneBase, Bench.subAloneCand, &.{}, alone_cfg);
     }
 
-    const expected_pairs: usize = 1 + @as(usize, @intFromBool(cfg.run_solo));
+    const expected_pairs: usize = 1 + per_role_pairs + @as(usize, @intFromBool(cfg.run_solo));
     try gate.finish(expected_pairs, "layer_judge_attn");
     try std.testing.expectEqual(jit0, b.ctx.dev.runtimeCompileCount());
     try mb.done();
