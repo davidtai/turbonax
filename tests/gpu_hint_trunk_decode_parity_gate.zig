@@ -4,7 +4,7 @@
 //!   1. `NaxInt8GemvCore` (`M = 1..12` BF16 + `lm_head` `fast1`/`nsg4` BF16 & F32, FC & runtime)
 //!   2. Q2-G64 LM-Head (`Hint8ToQ2G64Core` quantizer + `Q2Top32RerankBlkCore` LSE/NoLSE F16/BF16 + non-finite)
 //!   3. `MoeUnifiedDecodeS1/S1Router/S2` + Verify (`M = 1..16`) `SharedDecoder` on the served
-//!      `(H4, H6)` (`HINT6-E4-P4`) pair (the only 2D-trunk pair in `#320`; `(H3, H5)` / `(H2, H4)` ride in `#317` / `#321`).
+//!      `(H4, H6)` (`HINT6-E4-P4`) and `(H3, H5)` (`HINT5-E3-P4`) pairs.
 //!
 //! All weights use locked row-major `[N, K/16]` `uint8` `m_scales`, `b256-plane` packed weights
 //! (`[N, K*B/8]`), and `[K/256, N]` `f32` `w_s`. Every GPU output is checked bit-for-bit (0-ULP)
@@ -880,10 +880,10 @@ test "hint trunk decode parity: Q2 LM-head quantizer + Pass-2 rerank 0-ULP vs HI
 
 // =============================================================================
 // 5. MoeUnifiedDecodeS1/S1Router/S2 + Verify (`M = 1..16`) `SharedDecoder`
-//    0-ULP Parity on Served `(H4, H6)` + `±2^20` Cancel + `ns=512/1024` + Prewarm + Mutant
+//    0-ULP Parity on Served `(H4, H6)` & `(H3, H5)` + `±2^20` Cancel + `ns=512/1024` + Prewarm + Mutant
 // =============================================================================
 
-test "hint trunk decode parity: MoeUnified SharedDecoder 0-ULP on served (H4, H6) (M=1..16, S1/S1Router/S2, ns=512/1024, prewarm, mutant)" {
+test "hint trunk decode parity: MoeUnified SharedDecoder 0-ULP on served (H4, H6) and (H3, H5) (M=1..16, S1/S1Router/S2, ns=512/1024, prewarm, mutant)" {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
@@ -893,6 +893,7 @@ test "hint trunk decode parity: MoeUnified SharedDecoder 0-ULP on served (H4, H6
     const Pair = struct { pack: moe_u.Pack, shared: HintPromptFormat };
     const pairs = [_]Pair{
         .{ .pack = .hint4v2_s16d16, .shared = .hint6v2_s16d16 }, // HINT6-E4-P4
+        .{ .pack = .hint3v2_s16d16, .shared = .hint5v2_s16d16 }, // HINT5-E3-P4
     };
 
     const e_dim: u32 = 16;
@@ -974,8 +975,8 @@ test "hint trunk decode parity: MoeUnified SharedDecoder 0-ULP on served (H4, H6
             fillF32Signed(ws_sgu.hostSlice(f32).?, seed + 10, 0.02);
             fillF32Signed(ws_sdn.hostSlice(f32).?, seed + 11, 0.02);
 
-            // On `HINT6-E4-P4` (`ns == 512`), also test prewarm `rt_jit == 0` across `M = 1..4`!
-            const test_prewarm = (pi == 0 and ns == 512);
+            // With the served `ns == 512`, also test prewarm `rt_jit == 0` across `M = 1..4`!
+            const test_prewarm = ns == 512;
             if (test_prewarm) {
                 const cnt = try moe_u.prewarmMoeUnifiedPack(ctx.dev, &ctx.pipelines, pr.pack, .{
                     .k_dim = k_dim,
@@ -1252,10 +1253,10 @@ test "hint trunk decode parity: MoeUnified SharedDecoder 0-ULP on served (H4, H6
             }
             _ = compiles_after_prewarm;
 
-            // C. Order-sensitive `±2^20` cancelling-sum test on shared S1 & shared S2 + live mutant on `HINT6-E4-P4`!
+            // C. Order-sensitive `±2^20` cancelling-sum test on shared S1 & shared S2 + live mutant!
             // Fill shared gate+up and shared down with uniform constant non-zero weights (`w_const >= 16`,
             // `ws = 1.0`) so `+2^20` at `blk=0, j=0` and `-2^20` at `blk=1, j=0` genuinely cancel in f32!
-            if (pi == 0 and ns == 512) {
+            if (ns == 512) {
                 _ = oracle.fillUniformNonZeroRowMajor(pr.shared, w_sgu_h.hostSlice(u8).?, ms_sgu.hostSlice(u8).?, 2 * ns, k_dim, w_sgu_i8.hostSlice(i8).?);
                 _ = oracle.fillUniformNonZeroRowMajor(pr.shared, w_sdn_h.hostSlice(u8).?, ms_sdn.hostSlice(u8).?, h_dim, ns, w_sdn_i8.hostSlice(i8).?);
                 for (ws_sgu.hostSlice(f32).?) |*v| v.* = 1.0;
@@ -1351,14 +1352,20 @@ test "hint trunk decode parity: MoeUnified SharedDecoder 0-ULP on served (H4, H6
                     try expectU16BitsEqual(og1.hostSlice(u16).?[0..h_dim], or1.hostSlice(u16).?[0..h_dim]);
                 }
 
-                // Live mutant on `MoeHint6v2S16D16SharedDecoder` (`HintV2Params<6u>` kScale perturbed -> MUST differ in S2 output!).
+                // Live mutant on the pair's shared decoder (`HintV2Params` kScale of the shared width perturbed
+                // -> MUST differ in S2 output!). The experts have another width, so only the shared part changes.
+                const mutant: struct { fn_name: []const u8, k_scale: []const u8 } = switch (pr.shared) {
+                    .hint6v2_s16d16 => .{ .fn_name = "nax_int8_moe_unified_decode_s2_hint4v2_s16d16_sh_hint6v2_bf16", .k_scale = "0x1.7f7e50p+13f" },
+                    .hint5v2_s16d16 => .{ .fn_name = "nax_int8_moe_unified_decode_s2_hint3v2_s16d16_sh_hint5v2_bf16", .k_scale = "0x1.7e9caap+13f" },
+                    else => return error.TestUnexpectedResult,
+                };
+                var needle_buf: [96]u8 = undefined;
+                var replacement_buf: [96]u8 = undefined;
                 var mut_cache = qs.PipelineCache.init(allocator);
                 defer mut_cache.deinit();
-                var b_s2_h4_sh6: ?qs.KernelBundle = null;
+                var b_s2: ?qs.KernelBundle = null;
                 for (moe_u.allServedBundles()) |b| {
-                    if (std.mem.endsWith(u8, b.fn_name_z, "nax_int8_moe_unified_decode_s2_hint4v2_s16d16_sh_hint6v2_bf16")) {
-                        b_s2_h4_sh6 = b;
-                    }
+                    if (std.mem.endsWith(u8, b.fn_name_z, mutant.fn_name)) b_s2 = b;
                 }
                 _ = try moe_u.prewarmMoeUnifiedPack(ctx.dev, &mut_cache, pr.pack, .{
                     .k_dim = k_dim,
@@ -1373,9 +1380,9 @@ test "hint trunk decode parity: MoeUnified SharedDecoder 0-ULP on served (H4, H6
                     allocator,
                     ctx.dev,
                     &mut_cache,
-                    b_s2_h4_sh6.?,
-                    "constexpr float kScale = 0x1.7f7e50p+13f;",
-                    "constexpr float kScale = 0x1.7f7e50p+13f * 1.15f;",
+                    b_s2.?,
+                    try std.fmt.bufPrint(&needle_buf, "constexpr float kScale = {s};", .{mutant.k_scale}),
+                    try std.fmt.bufPrint(&replacement_buf, "constexpr float kScale = {s} * 1.15f;", .{mutant.k_scale}),
                 );
                 // Reset `act_got` to normal non-zero values for clean mutant diff.
                 fillBf16(act_got.hostSlice(u16).?, seed + 77, 0.5);

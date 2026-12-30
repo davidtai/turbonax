@@ -210,10 +210,12 @@ pub fn packHintFormat(pack: Pack) ?HintPromptFormat {
 
 const SharedHintSlot = enum(u8) {
     h4_sh6 = 0,
+    h3_sh5 = 1,
 };
 
-const SHARED_HINT_PAIRS = [1]struct { pack: Pack, shared: HintPromptFormat }{
+const SHARED_HINT_PAIRS = [2]struct { pack: Pack, shared: HintPromptFormat }{
     .{ .pack = .hint4v2_s16d16, .shared = .hint6v2_s16d16 }, // HINT6-E4-P4
+    .{ .pack = .hint3v2_s16d16, .shared = .hint5v2_s16d16 }, // HINT5-E3-P4
 };
 
 fn resolveSharedHintSlot(pack: Pack, shared_format: ?HintPromptFormat) op_contract.Error!?SharedHintSlot {
@@ -221,7 +223,8 @@ fn resolveSharedHintSlot(pack: Pack, shared_format: ?HintPromptFormat) op_contra
     try hint4l_moe_hybrid.requireServedTrunkDecodeFormat(sh);
     return switch (pack) {
         .hint4v2_s16d16 => if (sh == .hint6v2_s16d16) .h4_sh6 else error.InvalidDType,
-        .hint3v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16, .hint8, .hint4l, .oq4e => error.InvalidDType,
+        .hint3v2_s16d16 => if (sh == .hint5v2_s16d16) .h3_sh5 else error.InvalidDType,
+        .hint5v2_s16d16, .hint6v2_s16d16, .hint8, .hint4l, .oq4e => error.InvalidDType,
     };
 }
 
@@ -248,6 +251,9 @@ comptime {
         .{ g.graph_decode_s2_hint4l.single, g.graph_decode_s2_hint5v2_s16d16.single },
         .{ g.graph_decode_s2_hint4l.single, g.graph_decode_s2_hint6v2_s16d16.single },
         .{ g.graph_decode_s2_hint4l.single, g.graph_decode_s2_hint3v2_s16d16.single },
+        .{ g.graph_decode_s1_h4_sh6.single, g.graph_decode_s1_h3_sh5.single },
+        .{ g.graph_decode_s1_router_h4_sh6.single, g.graph_decode_s1_router_h3_sh5.single },
+        .{ g.graph_decode_s2_h4_sh6.single, g.graph_decode_s2_h3_sh5.single },
     }) |pair| {
         const a = fusion.params.deriveRootAbiLayout(pair[0], .metal).buffers;
         const b = fusion.params.deriveRootAbiLayout(pair[1], .metal).buffers;
@@ -286,14 +292,17 @@ const DECODE_S2_BUNDLES = [7]qs.KernelBundle{
     makeBundle("nax_int8_moe_unified_decode_s2_hint3v2_s16d16_bf16"),
 };
 
-const DECODE_S1_SHARED_HINTV2_BUNDLES = [1]qs.KernelBundle{
+const DECODE_S1_SHARED_HINTV2_BUNDLES = [2]qs.KernelBundle{
     makeBundle("nax_int8_moe_unified_decode_s1_hint4v2_s16d16_sh_hint6v2_bf16"),
+    makeBundle("nax_int8_moe_unified_decode_s1_hint3v2_s16d16_sh_hint5v2_bf16"),
 };
-const DECODE_S1_ROUTER_SHARED_HINTV2_BUNDLES = [1]qs.KernelBundle{
+const DECODE_S1_ROUTER_SHARED_HINTV2_BUNDLES = [2]qs.KernelBundle{
     makeBundle("nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_sh_hint6v2_bf16"),
+    makeBundle("nax_int8_moe_unified_decode_s1_router_hint3v2_s16d16_sh_hint5v2_bf16"),
 };
-const DECODE_S2_SHARED_HINTV2_BUNDLES = [1]qs.KernelBundle{
+const DECODE_S2_SHARED_HINTV2_BUNDLES = [2]qs.KernelBundle{
     makeBundle("nax_int8_moe_unified_decode_s2_hint4v2_s16d16_sh_hint6v2_bf16"),
+    makeBundle("nax_int8_moe_unified_decode_s2_hint3v2_s16d16_sh_hint5v2_bf16"),
 };
 
 fn s1BundleFor(pack: Pack, shared_format: ?HintPromptFormat) op_contract.Error!qs.KernelBundle {
@@ -343,9 +352,13 @@ const ALL_SERVED_BUNDLES = [_]qs.KernelBundle{
     DECODE_S1_SHARED_HINTV2_BUNDLES[0],
     DECODE_S1_ROUTER_SHARED_HINTV2_BUNDLES[0],
     DECODE_S2_SHARED_HINTV2_BUNDLES[0],
+    DECODE_S1_SHARED_HINTV2_BUNDLES[1],
+    DECODE_S1_ROUTER_SHARED_HINTV2_BUNDLES[1],
+    DECODE_S2_SHARED_HINTV2_BUNDLES[1],
 };
 
-/// All 25 unified MoE bundles (22 legacy/HINT8-shared + 3 served `(H4, H6)` HINT6-E4-P4 shared-expert)
+/// All 28 unified MoE bundles (22 HINT8-shared or oQ4e + 3 for each packed shared-expert pair:
+/// `(H4, H6)` of HINT6-E4-P4 and `(H3, H5)` of HINT5-E3-P4)
 /// for AOT `.metallib` capture (`rt_jit == 0`).
 pub fn allServedBundles() []const qs.KernelBundle {
     return &ALL_SERVED_BUNDLES;
@@ -408,14 +421,14 @@ pub const MoeUnifiedPrewarmSpec = struct {
     shared_format: ?HintPromptFormat = null,
 };
 
-/// Complete comptime prewarm list covering ALL MoE unified pipelines across all 7 packs + 1 served
-/// HINTv2 trunk shared-expert pair (`(H4, H6)` = `HINT6-E4-P4`, `M = 1..16`):
+/// Complete comptime prewarm list covering ALL MoE unified pipelines across all 7 packs and the
+/// packed shared-expert pairs of `SHARED_HINT_PAIRS` (`M = 1..16`):
 ///   - 1 `mid_fwht256` (shared by all Form-2 packs)
-///   - 6 HINT8-shared Form-2 packs + 1 served `(H4, H6)` HINTv2-shared Form-2 pair: 48 entries each = 336
+///   - 6 HINT8-shared Form-2 packs + 2 packed shared-expert pairs: 48 entries each = 384
 ///   - oQ4e (Form 1): 9 entries
-///   Total = 1 + 336 + 9 = 346 entries.
-pub const MOE_UNIFIED_PREWARM_LIST: [346]MoeUnifiedPrewarmEntry = blk: {
-    var list: [346]MoeUnifiedPrewarmEntry = undefined;
+///   Total = 1 + 384 + 9 = 394 entries.
+pub const MOE_UNIFIED_PREWARM_LIST: [394]MoeUnifiedPrewarmEntry = blk: {
+    var list: [394]MoeUnifiedPrewarmEntry = undefined;
     var idx: usize = 0;
     list[idx] = .{ .pack = null, .stage = .mid_fwht256, .m_rows = 0 };
     idx += 1;
@@ -985,6 +998,7 @@ const S1_KERNELS = [_][:0]const u8{
     fusion_gen.nax_int8_moe_unified_decode_s1_hint6v2_s16d16_bf16_metal_fn,
     fusion_gen.nax_int8_moe_unified_decode_s1_hint3v2_s16d16_bf16_metal_fn,
     fusion_gen.nax_int8_moe_unified_decode_s1_hint4v2_s16d16_sh_hint6v2_bf16_metal_fn,
+    fusion_gen.nax_int8_moe_unified_decode_s1_hint3v2_s16d16_sh_hint5v2_bf16_metal_fn,
 };
 
 const MOE_UNIFIED_S1_CONTRACT: op_contract.OpContract(MoeUnifiedS1Arg, Route, MoeUnifiedS1Cfg, MoeUnifiedS1Dims) = .{
@@ -1613,6 +1627,7 @@ const S1_ROUTER_KERNELS = [_][:0]const u8{
     fusion_gen.nax_int8_moe_unified_decode_s1_router_hint6v2_s16d16_bf16_metal_fn,
     fusion_gen.nax_int8_moe_unified_decode_s1_router_hint3v2_s16d16_bf16_metal_fn,
     fusion_gen.nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_sh_hint6v2_bf16_metal_fn,
+    fusion_gen.nax_int8_moe_unified_decode_s1_router_hint3v2_s16d16_sh_hint5v2_bf16_metal_fn,
 };
 
 const MOE_UNIFIED_S1_ROUTER_CONTRACT: op_contract.OpContract(MoeUnifiedS1RouterArg, Route, MoeUnifiedS1Cfg, MoeUnifiedS1Dims) = .{
@@ -2073,6 +2088,7 @@ const S2_KERNELS = [_][:0]const u8{
     fusion_gen.nax_int8_moe_unified_decode_s2_hint6v2_s16d16_bf16_metal_fn,
     fusion_gen.nax_int8_moe_unified_decode_s2_hint3v2_s16d16_bf16_metal_fn,
     fusion_gen.nax_int8_moe_unified_decode_s2_hint4v2_s16d16_sh_hint6v2_bf16_metal_fn,
+    fusion_gen.nax_int8_moe_unified_decode_s2_hint3v2_s16d16_sh_hint5v2_bf16_metal_fn,
 };
 
 const MOE_UNIFIED_S2_CONTRACT: op_contract.OpContract(MoeUnifiedS2Arg, Route, MoeUnifiedS2Cfg, MoeUnifiedS2Dims) = .{
@@ -2788,6 +2804,9 @@ test "nax_int8/moe_unified: comptime ABI slots across all unified graphs and all
         assertZeroParams(g.graph_decode_s1_h4_sh6.single);
         assertZeroParams(g.graph_decode_s1_router_h4_sh6.single);
         assertZeroParams(g.graph_decode_s2_h4_sh6.single);
+        assertZeroParams(g.graph_decode_s1_h3_sh5.single);
+        assertZeroParams(g.graph_decode_s1_router_h3_sh5.single);
+        assertZeroParams(g.graph_decode_s2_h3_sh5.single);
         if (@sizeOf(g.MoeUnifiedMidFwhtParams) != 4) @compileError("MoeUnifiedMidFwhtParams must be 4 bytes");
         if (g.GRAPHS.len != ALL_SERVED_BUNDLES.len) @compileError("moe_unified_graphs.GRAPHS and ALL_SERVED_BUNDLES count mismatch");
     }
@@ -2813,9 +2832,9 @@ test "nax_int8/moe_unified: comptime ABI slots across all unified graphs and all
     }
 }
 
-test "nax_int8/moe_unified: prewarm list completeness (346 entries) and scratch sizing" {
-    // 1 mid_fwht256 + 6 * 48 (HINT8-shared Form 2) + 1 * 48 (served (H4, H6) HINTv2-shared Form 2) + 9 (Form 1 oQ4e) = 346.
-    try std.testing.expectEqual(@as(usize, 346), MOE_UNIFIED_PREWARM_LIST.len);
+test "nax_int8/moe_unified: prewarm list completeness (394 entries) and scratch sizing" {
+    // 1 mid_fwht256 + 6 * 48 (HINT8-shared Form 2) + 2 * 48 (packed shared-expert pairs) + 9 (Form 1 oQ4e) = 394.
+    try std.testing.expectEqual(@as(usize, 394), MOE_UNIFIED_PREWARM_LIST.len);
     var mid_cnt: usize = 0;
     var pack_cnt: [7]usize = @splat(0);
     var shared_cnt: usize = 0;
@@ -2829,7 +2848,7 @@ test "nax_int8/moe_unified: prewarm list completeness (346 entries) and scratch 
         }
     }
     try std.testing.expectEqual(@as(usize, 1), mid_cnt);
-    try std.testing.expectEqual(@as(usize, 48), shared_cnt);
+    try std.testing.expectEqual(@as(usize, 2 * 48), shared_cnt);
     try std.testing.expectEqual(@as(usize, 48), pack_cnt[@backingInt(Pack.hint8)]);
     try std.testing.expectEqual(@as(usize, 48), pack_cnt[@backingInt(Pack.hint4l)]);
     try std.testing.expectEqual(@as(usize, 48), pack_cnt[@backingInt(Pack.hint4v2_s16d16)]);
@@ -2896,6 +2915,9 @@ test "nax_int8/moe_unified: MoeUnifiedPrewarmSpec.max_m caps HINT8/HINT4L to 1..
     // HINTv2 trunk shared-expert pairs (e.g. HINT6-E4-P4) select 1 + 3*max_m entries and fail closed on unsupported pairs.
     const h4_sh6_m4 = try collectPackPrewarmEntries(.hint4v2_s16d16, .hint6v2_s16d16, 4, &buf);
     try std.testing.expectEqual(@as(usize, 13), h4_sh6_m4.len);
+    const h3_sh5_m4 = try collectPackPrewarmEntries(.hint3v2_s16d16, .hint5v2_s16d16, 4, &buf);
+    try std.testing.expectEqual(@as(usize, 13), h3_sh5_m4.len);
+    try std.testing.expectError(error.InvalidDType, collectPackPrewarmEntries(.hint3v2_s16d16, .hint6v2_s16d16, 4, &buf));
     try std.testing.expectError(error.InvalidDType, collectPackPrewarmEntries(.hint4v2_s16d16, .hint4l, 4, &buf));
     try std.testing.expectError(error.InvalidDType, collectPackPrewarmEntries(.hint8, .hint6v2_s16d16, 4, &buf));
     try std.testing.expectError(error.InvalidDType, collectPackPrewarmEntries(.oq4e, .hint4v2_s16d16, 4, &buf));
@@ -3562,7 +3584,7 @@ test "nax_int8/moe_unified: fail-closed Form-2 & decode contracts" {
             }));
         }
 
-        // 8. Served HINTv2 trunk SharedDecoder pair (`(H4, H6)` = HINT6-E4-P4):
+        // 8. Served HINTv2 trunk SharedDecoder pairs (`(H4, H6)` = HINT6-E4-P4, `(H3, H5)` = HINT5-E3-P4):
         //    row-major `[N, K/16]` `ms_sgu`/`ms_sdn`, single-owner alignments & widths, fail-closed refusals
         //    (including unserved pairs `(H4,H4)`, `(H4,H5)`, `(H5,H5)`, `(H6,H6)`).
         for (SHARED_HINT_PAIRS) |pair| {
