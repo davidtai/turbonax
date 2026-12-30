@@ -372,12 +372,129 @@ pub fn envFlagEq(name: [*:0]const u8, expected: []const u8) bool {
     return std.mem.eql(u8, std.mem.span(raw), expected);
 }
 
-pub fn findBundleByFn(bundles: []const qs.KernelBundle, fn_name: []const u8) qs.KernelBundle {
+pub fn findBundleByFnOpt(bundles: []const qs.KernelBundle, fn_name: []const u8) ?qs.KernelBundle {
     for (bundles) |b| {
         if (std.mem.eql(u8, b.fn_name_z, fn_name)) return b;
     }
-    @panic("missing expected served KernelBundle");
+    return null;
 }
+
+pub fn findBundleByFn(bundles: []const qs.KernelBundle, fn_name: []const u8) qs.KernelBundle {
+    return findBundleByFnOpt(bundles, fn_name) orelse @panic("missing expected served KernelBundle");
+}
+
+pub fn fcEqual(a: qs.FnConstants, b: qs.FnConstants) bool {
+    const sa = a.slice();
+    const sb = b.slice();
+    if (sa.len != sb.len) return false;
+    for (sa, sb) |x, y| {
+        if (x.index != y.index or x.kind != y.kind or x.value != y.value) return false;
+    }
+    return true;
+}
+
+pub const CapturedDispatch = struct {
+    bundle: qs.KernelBundle,
+    fc: qs.FnConstants,
+    grid: [3]u32,
+    tg: [3]u32,
+
+    pub fn equal(a: CapturedDispatch, b: CapturedDispatch) bool {
+        return bundlesEqual(a.bundle, b.bundle) and
+            fcEqual(a.fc, b.fc) and
+            std.mem.eql(u32, &a.grid, &b.grid) and
+            std.mem.eql(u32, &a.tg, &b.tg);
+    }
+};
+
+/// Runs a single real public encoder call on a `stubVTable(.metal)` device with
+/// `qs.ReplayGraph` attached to capture its exact `(bundle, fc, grid, tg)`.
+pub const StubCapture = struct {
+    const Entry = struct {
+        bundle: qs.KernelBundle,
+        fc: qs.FnConstants,
+    };
+    var entries: [32]Entry = undefined;
+    var count: usize = 0;
+    var next_ptr: usize = 0x100000;
+
+    fn push(src: []const u8, name: [:0]const u8, mode: qs.MathMode, fc: qs.FnConstants) qs.backend.CompiledKernel {
+        if (count < entries.len) {
+            entries[count] = .{
+                .bundle = .{ .fn_name_z = name, .msl_source = src, .math_mode = mode },
+                .fc = fc,
+            };
+            count += 1;
+        }
+        const raw = next_ptr;
+        next_ptr += 0x100;
+        return .{
+            .raw = @ptrFromInt(raw),
+            .max_threads_per_block = 1024,
+            .warp_size = 32,
+            .static_tg_memory_bytes = 0,
+            .written_slots = null,
+        };
+    }
+
+    fn compile(_: *anyopaque, _: qs.KernelLanguage, src: []const u8, name: [:0]const u8, mode: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
+        return push(src, name, mode, .none);
+    }
+
+    fn compileFc(_: *anyopaque, _: qs.KernelLanguage, src: []const u8, name: [:0]const u8, mode: qs.MathMode, fc: *const qs.FnConstants) qs.Error!qs.backend.CompiledKernel {
+        return push(src, name, mode, fc.*);
+    }
+
+    fn noopKernel(_: *anyopaque, _: *anyopaque) void {}
+    fn noopBarrier(_: *anyopaque) void {}
+    fn noopLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+
+    pub fn run(allocator: std.mem.Allocator, ctx: anytype, comptime func: anytype) !CapturedDispatch {
+        count = 0;
+        next_ptr = 0x100000;
+        var vt = qs.backend.stubVTable(.metal);
+        vt.kernelCompile = compile;
+        vt.kernelCompileFc = compileFc;
+        qs.backend.setTestEncoderHooksForTest(&vt, .{
+            .encSetKernel = noopKernel,
+            .encBarrier = noopBarrier,
+            .encLaunchBlocks = noopLaunch,
+        });
+        const fake_dev: qs.Device = .{
+            .vt = &vt,
+            .raw = @ptrFromInt(0x200000),
+            .info = .{},
+            .env = try qs.config.snapshot(),
+            .facts = null,
+        };
+        var fake_pc = qs.PipelineCache.init(allocator);
+        defer fake_pc.deinit();
+        var rg = qs.ReplayGraph.init(allocator);
+        defer rg.deinit();
+        var enc: qs.Encoder = .{ .vt = &vt, .raw = null };
+        try enc.attachRecorder(&rg);
+        try func(ctx, fake_dev, &fake_pc, &enc);
+        try enc.attachRecorder(null);
+        if (rg.cmdCount() == 0) return error.NoDispatchCaptured;
+        const cmd = rg.cmdSummary(rg.cmdCount() - 1).?;
+        var matched: ?Entry = null;
+        var ci: usize = count;
+        while (ci > 0) {
+            ci -= 1;
+            if (qs.op_contract.kernelId(entries[ci].bundle.fn_name_z) == cmd.kernel_id) {
+                matched = entries[ci];
+                break;
+            }
+        }
+        const m = matched orelse return error.BundleNotCaptured;
+        return .{
+            .bundle = m.bundle,
+            .fc = m.fc,
+            .grid = cmd.grid,
+            .tg = cmd.tg,
+        };
+    }
+};
 
 pub fn bundlesEqual(a: qs.KernelBundle, b: qs.KernelBundle) bool {
     if (!std.mem.eql(u8, a.fn_name_z, b.fn_name_z)) return false;

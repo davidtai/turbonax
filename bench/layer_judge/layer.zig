@@ -172,12 +172,26 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
             return pc.findBundleByFn(nax.moeUnifiedAllServedBundles(), "qs_fus__nax_int8_moe_unified_mid_fwht256_bf16");
         }
 
-        fn moeS2Bundle(cfg: JudgeConfig) qs.KernelBundle {
-            const name: []const u8 = switch (cfg.pack) {
-                .hint8 => if (cfg.use_mid_in_s2)
-                    "qs_fus__nax_int8_moe_unified_decode_s2_mid_hint4v2_s16d16_bf16"
-                else
-                    "qs_fus__nax_int8_moe_unified_decode_s2_hint4v2_s16d16_bf16",
+        fn packedS2MidName(pack: PackId) []const u8 {
+            return switch (pack) {
+                .hint8 => "qs_fus__nax_int8_moe_unified_decode_s2_mid_hint4v2_s16d16_bf16",
+                .hint6 => "qs_fus__nax_int8_moe_unified_decode_s2_mid_hint4v2_s16d16_sh_hint6v2_bf16",
+                .hint5 => "qs_fus__nax_int8_moe_unified_decode_s2_mid_hint3v2_s16d16_sh_hint5v2_bf16",
+                .hint4 => "qs_fus__nax_int8_moe_unified_decode_s2_mid_hint2v2_g8m5_sh_hint4v2_bf16",
+            };
+        }
+
+        fn supportsMidInS2(pack: PackId) bool {
+            if (pack == .hint8) return true;
+            return pc.findBundleByFnOpt(nax.moeUnifiedAllServedBundles(), packedS2MidName(pack)) != null;
+        }
+
+        fn moeS2BundleFor(pack: PackId, use_mid_in_s2: bool) qs.KernelBundle {
+            if (use_mid_in_s2) {
+                if (pc.findBundleByFnOpt(nax.moeUnifiedAllServedBundles(), packedS2MidName(pack))) |b| return b;
+            }
+            const name: []const u8 = switch (pack) {
+                .hint8 => "qs_fus__nax_int8_moe_unified_decode_s2_hint4v2_s16d16_bf16",
                 .hint6 => "qs_fus__nax_int8_moe_unified_decode_s2_hint4v2_s16d16_sh_hint6v2_bf16",
                 .hint5 => "qs_fus__nax_int8_moe_unified_decode_s2_hint3v2_s16d16_sh_hint5v2_bf16",
                 .hint4 => "qs_fus__nax_int8_moe_unified_decode_s2_hint2v2_g8m5_sh_hint4v2_bf16",
@@ -555,6 +569,202 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
             return v.ticket();
         }
 
+        fn encodeGdnAbPublic(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, pack: PackId, x: qs.Tensor, w_ab: qs.Tensor, x_rot: qs.Tensor, a_out: qs.Tensor, b_out: qs.Tensor) !void {
+            if (pack == .hint8) {
+                _ = try gdn.encodeAbOnlyParity(dev, cache, enc, .{
+                    .x = x,
+                    .w_ab = w_ab,
+                    .a_out = a_out,
+                    .b_out = b_out,
+                });
+            } else {
+                _ = try gdn.encodeRotAndAbParity(dev, cache, enc, .{
+                    .x = x,
+                    .w_ab = w_ab,
+                    .x_rot = x_rot,
+                    .a_out = a_out,
+                    .b_out = b_out,
+                });
+            }
+        }
+
+        fn encodeGdnInPublic(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, pack: PackId, prewarm: bool, x: qs.Tensor, w_q: qs.Tensor, w_ms: ?qs.Tensor, w_s: qs.Tensor, y_out: qs.Tensor) !void {
+            if (pack == .hint8) {
+                if (prewarm) _ = try nax.dispatch.prewarmGemvInlineRotM1Fc(dev, cache, pc.HINT_GDN_N, pc.HIDDEN);
+                _ = try nax.dispatch.encodeGemvInlineRotM1Fc(dev, cache, enc, .{
+                    .x_in = x,
+                    .w_q = w_q,
+                    .w_s = w_s,
+                    .y_out = y_out,
+                });
+            } else {
+                const fmt = trunkHintFmt(pack).?;
+                if (prewarm) _ = try nax.dispatch.prewarmHintGemvFc(dev, cache, fmt, 1, pc.HINT_GDN_N, pc.HIDDEN, .bfloat16);
+                _ = try nax.dispatch.encodeHintGemvFc(dev, cache, enc, .{
+                    .format = fmt,
+                    .x_in = x,
+                    .w_q = w_q,
+                    .w_ms = w_ms.?,
+                    .w_s = w_s,
+                    .y_out = y_out,
+                });
+            }
+        }
+
+        fn encodeGdnOutPublic(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, pack: PackId, prewarm: bool, x: qs.Tensor, w_q: qs.Tensor, w_ms: ?qs.Tensor, w_s: qs.Tensor, y_out: qs.Tensor) !void {
+            if (pack == .hint8) {
+                if (prewarm) _ = try nax.dispatch.prewarmGemvFc(dev, cache, 1, pc.HIDDEN, pc.GDN_Z, .bfloat16);
+                _ = try nax.dispatch.encodeGemvFc(dev, cache, enc, .{
+                    .x_in = x,
+                    .w_q = w_q,
+                    .w_s = w_s,
+                    .y_out = y_out,
+                });
+            } else {
+                const fmt = trunkHintFmt(pack).?;
+                if (prewarm) _ = try nax.dispatch.prewarmHintGemvFc(dev, cache, fmt, 1, pc.HIDDEN, pc.GDN_Z, .bfloat16);
+                _ = try nax.dispatch.encodeHintGemvFc(dev, cache, enc, .{
+                    .format = fmt,
+                    .x_in = x,
+                    .w_q = w_q,
+                    .w_ms = w_ms.?,
+                    .w_s = w_s,
+                    .y_out = y_out,
+                });
+            }
+        }
+
+        fn encodeMoeS1PublicCapture(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, pack: PackId, lw: *const LayerWeights, bank: *const MoeBank, x_rot: qs.Tensor, r_logits: qs.Tensor, inds: qs.Tensor, scores: qs.Tensor, sw_f32: qs.Tensor, act_out: qs.Tensor) !void {
+            _ = try nax.moe_unified.prewarmMoeUnifiedPack(dev, cache, moePack(pack), .{
+                .shared_format = trunkHintFmt(pack),
+                .k_dim = pc.HIDDEN,
+                .h_dim = pc.HIDDEN,
+                .inter = pc.INTER,
+                .ns = pc.NS,
+                .e_dim = pc.E_DIM,
+                .max_m = 1,
+            });
+            if (pack == .hint8) {
+                _ = try nax.moe_unified.encodeMoeUnifiedDecodeS1FusedRouterNoMid(dev, cache, enc, .{
+                    .pack = moePack(pack),
+                    .shared_format = null,
+                    .k_dim = pc.HIDDEN,
+                    .inter = pc.INTER,
+                    .ns = pc.NS,
+                    .e_dim = pc.E_DIM,
+                    .x_in = x_rot,
+                    .r_logits = r_logits,
+                    .inds = inds,
+                    .scores = scores,
+                    .w_q = bank.s1_wq,
+                    .w_ms = bank.s1_wms,
+                    .w_s = bank.s1_ws,
+                    .w_sgu = lw.sgu_w,
+                    .ws_sgu = lw.sgu_s,
+                    .sw_scratch_f32 = sw_f32,
+                    .act_out = act_out,
+                });
+            } else {
+                // On packed trunks `encodeMoeUnifiedDecodeS1FusedRouter` emits S1 then Mid;
+                // capture the S1 dispatch alone via `encodeMoeS1WithPso` using tree-local tile constants.
+                const fc = try fcMoeS1();
+                const pso = try pc.compileBundleStaticFc(dev, cache, moeS1Bundle(pack), &fc);
+                try encodeMoeS1WithPso(enc, pso, &fc, pack, lw, bank, x_rot, r_logits, inds, scores, sw_f32, null);
+            }
+        }
+
+        fn encodeMoeS2Public(
+            dev: qs.Device,
+            cache: *qs.PipelineCache,
+            enc: *qs.Encoder,
+            pack: PackId,
+            use_mid_in_s2: bool,
+            prewarm: bool,
+            lw: *const LayerWeights,
+            bank: *const MoeBank,
+            sw_f32: qs.Tensor,
+            act_out: qs.Tensor,
+            inds: qs.Tensor,
+            scores: qs.Tensor,
+            sg_logit: qs.Tensor,
+            br_out: qs.Tensor,
+        ) !void {
+            if (prewarm) {
+                _ = try nax.moe_unified.prewarmMoeUnifiedPack(dev, cache, moePack(pack), .{
+                    .shared_format = trunkHintFmt(pack),
+                    .k_dim = pc.HIDDEN,
+                    .h_dim = pc.HIDDEN,
+                    .inter = pc.INTER,
+                    .ns = pc.NS,
+                    .e_dim = pc.E_DIM,
+                    .max_m = 1,
+                });
+            }
+            if (use_mid_in_s2) {
+                if (comptime @hasField(nax.moe_unified.MoeUnifiedS2MidFusedSpec, "ms_sdn")) {
+                    _ = try nax.moe_unified.encodeMoeUnifiedDecodeS2MidFused(dev, cache, enc, .{
+                        .pack = moePack(pack),
+                        .shared_format = trunkHintFmt(pack),
+                        .h_dim = pc.HIDDEN,
+                        .inter = pc.INTER,
+                        .ns = pc.NS,
+                        .e_dim = pc.E_DIM,
+                        .sw_in = sw_f32,
+                        .inds = inds,
+                        .scores = scores,
+                        .gate = sg_logit,
+                        .w_q = bank.s2_wq,
+                        .w_ms = bank.s2_wms,
+                        .w_s = bank.s2_ws,
+                        .w_sdn = lw.sdn_w,
+                        .ms_sdn = lw.sdn_ms,
+                        .ws_sdn = lw.sdn_s,
+                        .out = br_out,
+                    });
+                } else {
+                    if (pack != .hint8) return error.UnsupportedOperation;
+                    _ = try nax.moe_unified.encodeMoeUnifiedDecodeS2MidFused(dev, cache, enc, .{
+                        .pack = moePack(pack),
+                        .shared_format = null,
+                        .h_dim = pc.HIDDEN,
+                        .inter = pc.INTER,
+                        .ns = pc.NS,
+                        .e_dim = pc.E_DIM,
+                        .sw_in = sw_f32,
+                        .inds = inds,
+                        .scores = scores,
+                        .gate = sg_logit,
+                        .w_q = bank.s2_wq,
+                        .w_ms = bank.s2_wms,
+                        .w_s = bank.s2_ws,
+                        .w_sdn = lw.sdn_w,
+                        .ws_sdn = lw.sdn_s,
+                        .out = br_out,
+                    });
+                }
+            } else {
+                _ = try nax.moe_unified.encodeMoeUnifiedDecodeS2(dev, cache, enc, .{
+                    .pack = moePack(pack),
+                    .shared_format = trunkHintFmt(pack),
+                    .h_dim = pc.HIDDEN,
+                    .inter = pc.INTER,
+                    .ns = pc.NS,
+                    .e_dim = pc.E_DIM,
+                    .act_in = act_out,
+                    .inds = inds,
+                    .scores = scores,
+                    .gate = sg_logit,
+                    .w_q = bank.s2_wq,
+                    .w_ms = bank.s2_wms,
+                    .w_s = bank.s2_ws,
+                    .w_sdn = lw.sdn_w,
+                    .ms_sdn = lw.sdn_ms,
+                    .ws_sdn = lw.sdn_s,
+                    .out = br_out,
+                });
+            }
+        }
+
         fn encodeMoeS1WithPso(
             enc: *qs.Encoder,
             pso: qs.Pipeline,
@@ -567,6 +777,7 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
             inds: qs.Tensor,
             scores: qs.Tensor,
             sw_f32: qs.Tensor,
+            geom_override: ?struct { grid: [3]u32, tg: [3]u32 },
         ) !void {
             const g = nax.moe_unified_graphs;
             const ticket = try moeTicket(sw_f32);
@@ -599,8 +810,8 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
             }
             const n_tile = g.S1_HINT4L_N_TILE;
             const max_n = @max(pc.INTER, pc.NS);
-            const grid: [3]u32 = .{ 1, (max_n + n_tile - 1) / n_tile, pc.TOPK + 1 };
-            const tg: [3]u32 = .{ 32, n_tile, 1 };
+            const grid: [3]u32 = if (geom_override) |ov| ov.grid else .{ 1, (max_n + n_tile - 1) / n_tile, pc.TOPK + 1 };
+            const tg: [3]u32 = if (geom_override) |ov| ov.tg else .{ 32, n_tile, 1 };
             try enc.launchThreadgroups(ticket, grid, tg);
         }
 
@@ -623,7 +834,8 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
             enc: *qs.Encoder,
             pso: qs.Pipeline,
             fc: *const qs.FnConstants,
-            cfg: JudgeConfig,
+            pack: PackId,
+            use_mid_in_s2: bool,
             lw: *const LayerWeights,
             bank: *const MoeBank,
             sw_f32: qs.Tensor,
@@ -636,7 +848,7 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
             const g = nax.moe_unified_graphs;
             const ticket = try moeTicket(br_out);
             try enc.bindSpecializedPipeline(ticket, pso, fc);
-            if (cfg.pack == .hint8 and cfg.use_mid_in_s2) {
+            if (pack == .hint8 and use_mid_in_s2) {
                 const root = g.graph_decode_s2_mid_hint4v2_s16d16.single;
                 try enc.setTensorReadOnly(sw_f32, comptime nax.dispatch.bufSlot(root, "act_in"));
                 try enc.setTensorReadOnly(inds, comptime nax.dispatch.bufSlot(root, "inds"));
@@ -648,7 +860,7 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
                 try enc.setTensorReadOnly(lw.sdn_w, comptime nax.dispatch.bufSlot(root, "w_sdn"));
                 try enc.setTensorReadOnly(lw.sdn_s, comptime nax.dispatch.bufSlot(root, "ws_sdn"));
                 try enc.setTensor(br_out, comptime nax.dispatch.bufSlot(root, "out"));
-            } else if (cfg.pack == .hint8) {
+            } else if (pack == .hint8) {
                 const root = g.graph_decode_s2_hint4l.single;
                 try enc.setTensorReadOnly(act_out, comptime nax.dispatch.bufSlot(root, "act_in"));
                 try enc.setTensorReadOnly(inds, comptime nax.dispatch.bufSlot(root, "inds"));
@@ -662,7 +874,7 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
                 try enc.setTensor(br_out, comptime nax.dispatch.bufSlot(root, "out"));
             } else {
                 const root = g.graph_decode_s2_h4_sh6.single;
-                try enc.setTensorReadOnly(act_out, comptime nax.dispatch.bufSlot(root, "act_in"));
+                try enc.setTensorReadOnly(if (use_mid_in_s2) sw_f32 else act_out, comptime nax.dispatch.bufSlot(root, "act_in"));
                 try enc.setTensorReadOnly(inds, comptime nax.dispatch.bufSlot(root, "inds"));
                 try enc.setTensorReadOnly(scores, comptime nax.dispatch.bufSlot(root, "scores"));
                 try enc.setTensorReadOnly(sg_logit, comptime nax.dispatch.bufSlot(root, "gate"));
@@ -706,6 +918,16 @@ const ExtraRowScratch = struct {
     b_out: qs.Tensor = undefined,
     r_logits: qs.Tensor = undefined,
     sg_logit: qs.Tensor = undefined,
+};
+
+const TreeCaps = struct {
+    hc_l1: pc.CapturedDispatch = undefined,
+    hc_l2: pc.CapturedDispatch = undefined,
+    gdn_ab: pc.CapturedDispatch = undefined,
+    gdn_in: pc.CapturedDispatch = undefined,
+    gdn_out: pc.CapturedDispatch = undefined,
+    moe_s1: pc.CapturedDispatch = undefined,
+    moe_s2: pc.CapturedDispatch = undefined,
 };
 
 const Bench = struct {
@@ -764,33 +986,103 @@ const Bench = struct {
     fc_moe_mid: qs.FnConstants = undefined,
     fc_moe_s2: qs.FnConstants = undefined,
 
+    base_use_mid_in_s2: bool = false,
+    cand_use_mid_in_s2: bool = false,
+    base_caps: TreeCaps = .{},
+    cand_caps: TreeCaps = .{},
+
     shared_psos: ArmPsos = .{},
     base_psos: ArmPsos = .{},
     copy_psos: ArmPsos = .{},
     cand_psos: ArmPsos = .{},
 
-    fn detectReplacedRoles(cfg: JudgeConfig) !struct { set: RoleSet, identical_fallback: bool } {
+    fn captureTreeCaps(p: *Bench, comptime Api: type, use_mid_in_s2: bool) !TreeCaps {
+        const Ctx = struct { p: *Bench, use_mid_in_s2: bool };
+        const ctx: Ctx = .{ .p = p, .use_mid_in_s2 = use_mid_in_s2 };
+        var caps: TreeCaps = .{};
+
+        caps.hc_l1 = try pc.StubCapture.run(p.allocator, ctx, struct {
+            fn f(c: Ctx, dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder) !void {
+                const fc = try Api.fcHcL1(c.p.cfg.pack);
+                const pso = try pc.compileBundleStaticFc(dev, cache, Api.hcL1Bundle(c.p.cfg.pack), &fc);
+                try Api.encodeHcL1(enc, pso, c.p.cfg.pack, c.p.layers[0].hc[0], c.p.h_init, c.p.br_init, c.p.inj_init, c.p.h_b, c.p.n4, c.p.down_part, c.p.inj_part);
+            }
+        }.f);
+
+        caps.hc_l2 = try pc.StubCapture.run(p.allocator, ctx, struct {
+            fn f(c: Ctx, dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder) !void {
+                const fc = try Api.fcHcL2(c.p.cfg.pack);
+                const pso = try pc.compileBundleStaticFc(dev, cache, Api.hcL2Bundle(c.p.cfg.pack), &fc);
+                try Api.encodeHcL2(enc, pso, c.p.cfg.pack, c.p.layers[0].hc[0], c.p.down_part, c.p.inj_part, c.p.n4, c.p.mixed, c.p.inj_b);
+            }
+        }.f);
+
+        caps.gdn_ab = try pc.StubCapture.run(p.allocator, ctx, struct {
+            fn f(c: Ctx, dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder) !void {
+                try Api.encodeGdnAbPublic(dev, cache, enc, c.p.cfg.pack, c.p.mixed, c.p.layers[0].w_ab, c.p.x_rot, c.p.a_out, c.p.b_out);
+            }
+        }.f);
+
+        caps.gdn_in = try pc.StubCapture.run(p.allocator, ctx, struct {
+            fn f(c: Ctx, dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder) !void {
+                const x_src = if (c.p.cfg.pack == .hint8) c.p.mixed else c.p.x_rot;
+                try Api.encodeGdnInPublic(dev, cache, enc, c.p.cfg.pack, true, x_src, c.p.layers[0].qkvz_w, c.p.layers[0].qkvz_ms, c.p.layers[0].qkvz_s, c.p.qkvz);
+            }
+        }.f);
+
+        caps.gdn_out = try pc.StubCapture.run(p.allocator, ctx, struct {
+            fn f(c: Ctx, dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder) !void {
+                try Api.encodeGdnOutPublic(dev, cache, enc, c.p.cfg.pack, true, c.p.y_rot, c.p.layers[0].out_w, c.p.layers[0].out_ms, c.p.layers[0].out_s, c.p.br_out);
+            }
+        }.f);
+
+        caps.moe_s1 = try pc.StubCapture.run(p.allocator, ctx, struct {
+            fn f(c: Ctx, dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder) !void {
+                try Api.encodeMoeS1PublicCapture(dev, cache, enc, c.p.cfg.pack, &c.p.layers[0], &c.p.moe_banks[0], c.p.x_rot, c.p.r_logits, c.p.inds, c.p.scores, c.p.sw_f32, c.p.act_out);
+            }
+        }.f);
+
+        caps.moe_s2 = try pc.StubCapture.run(p.allocator, ctx, struct {
+            fn f(c: Ctx, dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder) !void {
+                try Api.encodeMoeS2Public(dev, cache, enc, c.p.cfg.pack, c.use_mid_in_s2, true, &c.p.layers[0], &c.p.moe_banks[0], c.p.sw_f32, c.p.act_out, c.p.inds, c.p.scores, c.p.sg_logit, c.p.br_out);
+            }
+        }.f);
+
+        return caps;
+    }
+
+    fn detectReplacedRoles(p: *Bench) !struct { set: RoleSet, identical_fallback: bool } {
+        const cfg = p.cfg;
         var set: RoleSet = .{};
         if (cfg.roles_override) |ov| {
             set = ov;
         } else {
-            if (!pc.bundlesEqual(BaseApi.hcL1Bundle(cfg.pack), CandApi.hcL1Bundle(cfg.pack))) set.add(.hc_l1);
-            if (!pc.bundlesEqual(BaseApi.hcL2Bundle(cfg.pack), CandApi.hcL2Bundle(cfg.pack))) set.add(.hc_l2);
-            if (!pc.bundlesEqual(BaseApi.gdnAbBundle(cfg.pack), CandApi.gdnAbBundle(cfg.pack))) set.add(.gdn_ab);
-            if (!pc.bundlesEqual(BaseApi.gdnInBundle(cfg.pack), CandApi.gdnInBundle(cfg.pack))) set.add(.gdn_in);
+            if (!pc.CapturedDispatch.equal(p.base_caps.hc_l1, p.cand_caps.hc_l1)) set.add(.hc_l1);
+            if (!pc.CapturedDispatch.equal(p.base_caps.hc_l2, p.cand_caps.hc_l2)) set.add(.hc_l2);
+            if (!pc.CapturedDispatch.equal(p.base_caps.gdn_ab, p.cand_caps.gdn_ab)) set.add(.gdn_ab);
+            if (!pc.CapturedDispatch.equal(p.base_caps.gdn_in, p.cand_caps.gdn_in)) set.add(.gdn_in);
             const step_diff = !pc.bundlesEqual(BaseApi.gdnStepBundleA(cfg), CandApi.gdnStepBundleA(cfg)) or
                 (!cfg.use_gdn_1disp and !pc.bundlesEqual(BaseApi.gdnStepBundleB(), CandApi.gdnStepBundleB()));
             if (step_diff) set.add(.gdn_step);
-            if (!pc.bundlesEqual(BaseApi.gdnOutBundle(cfg.pack), CandApi.gdnOutBundle(cfg.pack))) set.add(.gdn_out);
+            if (!pc.CapturedDispatch.equal(p.base_caps.gdn_out, p.cand_caps.gdn_out)) set.add(.gdn_out);
             if (!pc.bundlesEqual(BaseApi.routerBundle(), CandApi.routerBundle())) set.add(.router);
-            if (!pc.bundlesEqual(BaseApi.moeS1Bundle(cfg.pack), CandApi.moeS1Bundle(cfg.pack))) set.add(.moe_s1);
-            if (cfg.roleActive(.moe_mid) and !pc.bundlesEqual(BaseApi.moeMidBundle(), CandApi.moeMidBundle())) set.add(.moe_mid);
-            if (!pc.bundlesEqual(BaseApi.moeS2Bundle(cfg), CandApi.moeS2Bundle(cfg))) set.add(.moe_s2);
+            if (!pc.CapturedDispatch.equal(p.base_caps.moe_s1, p.cand_caps.moe_s1)) set.add(.moe_s1);
+            if (!p.base_use_mid_in_s2) {
+                if (p.cand_use_mid_in_s2 or !pc.bundlesEqual(BaseApi.moeMidBundle(), CandApi.moeMidBundle())) {
+                    set.add(.moe_mid);
+                }
+            }
+            if (p.base_use_mid_in_s2 != p.cand_use_mid_in_s2 or !pc.CapturedDispatch.equal(p.base_caps.moe_s2, p.cand_caps.moe_s2)) {
+                set.add(.moe_s2);
+            }
         }
 
-        // On packed trunks, `gdn_in` and `gdn_out` share one MSL text specialized with two FCs.
-        // Keep them paired so the same MSL text is never split between `prewarmShared()` and `make*`.
-        if (cfg.pack.isPackedTrunk() and (set.has(.gdn_in) or set.has(.gdn_out))) {
+        // On packed trunks, `gdn_in` and `gdn_out` may share one MSL text specialized with two FCs.
+        // Keep them paired whenever their MSL texts match so one MSL is never split between `prewarmShared` and `make*`.
+        if ((pc.bundlesEqual(p.base_caps.gdn_in.bundle, p.base_caps.gdn_out.bundle) or
+            pc.bundlesEqual(p.cand_caps.gdn_in.bundle, p.cand_caps.gdn_out.bundle)) and
+            (set.has(.gdn_in) or set.has(.gdn_out)))
+        {
             set.add(.gdn_in);
             set.add(.gdn_out);
         }
@@ -1013,7 +1305,9 @@ const Bench = struct {
         p.scores = try p.arena.allocTensor(&.{pc.TOPK}, .bfloat16);
         p.sw_f32 = try p.arena.allocTensor(&.{pc.ACT_ELEMS}, .float32);
         p.act_out = try p.arena.allocTensor(&.{pc.ACT_ELEMS}, .bfloat16);
+    }
 
+    fn initExtraRows(p: *Bench) !void {
         if (p.cfg.extra_rows.count() > 0) {
             if (!p.replaced.has(.gdn_ab) and !p.replaced.has(.router)) return error.ExtraRowsUnsupportedForRoles;
             inline for (pc.SUPPORTED_EXTRA_ROWS, 0..) |m_u32, idx| {
@@ -1091,41 +1385,38 @@ const Bench = struct {
                 out.hc_l2 = try pc.compileBundleStaticFc(p.ctx.dev, cache, b, &fc);
             },
             .gdn_ab => {
-                const base_b = BaseApi.gdnAbBundle(pack);
-                const b = if (is_copy)
-                    try p.makeTaggedBundle(base_b, "copy_gdn_ab")
-                else if (is_cand) blk: {
-                    const cb = CandApi.gdnAbBundle(pack);
-                    break :blk if (pc.bundlesEqual(base_b, cb)) try p.makeTaggedBundle(cb, "cand_gdn_ab") else cb;
-                } else base_b;
-                out.gdn_ab = try pc.compileBundleStaticFc(p.ctx.dev, cache, b, null);
+                if (is_cand) {
+                    const fc_ptr: ?*const qs.FnConstants = if (p.cand_caps.gdn_ab.fc.len > 0) &p.cand_caps.gdn_ab.fc else null;
+                    out.gdn_ab = try pc.compileBundleStaticFc(p.ctx.dev, cache, p.cand_caps.gdn_ab.bundle, fc_ptr);
+                } else {
+                    const base_b = BaseApi.gdnAbBundle(pack);
+                    const b = if (is_copy) try p.makeTaggedBundle(base_b, "copy_gdn_ab") else base_b;
+                    out.gdn_ab = try pc.compileBundleStaticFc(p.ctx.dev, cache, b, null);
+                }
             },
             .gdn_in => {
-                const fc = if (is_cand) try CandApi.fcGdnIn(pack) else p.fc_gdn_in;
-                const base_b = BaseApi.gdnInBundle(pack);
-                const b = if (is_copy)
-                    try p.makeTaggedBundle(base_b, "copy_gdn_in")
-                else if (is_cand) blk: {
-                    const cb = CandApi.gdnInBundle(pack);
-                    break :blk if (pc.bundlesEqual(base_b, cb)) try p.makeTaggedBundle(cb, "cand_gdn_in") else cb;
-                } else base_b;
-                out.gdn_in = try pc.compileBundleStaticFc(p.ctx.dev, cache, b, &fc);
-                if (pack.isPackedTrunk()) {
-                    const fc_out = if (is_cand) try CandApi.fcGdnOut(pack) else p.fc_gdn_out;
-                    out.gdn_out = try pc.compileBundleStaticFc(p.ctx.dev, cache, b, &fc_out);
+                if (is_cand) {
+                    const fc_ptr: ?*const qs.FnConstants = if (p.cand_caps.gdn_in.fc.len > 0) &p.cand_caps.gdn_in.fc else null;
+                    out.gdn_in = try pc.compileBundleStaticFc(p.ctx.dev, cache, p.cand_caps.gdn_in.bundle, fc_ptr);
+                } else {
+                    const base_b = BaseApi.gdnInBundle(pack);
+                    const b = if (is_copy) try p.makeTaggedBundle(base_b, "copy_gdn_in") else base_b;
+                    out.gdn_in = try pc.compileBundleStaticFc(p.ctx.dev, cache, b, &p.fc_gdn_in);
+                    if (pack.isPackedTrunk()) {
+                        out.gdn_out = try pc.compileBundleStaticFc(p.ctx.dev, cache, b, &p.fc_gdn_out);
+                    }
                 }
             },
             .gdn_out => {
-                if (pack.isPackedTrunk()) return; // compiled alongside `gdn_in` from shared packed GEMV MSL
-                const fc = if (is_cand) try CandApi.fcGdnOut(pack) else p.fc_gdn_out;
-                const base_b = BaseApi.gdnOutBundle(pack);
-                const b = if (is_copy)
-                    try p.makeTaggedBundle(base_b, "copy_gdn_out")
-                else if (is_cand) blk: {
-                    const cb = CandApi.gdnOutBundle(pack);
-                    break :blk if (pc.bundlesEqual(base_b, cb)) try p.makeTaggedBundle(cb, "cand_gdn_out") else cb;
-                } else base_b;
-                out.gdn_out = try pc.compileBundleStaticFc(p.ctx.dev, cache, b, &fc);
+                if (is_cand) {
+                    const fc_ptr: ?*const qs.FnConstants = if (p.cand_caps.gdn_out.fc.len > 0) &p.cand_caps.gdn_out.fc else null;
+                    out.gdn_out = try pc.compileBundleStaticFc(p.ctx.dev, cache, p.cand_caps.gdn_out.bundle, fc_ptr);
+                } else {
+                    if (pack.isPackedTrunk()) return; // compiled alongside `gdn_in` from shared packed GEMV MSL
+                    const base_b = BaseApi.gdnOutBundle(pack);
+                    const b = if (is_copy) try p.makeTaggedBundle(base_b, "copy_gdn_out") else base_b;
+                    out.gdn_out = try pc.compileBundleStaticFc(p.ctx.dev, cache, b, &p.fc_gdn_out);
+                }
             },
             .gdn_step => {
                 const fc_a = if (is_cand) try CandApi.fcGdnStepA(p.cfg) else p.fc_gdn_step_a;
@@ -1160,18 +1451,21 @@ const Bench = struct {
                 out.router = try pc.compileBundleStaticFc(p.ctx.dev, cache, b, null);
             },
             .moe_s1 => {
-                const fc = if (is_cand) try CandApi.fcMoeS1() else p.fc_moe_s1;
-                const base_b = BaseApi.moeS1Bundle(pack);
-                const b = if (is_copy)
-                    try p.makeTaggedBundle(base_b, "copy_moe_s1")
-                else if (is_cand) blk: {
-                    const cb = CandApi.moeS1Bundle(pack);
-                    break :blk if (pc.bundlesEqual(base_b, cb)) try p.makeTaggedBundle(cb, "cand_moe_s1") else cb;
-                } else base_b;
-                out.moe_s1 = try pc.compileBundleStaticFc(p.ctx.dev, cache, b, &fc);
+                if (is_cand) {
+                    const base_b = BaseApi.moeS1Bundle(pack);
+                    const cb = p.cand_caps.moe_s1.bundle;
+                    const b = if (pc.bundlesEqual(base_b, cb)) try p.makeTaggedBundle(cb, "cand_moe_s1") else cb;
+                    const fc_ptr: ?*const qs.FnConstants = if (p.cand_caps.moe_s1.fc.len > 0) &p.cand_caps.moe_s1.fc else null;
+                    out.moe_s1 = try pc.compileBundleStaticFc(p.ctx.dev, cache, b, fc_ptr);
+                } else {
+                    const base_b = BaseApi.moeS1Bundle(pack);
+                    const b = if (is_copy) try p.makeTaggedBundle(base_b, "copy_moe_s1") else base_b;
+                    out.moe_s1 = try pc.compileBundleStaticFc(p.ctx.dev, cache, b, &p.fc_moe_s1);
+                }
             },
             .moe_mid => {
-                if (!p.cfg.roleActive(.moe_mid)) return;
+                if (is_cand and p.cand_use_mid_in_s2) return;
+                if (!is_cand and p.base_use_mid_in_s2) return;
                 const fc = if (is_cand) try CandApi.fcMoeMid() else p.fc_moe_mid;
                 const base_b = BaseApi.moeMidBundle();
                 const b = if (is_copy)
@@ -1183,15 +1477,14 @@ const Bench = struct {
                 out.moe_mid = try pc.compileBundleStaticFc(p.ctx.dev, cache, b, &fc);
             },
             .moe_s2 => {
-                const fc = if (is_cand) try CandApi.fcMoeS2() else p.fc_moe_s2;
-                const base_b = BaseApi.moeS2Bundle(p.cfg);
-                const b = if (is_copy)
-                    try p.makeTaggedBundle(base_b, "copy_moe_s2")
-                else if (is_cand) blk: {
-                    const cb = CandApi.moeS2Bundle(p.cfg);
-                    break :blk if (pc.bundlesEqual(base_b, cb)) try p.makeTaggedBundle(cb, "cand_moe_s2") else cb;
-                } else base_b;
-                out.moe_s2 = try pc.compileBundleStaticFc(p.ctx.dev, cache, b, &fc);
+                if (is_cand) {
+                    const fc_ptr: ?*const qs.FnConstants = if (p.cand_caps.moe_s2.fc.len > 0) &p.cand_caps.moe_s2.fc else null;
+                    out.moe_s2 = try pc.compileBundleStaticFc(p.ctx.dev, cache, p.cand_caps.moe_s2.bundle, fc_ptr);
+                } else {
+                    const base_b = BaseApi.moeS2BundleFor(pack, p.base_use_mid_in_s2);
+                    const b = if (is_copy) try p.makeTaggedBundle(base_b, "copy_moe_s2") else base_b;
+                    out.moe_s2 = try pc.compileBundleStaticFc(p.ctx.dev, cache, b, &p.fc_moe_s2);
+                }
             },
             else => unreachable,
         }
@@ -1273,7 +1566,7 @@ const Bench = struct {
             },
             .gdn_ab => {
                 if (use_cand) {
-                    try CandApi.encodeGdnAbWithPso(enc, psos.gdn_ab, p.cfg.pack, 1, p.mixed, lw.w_ab, p.x_rot, p.a_out, p.b_out);
+                    try CandApi.encodeGdnAbPublic(p.ctx.dev, p.pc_cand, enc, p.cfg.pack, p.mixed, lw.w_ab, p.x_rot, p.a_out, p.b_out);
                 } else {
                     try BaseApi.encodeGdnAbWithPso(enc, psos.gdn_ab, p.cfg.pack, 1, p.mixed, lw.w_ab, p.x_rot, p.a_out, p.b_out);
                 }
@@ -1281,7 +1574,7 @@ const Bench = struct {
             .gdn_in => {
                 const x_src = if (p.cfg.pack == .hint8) p.mixed else p.x_rot;
                 if (use_cand) {
-                    try CandApi.encodeGdnInWithPso(enc, psos.gdn_in, &p.fc_gdn_in, p.cfg.pack, x_src, lw.qkvz_w, lw.qkvz_ms, lw.qkvz_s, p.qkvz);
+                    try CandApi.encodeGdnInPublic(p.ctx.dev, p.pc_cand, enc, p.cfg.pack, false, x_src, lw.qkvz_w, lw.qkvz_ms, lw.qkvz_s, p.qkvz);
                 } else {
                     try BaseApi.encodeGdnInWithPso(enc, psos.gdn_in, &p.fc_gdn_in, p.cfg.pack, x_src, lw.qkvz_w, lw.qkvz_ms, lw.qkvz_s, p.qkvz);
                 }
@@ -1339,7 +1632,7 @@ const Bench = struct {
             },
             .gdn_out => {
                 if (use_cand) {
-                    try CandApi.encodeGdnOutWithPso(enc, psos.gdn_out, &p.fc_gdn_out, p.cfg.pack, p.y_rot, lw.out_w, lw.out_ms, lw.out_s, p.br_out);
+                    try CandApi.encodeGdnOutPublic(p.ctx.dev, p.pc_cand, enc, p.cfg.pack, false, p.y_rot, lw.out_w, lw.out_ms, lw.out_s, p.br_out);
                 } else {
                     try BaseApi.encodeGdnOutWithPso(enc, psos.gdn_out, &p.fc_gdn_out, p.cfg.pack, p.y_rot, lw.out_w, lw.out_ms, lw.out_s, p.br_out);
                 }
@@ -1353,9 +1646,9 @@ const Bench = struct {
             },
             .moe_s1 => {
                 if (use_cand) {
-                    try CandApi.encodeMoeS1WithPso(enc, psos.moe_s1, &p.fc_moe_s1, p.cfg.pack, lw, bank, p.x_rot, p.r_logits, p.inds, p.scores, p.sw_f32);
+                    try CandApi.encodeMoeS1WithPso(enc, psos.moe_s1, &p.cand_caps.moe_s1.fc, p.cfg.pack, lw, bank, p.x_rot, p.r_logits, p.inds, p.scores, p.sw_f32, .{ .grid = p.cand_caps.moe_s1.grid, .tg = p.cand_caps.moe_s1.tg });
                 } else {
-                    try BaseApi.encodeMoeS1WithPso(enc, psos.moe_s1, &p.fc_moe_s1, p.cfg.pack, lw, bank, p.x_rot, p.r_logits, p.inds, p.scores, p.sw_f32);
+                    try BaseApi.encodeMoeS1WithPso(enc, psos.moe_s1, &p.fc_moe_s1, p.cfg.pack, lw, bank, p.x_rot, p.r_logits, p.inds, p.scores, p.sw_f32, null);
                 }
             },
             .moe_mid => {
@@ -1367,9 +1660,9 @@ const Bench = struct {
             },
             .moe_s2 => {
                 if (use_cand) {
-                    try CandApi.encodeMoeS2WithPso(enc, psos.moe_s2, &p.fc_moe_s2, p.cfg, lw, bank, p.sw_f32, p.act_out, p.inds, p.scores, p.sg_logit, p.br_out);
+                    try CandApi.encodeMoeS2Public(p.ctx.dev, p.pc_cand, enc, p.cfg.pack, p.cand_use_mid_in_s2, false, lw, bank, p.sw_f32, p.act_out, p.inds, p.scores, p.sg_logit, p.br_out);
                 } else {
-                    try BaseApi.encodeMoeS2WithPso(enc, psos.moe_s2, &p.fc_moe_s2, p.cfg, lw, bank, p.sw_f32, p.act_out, p.inds, p.scores, p.sg_logit, p.br_out);
+                    try BaseApi.encodeMoeS2WithPso(enc, psos.moe_s2, &p.fc_moe_s2, p.cfg.pack, p.base_use_mid_in_s2, lw, bank, p.sw_f32, p.act_out, p.inds, p.scores, p.sg_logit, p.br_out);
                 }
             },
             else => unreachable,
@@ -1428,7 +1721,8 @@ const Bench = struct {
             try p.encodeOneRole(enc, arm, .router, lw, bank, p.h_a, p.h_b, p.inj_a, p.inj_b, 1);
             enc.memoryBarrierBuffers();
             try p.encodeOneRole(enc, arm, .moe_s1, lw, bank, p.h_a, p.h_b, p.inj_a, p.inj_b, 1);
-            if (!p.cfg.use_mid_in_s2) {
+            const arm_mid_fused = if (arm == .cand) p.cand_use_mid_in_s2 else p.base_use_mid_in_s2;
+            if (!arm_mid_fused) {
                 enc.memoryBarrierBuffers();
                 try p.encodeOneRole(enc, arm, .moe_mid, lw, bank, p.h_a, p.h_b, p.inj_a, p.inj_b, 1);
             }
@@ -1454,8 +1748,9 @@ const Bench = struct {
     };
 
     /// Automatically records 2 chained layers onto `qs.ReplayGraph` via the EXACT `encodeLayerSteps`
-    /// path and verifies every launch's kernel ID, grid, threadgroup size, and barrier placement
-    /// against `qwen4#371` (`c84441eb` `served_capture.zig`).
+    /// path and verifies every launch's kernel ID, grid, threadgroup size, and barrier placement.
+    /// On `base`, pins 1-for-1 against `qwen4#371` (`c84441eb` `served_capture.zig`).
+    /// On `cand`, pins unchanged roles against `base` and replaced roles against `cand_caps`.
     fn verifyServedLaunchList(p: *Bench, arm: ArmKind) !usize {
         var rg = qs.ReplayGraph.init(p.allocator);
         defer rg.deinit();
@@ -1465,17 +1760,59 @@ const Bench = struct {
         try enc.attachRecorder(null);
 
         const pack = p.cfg.pack;
-        const l1_fn = BaseApi.hcL1Bundle(pack).fn_name_z;
-        const l2_fn = BaseApi.hcL2Bundle(pack).fn_name_z;
-        const ab_fn = BaseApi.gdnAbBundle(pack).fn_name_z;
-        const in_fn = BaseApi.gdnInBundle(pack).fn_name_z;
-        const out_fn = BaseApi.gdnOutBundle(pack).fn_name_z;
+        const is_cand = (arm == .cand);
+        const arm_mid_fused = if (is_cand) p.cand_use_mid_in_s2 else p.base_use_mid_in_s2;
+
+        const pickFn = struct {
+            fn f(use_c: bool, cap: pc.CapturedDispatch, base_fn: []const u8) []const u8 {
+                return if (use_c) cap.bundle.fn_name_z else base_fn;
+            }
+        }.f;
+        const pickGrid = struct {
+            fn f(use_c: bool, cap: pc.CapturedDispatch, base_g: [3]u32) [3]u32 {
+                return if (use_c) cap.grid else base_g;
+            }
+        }.f;
+        const pickTg = struct {
+            fn f(use_c: bool, cap: pc.CapturedDispatch, base_t: [3]u32) [3]u32 {
+                return if (use_c) cap.tg else base_t;
+            }
+        }.f;
+
+        const uc_l1 = is_cand and p.replaced.has(.hc_l1);
+        const uc_l2 = is_cand and p.replaced.has(.hc_l2);
+        const uc_ab = is_cand and p.replaced.has(.gdn_ab);
+        const uc_in = is_cand and p.replaced.has(.gdn_in);
+        const uc_out = is_cand and p.replaced.has(.gdn_out);
+        const uc_s1 = is_cand and p.replaced.has(.moe_s1);
+        const uc_s2 = is_cand and p.replaced.has(.moe_s2);
+
+        const l1_fn = pickFn(uc_l1, p.cand_caps.hc_l1, BaseApi.hcL1Bundle(pack).fn_name_z);
+        const l2_fn = pickFn(uc_l2, p.cand_caps.hc_l2, BaseApi.hcL2Bundle(pack).fn_name_z);
+        const ab_fn = pickFn(uc_ab, p.cand_caps.gdn_ab, BaseApi.gdnAbBundle(pack).fn_name_z);
+        const in_fn = pickFn(uc_in, p.cand_caps.gdn_in, BaseApi.gdnInBundle(pack).fn_name_z);
+        const out_fn = pickFn(uc_out, p.cand_caps.gdn_out, BaseApi.gdnOutBundle(pack).fn_name_z);
         const st_a_fn = BaseApi.gdnStepBundleA(p.cfg).fn_name_z;
         const st_b_fn = BaseApi.gdnStepBundleB().fn_name_z;
         const rtr_fn = BaseApi.routerBundle().fn_name_z;
-        const s1_fn = BaseApi.moeS1Bundle(pack).fn_name_z;
+        const s1_fn = pickFn(uc_s1, p.cand_caps.moe_s1, BaseApi.moeS1Bundle(pack).fn_name_z);
         const mid_fn = BaseApi.moeMidBundle().fn_name_z;
-        const s2_fn = BaseApi.moeS2Bundle(p.cfg).fn_name_z;
+        const s2_fn = pickFn(uc_s2, p.cand_caps.moe_s2, BaseApi.moeS2BundleFor(pack, p.base_use_mid_in_s2).fn_name_z);
+
+        const l1_g = pickGrid(uc_l1, p.cand_caps.hc_l1, .{ 132, 1, 1 });
+        const l1_t = pickTg(uc_l1, p.cand_caps.hc_l1, .{ 256, 1, 1 });
+        const l2_g = pickGrid(uc_l2, p.cand_caps.hc_l2, .{ 128, 1, 1 });
+        const l2_t = pickTg(uc_l2, p.cand_caps.hc_l2, .{ 256, 1, 1 });
+        const ab_g = pickGrid(uc_ab, p.cand_caps.gdn_ab, if (pack == .hint8) .{ 4, 1, 1 } else .{ 5, 1, 1 });
+        const ab_t = pickTg(uc_ab, p.cand_caps.gdn_ab, .{ 256, 1, 1 });
+        const in_g = pickGrid(uc_in, p.cand_caps.gdn_in, if (pack == .hint8) .{ 768, 1, 1 } else .{ 1536, 1, 1 });
+        const in_t = pickTg(uc_in, p.cand_caps.gdn_in, .{ 32, 4, 1 });
+        const out_g = pickGrid(uc_out, p.cand_caps.gdn_out, .{ 256, 1, 1 });
+        const out_t = pickTg(uc_out, p.cand_caps.gdn_out, .{ 32, 4, 1 });
+        const s1_g = pickGrid(uc_s1, p.cand_caps.moe_s1, .{ 1, 256, 9 });
+        const s1_t = pickTg(uc_s1, p.cand_caps.moe_s1, .{ 32, 2, 1 });
+        const s2_g = pickGrid(uc_s2, p.cand_caps.moe_s2, .{ 1, 256, 1 });
+        const s2_t = pickTg(uc_s2, p.cand_caps.moe_s2, .{ 32, 8, 1 });
 
         var exp_buf: [14]ExpectedLaunch = undefined;
         var n_exp: usize = 0;
@@ -1486,15 +1823,15 @@ const Bench = struct {
             }
         }.add;
 
-        // Exact served M=1 GDN+MoE layer sequence (pinned against `qwen4` `c84441eb` `served_capture.zig`).
-        push(&exp_buf, &n_exp, l1_fn, .{ 132, 1, 1 }, .{ 256, 1, 1 }, true);
-        push(&exp_buf, &n_exp, l2_fn, .{ 128, 1, 1 }, .{ 256, 1, 1 }, true);
+        // Exact served M=1 GDN+MoE layer sequence (pinned against `qwen4` `c84441eb` `served_capture.zig` on `base`).
+        push(&exp_buf, &n_exp, l1_fn, l1_g, l1_t, true);
+        push(&exp_buf, &n_exp, l2_fn, l2_g, l2_t, true);
         if (pack == .hint8) {
-            push(&exp_buf, &n_exp, in_fn, .{ 768, 1, 1 }, .{ 32, 4, 1 }, true);
-            push(&exp_buf, &n_exp, ab_fn, .{ 4, 1, 1 }, .{ 256, 1, 1 }, false);
+            push(&exp_buf, &n_exp, in_fn, in_g, in_t, true);
+            push(&exp_buf, &n_exp, ab_fn, ab_g, ab_t, false);
         } else {
-            push(&exp_buf, &n_exp, ab_fn, .{ 5, 1, 1 }, .{ 256, 1, 1 }, true);
-            push(&exp_buf, &n_exp, in_fn, .{ 1536, 1, 1 }, .{ 32, 4, 1 }, true);
+            push(&exp_buf, &n_exp, ab_fn, ab_g, ab_t, true);
+            push(&exp_buf, &n_exp, in_fn, in_g, in_t, true);
         }
         if (p.cfg.use_gdn_1disp) {
             push(&exp_buf, &n_exp, st_a_fn, .{ 1, 16, 1 }, .{ 32, 32, 1 }, true);
@@ -1502,15 +1839,15 @@ const Bench = struct {
             push(&exp_buf, &n_exp, st_a_fn, .{ 4, 32, 1 }, .{ 32, 8, 1 }, true);
             push(&exp_buf, &n_exp, st_b_fn, .{ 16, 1, 1 }, .{ 32, 1, 1 }, true);
         }
-        push(&exp_buf, &n_exp, out_fn, .{ 256, 1, 1 }, .{ 32, 4, 1 }, true);
-        push(&exp_buf, &n_exp, l1_fn, .{ 132, 1, 1 }, .{ 256, 1, 1 }, true);
-        push(&exp_buf, &n_exp, l2_fn, .{ 128, 1, 1 }, .{ 256, 1, 1 }, true);
+        push(&exp_buf, &n_exp, out_fn, out_g, out_t, true);
+        push(&exp_buf, &n_exp, l1_fn, l1_g, l1_t, true);
+        push(&exp_buf, &n_exp, l2_fn, l2_g, l2_t, true);
         push(&exp_buf, &n_exp, rtr_fn, .{ 265, 1, 1 }, .{ 32, 1, 1 }, true);
-        push(&exp_buf, &n_exp, s1_fn, .{ 1, 256, 9 }, .{ 32, 2, 1 }, true);
-        if (!p.cfg.use_mid_in_s2) {
+        push(&exp_buf, &n_exp, s1_fn, s1_g, s1_t, true);
+        if (!arm_mid_fused) {
             push(&exp_buf, &n_exp, mid_fn, .{ 2, 9, 1 }, .{ 32, 1, 1 }, true);
         }
-        push(&exp_buf, &n_exp, s2_fn, .{ 1, 256, 1 }, .{ 32, 8, 1 }, true);
+        push(&exp_buf, &n_exp, s2_fn, s2_g, s2_t, true);
 
         const exp = exp_buf[0..n_exp];
         if (rg.cmdCount() != 2 * exp.len) {
@@ -1545,6 +1882,7 @@ const Bench = struct {
     /// Runs ONLY the replaced role(s) across `n_slots` cold layer weight slots
     /// to verify the <= +1.0% solo regression guard.
     fn runAloneBatch(p: *Bench, arm: ArmKind, n_slots: usize) !void {
+        const arm_mid_fused = if (arm == .cand) p.cand_use_mid_in_s2 else p.base_use_mid_in_s2;
         var cb = try p.ctx.beginCommandBuffer(true);
         var enc = try cb.beginComputeConcurrent();
         for (0..n_slots) |step| {
@@ -1552,7 +1890,8 @@ const Bench = struct {
             const lw = &p.layers[li];
             const bank = &p.moe_banks[li % pc.N_MOE_BANKS];
             for (Role.ALL) |r| {
-                if (p.cfg.roleActive(r) and p.replaced.has(r)) {
+                if (r == .moe_mid and arm_mid_fused) continue;
+                if (p.replaced.has(r)) {
                     try p.encodeOneRole(&enc, arm, r, lw, bank, p.h_init, p.h_b, p.inj_init, p.inj_b, 0);
                     enc.memoryBarrierBuffers();
                 }
@@ -1637,7 +1976,6 @@ const Bench = struct {
     }
 
     fn setup(allocator: std.mem.Allocator, cfg: JudgeConfig) !Bench {
-        const det = try detectReplacedRoles(cfg);
         const ctx = try allocator.create(qs.Context);
         errdefer allocator.destroy(ctx);
         ctx.* = try qs.Context.init(allocator);
@@ -1659,11 +1997,17 @@ const Bench = struct {
         errdefer allocator.destroy(pc_cand);
         pc_cand.* = qs.PipelineCache.init(allocator);
 
+        const mid_unfused = pc.envFlag("JUDGE_MID_UNFUSED");
+        const base_mid = !mid_unfused and BaseApi.supportsMidInS2(cfg.pack);
+        const cand_mid = !mid_unfused and CandApi.supportsMidInS2(cfg.pack);
+
         var b: Bench = .{
             .allocator = allocator,
             .cfg = cfg,
-            .replaced = det.set,
-            .identical_fallback = det.identical_fallback,
+            .replaced = .{},
+            .identical_fallback = false,
+            .base_use_mid_in_s2 = base_mid,
+            .cand_use_mid_in_s2 = cand_mid,
             .ctx = ctx,
             .arena = arena,
             .pc_shared = pc_shared,
@@ -1672,6 +2016,12 @@ const Bench = struct {
             .pc_cand = pc_cand,
         };
         try b.initWeightsAndScratch();
+        b.base_caps = try b.captureTreeCaps(BaseApi, base_mid);
+        b.cand_caps = try b.captureTreeCaps(CandApi, cand_mid);
+        const det = try b.detectReplacedRoles();
+        b.replaced = det.set;
+        b.identical_fallback = det.identical_fallback;
+        try b.initExtraRows();
         return b;
     }
 
@@ -1720,12 +2070,15 @@ pub fn runCodeSize() !void {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const cfg = try JudgeConfig.fromEnv();
+    var b = try Bench.setup(allocator, cfg);
+    defer b.deinit();
+
     var dev_buf: [128]u8 = undefined;
     const dev_name = cs.deviceName(&dev_buf);
 
     std.debug.print(
-        "\n[LAYER-JUDGE-CODESIZE] pack={s} gdn_1disp={d} mid_in_s2={d} device=\"{s}\"\n",
-        .{ cfg.pack.name(), @intFromBool(cfg.use_gdn_1disp), @intFromBool(cfg.use_mid_in_s2), dev_name },
+        "\n[LAYER-JUDGE-CODESIZE] pack={s} gdn_1disp={d} mid_in_s2={d}->{d} device=\"{s}\"\n",
+        .{ cfg.pack.name(), @intFromBool(cfg.use_gdn_1disp), @intFromBool(b.base_use_mid_in_s2), @intFromBool(b.cand_use_mid_in_s2), dev_name },
     );
     std.debug.print("  {s:<12} {s:<58} {s:>8} {s:>8} {s:>8} {s:>6} {s}\n", .{
         "role", "kernel", "base_B", "cand_B", "delta_B", "maxTG", "status",
@@ -1734,22 +2087,31 @@ pub fn runCodeSize() !void {
     const Entry = struct {
         label: []const u8,
         base_b: qs.KernelBundle,
-        cand_b: qs.KernelBundle,
+        cand_b: ?qs.KernelBundle,
         base_fc: ?qs.FnConstants,
         cand_fc: ?qs.FnConstants,
+        base_grid: ?[3]u32 = null,
+        cand_grid: ?[3]u32 = null,
+        base_tg: ?[3]u32 = null,
+        cand_tg: ?[3]u32 = null,
     };
+
+    const optFc = struct {
+        fn f(fc: qs.FnConstants) ?qs.FnConstants {
+            return if (fc.len > 0) fc else null;
+        }
+    }.f;
 
     var entries: [12]Entry = undefined;
     var n_entries: usize = 0;
-    const pack = cfg.pack;
 
-    entries[n_entries] = .{ .label = "hc_l1", .base_b = BaseApi.hcL1Bundle(pack), .cand_b = CandApi.hcL1Bundle(pack), .base_fc = try BaseApi.fcHcL1(pack), .cand_fc = try CandApi.fcHcL1(pack) };
+    entries[n_entries] = .{ .label = "hc_l1", .base_b = b.base_caps.hc_l1.bundle, .cand_b = b.cand_caps.hc_l1.bundle, .base_fc = optFc(b.base_caps.hc_l1.fc), .cand_fc = optFc(b.cand_caps.hc_l1.fc), .base_grid = b.base_caps.hc_l1.grid, .cand_grid = b.cand_caps.hc_l1.grid, .base_tg = b.base_caps.hc_l1.tg, .cand_tg = b.cand_caps.hc_l1.tg };
     n_entries += 1;
-    entries[n_entries] = .{ .label = "hc_l2", .base_b = BaseApi.hcL2Bundle(pack), .cand_b = CandApi.hcL2Bundle(pack), .base_fc = try BaseApi.fcHcL2(pack), .cand_fc = try CandApi.fcHcL2(pack) };
+    entries[n_entries] = .{ .label = "hc_l2", .base_b = b.base_caps.hc_l2.bundle, .cand_b = b.cand_caps.hc_l2.bundle, .base_fc = optFc(b.base_caps.hc_l2.fc), .cand_fc = optFc(b.cand_caps.hc_l2.fc), .base_grid = b.base_caps.hc_l2.grid, .cand_grid = b.cand_caps.hc_l2.grid, .base_tg = b.base_caps.hc_l2.tg, .cand_tg = b.cand_caps.hc_l2.tg };
     n_entries += 1;
-    entries[n_entries] = .{ .label = "gdn_ab", .base_b = BaseApi.gdnAbBundle(pack), .cand_b = CandApi.gdnAbBundle(pack), .base_fc = null, .cand_fc = null };
+    entries[n_entries] = .{ .label = "gdn_ab", .base_b = b.base_caps.gdn_ab.bundle, .cand_b = b.cand_caps.gdn_ab.bundle, .base_fc = optFc(b.base_caps.gdn_ab.fc), .cand_fc = optFc(b.cand_caps.gdn_ab.fc), .base_grid = b.base_caps.gdn_ab.grid, .cand_grid = b.cand_caps.gdn_ab.grid, .base_tg = b.base_caps.gdn_ab.tg, .cand_tg = b.cand_caps.gdn_ab.tg };
     n_entries += 1;
-    entries[n_entries] = .{ .label = "gdn_in", .base_b = BaseApi.gdnInBundle(pack), .cand_b = CandApi.gdnInBundle(pack), .base_fc = try BaseApi.fcGdnIn(pack), .cand_fc = try CandApi.fcGdnIn(pack) };
+    entries[n_entries] = .{ .label = "gdn_in", .base_b = b.base_caps.gdn_in.bundle, .cand_b = b.cand_caps.gdn_in.bundle, .base_fc = optFc(b.base_caps.gdn_in.fc), .cand_fc = optFc(b.cand_caps.gdn_in.fc), .base_grid = b.base_caps.gdn_in.grid, .cand_grid = b.cand_caps.gdn_in.grid, .base_tg = b.base_caps.gdn_in.tg, .cand_tg = b.cand_caps.gdn_in.tg };
     n_entries += 1;
     if (cfg.use_gdn_1disp) {
         entries[n_entries] = .{ .label = "gdn_step", .base_b = BaseApi.gdnStepBundleA(cfg), .cand_b = CandApi.gdnStepBundleA(cfg), .base_fc = try BaseApi.fcGdnStepA(cfg), .cand_fc = try CandApi.fcGdnStepA(cfg) };
@@ -1760,17 +2122,23 @@ pub fn runCodeSize() !void {
         entries[n_entries] = .{ .label = "gdn_ng", .base_b = BaseApi.gdnStepBundleB(), .cand_b = CandApi.gdnStepBundleB(), .base_fc = try BaseApi.fcGdnStepB(), .cand_fc = try CandApi.fcGdnStepB() };
         n_entries += 1;
     }
-    entries[n_entries] = .{ .label = "gdn_out", .base_b = BaseApi.gdnOutBundle(pack), .cand_b = CandApi.gdnOutBundle(pack), .base_fc = try BaseApi.fcGdnOut(pack), .cand_fc = try CandApi.fcGdnOut(pack) };
+    entries[n_entries] = .{ .label = "gdn_out", .base_b = b.base_caps.gdn_out.bundle, .cand_b = b.cand_caps.gdn_out.bundle, .base_fc = optFc(b.base_caps.gdn_out.fc), .cand_fc = optFc(b.cand_caps.gdn_out.fc), .base_grid = b.base_caps.gdn_out.grid, .cand_grid = b.cand_caps.gdn_out.grid, .base_tg = b.base_caps.gdn_out.tg, .cand_tg = b.cand_caps.gdn_out.tg };
     n_entries += 1;
     entries[n_entries] = .{ .label = "router", .base_b = BaseApi.routerBundle(), .cand_b = CandApi.routerBundle(), .base_fc = null, .cand_fc = null };
     n_entries += 1;
-    entries[n_entries] = .{ .label = "moe_s1", .base_b = BaseApi.moeS1Bundle(pack), .cand_b = CandApi.moeS1Bundle(pack), .base_fc = try BaseApi.fcMoeS1(), .cand_fc = try CandApi.fcMoeS1() };
+    entries[n_entries] = .{ .label = "moe_s1", .base_b = b.base_caps.moe_s1.bundle, .cand_b = b.cand_caps.moe_s1.bundle, .base_fc = optFc(b.base_caps.moe_s1.fc), .cand_fc = optFc(b.cand_caps.moe_s1.fc), .base_grid = b.base_caps.moe_s1.grid, .cand_grid = b.cand_caps.moe_s1.grid, .base_tg = b.base_caps.moe_s1.tg, .cand_tg = b.cand_caps.moe_s1.tg };
     n_entries += 1;
-    if (!cfg.use_mid_in_s2) {
-        entries[n_entries] = .{ .label = "moe_mid", .base_b = BaseApi.moeMidBundle(), .cand_b = CandApi.moeMidBundle(), .base_fc = try BaseApi.fcMoeMid(), .cand_fc = try CandApi.fcMoeMid() };
+    if (!b.base_use_mid_in_s2) {
+        entries[n_entries] = .{
+            .label = "moe_mid",
+            .base_b = BaseApi.moeMidBundle(),
+            .cand_b = if (b.cand_use_mid_in_s2) null else CandApi.moeMidBundle(),
+            .base_fc = try BaseApi.fcMoeMid(),
+            .cand_fc = if (b.cand_use_mid_in_s2) null else try CandApi.fcMoeMid(),
+        };
         n_entries += 1;
     }
-    entries[n_entries] = .{ .label = "moe_s2", .base_b = BaseApi.moeS2Bundle(cfg), .cand_b = CandApi.moeS2Bundle(cfg), .base_fc = try BaseApi.fcMoeS2(), .cand_fc = try CandApi.fcMoeS2() };
+    entries[n_entries] = .{ .label = "moe_s2", .base_b = b.base_caps.moe_s2.bundle, .cand_b = b.cand_caps.moe_s2.bundle, .base_fc = optFc(b.base_caps.moe_s2.fc), .cand_fc = optFc(b.cand_caps.moe_s2.fc), .base_grid = b.base_caps.moe_s2.grid, .cand_grid = b.cand_caps.moe_s2.grid, .base_tg = b.base_caps.moe_s2.tg, .cand_tg = b.cand_caps.moe_s2.tg };
     n_entries += 1;
 
     var total_base: u64 = 0;
@@ -1779,12 +2147,28 @@ pub fn runCodeSize() !void {
 
     for (entries[0..n_entries]) |e| {
         const sb = try cs.measureBundle(allocator, io, e.base_b, if (e.base_fc) |*f| f else null);
-        const same_src = pc.bundlesEqual(e.base_b, e.cand_b);
-        const sc = if (same_src) sb else try cs.measureBundle(allocator, io, e.cand_b, if (e.cand_fc) |*f| f else null);
+        if (e.cand_b == null) {
+            total_base += sb.text_bytes;
+            changed_count += 1;
+            const delta: i64 = -@as(i64, @intCast(sb.text_bytes));
+            var dbuf: [24]u8 = undefined;
+            const dstr = try std.fmt.bufPrint(&dbuf, "{d}", .{delta});
+            std.debug.print("  {s:<12} {s:<58} {d:>8} {d:>8} {s:>8} {d:>6} REMOVED\n", .{
+                e.label, e.base_b.fn_name_z, sb.text_bytes, @as(u64, 0), dstr, @as(u32, 0),
+            });
+            continue;
+        }
+        const cb = e.cand_b.?;
+        const same_src = pc.bundlesEqual(e.base_b, cb) and
+            ((e.base_fc == null and e.cand_fc == null) or
+                (e.base_fc != null and e.cand_fc != null and pc.fcEqual(e.base_fc.?, e.cand_fc.?)));
+        const geom_changed = (e.base_grid != null and e.cand_grid != null and
+            (!std.mem.eql(u32, &e.base_grid.?, &e.cand_grid.?) or !std.mem.eql(u32, &e.base_tg.?, &e.cand_tg.?)));
+        const sc = if (same_src) sb else try cs.measureBundle(allocator, io, cb, if (e.cand_fc) |*f| f else null);
         total_base += sb.text_bytes;
         total_cand += sc.text_bytes;
         const delta: i64 = @as(i64, @intCast(sc.text_bytes)) - @as(i64, @intCast(sb.text_bytes));
-        const status: []const u8 = if (same_src) "same" else blk: {
+        const status: []const u8 = if (same_src and !geom_changed) "same" else blk: {
             changed_count += 1;
             break :blk if (delta < 0) "SMALLER" else if (delta > 0) "LARGER" else "CHANGED_EQ";
         };
@@ -1793,9 +2177,17 @@ pub fn runCodeSize() !void {
             try std.fmt.bufPrint(&dbuf, "+{d}", .{delta})
         else
             try std.fmt.bufPrint(&dbuf, "{d}", .{delta});
-        std.debug.print("  {s:<12} {s:<58} {d:>8} {d:>8} {s:>8} {d:>6} {s}\n", .{
-            e.label, e.cand_b.fn_name_z, sb.text_bytes, sc.text_bytes, dstr, sc.max_tg_threads, status,
-        });
+        if (geom_changed) {
+            std.debug.print("  {s:<12} {s:<58} {d:>8} {d:>8} {s:>8} {d:>6} {s} grid=({d},{d},{d})->({d},{d},{d}) tg=({d},{d},{d})->({d},{d},{d})\n", .{
+                e.label,          cb.fn_name_z,     sb.text_bytes,    sc.text_bytes,    dstr,             sc.max_tg_threads, status,
+                e.base_grid.?[0], e.base_grid.?[1], e.base_grid.?[2], e.cand_grid.?[0], e.cand_grid.?[1], e.cand_grid.?[2],  e.base_tg.?[0],
+                e.base_tg.?[1],   e.base_tg.?[2],   e.cand_tg.?[0],   e.cand_tg.?[1],   e.cand_tg.?[2],
+            });
+        } else {
+            std.debug.print("  {s:<12} {s:<58} {d:>8} {d:>8} {s:>8} {d:>6} {s}\n", .{
+                e.label, cb.fn_name_z, sb.text_bytes, sc.text_bytes, dstr, sc.max_tg_threads, status,
+            });
+        }
     }
 
     const total_delta: i64 = @as(i64, @intCast(total_cand)) - @as(i64, @intCast(total_base));
@@ -1925,7 +2317,8 @@ pub fn runControl() !void {
 
     const n_launches_base = try b.verifyServedLaunchList(.base);
     const n_launches_cand = try b.verifyServedLaunchList(.cand);
-    try std.testing.expectEqual(n_launches_base, n_launches_cand);
+    const want_cand = n_launches_base - @as(usize, @intFromBool(!b.base_use_mid_in_s2 and b.cand_use_mid_in_s2));
+    try std.testing.expectEqual(want_cand, n_launches_cand);
 
     try b.runLayerBase();
     try b.runLayerCopy();
@@ -1947,8 +2340,8 @@ pub fn runControl() !void {
 
     var rbuf: [128]u8 = undefined;
     std.debug.print(
-        "[LAYER-JUDGE-LAUNCHES] pack={s} matched {d} served launches+grids+tgs+waits vs qwen4#371 (c84441eb) on base+cand\n",
-        .{ cfg.pack.name(), n_launches_base },
+        "[LAYER-JUDGE-LAUNCHES] pack={s} matched {d} base / {d} cand served launches+grids+tgs+waits vs qwen4#371 (c84441eb)\n",
+        .{ cfg.pack.name(), n_launches_base, n_launches_cand },
     );
     std.debug.print(
         "[LAYER-JUDGE-CONTROL] pack={s} roles={s} disjoint MSL+PSOs (shared={d} base={d} copy={d} cand={d}), rt_jit=0\n",
