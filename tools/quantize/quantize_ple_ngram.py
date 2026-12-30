@@ -74,6 +74,7 @@ from formats.block_lut import HINT4_LUT_G16, _get_sym_pos_tables, nearest_level_
 from formats.common import bf16_round  # noqa: E402
 from formats.gpu_lut import RoundForm, round_tensor  # noqa: E402
 from formats.job_memory import admit, read_range, read_safetensors_header, sha256_file, tensor_bill  # noqa: E402
+from formats.staging import atomic_write_text  # noqa: E402
 
 ROW = 128
 GROUP = 16
@@ -562,7 +563,7 @@ def _convert_shard(i: int, dst_file: str, data_off: int, work: str, src: "Source
     out.flush()
     del out
     st = dict(seconds=time.time() - t0, obj_q=obj_q, obj_w=obj_w)
-    done.write_text(json.dumps(st))
+    atomic_write_text(done, json.dumps(st))
     return i, st
 
 
@@ -591,6 +592,32 @@ def _layout(src: Source, fmt: Fmt) -> Tuple[Dict[str, str], Dict[str, List[Tuple
     return idx, files
 
 
+def _convert_spec(args, src: Source, fmt: Fmt, n_heads: int, grams: List[np.ndarray]) -> Dict:
+    """Canonical settings + source digest written into work/convert_spec.json so a resume with different
+    settings or a different source checkpoint fails closed before touching any shard or marker."""
+    g_h = hashlib.sha256()
+    for g in grams:
+        g_h.update(np.ascontiguousarray(g, dtype=np.float64).tobytes())
+    idx_path = args.src / "model.safetensors.index.json"
+    spec = {
+        "format": fmt.key,
+        "format_name": fmt.name,
+        "row_bytes": fmt.row_bytes,
+        "lut_sha256": fmt.marker()["lut_sha256"],
+        "gram": args.gram,
+        "damp": DAMP,
+        "alphas": list(fmt.alphas),
+        "rows": src.rows,
+        "shards": len(src.names),
+        "n_heads": n_heads,
+        "source_config_sha256": sha256_file(args.src / "config.json"),
+        "source_index_sha256": sha256_file(idx_path) if idx_path.exists() else None,
+        "grams_sha256": g_h.hexdigest(),
+    }
+    spec["digest"] = hashlib.sha256(json.dumps(spec, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return spec
+
+
 def cmd_convert(args) -> int:
     src = Source(args.src)
     admit(tensor_bill((CHUNK, ROW), ROW) + 3 * int(src.shard_rows.max()) * ROW * 2, f"ple n-gram convert {args.out}")
@@ -601,8 +628,36 @@ def cmd_convert(args) -> int:
     grams = head_grams(wk, wv, n_heads, args.gram)
     fmt = fmt_of(args.format)
     out = args.out
+    if out.resolve() == args.src.resolve():
+        raise SystemExit(f"STOP: --out ({out}) must not be the same directory as --src ({args.src})")
     work = out / "work"
-    work.mkdir(parents=True, exist_ok=True)
+    spec = _convert_spec(args, src, fmt, n_heads, grams)
+    spec_path = work / "convert_spec.json"
+    if spec_path.exists():
+        try:
+            prev = json.loads(spec_path.read_text())
+        except (OSError, ValueError) as e:
+            raise SystemExit(f"STOP {out}: unreadable {spec_path} ({e}); use a fresh --out") from None
+        if not isinstance(prev, dict) or prev.get("digest") != spec["digest"]:
+            diffs = [
+                f"{k}: existing={prev.get(k) if isinstance(prev, dict) else None!r} != requested={spec[k]!r}"
+                for k in sorted(spec)
+                if k != "digest" and (not isinstance(prev, dict) or prev.get(k) != spec[k])
+            ]
+            raise SystemExit(
+                f"STOP {out}: resume settings mismatch ({'; '.join(diffs) or 'digest mismatch'}); use a fresh --out"
+            )
+    else:
+        has_prior = (
+            (work.exists() and any(work.glob("shard_*.done")))
+            or (out.exists() and (any(out.glob("model-ple-ngram-*.safetensors")) or (out / "ple_ngram_quant.json").exists()))
+        )
+        if has_prior:
+            raise SystemExit(
+                f"STOP {out}: existing unlabelled conversion files without work/convert_spec.json; use a fresh --out"
+            )
+        work.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(spec_path, json.dumps(spec, indent=1, sort_keys=True) + "\n")
     art_index, files = _layout(src, fmt)
     tasks = []
     for fname, items in files.items():
