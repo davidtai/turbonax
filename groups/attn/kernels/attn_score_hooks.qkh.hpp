@@ -58,10 +58,6 @@ struct AttnCausalWindowScoreBf16Hook {
     ) {
         return AttnCausalWindowMask::mask_score(score, q_pos, k_pos, do_causal, window);
     }
-
-    static QS_DEVICE QS_FORCEINLINE float mask_score(float score, int q_pos, int k_pos, int window) {
-        return AttnCausalWindowMask::mask_score(score, q_pos, k_pos, true, window);
-    }
 #endif
 };
 
@@ -87,10 +83,6 @@ struct AttnCausalWindowScoreF16Hook {
     ) {
         return AttnCausalWindowMask::mask_score(score, q_pos, k_pos, do_causal, window);
     }
-
-    static QS_DEVICE QS_FORCEINLINE float mask_score(float score, int q_pos, int k_pos, int window) {
-        return AttnCausalWindowMask::mask_score(score, q_pos, k_pos, true, window);
-    }
 #endif
 };
 
@@ -115,10 +107,6 @@ struct AttnCausalWindowScoreI8Hook {
         float score, int q_pos, int k_pos, bool do_causal, int window
     ) {
         return AttnCausalWindowMask::mask_score(score, q_pos, k_pos, do_causal, window);
-    }
-
-    static QS_DEVICE QS_FORCEINLINE float mask_score(float score, int q_pos, int k_pos, int window) {
-        return AttnCausalWindowMask::mask_score(score, q_pos, k_pos, true, window);
     }
 #endif
 };
