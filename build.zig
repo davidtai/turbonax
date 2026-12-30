@@ -1133,6 +1133,30 @@ pub fn build(b: *std.Build) void {
     run_prefill_router_sort_parity.has_side_effects = true;
     gpu_prefill_router_sort_parity_step.dependOn(&run_prefill_router_sort_parity.step);
 
+    const moe_det5_gpu_parity_test = addStrictTest(b, .{
+        .name = "turbonax-moe-det5-served-parity",
+        .root_module = pr1_gate_mod,
+        .filters = &.{"gpu-moe-det5-parity:"},
+    });
+    const gpu_moe_det5_compile_step = b.step("gpu-moe-det5-compile", "Compile PR 9 DET5 build_table and finalize GPU parity gate");
+    gpu_moe_det5_compile_step.dependOn(&b.addInstallArtifact(moe_det5_gpu_parity_test, .{}).step);
+    const gpu_moe_det5_parity_step = b.step("gpu-moe-det5-parity", "Run PR 9 DET5 build_table and finalize GPU 0-ULP parity + oracles + GPU mutants (no timing)");
+    const run_moe_det5_parity = b.addRunArtifact(moe_det5_gpu_parity_test);
+    run_moe_det5_parity.has_side_effects = true;
+    gpu_moe_det5_parity_step.dependOn(&run_moe_det5_parity.step);
+
+    const coop_b256_gpu_parity_test = addStrictTest(b, .{
+        .name = "turbonax-coop-b256-served-parity",
+        .root_module = pr1_gate_mod,
+        .filters = &.{"gpu-coop-b256-parity:"},
+    });
+    const gpu_coop_b256_compile_step = b.step("gpu-coop-b256-compile", "Compile PR 10 Coop B256 stage 1 and 2 GPU parity gate");
+    gpu_coop_b256_compile_step.dependOn(&b.addInstallArtifact(coop_b256_gpu_parity_test, .{}).step);
+    const gpu_coop_b256_parity_step = b.step("gpu-coop-b256-parity", "Run PR 10 Coop B256 stage 1 and 2 GPU 0-ULP parity + GPU mutants (no timing)");
+    const run_coop_b256_parity = b.addRunArtifact(coop_b256_gpu_parity_test);
+    run_coop_b256_parity.has_side_effects = true;
+    gpu_coop_b256_parity_step.dependOn(&run_coop_b256_parity.step);
+
     const gdn_gpu_parity_test = addStrictTest(b, .{
         .name = "turbonax-gdn-served-parity",
         .root_module = pr1_gate_mod,

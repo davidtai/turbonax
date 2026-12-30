@@ -110,7 +110,7 @@ pub fn hintV2ToQ2BundleFor(fmt: HintPromptFormat) Error!qs.KernelBundle {
         .hint4v2_s16d16 => hint4v2_to_q2_bundle,
         .hint5v2_s16d16 => hint5v2_to_q2_bundle,
         .hint6v2_s16d16 => hint6v2_to_q2_bundle,
-        .hint4l => error.InvalidDType,
+        .hint4l, .hint3v2_s16d16 => error.InvalidDType,
     };
 }
 
@@ -132,7 +132,7 @@ pub fn q2RerankBlkHintV2BundleFor(fmt: HintPromptFormat, need_lse: bool, x_dtype
             .bfloat16 => if (need_lse) q2_rerank_blk_hint6v2_lse_bf16_bundle else q2_rerank_blk_hint6v2_nolse_k16_bf16_bundle,
             else => error.UnsupportedDtype,
         },
-        .hint4l => error.InvalidDType,
+        .hint4l, .hint3v2_s16d16 => error.InvalidDType,
     };
 }
 
@@ -317,8 +317,12 @@ pub const Q2Pass1Spec = struct {
 };
 
 pub const MIN_NUM_TGS: u32 = 8; // v1 `hint8_decode.zig:1887-1897` uses TOP_K_P1=4 strictly when NUM_TGS >= 8
-pub fn numTgsForNaxSmallM(vocab: u32) u32 { return (vocab + 63) / 64; }
-pub fn numTgsForGemv(vocab: u32) u32 { return (vocab + 127) / 128; }
+pub fn numTgsForNaxSmallM(vocab: u32) u32 {
+    return (vocab + 63) / 64;
+}
+pub fn numTgsForGemv(vocab: u32) u32 {
+    return (vocab + 127) / 128;
+}
 
 const Q2P1Lse0Arg = enum { x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i };
 const Q2P1Lse1Arg = enum { x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_max, out_sum };
@@ -353,9 +357,19 @@ const Q2_P1_LSE1_CONTRACT = makeContract(Q2P1Lse1Arg, &.{
 }));
 
 fn validateQ2Pass1Common(
-    spec: Q2Pass1Spec, max_m: u32, max_k: u32, num_tgs: u32,
-    x_rot: Tensor, wq_q2: Tensor, ws_q2: Tensor, wb_q2: Tensor, mask: Tensor,
-    out_v: Tensor, out_i: Tensor, out_max_opt: ?Tensor, out_sum_opt: ?Tensor,
+    spec: Q2Pass1Spec,
+    max_m: u32,
+    max_k: u32,
+    num_tgs: u32,
+    x_rot: Tensor,
+    wq_q2: Tensor,
+    ws_q2: Tensor,
+    wb_q2: Tensor,
+    mask: Tensor,
+    out_v: Tensor,
+    out_i: Tensor,
+    out_max_opt: ?Tensor,
+    out_sum_opt: ?Tensor,
 ) Error!void {
     if (spec.m_rows == 0 or spec.m_rows > max_m) return error.InvalidShape;
     if (spec.k_dim < 256 or spec.k_dim > max_k or spec.k_dim % 256 != 0) return error.InvalidShape;
@@ -525,8 +539,16 @@ const Q2_RERANK_NOLSE_CONTRACT = makeContract(Q2RerankNoLseArg, &.{
 }));
 
 pub fn validateQ2RerankBlk(
-    spec: Q2RerankBlkSpec, x_rot: Tensor, wq: Tensor, ws: Tensor, out_v: Tensor, out_i: Tensor,
-    out_max_opt: ?Tensor, out_sum_opt: ?Tensor, top_ids: Tensor, top_lps_opt: ?Tensor,
+    spec: Q2RerankBlkSpec,
+    x_rot: Tensor,
+    wq: Tensor,
+    ws: Tensor,
+    out_v: Tensor,
+    out_i: Tensor,
+    out_max_opt: ?Tensor,
+    out_sum_opt: ?Tensor,
+    top_ids: Tensor,
+    top_lps_opt: ?Tensor,
 ) Error!void {
     if (spec.m_rows == 0 or spec.k_dim < 256 or spec.k_dim % 256 != 0) return error.InvalidShape;
     if (spec.vocab == 0 or spec.vocab > spec.n_tot or spec.num_tgs < MIN_NUM_TGS) return error.InvalidShape;
@@ -645,9 +667,18 @@ pub fn encodeQ2RerankBlkLseFc(
 }
 
 pub fn encodeQ2RerankBlkWithPso(
-    enc: *qs.Encoder, pso: qs.Pipeline, spec: Q2RerankBlkSpec,
-    x_rot: Tensor, wq: Tensor, ws: Tensor, out_v: Tensor, out_i: Tensor,
-    out_max_opt: ?Tensor, out_sum_opt: ?Tensor, top_ids: Tensor, top_lps_opt: ?Tensor,
+    enc: *qs.Encoder,
+    pso: qs.Pipeline,
+    spec: Q2RerankBlkSpec,
+    x_rot: Tensor,
+    wq: Tensor,
+    ws: Tensor,
+    out_v: Tensor,
+    out_i: Tensor,
+    out_max_opt: ?Tensor,
+    out_sum_opt: ?Tensor,
+    top_ids: Tensor,
+    top_lps_opt: ?Tensor,
 ) Error!void {
     try validateQ2RerankBlk(spec, x_rot, wq, ws, out_v, out_i, out_max_opt, out_sum_opt, top_ids, top_lps_opt);
     const p: graphs.Q2RerankBlkParams = .{ .vocab = spec.vocab, .num_tgs = spec.num_tgs, .n_tot = spec.n_tot, .k_dim = spec.k_dim, .topk = spec.topk };

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Fail-closed `op_contract` dispatcher for HINTv2 (16s x 16d: HINT4/HINT5/HINT6) G16 -> INT8 Unpack
+//! Fail-closed `op_contract` dispatcher for HINTv2 (16s x 16d: HINT3/HINT4/HINT5/HINT6) G16 -> INT8 Unpack
 //! (HINT4v2 `S1: 5121..63488`, `S2: 7169..63488`, capped by `graphs.COOP_B256_MAX_M`, paired with
 //! `encodeMoeCoopStage1DirectB256` / `encodeMoeCoopStage2Det5B256`).
 //!
@@ -40,12 +40,19 @@ pub const UNPACK_HINT6_S16D16_BUNDLE: qs.KernelBundle = .{
     .math_mode = fusion_gen.nax_int8_hint6v2_s16d16_unpack_g16_i8_metal_math_mode,
 };
 
+pub const UNPACK_HINT3_S16D16_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint3v2_s16d16_unpack_g16_i8_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint3v2_s16d16_unpack_g16_i8_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint3v2_s16d16_unpack_g16_i8_metal_math_mode,
+};
+
 pub fn hint4v2UnpackBundle(fmt: HintPromptFormat) op_contract.Error!qs.KernelBundle {
     return switch (fmt) {
         .hint4l => error.InvalidDType,
         .hint4v2_s16d16 => UNPACK_S16D16_BUNDLE,
         .hint5v2_s16d16 => UNPACK_HINT5_S16D16_BUNDLE,
         .hint6v2_s16d16 => UNPACK_HINT6_S16D16_BUNDLE,
+        .hint3v2_s16d16 => UNPACK_HINT3_S16D16_BUNDLE,
     };
 }
 
@@ -126,9 +133,9 @@ fn checkRowMajorShape(f: op_contract.ArgFacts, total_rows: u64, last_dim: u64) o
 fn validateHint4v2UnpackDimsImpl(
     facts: *const op_contract.Facts(Hint4v2UnpackArg),
     meta: Hint4v2UnpackMeta,
-    enforce_served: bool,
+    comptime require_prompt: bool,
 ) op_contract.Error!op_contract.Need(Hint4v2UnpackArg, Hint4v2UnpackDims) {
-    if (enforce_served) try hint4l_moe_hybrid.requireServedPromptFormat(meta.format);
+    if (require_prompt) try hint4l_moe_hybrid.requireServedPromptFormat(meta.format);
     if (meta.format == .hint4l) return error.InvalidDType;
     if (meta.total_rows == 0 or meta.k_dim < 256 or (meta.k_dim % 256) != 0) return error.InvalidShape;
 
@@ -193,6 +200,7 @@ pub const HINT4V2_UNPACK_CONTRACT: op_contract.OpContract(Hint4v2UnpackArg, disp
         UNPACK_S16D16_BUNDLE.fn_name_z,
         UNPACK_HINT5_S16D16_BUNDLE.fn_name_z,
         UNPACK_HINT6_S16D16_BUNDLE.fn_name_z,
+        UNPACK_HINT3_S16D16_BUNDLE.fn_name_z,
     } }),
     .dims = validateHint4v2UnpackDims,
 };
@@ -264,6 +272,7 @@ fn dispatchHintUnpackValidated(
         for ([_]fusion_tree.Root{
             graphs.graph_nax_int8_hint5v2_s16d16_unpack_g16_i8.single,
             graphs.graph_nax_int8_hint6v2_s16d16_unpack_g16_i8.single,
+            graphs.graph_nax_int8_hint3v2_s16d16_unpack_g16_i8.single,
         }) |r| {
             if (paramsSlot(r) != paramsSlot(root_s16)) @compileError("hint unpack params slot mismatch");
             for ([_][]const u8{ "w_pack", "m_scales", "q_out" }) |nm| {
@@ -470,30 +479,27 @@ test "hint4v2_unpack: s16d16 contract accepts valid shapes and refuses mismatche
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f_2d_bad_m, .{ .format = .hint4v2_s16d16, .total_rows = 2048, .k_dim = k }));
 
-    // Unserved prompt widths (HINT5v2 & HINT6v2 prior to M5 Ultra border sweep) fail closed on
-    // public dispatch (`UnservedPromptWidth`) and `op_contract` backstop (`InvalidDType`), while
-    // test-only `enforce_served = false` keeps their exact `K*B/8` width & 16 B alignment checks pinned.
-    for ([_]HintPromptFormat{ .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
-        try std.testing.expectError(error.UnservedPromptWidth, hint4l_moe_hybrid.requireServedPromptFormatDispatch(fmt));
+    // Served HINT3v2, HINT5v2 & HINT6v2 prompt widths accept exact `K*B/8` width and refuse wrong width
+    // and 8 B misaligned `w_pack`/`m_scales` on the live `HINT4V2_UNPACK_CONTRACT`.
+    for ([_]HintPromptFormat{ .hint5v2_s16d16, .hint6v2_s16d16, .hint3v2_s16d16 }) |fmt| {
+        try hint4l_moe_hybrid.requireServedPromptFormatDispatch(fmt);
         const w_cols: usize = fmt.weightBytesPerRow(k);
         const f_ok = op_contract.Facts(Hint4v2UnpackArg).init(.{
             .w_pack = fakeFacts(&.{ 256, 1024, w_cols }, .uint8, 1, 0),
             .m_scales = fakeFacts(&.{ 256, 1024, k / 16 }, .uint8, 2, 0),
             .q_out = fakeFacts(&.{ 256, 1024, k }, .int8, 3, 0),
         });
-        try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f_ok, .{ .format = fmt, .total_rows = rows, .k_dim = k }));
-        const v_ok = try validateHint4v2UnpackDimsImpl(&f_ok, .{ .format = fmt, .total_rows = rows, .k_dim = k }, false);
+        const v_ok = try op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f_ok, .{ .format = fmt, .total_rows = rows, .k_dim = k });
         try std.testing.expectEqual(@as(u32, 4096), v_ok.dims.total_blocks);
-        try std.testing.expectEqual(@as(u64, rows) * w_cols, v_ok.elems.get(.w_pack));
         var bad_w8 = f_ok;
         bad_w8.set(.w_pack, fakeFacts(&.{ 256, 1024, w_cols }, .uint8, 1, 8));
-        try std.testing.expectError(error.InvalidShape, validateHint4v2UnpackDimsImpl(&bad_w8, .{ .format = fmt, .total_rows = rows, .k_dim = k }, false));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &bad_w8, .{ .format = fmt, .total_rows = rows, .k_dim = k }));
         var bad_w_width = f_ok;
         bad_w_width.set(.w_pack, fakeFacts(&.{ 256, 1024, k / 2 }, .uint8, 1, 0));
-        try std.testing.expectError(error.InvalidShape, validateHint4v2UnpackDimsImpl(&bad_w_width, .{ .format = fmt, .total_rows = rows, .k_dim = k }, false));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &bad_w_width, .{ .format = fmt, .total_rows = rows, .k_dim = k }));
         var bad_m8 = f_ok;
         bad_m8.set(.m_scales, fakeFacts(&.{ 256, 1024, k / 16 }, .uint8, 2, 8));
-        try std.testing.expectError(error.InvalidShape, validateHint4v2UnpackDimsImpl(&bad_m8, .{ .format = fmt, .total_rows = rows, .k_dim = k }, false));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &bad_m8, .{ .format = fmt, .total_rows = rows, .k_dim = k }));
     }
 
     // Rank-2 2D trunk layout: require row-major `m_scales = [N, K/16]` and refuse transposed `[K/16, N]` (`N != K/16`).
