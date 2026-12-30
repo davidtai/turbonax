@@ -376,6 +376,41 @@ test "gpu-fn-const-parity: live Metal 0-ULP parity, fail-closed refusal, and zer
         try expectBitsEqual(u16, y_base.hostSlice(u16).?, y_fc.hostSlice(u16).?);
     }
 
+    // ── Rank 3a: a load that prepares `Q8G64_KERNEL_ROWS` serves every row count without a compile ──
+    // A matrix with few columns never runs the kernel of 8 rows.
+    for ([_]struct { n: u32, kernels: usize }{
+        .{ .n = 2048, .kernels = nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS.len },
+        .{ .n = 512, .kernels = nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS.len - 1 },
+    }) |shape| {
+        try arena.reset();
+        const N = shape.n;
+        const K: u32 = 1024;
+        const x = try arena.allocTensor(&.{ 16, K }, .bfloat16);
+        const wq = try arena.allocTensor(&.{ @intCast(N), K / 4 }, .uint32);
+        const sc = try arena.allocTensor(&.{ @intCast(N), K / 64 }, .bfloat16);
+        const bi = try arena.allocTensor(&.{ @intCast(N), K / 64 }, .bfloat16);
+        const y = try arena.allocTensor(&.{ 16, @intCast(N) }, .bfloat16);
+        const before = ctx.pipelines.count();
+        for (nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS) |m| {
+            _ = try nax_bf16.prewarmQ8G64Fc(ctx.dev, &ctx.pipelines, m, N, K);
+        }
+        const prepared = ctx.pipelines.count();
+        try std.testing.expectEqual(before + shape.kernels, prepared);
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        for (1..17) |m| {
+            var xm = x;
+            xm.shape[0] = @intCast(m);
+            var ym = y;
+            ym.shape[0] = @intCast(m);
+            _ = try nax_bf16.encodeQ8G64Fc(ctx.dev, &ctx.pipelines, &enc, .{ .x_in = xm, .w_q = wq, .scales = sc, .biases = bi, .y_out = ym });
+            enc.memoryBarrierBuffers();
+        }
+        enc.end();
+        _ = try cb.commitAndWait();
+        try std.testing.expectEqual(prepared, ctx.pipelines.count());
+    }
+
     // ── Rank 3a-rps4: RowExactAffineQmvCore Single Q8-G64 M=1 r1_rps4 (joined QSA 9856x2048) ──
     {
         try arena.reset();
