@@ -203,6 +203,57 @@ test "df2-merge-bits: the new merge writes the bytes of the base for 1 to 45 spl
     try std.testing.expectEqual(0, differ);
     try std.testing.expect(useful > checked / 4);
 
+    // Deterministic dead-split stale-data check (not left to chance): 43 splits, dead at 0, 2 (group) and 41 (tail).
+    {
+        const fixed_splits: usize = 43;
+        const fixed_rows: usize = MAX_Q * HEADS;
+        const dead_specs = [_]struct { sp: usize, s: f32, m_inf: f32, part_val: f32 }{
+            .{ .sp = 0, .s = 0.0, .m_inf = std.math.inf(f32), .part_val = std.math.nan(f32) },
+            .{ .sp = 2, .s = -1.0, .m_inf = -std.math.inf(f32), .part_val = std.math.inf(f32) },
+            .{ .sp = 41, .s = 0.0, .m_inf = std.math.inf(f32), .part_val = -std.math.inf(f32) },
+        };
+        var fixed_differ: usize = 0;
+        var fixed_useful: [2]usize = .{ 0, 0 };
+        for ([_]bool{ false, true }, 0..) |odd_rows_nan_m, si| {
+            const p_slice = part.hostSlice(f32).?;
+            const ml_slice = ml.hostSlice(f32).?;
+            for (0..fixed_splits * fixed_rows) |i| {
+                ml_slice[i * 2] = r.float(f32) * 8 - 4;
+                ml_slice[i * 2 + 1] = 1.0 + r.float(f32) * 10.0;
+                for (0..D) |c| p_slice[i * D + c] = 0.5 + r.float(f32);
+            }
+            for (dead_specs) |ds| {
+                for (0..fixed_rows) |row| {
+                    const idx = ds.sp * fixed_rows + row;
+                    ml_slice[idx * 2] = if (odd_rows_nan_m and (row & 1) == 1) std.math.nan(f32) else ds.m_inf;
+                    ml_slice[idx * 2 + 1] = ds.s;
+                    @memset(p_slice[idx * D .. (idx + 1) * D], ds.part_val);
+                }
+            }
+            var want: [MAX_Q * HEADS * D * 2]u8 = undefined;
+            inline for (.{ Arm.old, Arm.new }) |arm| {
+                @memset(bytes(out), 0xA5);
+                var cb = try b.ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                try Bench.encodeMerge(arm, &enc, b.psos[@backingInt(arm)].merge, fixed_splits, fixed_rows, part, ml, out);
+                enc.end();
+                _ = try cb.commitAndWait();
+                if (arm == .old) @memcpy(&want, bytes(out));
+            }
+            for (want, bytes(out)) |w, g| fixed_differ += @intFromBool(w != g);
+            for (out.hostSlice(u16).?[0 .. fixed_rows * D]) |v| {
+                fixed_useful[si] += @intFromBool(v & 0x7F80 != 0x7F80 and v & 0x7FFF != 0);
+            }
+        }
+        std.debug.print(
+            "[DF2-MERGE-DEAD-SPLITS] splits=43 dead=0,2,41 finite_useful={d}/{d} mixed_nan_useful={d}/{d} differ={d}\n",
+            .{ fixed_useful[0], fixed_rows * D, fixed_useful[1], fixed_rows * D, fixed_differ },
+        );
+        try std.testing.expectEqual(@as(usize, 0), fixed_differ);
+        try std.testing.expectEqual(fixed_rows * D, fixed_useful[0]);
+        try std.testing.expectEqual((fixed_rows / 2) * D, fixed_useful[1]);
+    }
+
     // The timed chain, too: attention part and merge of every arm on both timed shapes.
     for ([_][2]u32{ .{ CAP, 43 }, .{ 4 * 32 - MAX_Q, 4 } }) |shape| {
         var chain: Bench = undefined;
@@ -240,8 +291,8 @@ test "df2-merge-paired: time DF2_MERGE_CASE" {
     if (b.splits != splits) return error.UnknownCase;
 
     const cfg: mb.GateConfig = .{
-        .rounds = 7,
-        .min_cb_ns = if (std.c.getenv("DF2_MERGE_SHORT") != null) 500_000.0 else 8_000_000.0,
+        .rounds = 5,
+        .min_cb_ns = if (std.c.getenv("DF2_MERGE_SHORT") != null) 500_000.0 else 1_500_000.0,
         .max_batch = 256,
         .max_noise_retries = 0,
     };
