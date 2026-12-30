@@ -145,15 +145,16 @@ def publish_pack(
             if sp.is_symlink() or sp.exists():
                 _copy_entry(sp, part / name, dir_symlinks=False)
     else:
-        base_shards: set[str] = set()
         base_idx = base / "model.safetensors.index.json"
-        if base_idx.is_file():
-            try:
-                base_wm = json.loads(base_idx.read_text()).get("weight_map")
-                if isinstance(base_wm, dict):
-                    base_shards = {str(v) for v in base_wm.values()}
-            except (OSError, ValueError):
-                pass
+        if not base_idx.is_file():
+            raise SystemExit(f"STOP {base}: missing model.safetensors.index.json")
+        try:
+            base_idx_obj = json.loads(base_idx.read_text())
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"STOP {base_idx}: unreadable or invalid JSON ({exc})") from None
+        if not isinstance(base_idx_obj, dict) or not isinstance(base_idx_obj.get("weight_map"), dict):
+            raise SystemExit(f"STOP {base_idx}: missing or invalid weight_map object")
+        base_shards = {str(v) for v in base_idx_obj["weight_map"].values()}
         skip = _PACK_MANAGED_FILES | {part.name, dst.name} | set(shards) | base_shards
         for p in sorted(base.iterdir()):
             if p.name in skip:
