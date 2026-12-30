@@ -64,6 +64,8 @@ pub const S2_HINT8_DECODE_TG: u32 = 64;
 pub const S2_HINT8_COLS_PER_TG: u32 = 8;
 pub const S2_HINT4L_DECODE_TG: u32 = 256;
 pub const S2_HINT4L_DECODE_COLS_PER_TG: u32 = 8;
+pub const S2_MID_FUSED_M1_TG: u32 = 128;
+pub const S2_MID_FUSED_M1_COLS_PER_TG: u32 = 4;
 pub const S2_OQ4E_TG: u32 = 320;
 pub const S2_OQ4E_COLS_PER_TG: u32 = 2;
 

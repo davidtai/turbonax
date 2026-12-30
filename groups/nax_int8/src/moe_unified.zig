@@ -2511,6 +2511,20 @@ const MOE_UNIFIED_S2_MID_FUSED_CONTRACT: op_contract.OpContract(MoeUnifiedS2Arg,
     .dims = validateMoeUnifiedS2Dims,
 };
 
+fn s2MidFusedGeometry(dims: MoeUnifiedS2Dims) struct {
+    grid: [3]u32,
+    tg: [3]u32,
+    tg_threads: u32,
+} {
+    const cols_per_tg: u32 = if (dims.m_rows == 1) g.S2_MID_FUSED_M1_COLS_PER_TG else g.S2_HINT4L_DECODE_COLS_PER_TG;
+    const tg_threads: u32 = if (dims.m_rows == 1) g.S2_MID_FUSED_M1_TG else g.S2_HINT4L_DECODE_TG;
+    return .{
+        .grid = .{ dims.m_rows, ceilDiv(dims.h_dim, cols_per_tg), 1 },
+        .tg = .{ 32, tg_threads / 32, 1 },
+        .tg_threads = tg_threads,
+    };
+}
+
 fn launchS2MidFusedWithPso(
     enc: *qs.Encoder,
     ticket: op_contract.DispatchTicket,
@@ -2530,9 +2544,8 @@ fn launchS2MidFusedWithPso(
     dims: MoeUnifiedS2Dims,
 ) DispatchError!DispatchResult {
     const bundle = try s2MidFusedBundleFor(dims.pack, dims.shared_format);
-    const grid: [3]u32 = .{ dims.m_rows, ceilDiv(dims.h_dim, g.S2_HINT4L_DECODE_COLS_PER_TG), 1 };
-    const tg: [3]u32 = .{ 32, g.S2_HINT4L_DECODE_TG / 32, 1 };
-    try fc_pipeline.bindChecked(enc, ticket, bundle, pso, fc, g.S2_HINT4L_DECODE_TG);
+    const geom = s2MidFusedGeometry(dims);
+    try fc_pipeline.bindChecked(enc, ticket, bundle, pso, fc, geom.tg_threads);
 
     if (dims.shared_format != null) {
         const root = g.graph_decode_s2_mid_h4_sh6.single;
@@ -2562,8 +2575,8 @@ fn launchS2MidFusedWithPso(
         try enc.setTensorReadOnly(ws_sdn, comptime bufSlot(root, "ws_sdn"));
         try enc.setTensor(out, comptime bufSlot(root, "out"));
     }
-    try enc.launchThreadgroups(ticket, grid, tg);
-    return makeResult(bundle.fn_name_z, grid, tg, pso, g.SMEM_DECODE_S2_MID_FUSED);
+    try enc.launchThreadgroups(ticket, geom.grid, geom.tg);
+    return makeResult(bundle.fn_name_z, geom.grid, geom.tg, pso, g.SMEM_DECODE_S2_MID_FUSED);
 }
 
 /// Encode `M = 1` unified MoE Stage-2 with `MidFwht256` fused into the threadgroup prologue
@@ -2616,7 +2629,7 @@ pub fn encodeMoeUnifiedDecodeS2MidFused(
         .m_rows = 1,
         .bind_m = true,
     });
-    const pso = try requireAndCheckOccupancy(dev, cache, try s2MidFusedBundleFor(spec.pack, spec.shared_format), &fc, g.S2_HINT4L_DECODE_TG);
+    const pso = try requireAndCheckOccupancy(dev, cache, try s2MidFusedBundleFor(spec.pack, spec.shared_format), &fc, s2MidFusedGeometry(v.dims).tg_threads);
     return launchS2MidFusedWithPso(
         enc,
         v.ticket(),
@@ -2915,7 +2928,7 @@ fn encodeHintForm2Verify(
             });
             const s1_geom = s1Geometry(spec.pack, s1_v.dims);
             const s1_pso = try compileAndCheckOccupancy(dev, cache, try s1RouterBundleFor(spec.pack, spec.shared_format), &s1_fc, s1_geom.tg_threads);
-            const s2_pso = try compileAndCheckOccupancy(dev, cache, try s2MidFusedBundleFor(spec.pack, spec.shared_format), &s2_fc, g.S2_HINT4L_DECODE_TG);
+            const s2_pso = try compileAndCheckOccupancy(dev, cache, try s2MidFusedBundleFor(spec.pack, spec.shared_format), &s2_fc, s2MidFusedGeometry(s2_v.dims).tg_threads);
 
             _ = try launchS1RouterWithPso(enc, s1_v.ticket(), s1_pso, &s1_fc, s1_spec, s1_v.dims);
             enc.memoryBarrierBuffers();

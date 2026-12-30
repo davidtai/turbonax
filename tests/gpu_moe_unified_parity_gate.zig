@@ -8397,6 +8397,8 @@ test "moe unified parity: M=1 S2-fused MidFwht256 (HINT8-E4-P4) 0-ULP vs unfused
             enc.end();
             _ = try cb.commitAndWait();
 
+            try std.testing.expectEqual([3]u32{ 1, H_DIM / moe_u_g.S2_MID_FUSED_M1_COLS_PER_TG, 1 }, res.grid);
+            try std.testing.expectEqual([3]u32{ 32, moe_u_g.S2_MID_FUSED_M1_TG / 32, 1 }, res.tg);
             try std.testing.expectEqual(moe_u_g.SMEM_DECODE_S2_MID_FUSED, res.metrics.static_tg_memory_bytes);
             try std.testing.expectEqualSlices(u32, inds_ref.hostSlice(u32).?, inds_fus.hostSlice(u32).?);
             try std.testing.expectEqualSlices(u16, scores_ref.hostSlice(u16).?, scores_fus.hostSlice(u16).?);
@@ -8774,6 +8776,8 @@ test "moe unified parity: M=1 S2-fused MidFwht256 (HINT8-E4-P4) 0-ULP vs unfused
 
                 if (want_fused) {
                     try std.testing.expect(std.mem.indexOf(u8, res.graph_name, "decode_s2_mid_hint4v2_s16d16_bf16") != null);
+                    try std.testing.expectEqual([3]u32{ @intCast(m_rows), H_DIM / moe_u_g.S2_HINT4L_DECODE_COLS_PER_TG, 1 }, res.grid);
+                    try std.testing.expectEqual([3]u32{ 32, moe_u_g.S2_HINT4L_DECODE_TG / 32, 1 }, res.tg);
                     try std.testing.expectEqual(moe_u_g.SMEM_DECODE_S2_MID_FUSED, res.metrics.static_tg_memory_bytes);
                     // Verify act_scratch was completely untouched on fused verify.
                     for (act_ver.hostSlice(u16).?[0 .. m_rows * @as(usize, @intCast(ACT_PER_ROW))]) |v| {
