@@ -29,8 +29,8 @@
         // DAG compiler, quickgroup-catalog (#1905), single-owner `qs_nonfinite.h` / `qs_nonfinite_lint`
         // (#1749), Batches 28-77 (0c16a248).
         .quicksilver = .{
-            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#0c16a2486eca8568569a67ab03798da016c388c7",
-            .hash = "quicksilver-0.1.0-v3PSMwjHOAPQlO-ROWEVEcyH7RLaOpkw-YlZGEXG-Uzr",
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/ab796e5b476885984eead9aa5d0a25abd4c81ee8.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSM84ySAPqn0a-YWxv02WqRmTqL4wzr5DhrFYLVXC6",
         },
     },
 }
