@@ -156,7 +156,8 @@ shard as a hard link to `--base`.
 | `hint_v2.py probe` | `--src`, `--hessians`, `--out`, `--bits {2,3,4,5,6}` (`4`), `--scope {experts,trunk,all}` (`experts`), `--layers` (`5,20,35`), `--experts` (`32`), `--tables` (comma list) | Runs GPU GPTQ on a sample of routed expert banks and/or 2D trunk linears and writes relative Hessian-weighted errors (`geomean_vs_hint4l`) against `HINT4L`. |
 | `hint_v2.py build` | `--src`, `--hessians`, `--base`, `--dst`, `--bits {2,3,4,5,6}` (`4`), `--trunk-bits {2,3,4,5,6}` (`None`), `--down-bits {2,3,4,5,6}` (`None`), `--scope {experts,trunk,all}` (`experts`), `--emit-as-hint8` | Quantizes the targeted scope(s) in one pass (with optional independent widths for 2D trunk or routed `*.down_proj` banks), verifies `decode_packed(codes, mscales) == q` for every tensor in RAM, and writes a new pack (atomic `.partial` rename; never overwrites). With `--emit-as-hint8`, writes lossless decoded `I8 + F32` `HINT8` weights directly (no `.mscales`) for offline KLD evaluation. |
 | `hint_v2.py expand` | `--pack`, `--dst`, `--bits {2,3,4,5,6}` (`None`), `--trunk-bits {2,3,4,5,6}` (`None`), `--down-bits {2,3,4,5,6}` (`None`), `--scope {experts,trunk,all}` (`all`) | Validates every target tensor header (and verifies recorded widths when `--bits`/`--trunk-bits`/`--down-bits` are passed) before creating `.partial`, then losslessly decodes packed `b256-plane` experts (`[E, N, K]`) and/or trunk linears (`[N, K]`, reshaping `K == 256` scales to 1-D `[N]`) to `HINT8`. Also supports legacy `hint4_v2` and `hint4l-g16` expert packs. |
-| `hint_v2.py check` | `--base`, `--pack`, `[--expanded]`, `--bits {2,3,4,5,6}` (`None`), `--trunk-bits {2,3,4,5,6}` (`None`), `--down-bits {2,3,4,5,6}` (`None`), `--scope {experts,trunk,all}` (`all`) | Verifies that only targeted tensors changed vs `--base` (untouched tensors byte-identical), that dtypes/shapes/metadata agree (checking recorded widths when `--bits`/`--trunk-bits`/`--down-bits` are passed), that `--emit-as-hint8` packs contain only valid table levels per group (`groups_off_table == 0`), and that `--expanded` matches `decode_packed` byte for byte. |
+| `hint_v2.py check` | `--base`, `--pack`, `[--expanded]`, `--bits {2,3,4,5,6}` (`None`), `--trunk-bits {2,3,4,5,6}` (`None`), `--down-bits {2,3,4,5,6}` (`None`), `--scope {experts,trunk,all}` (`all`) | Verifies that only targeted tensors changed vs `--base` (untouched tensors byte-identical), that dtypes/shapes/metadata agree (checking recorded widths when `--bits`/`--trunk-bits`/`--down-bits` are passed), that `--emit-as-hint8` packs contain only valid table levels per group (`groups_off_table == 0`), and that `--expanded` matches `decode_packed` byte for byte. A format record that is not true fails the check. |
+| `hint_v2.py restate` | `--pack`, `--check`, `--table`, `--mixed-layers FORMAT=LAYERS` (repeatable) | Writes the format records in `config.json` again and leaves the weights alone. `--check` writes nothing and exits 1 if a record is not true. `--table` is the n-gram table's folder if it is not next to the pack. `--mixed-layers` names the expert layers in another format than the rest (e.g. `hint8=0-3,7`), for a pack that has such layers and no list of them. |
 
 ### One-pass uniform and mixed-width examples
 
@@ -197,12 +198,16 @@ python3 -I tools/quantize/hint_v2.py check --base /path/to/base --pack /path/to/
 - In `build`, `expand`, and `check`, `--trunk-bits` is refused unless `--scope` includes `trunk`, and `--down-bits` is
   refused unless `--scope` includes `experts`. In `build`, `--down-bits != --bits` also requires the pack to contain
   both `*.down_proj` and non-`down_proj` (`gate_up_proj`) expert banks.
-- Uniform scopes write `hint_v2.<scope>` (`bits`, `format`, `layout`, `packing: "b256-plane"`, `emit_as_hint8`, `table`,
+- `format_records.py` writes the format records of `config.json` for every tool here, and checks them against the finished
+  files: a record names a format if and only if the weights are stored in it. Its rules are on the
+  [format page](../../docs/formats/hint-v2.md#pack-metadata). `build`, `expand` and the splices check the pack they start
+  from in the same way, before they write anything.
+- Uniform scopes write `hint_v2.<scope>` (`bits`, `format`, `layout`, `packing: "b256-plane"`, `table`,
   `k_scale_hex`, `k_shift_hex`, `levels`, `tensors`, `tool_commit`, `rounding`, `hessians`, `relative_h_error`, `kept`)
-  and matching `hint4l_quant.{expert,trunk}_format` (`hint2v2-g8-m5` or `hint{B}v2-g16-m8`, or `hint8` when
-  `--emit-as-hint8`).
-- Uniform 4-bit experts also mirror the legacy `hint4_v2` block; rebuilding experts at any other width or with
-  `--down-bits != 4` drops any inherited `hint4_v2` block.
+  and matching `hint4l_quant.{expert,trunk}_format` (`hint2v2-g8-m5` or `hint{B}v2-g16-m8`). With `--emit-as-hint8` and
+  after `expand` the format is `hint8`, and the record is in `decoded_from.<scope>`.
+- Uniform 4-bit experts also have the `hint4_v2` block, and no other pack has it.
+- After an edit of `config.json` by hand, run `hint_v2.py restate --pack <pack> --check`.
 - When `--down-bits != --bits`, `hint_v2.experts.down_proj` records the `down_proj` width, canonical table, levels, and
   tensor list, and packed packs record `hint4l_quant.expert_format = "hint{B}+down{D}v2-g16-m8"` (or `hint2+down{D}v2-g8-m5`)
   and `expert_layout = "L{B}+D{D}G16M8-H256-B256F-V2"` (or `L2+D{D}G8M5-H256-B256F-V2`) so engines that only support
@@ -405,6 +410,7 @@ Run every test on a box with the quantizer venv, never on a laptop.
 | `tests/hessian_guards_test.py` | The Hessian guards: factor refusals, missing Hessians, records, act-order and the sweep-only switch |
 | `tests/hint4_v2_test.py` | HINT4 v2 without a GPU: the level table against f32 arithmetic, and `expand` and `check` with planted faults |
 | `tests/hint36_format_test.py` | The [HINT v2 family](../../docs/formats/hint-v2.md) without a GPU: names, constants, levels, bit positions and the refusal of wrong pack records, at 3 to 6 bits |
+| `tests/format_records_test.py` | The format records without a GPU: every format against its own stored shapes and those of the others, mixed layers, the MTP head, the n-gram table, each command in turn, and `restate` on the records of older tools |
 | `tests/hint36_v2_test.py` | The family on the GPU: rounding at each width, packing against the CPU, and `hint_v2.py` end to end |
 | `quantize_hint4l.py --oracle` | Synthetic checkpoints end to end: round trips, GPTQ gains, splices and GPU parity |
 | `quantize_ple_ngram.py selftest` | The n-gram row formats' round trips, and GPTQ against RTN on its objective |
@@ -418,6 +424,7 @@ Run every test on a box with the quantizer venv, never on a laptop.
 | `collect_h1.py` | Collects the GPTQ Hessians (H1) from oMLX's BF16 forward; `compare` diffs two H1 directories |
 | `quantize_ple_ngram.py` | The PLE n-gram table: `assemble` puts a table next to a pack; `convert` and `table` rebuild one |
 | `hint_spec.py` | The HINT rules on the quantizer side: the rotation, the HINT8 and HINT4XL blocks and layouts, the HINT4XL table hash and the source guard |
+| `format_records.py` | The one owner of the format records in a pack's `config.json`, with the format and layout names and the stored shape of each format |
 | `hint_v2.py`, `hint4_v2.py` | Rounds, packs, expands and checks the HINT v2 family at 3 to 6 bits, for experts and trunk linears; `hint4_v2.py` is its command line for HINT4 v2 experts only |
 | `formats/formula_lut.py` | The formula tables of the HINT v2 family, their constants and their names |
 | `formats/block_lut.py` | The HINT4 tables, GPTQ's float64 factor (`_ldlq_factor`), pack and unpack, and the `b256-plane` packing |

@@ -23,13 +23,15 @@ took GPTQ, whose scales must be the base's and whose codes differ.
 donor (mixed-precision and attribution packs): the routed expert banks of --layers are the donor pack's tensors byte for
 byte (a HINT8, HINT4L/XL/M or BF16 pack of the same model; a bare BF16 name is stored as `.weight`), the base's tensors
 of those banks dropped; every other tensor is the base's bytes and shards without such a bank are hard links. The
-plugin picks each layer's expert decoder from its tensors' dtypes. donor-check re-reads the new pack against both.
+plugin picks each layer's expert decoder from its tensors' dtypes. config.json names the layers and their format in
+`hint4l_quant.mixed_layers` (format_records.py). donor-check re-reads the new pack against both.
 
 layers (per-layer allocation): every trunk layer's routed expert banks (gate_up and down together) in the format a plan
 names (alloc_sens.py layers: {"layers": {"<layer>": "M" | "L" | "XL" | "H8"}}), byte for byte from that format's pack
 (HINT4M, HINT4L, HINT4XL, HINT8, all GPTQ from the same Hessians); a layer in the base's own format keeps the base's
-bytes. The donor splice's shard writer and check, with one donor per bank. config.json keeps the base's hint4l_quant
-marker and records the plan in hint_layer_splice. layers-check re-reads the new pack against the base and each donor.
+bytes. The donor splice's shard writer and check, with one donor per bank. config.json names the layers in another
+format than `expert_format` in `hint4l_quant.mixed_layers`, and the plan in hint_layer_splice. layers-check re-reads the
+new pack against the base and each donor.
 """
 
 from __future__ import annotations
@@ -53,6 +55,7 @@ sys.path.insert(0, str(HERE))
 
 import hint_spec  # noqa: E402
 import quantize_hint4l as qh  # noqa: E402
+from format_records import pack_headers, read_records, write_format_records  # noqa: E402
 from formats.gpu_lut import RoundForm, round_tensor  # noqa: E402
 from formats.job_memory import admit, read_range, tensor_bill  # noqa: E402
 from formats.job_memory import sha256_file as sha256_nocache  # noqa: E402
@@ -160,7 +163,7 @@ def build(a: argparse.Namespace) -> int:
     for f in PACK_FILES:
         if not (a.base / f).exists():
             raise SystemExit(f"{a.base}: no {f}")
-    cfg = json.loads((a.base / "config.json").read_text())
+    cfg, _changes, _notes = read_records(a.base)
     if "hint4l_quant" not in cfg:
         raise SystemExit(f"{a.base}: no hint4l_quant marker")
     idx = json.loads((a.base / "model.safetensors.index.json").read_text())
@@ -192,6 +195,7 @@ def build(a: argparse.Namespace) -> int:
                    "kept": "every tensor but the GPTQ HINT8 linears is the base pack's bytes"},
     })
     cfg["hint4l_quant"]["hint8_rounding"] = summary
+    cfg, _notes = write_format_records(cfg, pack_headers(part, idx["weight_map"]), {"trunk": {"format": "hint8"}})
     (part / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
     shutil.copy2(a.base / "model.safetensors.index.json", part / "model.safetensors.index.json")
     report = json.loads((a.base / "hint4l_report.json").read_text())
@@ -354,6 +358,13 @@ def donor_shard(base_file: Path, dst_file: Path, donors: Dict[str, Path]):
     return base_file.name, rep, sorted(drop), [e[0] for e in new], f"{base_file.name}: {len(mine)} banks from the donor"
 
 
+def expert_formats(pack: Path, layers: set) -> Dict[int, str]:
+    """The stored format of each layer's routed expert banks in a pack; "raw" in a 16-bit checkpoint."""
+    q = read_records(pack)[0].get("hint4l_quant") or {"expert_format": "raw"}
+    mixed = {li: f for f, of in (q.get("mixed_layers") or {}).items() for li in of}
+    return {li: mixed.get(li, q["expert_format"]) for li in layers}
+
+
 def donor(a: argparse.Namespace) -> int:
     """The routed expert banks of --layers taken byte for byte from --donor (another pack of the same model, or the
     BF16 release); every other tensor is the base's bytes; shards without such a bank are hard links."""
@@ -372,6 +383,8 @@ def donor(a: argparse.Namespace) -> int:
     if missing:
         raise SystemExit(f"--layers {a.layers}: no routed expert bank in the base for layers {missing}")
     shards = sorted(set(idx["weight_map"].values()))
+    cfg, _changes, _notes = read_records(a.base)
+    donor_formats = expert_formats(a.donor, layers)
     part.mkdir(parents=True)
     rep: List[Dict[str, Any]] = []
     dropped: List[str] = []
@@ -391,7 +404,6 @@ def donor(a: argparse.Namespace) -> int:
     wm.update(added)
     idx["weight_map"] = dict(sorted(wm.items()))
     (part / "model.safetensors.index.json").write_text(json.dumps(idx, indent=2) + "\n")
-    cfg = json.loads((a.base / "config.json").read_text())
     cfg["hint_donor_splice"] = {
         "layers": sorted(layers), "banks": [r["bank"] for r in rep], "donor_dtypes": sorted({r["donor_dtype"] for r in rep}),
         "base": str(a.base), "base_config_sha256": sha256_file(a.base / "config.json"), "donor": str(a.donor),
@@ -399,6 +411,7 @@ def donor(a: argparse.Namespace) -> int:
         "tool": "splice_trunk.py donor", "tool_commit": qh._tool_commit(),
         "kept": "every other tensor is the base's bytes; the MTP head's tensors are kept",
     }
+    cfg, _notes = write_format_records(cfg, pack_headers(part, wm), {"mixed_layers": {li: donor_formats[li] for li in layers}})
     (part / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
     for p in sorted(a.base.iterdir()):
         if p.name in ("config.json", "model.safetensors.index.json") or p.name in shards or p.name.endswith(".safetensors"):
@@ -523,6 +536,7 @@ def layers_splice(a: argparse.Namespace) -> int:
     layers = {qh._layer_idx_of(k) for k in idx["weight_map"] if ".mlp.experts." in k and not k.startswith("mtp.")}
     bases = donor_bases(idx["weight_map"], layers)
     donors = layer_donors(plan, packs, a.base, bases)
+    cfg, _changes, _notes = read_records(a.base)
     shards = sorted(set(idx["weight_map"].values()))
     part.mkdir(parents=True)
     rep: List[Dict[str, Any]] = []
@@ -544,7 +558,6 @@ def layers_splice(a: argparse.Namespace) -> int:
     idx["weight_map"] = dict(sorted(wm.items()))
     (part / "model.safetensors.index.json").write_text(json.dumps(idx, indent=2) + "\n")
     bpw = float(np.mean([FMT_BPW[LAYER_FORMATS[plan[str(li)]]] for li in sorted(layers)]))
-    cfg = json.loads((a.base / "config.json").read_text())
     base_name = cfg.get("hint4l_quant", {}).get("pack_name")
     cfg.setdefault("hint4l_quant", {})["pack_name"] = a.pack_name
     cfg["hint_layer_splice"] = {
@@ -555,9 +568,11 @@ def layers_splice(a: argparse.Namespace) -> int:
         "packs": {k: {"dir": str(v), "config_sha256": sha256_file(v / "config.json")} for k, v in sorted(packs.items())},
         "base": str(a.base), "base_config_sha256": sha256_file(a.base / "config.json"),
         "tool": "splice_trunk.py layers", "tool_commit": qh._tool_commit(),
-        "kept": "every other tensor is the base's bytes (hint4l_quant stays the base's marker but for pack_name; the plugin decodes each "
-                "layer's banks by their dtypes); the MTP head's tensors are kept",
+        "kept": "every other tensor is the base's bytes (the plugin decodes each layer's banks by their dtypes); the MTP "
+                "head's tensors are kept",
     }
+    spliced = {li: LAYER_FORMATS[plan[str(li)]] for li in {qh._layer_idx_of(b) for b in donors}}
+    cfg, _notes = write_format_records(cfg, pack_headers(part, wm), {"mixed_layers": spliced})
     (part / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
     for p in sorted(a.base.iterdir()):
         if p.name in ("config.json", "model.safetensors.index.json") or p.name in shards or p.name.endswith(".safetensors"):

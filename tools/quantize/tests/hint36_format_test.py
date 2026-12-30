@@ -298,6 +298,7 @@ def full_config(bits):
             "trunk_layout": rt["layout"],
         },
         "hint_v2": {"experts": {**re, "tensors": [BANK]}, "trunk": {**rt, "tensors": sorted((Q_PROJ, SHARED))}},
+        **({"hint4_v2": {"table": re["table"], "levels": re["levels"]}} if bits == 4 else {}),
     }
 
 
@@ -317,7 +318,7 @@ def expand():
             for k, v in want.items():
                 assert tuple(got.read(k)) == v, f"HINT{bits}: expanded {k}"
             for sc in ("experts", "trunk"):
-                assert config(i8)["hint_v2"][sc].get("emit_as_hint8") is True, f"HINT{bits}: {sc} record still says packed"
+                assert config(i8)["decoded_from"][sc]["bits"] == bits and "hint_v2" not in config(i8), f"HINT{bits}: {sc}"
             assert hv2.main(["check", "--base", str(root / "base"), "--pack", str(pack), "--expanded", str(i8)]) == 0
 
 
@@ -332,7 +333,7 @@ def expand_hint4_v2_experts_with_v2_trunk():
             experts = record(4)
             del cfg["hint_v2"]["experts"]
             cfg["hint4_v2"] = {"table": experts["table"], "levels": experts["levels"]}
-            cfg["hint4l_quant"]["expert_format"] = experts["format"]
+            cfg["hint4l_quant"].update(expert_format=experts["format"], expert_layout=experts["layout"])
             pack, i8 = root / f"w{bits}", root / f"w{bits}-i8"
             write_pack(pack, [e for b, t in tensors.items() for e in packed_entries(b, t)], cfg)
             assert hv2.main(["expand", "--pack", str(pack), "--dst", str(i8)]) == 0
@@ -386,8 +387,8 @@ def emitted_pack():
         for bits in SPEC:
             cfg = full_config(bits)
             cfg["hint4l_quant"] = {"expert_format": "hint8", "trunk_format": "hint8"}
-            for sc in ("experts", "trunk"):
-                cfg["hint_v2"][sc]["emit_as_hint8"] = True
+            cfg["decoded_from"] = cfg.pop("hint_v2")
+            cfg.pop("hint4_v2", None)
             good = {b: hint8_entries(b, random_tensor(rng, b, bits)) for b in SHAPES}
             kept = {**good, SHARED: [(f"{SHARED}.{x}", *base.read(f"{SHARED}.{x}")) for x in ("weight", "scales")]}
             q = np.frombuffer(good[BANK][0][3], np.int8).copy()
@@ -892,12 +893,13 @@ def build_input_and_check_completeness_guards() -> None:
             # 9. finish() allow_nan=False rejects NaN in metadata before writing config.json.
             part_nan = root / "fin-nan.partial"
             part_nan.mkdir()
+            (part_nan / "a.safetensors").write_bytes((dst_ok / "a.safetensors").read_bytes())
+            nan_rec = {**record(5, scope="trunk"), "relative_h_error": {Q_PROJ: float("nan")}}
             try:
                 hv2.finish(
                     base, part_nan, root / "fin-nan",
-                    {"trunk_format": "hint5v2-g16-m8"},
-                    {"trunk": {"relative_h_error": {Q_PROJ: float("nan")}}},
-                    json.loads((base / "model.safetensors.index.json").read_text())["weight_map"],
+                    {"trunk": {"format": "hint5v2-g16-m8", "record": nan_rec}},
+                    json.loads((dst_ok / "model.safetensors.index.json").read_text())["weight_map"],
                 )
             except ValueError as exc:
                 assert "NaN" in str(exc) or "Out of range" in str(exc), f"got {exc}"

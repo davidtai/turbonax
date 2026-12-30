@@ -564,11 +564,10 @@ def test_round_tensor_and_hint_v2_e2e() -> None:
         for k in sorted(R.wm.keys()):
             assert D.read(k) == R.read(k), f"--emit-as-hint8 tensor mismatch on {k}"
         cfg_d = json.loads((direct_i8 / "config.json").read_text())
-        assert cfg_d["hint4l_quant"]["emit_as_hint8"] is True
+        assert cfg_d["hint4l_quant"]["emit_as_hint8"] is False
         assert cfg_d["hint4l_quant"]["expert_format"] == "hint8"
         assert cfg_d["hint4l_quant"]["trunk_format"] == "hint8"
-        assert cfg_d["hint_v2"]["experts"]["emit_as_hint8"] is True
-        assert cfg_d["hint_v2"]["trunk"]["emit_as_hint8"] is True
+        assert "hint_v2" not in cfg_d and set(cfg_d["decoded_from"]) == {"experts", "trunk"}
 
         # 5c (B4 negative): an emit-as-hint8 pack whose listed target kept base's I8 weight bytes must fail check().
         stale_i8 = root / "v2-w5-stale-i8"
