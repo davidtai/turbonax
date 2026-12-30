@@ -2,13 +2,15 @@
 //! A gate that measured nothing must not report a pass.
 //!
 //! `tools/strict_test_runner.zig` fails a run with no tests and a test that returns `error.SkipZigTest`. It cannot
-//! see a test that returns early without an error, and it does nothing for a binary that is built without it. This
-//! audit refuses both:
+//! see a test that returns early without an error or a test that no filter selects, and it does nothing for a binary
+//! that is built without it. This audit refuses all three:
 //!   1. In `build.zig`, an `addTest(` or `Compile.create(` call outside `addStrictTest`, whatever runner it names: the
 //!      value may be null.
 //!   2. In `tests/**/*.zig`, a bare `return` in a statement, or in a block, that depends on the device or on the
 //!      environment (`device_signals`), directly or through a local variable. Return `error.SkipZigTest` or the
 //!      real error.
+//!   3. In `tests/**/*.zig`, a test whose name has none of the `.filters` texts of `build.zig`, in a file where
+//!      another test has one. A file without any is run whole.
 //!
 //! `tests/ref/` is not covered: it holds the v1 code that the gates use as their reference.
 //! Other repositories use this file as the module `gate_audit`. The check reads text; it does not follow a
@@ -237,8 +239,8 @@ pub fn expectStrictRunners(allocator: std.mem.Allocator, io: std.Io, config: Con
     try std.testing.expectEqual(@as(usize, 0), try auditBuildSource(allocator, src, false));
 }
 
-/// No test in `tests/` returns early without an error because of the device or the environment.
-pub fn expectNoSilentReturns(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
+/// Calls `visitor.visit(path, source)` for every `.zig` file in `tests/` outside `tests/ref/`.
+fn visitTestSources(allocator: std.mem.Allocator, io: std.Io, config: Config, visitor: anytype) !void {
     const cwd = std.Io.Dir.cwd();
     var dir = try cwd.openDir(io, "tests", .{ .iterate = true });
     defer dir.close(io);
@@ -246,7 +248,6 @@ pub fn expectNoSilentReturns(allocator: std.mem.Allocator, io: std.Io, config: C
     defer walker.deinit();
 
     var checked: usize = 0;
-    var total: Result = .{};
     while (try walker.next(io)) |ent| {
         if (ent.kind != .file or !std.mem.endsWith(u8, ent.path, ".zig")) continue;
         if (std.mem.startsWith(u8, ent.path, "ref/")) continue;
@@ -254,15 +255,101 @@ pub fn expectNoSilentReturns(allocator: std.mem.Allocator, io: std.Io, config: C
         defer allocator.free(rel);
         const src = try cwd.readFileAlloc(io, rel, allocator, .limited(4 * 1024 * 1024));
         defer allocator.free(src);
-        const r = try auditTestSource(allocator, config.exceptions, rel, src, false);
+        try visitor.visit(rel, src);
         checked += 1;
-        total.refused += r.refused;
-        total.excepted += r.excepted;
     }
     try std.testing.expect(checked >= config.min_test_files);
-    try std.testing.expectEqual(@as(usize, 0), total.refused);
+}
+
+/// No test in `tests/` returns early without an error because of the device or the environment.
+pub fn expectNoSilentReturns(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
+    const Visitor = struct {
+        allocator: std.mem.Allocator,
+        exceptions: []const Exception,
+        total: Result = .{},
+
+        fn visit(v: *@This(), rel: []const u8, src: []const u8) !void {
+            const r = try auditTestSource(v.allocator, v.exceptions, rel, src, false);
+            v.total.refused += r.refused;
+            v.total.excepted += r.excepted;
+        }
+    };
+    var visitor: Visitor = .{ .allocator = allocator, .exceptions = config.exceptions };
+    try visitTestSources(allocator, io, config, &visitor);
+    try std.testing.expectEqual(@as(usize, 0), visitor.total.refused);
     // An exception that no longer matches must be removed.
-    try std.testing.expectEqual(config.exceptions.len, total.excepted);
+    try std.testing.expectEqual(config.exceptions.len, visitor.total.excepted);
+}
+
+/// The texts in the `.filters = ...` lines of `build_src`. They point into it.
+fn filterTexts(allocator: std.mem.Allocator, build_src: []const u8) ![]const []const u8 {
+    var texts: std.ArrayList([]const u8) = .empty;
+    errdefer texts.deinit(allocator);
+    var lines = std.mem.splitScalar(u8, build_src, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, std.mem.trimStart(u8, line, " "), ".filters = ")) continue;
+        var parts = std.mem.splitScalar(u8, line, '"');
+        _ = parts.next();
+        while (parts.next()) |text| {
+            try texts.append(allocator, text);
+            _ = parts.next();
+        }
+    }
+    return texts.toOwnedSlice(allocator);
+}
+
+fn hasFilterText(name: []const u8, filters: []const []const u8) bool {
+    for (filters) |text| {
+        if (std.mem.indexOf(u8, name, text) != null) return true;
+    }
+    return false;
+}
+
+fn isNamedTest(line: []const u8) bool {
+    return std.mem.startsWith(u8, line, "test \"");
+}
+
+/// The number of tests in `src` that no filter selects, if a filter selects another test of it.
+fn auditSelection(filters: []const []const u8, rel: []const u8, src: []const u8, quiet: bool) usize {
+    var lines = std.mem.splitScalar(u8, src, '\n');
+    while (lines.next()) |line| {
+        if (isNamedTest(line) and hasFilterText(line, filters)) break;
+    } else return 0;
+
+    lines.reset();
+    var left_out: usize = 0;
+    var line_no: usize = 0;
+    while (lines.next()) |line| {
+        line_no += 1;
+        if (!isNamedTest(line) or hasFilterText(line, filters)) continue;
+        left_out += 1;
+        if (!quiet) std.debug.print(
+            "FAIL: {s}:{d}: no .filters text in build.zig selects this test, so no step runs it\n",
+            .{ rel, line_no },
+        );
+    }
+    return left_out;
+}
+
+/// A step can run every test in `tests/`: no file is run through filters that leave out one of its tests.
+pub fn expectEveryTestSelected(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
+    const build_src = try std.Io.Dir.cwd().readFileAlloc(io, "build.zig", allocator, .limited(4 * 1024 * 1024));
+    defer allocator.free(build_src);
+    const filters = try filterTexts(allocator, build_src);
+    defer allocator.free(filters);
+    try std.testing.expect(filters.len > 0);
+
+    const Visitor = struct {
+        filters: []const []const u8,
+        left_out: usize = 0,
+
+        fn visit(v: *@This(), rel: []const u8, src: []const u8) !void {
+            v.left_out += auditSelection(v.filters, rel, src, false);
+        }
+    };
+    var visitor: Visitor = .{ .filters = filters };
+    try visitTestSources(allocator, io, config, &visitor);
+    try std.testing.expectEqual(@as(usize, 0), visitor.left_out);
 }
 
 const test_exceptions = [_]Exception{.{ .file = "tests/other.zig", .text = "getenv(\"SMOKE_ONLY\")" }};
@@ -367,6 +454,30 @@ test "gate audit: self-test, ordinary returns are accepted" {
         \\// if (!ctx.dev.info.supportsNax()) return;
         \\const s = "if (!ctx.dev.info.supportsNax()) return;";
     );
+}
+
+test "gate audit: self-test, a test that the filters of its file leave out is refused" {
+    const filters = try filterTexts(std.testing.allocator,
+        \\    .name = "not-a-filter:",
+        \\    .filters = &.{"gpu-a-parity:"},
+        \\    .filters = &.{ "gpu-a-gate:", "host:" },
+        \\    .filters = v2_filters,
+    );
+    defer std.testing.allocator.free(filters);
+    try std.testing.expectEqual(@as(usize, 3), filters.len);
+
+    try std.testing.expectEqual(@as(usize, 2), auditSelection(filters, "tests/fake.zig",
+        \\test "gpu-a-parity: bits" {}
+        \\test "gpu-a-gate: speed" {}
+        \\test "gpu-a-gate-3rows: speed" {}
+        \\test "host: contract" {}
+        \\test "gpu-a-paired: speed" {}
+    , true));
+    // No filter names a test of this file, so its program runs all of them.
+    try std.testing.expectEqual(@as(usize, 0), auditSelection(filters, "tests/fake.zig",
+        \\test "gpu-b-parity: bits" {}
+        \\test "not-a-filter: text" {}
+    , true));
 }
 
 test "gate audit: self-test, only addStrictTest makes a test program" {
