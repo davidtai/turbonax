@@ -72,6 +72,7 @@ const ArmPsos = struct {
     hc_l1: qs.Pipeline = undefined,
     hc_l2: qs.Pipeline = undefined,
     gdn_ab: qs.Pipeline = undefined,
+    gdn_ab_only: qs.Pipeline = undefined,
     gdn_in: qs.Pipeline = undefined,
     gdn_step_a: qs.Pipeline = undefined,
     gdn_step_b: qs.Pipeline = undefined,
@@ -129,6 +130,16 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
 
         fn gdnAbBundle(pack: PackId) qs.KernelBundle {
             return if (pack.isHint8Trunk()) gdn.AB_ONLY_PARITY_BUNDLE else gdn.ROT_AND_AB_PARITY_BUNDLE;
+        }
+
+        fn supportsRotFirstM1(pack: PackId) bool {
+            if (pack.isHint8Trunk()) return false;
+            return comptime @hasDecl(gdn, "encodeGdnInRotFirstM1Fc");
+        }
+
+        fn gdnAbOnlyTgX() u32 {
+            const r = gdn.rot_and_ab;
+            return if (comptime @hasDecl(r, "AB_ONLY_TG_THREADS")) r.AB_ONLY_TG_THREADS else r.TG_THREADS;
         }
 
         fn gdnInBundle(pack: PackId) qs.KernelBundle {
@@ -500,6 +511,76 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
             }.f);
             const ab_id = qs.op_contract.kernelId(gdnAbBundle(.hint8).fn_name_z);
             return first_id == ab_id;
+        }
+
+        fn verifyRotFirstM1Api(
+            allocator: std.mem.Allocator,
+            pack: PackId,
+            x: qs.Tensor,
+            w_q: qs.Tensor,
+            w_ms: qs.Tensor,
+            w_s: qs.Tensor,
+            w_ab: qs.Tensor,
+            x_rot: qs.Tensor,
+            qkvz_out: qs.Tensor,
+            a_out: qs.Tensor,
+            b_out: qs.Tensor,
+        ) !void {
+            if (comptime !@hasDecl(gdn, "encodeGdnInRotFirstM1Fc")) return error.UnsupportedOperation;
+            const fmt = trunkHintFmt(pack) orelse return error.UnsupportedOperation;
+            const Stub = struct {
+                fn compile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
+                    return .{ .raw = @ptrFromInt(0x100000), .max_threads_per_block = 1024, .warp_size = 32, .static_tg_memory_bytes = 0, .written_slots = null };
+                }
+                fn compileFc(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode, _: *const qs.FnConstants) qs.Error!qs.backend.CompiledKernel {
+                    return .{ .raw = @ptrFromInt(0x100000), .max_threads_per_block = 1024, .warp_size = 32, .static_tg_memory_bytes = 0, .written_slots = null };
+                }
+                fn setKernel(_: *anyopaque, _: *anyopaque) void {}
+                fn barrier(_: *anyopaque) void {}
+                fn launch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+            };
+            var vt = qs.backend.stubVTable(.metal);
+            vt.kernelCompile = Stub.compile;
+            vt.kernelCompileFc = Stub.compileFc;
+            qs.backend.setTestEncoderHooksForTest(&vt, .{
+                .encSetKernel = Stub.setKernel,
+                .encBarrier = Stub.barrier,
+                .encLaunchBlocks = Stub.launch,
+            });
+            const dev: qs.Device = .{
+                .vt = &vt,
+                .raw = @ptrFromInt(0x200000),
+                .info = .{},
+                .env = try qs.config.snapshot(),
+                .facts = null,
+            };
+            var cache = qs.PipelineCache.init(allocator);
+            defer cache.deinit();
+            var rg = qs.ReplayGraph.init(allocator);
+            defer rg.deinit();
+            var enc: qs.Encoder = .{ .vt = &vt, .raw = null };
+            try gdn.prewarmGdnInRotFirstM1Fc(dev, &cache, fmt, pc.HINT_GDN_N, pc.HIDDEN);
+            try enc.attachRecorder(&rg);
+            _ = try gdn.encodeGdnInRotFirstM1Fc(dev, &cache, &enc, .{
+                .format = fmt,
+                .x = x,
+                .w_q = w_q,
+                .w_ms = w_ms,
+                .w_s = w_s,
+                .w_ab = w_ab,
+                .x_rot = x_rot,
+                .qkvz_out = qkvz_out,
+                .a_out = a_out,
+                .b_out = b_out,
+            });
+            try enc.attachRecorder(null);
+            if (rg.cmdCount() != 3) return error.LaunchCountMismatch;
+            const c0 = rg.cmdSummary(0).?;
+            const c1 = rg.cmdSummary(1).?;
+            const c2 = rg.cmdSummary(2).?;
+            if (c0.kernel_id != qs.op_contract.kernelId(gdn.ROT_AND_AB_PARITY_BUNDLE.fn_name_z) or !std.mem.eql(u32, &c0.grid, &.{ 1, 1, 1 })) return error.LaunchSpecMismatch;
+            if (c1.kernel_id != qs.op_contract.kernelId(gdn.AB_ONLY_PARITY_BUNDLE.fn_name_z) or !c1.barrier_before or !std.mem.eql(u32, &c1.grid, &.{ 4, 1, 1 })) return error.LaunchSpecMismatch;
+            if (c2.kernel_id != qs.op_contract.kernelId(gdnInBundle(pack).fn_name_z) or c2.barrier_before) return error.LaunchSpecMismatch;
         }
 
         fn encodeGdnStep2DispWithPso(
@@ -1099,6 +1180,8 @@ const Bench = struct {
     cand_use_mid_in_s2: bool = false,
     base_ab_first: bool = false,
     cand_ab_first: bool = false,
+    base_rot_first: bool = false,
+    cand_rot_first: bool = false,
     base_caps: TreeCaps = .{},
     cand_caps: TreeCaps = .{},
 
@@ -1172,7 +1255,7 @@ const Bench = struct {
             if (!pc.CapturedDispatch.equal(p.base_caps.hc_l2, p.cand_caps.hc_l2)) set.add(.hc_l2);
             if (!pc.CapturedDispatch.equal(p.base_caps.gdn_ab, p.cand_caps.gdn_ab)) set.add(.gdn_ab);
             if (!pc.CapturedDispatch.equal(p.base_caps.gdn_in, p.cand_caps.gdn_in)) set.add(.gdn_in);
-            if (p.base_ab_first != p.cand_ab_first) {
+            if (p.base_ab_first != p.cand_ab_first or p.base_rot_first != p.cand_rot_first) {
                 set.add(.gdn_ab);
                 set.add(.gdn_in);
             }
@@ -1506,10 +1589,23 @@ const Bench = struct {
                     const b = if (pc.bundlesEqual(base_b, cb)) try p.makeTaggedBundle(cb, "cand_gdn_ab") else cb;
                     const fc_ptr: ?*const qs.FnConstants = if (p.cand_caps.gdn_ab.fc.len > 0) &p.cand_caps.gdn_ab.fc else null;
                     out.gdn_ab = try pc.compileBundleStaticFc(p.ctx.dev, cache, b, fc_ptr);
+                    if (p.cand_rot_first) {
+                        const ab_b = CandApi.gdnAbBundle(.hint8);
+                        const tb = if (p.base_rot_first and pc.bundlesEqual(BaseApi.gdnAbBundle(.hint8), ab_b))
+                            try p.makeTaggedBundle(ab_b, "cand_gdn_ab_only")
+                        else
+                            ab_b;
+                        out.gdn_ab_only = try pc.compileBundleStaticFc(p.ctx.dev, cache, tb, null);
+                    }
                 } else {
                     const base_b = BaseApi.gdnAbBundle(pack);
                     const b = if (is_copy) try p.makeTaggedBundle(base_b, "copy_gdn_ab") else base_b;
                     out.gdn_ab = try pc.compileBundleStaticFc(p.ctx.dev, cache, b, null);
+                    if (p.base_rot_first) {
+                        const ab_b = BaseApi.gdnAbBundle(.hint8);
+                        const tb = if (is_copy) try p.makeTaggedBundle(ab_b, "copy_gdn_ab_only") else ab_b;
+                        out.gdn_ab_only = try pc.compileBundleStaticFc(p.ctx.dev, cache, tb, null);
+                    }
                 }
             },
             .gdn_in => {
@@ -1879,9 +1975,25 @@ const Bench = struct {
                     try p.encodeOneRole(enc, arm, swap, .gdn_ab, lw, bank, p.h_b, p.h_a, p.inj_b, p.inj_a, 0);
                 }
             } else {
-                try p.encodeOneRole(enc, arm, swap, .gdn_ab, lw, bank, p.h_b, p.h_a, p.inj_b, p.inj_a, 0);
-                enc.memoryBarrierBuffers();
-                try p.encodeOneRole(enc, arm, swap, .gdn_in, lw, bank, p.h_b, p.h_a, p.inj_b, p.inj_a, 0);
+                const use_cand_ab = (arm == .cand and p.replaced.has(.gdn_ab) and swap.usesCandRole(.gdn_ab));
+                const use_rot_first = if (use_cand_ab) p.cand_rot_first else p.base_rot_first;
+                if (use_rot_first) {
+                    const psos = if (use_cand_ab) &p.cand_psos else if (arm == .copy) &p.copy_psos else &p.base_psos;
+                    if (use_cand_ab) {
+                        try CandApi.encodeGdnAbWithPsoGeom(enc, psos.gdn_ab, p.cfg.pack, 1, p.mixed, lw.w_ab, p.x_rot, p.a_out, p.b_out, .{ .grid = .{ 1, 1, 1 }, .tg = .{ cand_gdn.rot_and_ab.TG_THREADS, 1, 1 } });
+                        enc.memoryBarrierBuffers();
+                        try CandApi.encodeGdnAbWithPsoGeom(enc, psos.gdn_ab_only, .hint8, 1, p.mixed, lw.w_ab, p.x_rot, p.a_out, p.b_out, null);
+                    } else {
+                        try BaseApi.encodeGdnAbWithPsoGeom(enc, psos.gdn_ab, p.cfg.pack, 1, p.mixed, lw.w_ab, p.x_rot, p.a_out, p.b_out, .{ .grid = .{ 1, 1, 1 }, .tg = .{ base_gdn.rot_and_ab.TG_THREADS, 1, 1 } });
+                        enc.memoryBarrierBuffers();
+                        try BaseApi.encodeGdnAbWithPsoGeom(enc, psos.gdn_ab_only, .hint8, 1, p.mixed, lw.w_ab, p.x_rot, p.a_out, p.b_out, null);
+                    }
+                    try p.encodeOneRole(enc, arm, swap, .gdn_in, lw, bank, p.h_b, p.h_a, p.inj_b, p.inj_a, 0);
+                } else {
+                    try p.encodeOneRole(enc, arm, swap, .gdn_ab, lw, bank, p.h_b, p.h_a, p.inj_b, p.inj_a, 0);
+                    enc.memoryBarrierBuffers();
+                    try p.encodeOneRole(enc, arm, swap, .gdn_in, lw, bank, p.h_b, p.h_a, p.inj_b, p.inj_a, 0);
+                }
             }
             enc.memoryBarrierBuffers();
 
@@ -1927,9 +2039,10 @@ const Bench = struct {
     fn perRoleEligible(p: *const Bench, r: Role) bool {
         if (!p.replaced.has(r)) return false;
         if (r == .moe_mid and !p.base_use_mid_in_s2 and p.cand_use_mid_in_s2) return false;
-        // If a role was only marked replaced due to ab_first order swap, skip it as a kernel-only swap.
+        // If a role was only marked replaced due to ab_first/rot_first order swap or shared-MSL pairing, skip it as a kernel-only swap.
         if (r == .gdn_ab and pc.CapturedDispatch.equal(p.base_caps.gdn_ab, p.cand_caps.gdn_ab)) return false;
         if (r == .gdn_in and pc.CapturedDispatch.equal(p.base_caps.gdn_in, p.cand_caps.gdn_in)) return false;
+        if (r == .gdn_out and pc.CapturedDispatch.equal(p.base_caps.gdn_out, p.cand_caps.gdn_out)) return false;
         return true;
     }
 
@@ -2078,8 +2191,17 @@ const Bench = struct {
                 push(&exp_buf, &n_exp, ab_fn, ab_g, ab_t, false);
             }
         } else {
-            push(&exp_buf, &n_exp, ab_fn, ab_g, ab_t, true);
-            push(&exp_buf, &n_exp, in_fn, in_g, in_t, true);
+            const use_rot_first = if (is_cand) p.cand_rot_first else p.base_rot_first;
+            if (use_rot_first) {
+                const ab_only_fn = if (is_cand) CandApi.gdnAbBundle(.hint8).fn_name_z else BaseApi.gdnAbBundle(.hint8).fn_name_z;
+                const ab_only_tg: [3]u32 = .{ if (is_cand) CandApi.gdnAbOnlyTgX() else BaseApi.gdnAbOnlyTgX(), 1, 1 };
+                push(&exp_buf, &n_exp, ab_fn, .{ 1, 1, 1 }, ab_t, true);
+                push(&exp_buf, &n_exp, ab_only_fn, .{ 4, 1, 1 }, ab_only_tg, true);
+                push(&exp_buf, &n_exp, in_fn, in_g, in_t, false);
+            } else {
+                push(&exp_buf, &n_exp, ab_fn, ab_g, ab_t, true);
+                push(&exp_buf, &n_exp, in_fn, in_g, in_t, true);
+            }
         }
         if (p.cfg.use_gdn_1disp) {
             push(&exp_buf, &n_exp, st_a_fn, .{ 1, 16, 1 }, .{ 32, 32, 1 }, true);
@@ -2248,6 +2370,8 @@ const Bench = struct {
         const mid_unfused = pc.envFlag("JUDGE_MID_UNFUSED");
         const base_mid = !mid_unfused and BaseApi.supportsMidInS2(cfg.pack);
         const cand_mid = !mid_unfused and CandApi.supportsMidInS2(cfg.pack);
+        const base_rf = BaseApi.supportsRotFirstM1(cfg.pack);
+        const cand_rf = CandApi.supportsRotFirstM1(cfg.pack);
 
         var b: Bench = .{
             .allocator = allocator,
@@ -2256,6 +2380,8 @@ const Bench = struct {
             .identical_fallback = false,
             .base_use_mid_in_s2 = base_mid,
             .cand_use_mid_in_s2 = cand_mid,
+            .base_rot_first = base_rf,
+            .cand_rot_first = cand_rf,
             .ctx = ctx,
             .arena = arena,
             .pc_shared = pc_shared,
@@ -2267,6 +2393,8 @@ const Bench = struct {
         if (cfg.pack.isHint8Trunk()) {
             b.base_ab_first = try BaseApi.detectGdnAbFirst(allocator, b.mixed, b.layers[0].qkvz_w, b.layers[0].qkvz_s, b.layers[0].w_ab, b.qkvz, b.a_out, b.b_out);
             b.cand_ab_first = try CandApi.detectGdnAbFirst(allocator, b.mixed, b.layers[0].qkvz_w, b.layers[0].qkvz_s, b.layers[0].w_ab, b.qkvz, b.a_out, b.b_out);
+        } else if (cand_rf) {
+            try CandApi.verifyRotFirstM1Api(allocator, cfg.pack, b.mixed, b.layers[0].qkvz_w, b.layers[0].qkvz_ms.?, b.layers[0].qkvz_s, b.layers[0].w_ab, b.x_rot, b.qkvz, b.a_out, b.b_out);
         }
         b.base_caps = try b.captureTreeCaps(BaseApi, base_mid);
         b.cand_caps = try b.captureTreeCaps(CandApi, cand_mid);
@@ -2338,7 +2466,7 @@ pub fn runCodeSize() !void {
 
     const Entry = struct {
         label: []const u8,
-        base_b: qs.KernelBundle,
+        base_b: ?qs.KernelBundle,
         cand_b: ?qs.KernelBundle,
         base_fc: ?qs.FnConstants,
         cand_fc: ?qs.FnConstants,
@@ -2354,15 +2482,35 @@ pub fn runCodeSize() !void {
         }
     }.f;
 
-    var entries: [12]Entry = undefined;
+    var entries: [13]Entry = undefined;
     var n_entries: usize = 0;
 
     entries[n_entries] = .{ .label = "hc_l1", .base_b = b.base_caps.hc_l1.bundle, .cand_b = b.cand_caps.hc_l1.bundle, .base_fc = optFc(b.base_caps.hc_l1.fc), .cand_fc = optFc(b.cand_caps.hc_l1.fc), .base_grid = b.base_caps.hc_l1.grid, .cand_grid = b.cand_caps.hc_l1.grid, .base_tg = b.base_caps.hc_l1.tg, .cand_tg = b.cand_caps.hc_l1.tg };
     n_entries += 1;
     entries[n_entries] = .{ .label = "hc_l2", .base_b = b.base_caps.hc_l2.bundle, .cand_b = b.cand_caps.hc_l2.bundle, .base_fc = optFc(b.base_caps.hc_l2.fc), .cand_fc = optFc(b.cand_caps.hc_l2.fc), .base_grid = b.base_caps.hc_l2.grid, .cand_grid = b.cand_caps.hc_l2.grid, .base_tg = b.base_caps.hc_l2.tg, .cand_tg = b.cand_caps.hc_l2.tg };
     n_entries += 1;
-    entries[n_entries] = .{ .label = "gdn_ab", .base_b = b.base_caps.gdn_ab.bundle, .cand_b = b.cand_caps.gdn_ab.bundle, .base_fc = optFc(b.base_caps.gdn_ab.fc), .cand_fc = optFc(b.cand_caps.gdn_ab.fc), .base_grid = b.base_caps.gdn_ab.grid, .cand_grid = b.cand_caps.gdn_ab.grid, .base_tg = b.base_caps.gdn_ab.tg, .cand_tg = b.cand_caps.gdn_ab.tg };
+    entries[n_entries] = .{
+        .label = "gdn_ab",
+        .base_b = b.base_caps.gdn_ab.bundle,
+        .cand_b = b.cand_caps.gdn_ab.bundle,
+        .base_fc = optFc(b.base_caps.gdn_ab.fc),
+        .cand_fc = optFc(b.cand_caps.gdn_ab.fc),
+        .base_grid = if (b.base_rot_first) .{ 1, 1, 1 } else b.base_caps.gdn_ab.grid,
+        .cand_grid = if (b.cand_rot_first) .{ 1, 1, 1 } else b.cand_caps.gdn_ab.grid,
+        .base_tg = b.base_caps.gdn_ab.tg,
+        .cand_tg = b.cand_caps.gdn_ab.tg,
+    };
     n_entries += 1;
+    if (b.base_rot_first or b.cand_rot_first) {
+        entries[n_entries] = .{
+            .label = "gdn_ab_only",
+            .base_b = if (b.base_rot_first) BaseApi.gdnAbBundle(.hint8) else null,
+            .cand_b = if (b.cand_rot_first) CandApi.gdnAbBundle(.hint8) else null,
+            .base_fc = null,
+            .cand_fc = null,
+        };
+        n_entries += 1;
+    }
     entries[n_entries] = .{ .label = "gdn_in", .base_b = b.base_caps.gdn_in.bundle, .cand_b = b.cand_caps.gdn_in.bundle, .base_fc = optFc(b.base_caps.gdn_in.fc), .cand_fc = optFc(b.cand_caps.gdn_in.fc), .base_grid = b.base_caps.gdn_in.grid, .cand_grid = b.cand_caps.gdn_in.grid, .base_tg = b.base_caps.gdn_in.tg, .cand_tg = b.cand_caps.gdn_in.tg };
     n_entries += 1;
     if (cfg.use_gdn_1disp) {
@@ -2398,7 +2546,20 @@ pub fn runCodeSize() !void {
     var changed_count: usize = 0;
 
     for (entries[0..n_entries]) |e| {
-        const sb = try cs.measureBundle(allocator, io, e.base_b, if (e.base_fc) |*f| f else null);
+        if (e.base_b == null) {
+            const cb = e.cand_b.?;
+            const sc = try cs.measureBundle(allocator, io, cb, if (e.cand_fc) |*f| f else null);
+            total_cand += sc.text_bytes;
+            changed_count += 1;
+            var dbuf: [24]u8 = undefined;
+            const dstr = try std.fmt.bufPrint(&dbuf, "+{d}", .{sc.text_bytes});
+            std.debug.print("  {s:<12} {s:<58} {d:>8} {d:>8} {s:>8} {d:>6} ADDED\n", .{
+                e.label, cb.fn_name_z, @as(u64, 0), sc.text_bytes, dstr, sc.max_tg_threads,
+            });
+            continue;
+        }
+        const bb = e.base_b.?;
+        const sb = try cs.measureBundle(allocator, io, bb, if (e.base_fc) |*f| f else null);
         if (e.cand_b == null) {
             total_base += sb.text_bytes;
             changed_count += 1;
@@ -2406,12 +2567,12 @@ pub fn runCodeSize() !void {
             var dbuf: [24]u8 = undefined;
             const dstr = try std.fmt.bufPrint(&dbuf, "{d}", .{delta});
             std.debug.print("  {s:<12} {s:<58} {d:>8} {d:>8} {s:>8} {d:>6} REMOVED\n", .{
-                e.label, e.base_b.fn_name_z, sb.text_bytes, @as(u64, 0), dstr, @as(u32, 0),
+                e.label, bb.fn_name_z, sb.text_bytes, @as(u64, 0), dstr, @as(u32, 0),
             });
             continue;
         }
         const cb = e.cand_b.?;
-        const same_src = pc.bundlesEqual(e.base_b, cb) and
+        const same_src = pc.bundlesEqual(bb, cb) and
             ((e.base_fc == null and e.cand_fc == null) or
                 (e.base_fc != null and e.cand_fc != null and pc.fcEqual(e.base_fc.?, e.cand_fc.?)));
         const geom_changed = (e.base_grid != null and e.cand_grid != null and
@@ -2569,7 +2730,9 @@ pub fn runControl() !void {
 
     const n_launches_base = try b.verifyServedLaunchList(.base);
     const n_launches_cand = try b.verifyServedLaunchList(.cand);
-    const want_cand = n_launches_base - @as(usize, @intFromBool(!b.base_use_mid_in_s2 and b.cand_use_mid_in_s2));
+    const want_cand = n_launches_base +
+        @as(usize, @intFromBool(!b.base_rot_first and b.cand_rot_first)) -
+        @as(usize, @intFromBool(!b.base_use_mid_in_s2 and b.cand_use_mid_in_s2));
     try std.testing.expectEqual(want_cand, n_launches_cand);
 
     try b.runLayerBase();
