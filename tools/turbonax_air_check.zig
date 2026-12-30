@@ -3540,6 +3540,7 @@ const VerbatimMainAirProof = struct {
 };
 
 const MAIN_9DBC4E5B_QS_KERNEL_PREFIX = @embedFile("air_refs/main_9dbc4e5b_qs_kernel_prefix.h");
+const MAIN_E0F2F941_GDN_PREFIX = @embedFile("air_refs/main_e0f2f941_gdn_prefix.h");
 
 const MOE_BM64_VERBATIM_MAIN_PROOFS = [_]VerbatimMainAirProof{
     .{
@@ -3604,9 +3605,243 @@ const MOE_BM64_VERBATIM_MAIN_PROOFS = [_]VerbatimMainAirProof{
     },
 };
 
-fn buildVerbatimMainMetal(allocator: std.mem.Allocator, ref_body: []const u8) ![]u8 {
-    return std.mem.concat(allocator, u8, &.{ MAIN_9DBC4E5B_QS_KERNEL_PREFIX, ref_body });
+fn buildVerbatimMainMetal(allocator: std.mem.Allocator, prefix: []const u8, ref_body: []const u8) ![]u8 {
+    return std.mem.concat(allocator, u8, &.{ prefix, ref_body });
 }
+
+// Permanent 0-byte verbatim-main (e0f2f941) Metal 4.0 AIR identity proofs for all 19 pre-existing
+// unified GDN graphs (4 NormGate + 15 StepSplit4). Captured from unmodified origin/main e0f2f941
+// via `zig build gpu-gdn-unified-compile -Dprecompile-metal=false`.
+const GDN_UNIFIED_VERBATIM_MAIN_PROOFS = [_]VerbatimMainAirProof{
+    .{
+        .name = "main_e0f2f941_verbatim_gdn_norm_gate_unified_bf16",
+        .filename = "gdn_norm_gate_unified_bf16_metal.metal",
+        .fn_name = "qs_fus__gdn_norm_gate_unified_bf16",
+        .ref_body = @embedFile("air_refs/main_e0f2f941_gdn_norm_gate_unified_bf16.metal.inc"),
+        .expected_full_sha256 = "9bf2540ec765d4deb260a3bc5bab2407f7b31a09ad5e27dffa6989bbaa1ee12b".*,
+        .mut_needle = "const float inv_rms = metal::precise::rsqrt(sum_sq * (1.0f / 128.0f) + eps);",
+        .mut_replacement = "const float inv_rms = metal::precise::rsqrt(sum_sq * (1.0f / 128.0f) + eps) * 0.5f;",
+        .file_gen = "air_gdn_gdn_norm_gate_unified_bf16_gen.metal",
+        .file_ref = "air_gdn_gdn_norm_gate_unified_bf16_ref.metal",
+        .file_mut = "air_gdn_gdn_norm_gate_unified_bf16_mut.metal",
+    },
+    .{
+        .name = "main_e0f2f941_verbatim_gdn_norm_gate_unified_fwht256_rot_bf16",
+        .filename = "gdn_norm_gate_unified_fwht256_rot_bf16_metal.metal",
+        .fn_name = "qs_fus__gdn_norm_gate_unified_fwht256_rot_bf16",
+        .ref_body = @embedFile("air_refs/main_e0f2f941_gdn_norm_gate_unified_fwht256_rot_bf16.metal.inc"),
+        .expected_full_sha256 = "6308a39bfe7f79befcf4f839f6c43bf5e775ec92c682610754722855466af844".*,
+        .mut_needle = "Store::storeFwhtOut8(b, p, m, 0u, blk, hv, col_off, lane, v0, v1, v2, v3, v4, v5, v6, v7);",
+        .mut_replacement = "Store::storeFwhtOut8(b, p, m, 0u, blk, hv, col_off, lane, v0 + 1.0f, v1, v2, v3, v4, v5, v6, v7);",
+        .file_gen = "air_gdn_gdn_norm_gate_unified_fwht256_rot_bf16_gen.metal",
+        .file_ref = "air_gdn_gdn_norm_gate_unified_fwht256_rot_bf16_ref.metal",
+        .file_mut = "air_gdn_gdn_norm_gate_unified_fwht256_rot_bf16_mut.metal",
+    },
+    .{
+        .name = "main_e0f2f941_verbatim_gdn_norm_gate_unified_fwht256_quant_rps1_bf16",
+        .filename = "gdn_norm_gate_unified_fwht256_quant_rps1_bf16_metal.metal",
+        .fn_name = "qs_fus__gdn_norm_gate_unified_fwht256_quant_rps1_bf16",
+        .ref_body = @embedFile("air_refs/main_e0f2f941_gdn_norm_gate_unified_fwht256_quant_rps1_bf16.metal.inc"),
+        .expected_full_sha256 = "78bba5fb952189b1ee42d9321f87ec02e7bfff112c350ae125ef781e27f4eb25".*,
+        .mut_needle = "Store::storeFwhtOut8(b, p, m, m_rows, blk, hv, col_off, lane, v0, v1, v2, v3, v4, v5, v6, v7);",
+        .mut_replacement = "Store::storeFwhtOut8(b, p, m, m_rows, blk, hv, col_off, lane, v0 + 1.0f, v1, v2, v3, v4, v5, v6, v7);",
+        .file_gen = "air_gdn_gdn_norm_gate_unified_fwht256_quant_rps1_bf16_gen.metal",
+        .file_ref = "air_gdn_gdn_norm_gate_unified_fwht256_quant_rps1_bf16_ref.metal",
+        .file_mut = "air_gdn_gdn_norm_gate_unified_fwht256_quant_rps1_bf16_mut.metal",
+    },
+    .{
+        .name = "main_e0f2f941_verbatim_gdn_norm_gate_unified_fwht256_quant_rps4_bf16",
+        .filename = "gdn_norm_gate_unified_fwht256_quant_rps4_bf16_metal.metal",
+        .fn_name = "qs_fus__gdn_norm_gate_unified_fwht256_quant_rps4_bf16",
+        .ref_body = @embedFile("air_refs/main_e0f2f941_gdn_norm_gate_unified_fwht256_quant_rps4_bf16.metal.inc"),
+        .expected_full_sha256 = "b2680d5175ad4fb6ef3a6e74caecf8afe6d13f658379986df2b030c5dd16fb38".*,
+        .mut_needle = "Store::storeFwhtOut8(b, p, m, m_rows, blk, hv, col_off, lane, v0, v1, v2, v3, v4, v5, v6, v7);",
+        .mut_replacement = "Store::storeFwhtOut8(b, p, m, m_rows, blk, hv, col_off, lane, v0 + 1.0f, v1, v2, v3, v4, v5, v6, v7);",
+        .file_gen = "air_gdn_gdn_norm_gate_unified_fwht256_quant_rps4_bf16_gen.metal",
+        .file_ref = "air_gdn_gdn_norm_gate_unified_fwht256_quant_rps4_bf16_ref.metal",
+        .file_mut = "air_gdn_gdn_norm_gate_unified_fwht256_quant_rps4_bf16_mut.metal",
+    },
+    .{
+        .name = "main_e0f2f941_verbatim_gdn_step_split4_dec_bf16_tl1",
+        .filename = "gdn_step_split4_dec_bf16_tl1_metal.metal",
+        .fn_name = "qs_fus__gdn_step_split4_dec_bf16_tl1",
+        .ref_body = @embedFile("air_refs/main_e0f2f941_gdn_step_split4_dec_bf16_tl1.metal.inc"),
+        .expected_full_sha256 = "7f0f8e574a5d233755d9bb6f3f70e7cdb48d2535186d78757e000181b0183cff".*,
+        .mut_needle = "const float delta = (vt_r - kv_mem) * beta;",
+        .mut_replacement = "const float delta = (vt_r - kv_mem) * beta * 0.5f;",
+        .file_gen = "air_gdn_gdn_step_split4_dec_bf16_tl1_gen.metal",
+        .file_ref = "air_gdn_gdn_step_split4_dec_bf16_tl1_ref.metal",
+        .file_mut = "air_gdn_gdn_step_split4_dec_bf16_tl1_mut.metal",
+    },
+    .{
+        .name = "main_e0f2f941_verbatim_gdn_step_split4_dec_bf16_tl8",
+        .filename = "gdn_step_split4_dec_bf16_tl8_metal.metal",
+        .fn_name = "qs_fus__gdn_step_split4_dec_bf16_tl8",
+        .ref_body = @embedFile("air_refs/main_e0f2f941_gdn_step_split4_dec_bf16_tl8.metal.inc"),
+        .expected_full_sha256 = "a504c94971a2df2cfb62d55fff63d0ff2d48e969ddada8ef7e8c0b86394962c9".*,
+        .mut_needle = "const float delta = (vt_r - kv_mem) * beta;",
+        .mut_replacement = "const float delta = (vt_r - kv_mem) * beta * 0.5f;",
+        .file_gen = "air_gdn_gdn_step_split4_dec_bf16_tl8_gen.metal",
+        .file_ref = "air_gdn_gdn_step_split4_dec_bf16_tl8_ref.metal",
+        .file_mut = "air_gdn_gdn_step_split4_dec_bf16_tl8_mut.metal",
+    },
+    .{
+        .name = "main_e0f2f941_verbatim_gdn_step_split4_ver_lin_bf16_tl2",
+        .filename = "gdn_step_split4_ver_lin_bf16_tl2_metal.metal",
+        .fn_name = "qs_fus__gdn_step_split4_ver_lin_bf16_tl2",
+        .ref_body = @embedFile("air_refs/main_e0f2f941_gdn_step_split4_ver_lin_bf16_tl2.metal.inc"),
+        .expected_full_sha256 = "b7588834fd1a312085bdc3cd37e8fc458baf4e69a71805ac25f482e09f0f2aac".*,
+        .mut_needle = "const float delta = (vt_r - kv_mem) * beta;",
+        .mut_replacement = "const float delta = (vt_r - kv_mem) * beta * 0.5f;",
+        .file_gen = "air_gdn_gdn_step_split4_ver_lin_bf16_tl2_gen.metal",
+        .file_ref = "air_gdn_gdn_step_split4_ver_lin_bf16_tl2_ref.metal",
+        .file_mut = "air_gdn_gdn_step_split4_ver_lin_bf16_tl2_mut.metal",
+    },
+    .{
+        .name = "main_e0f2f941_verbatim_gdn_step_split4_ver_lin_bf16_tl3",
+        .filename = "gdn_step_split4_ver_lin_bf16_tl3_metal.metal",
+        .fn_name = "qs_fus__gdn_step_split4_ver_lin_bf16_tl3",
+        .ref_body = @embedFile("air_refs/main_e0f2f941_gdn_step_split4_ver_lin_bf16_tl3.metal.inc"),
+        .expected_full_sha256 = "3a577df57791865d0bf7263b6cd2e435dc0aa2323018f68425c9c8ae6cc93a22".*,
+        .mut_needle = "const float delta = (vt_r - kv_mem) * beta;",
+        .mut_replacement = "const float delta = (vt_r - kv_mem) * beta * 0.5f;",
+        .file_gen = "air_gdn_gdn_step_split4_ver_lin_bf16_tl3_gen.metal",
+        .file_ref = "air_gdn_gdn_step_split4_ver_lin_bf16_tl3_ref.metal",
+        .file_mut = "air_gdn_gdn_step_split4_ver_lin_bf16_tl3_mut.metal",
+    },
+    .{
+        .name = "main_e0f2f941_verbatim_gdn_step_split4_ver_lin_bf16_tl4",
+        .filename = "gdn_step_split4_ver_lin_bf16_tl4_metal.metal",
+        .fn_name = "qs_fus__gdn_step_split4_ver_lin_bf16_tl4",
+        .ref_body = @embedFile("air_refs/main_e0f2f941_gdn_step_split4_ver_lin_bf16_tl4.metal.inc"),
+        .expected_full_sha256 = "229643e631633936e662493e14c20008eec5c121eed5ee52a4036f53e27daf55".*,
+        .mut_needle = "const float delta = (vt_r - kv_mem) * beta;",
+        .mut_replacement = "const float delta = (vt_r - kv_mem) * beta * 0.5f;",
+        .file_gen = "air_gdn_gdn_step_split4_ver_lin_bf16_tl4_gen.metal",
+        .file_ref = "air_gdn_gdn_step_split4_ver_lin_bf16_tl4_ref.metal",
+        .file_mut = "air_gdn_gdn_step_split4_ver_lin_bf16_tl4_mut.metal",
+    },
+    .{
+        .name = "main_e0f2f941_verbatim_gdn_step_split4_ver_lin_bf16_tl5",
+        .filename = "gdn_step_split4_ver_lin_bf16_tl5_metal.metal",
+        .fn_name = "qs_fus__gdn_step_split4_ver_lin_bf16_tl5",
+        .ref_body = @embedFile("air_refs/main_e0f2f941_gdn_step_split4_ver_lin_bf16_tl5.metal.inc"),
+        .expected_full_sha256 = "2eed2e85141245d5a19526328ab28978ff4d2bd2d081747a4ad924bb881a8530".*,
+        .mut_needle = "const float delta = (vt_r - kv_mem) * beta;",
+        .mut_replacement = "const float delta = (vt_r - kv_mem) * beta * 0.5f;",
+        .file_gen = "air_gdn_gdn_step_split4_ver_lin_bf16_tl5_gen.metal",
+        .file_ref = "air_gdn_gdn_step_split4_ver_lin_bf16_tl5_ref.metal",
+        .file_mut = "air_gdn_gdn_step_split4_ver_lin_bf16_tl5_mut.metal",
+    },
+    .{
+        .name = "main_e0f2f941_verbatim_gdn_step_split4_ver_lin_bf16_tl6",
+        .filename = "gdn_step_split4_ver_lin_bf16_tl6_metal.metal",
+        .fn_name = "qs_fus__gdn_step_split4_ver_lin_bf16_tl6",
+        .ref_body = @embedFile("air_refs/main_e0f2f941_gdn_step_split4_ver_lin_bf16_tl6.metal.inc"),
+        .expected_full_sha256 = "0be773796b6acaa9ffeb18c3124698db410a40fbe91522f677cbc7210100b328".*,
+        .mut_needle = "const float delta = (vt_r - kv_mem) * beta;",
+        .mut_replacement = "const float delta = (vt_r - kv_mem) * beta * 0.5f;",
+        .file_gen = "air_gdn_gdn_step_split4_ver_lin_bf16_tl6_gen.metal",
+        .file_ref = "air_gdn_gdn_step_split4_ver_lin_bf16_tl6_ref.metal",
+        .file_mut = "air_gdn_gdn_step_split4_ver_lin_bf16_tl6_mut.metal",
+    },
+    .{
+        .name = "main_e0f2f941_verbatim_gdn_step_split4_ver_lin_bf16_tl7",
+        .filename = "gdn_step_split4_ver_lin_bf16_tl7_metal.metal",
+        .fn_name = "qs_fus__gdn_step_split4_ver_lin_bf16_tl7",
+        .ref_body = @embedFile("air_refs/main_e0f2f941_gdn_step_split4_ver_lin_bf16_tl7.metal.inc"),
+        .expected_full_sha256 = "846dc9b7c3798c7d0d2bee0068adcaedbe8d8653817d716753c185df1c1945c5".*,
+        .mut_needle = "const float delta = (vt_r - kv_mem) * beta;",
+        .mut_replacement = "const float delta = (vt_r - kv_mem) * beta * 0.5f;",
+        .file_gen = "air_gdn_gdn_step_split4_ver_lin_bf16_tl7_gen.metal",
+        .file_ref = "air_gdn_gdn_step_split4_ver_lin_bf16_tl7_ref.metal",
+        .file_mut = "air_gdn_gdn_step_split4_ver_lin_bf16_tl7_mut.metal",
+    },
+    .{
+        .name = "main_e0f2f941_verbatim_gdn_step_split4_ver_lin_bf16_tl8",
+        .filename = "gdn_step_split4_ver_lin_bf16_tl8_metal.metal",
+        .fn_name = "qs_fus__gdn_step_split4_ver_lin_bf16_tl8",
+        .ref_body = @embedFile("air_refs/main_e0f2f941_gdn_step_split4_ver_lin_bf16_tl8.metal.inc"),
+        .expected_full_sha256 = "1aa6e32747640d82ab1f9f566577f5f5c8e986baae48d77d75341ddd702e4171".*,
+        .mut_needle = "const float delta = (vt_r - kv_mem) * beta;",
+        .mut_replacement = "const float delta = (vt_r - kv_mem) * beta * 0.5f;",
+        .file_gen = "air_gdn_gdn_step_split4_ver_lin_bf16_tl8_gen.metal",
+        .file_ref = "air_gdn_gdn_step_split4_ver_lin_bf16_tl8_ref.metal",
+        .file_mut = "air_gdn_gdn_step_split4_ver_lin_bf16_tl8_mut.metal",
+    },
+    .{
+        .name = "main_e0f2f941_verbatim_gdn_step_split4_ver_tree_bf16_tl3",
+        .filename = "gdn_step_split4_ver_tree_bf16_tl3_metal.metal",
+        .fn_name = "qs_fus__gdn_step_split4_ver_tree_bf16_tl3",
+        .ref_body = @embedFile("air_refs/main_e0f2f941_gdn_step_split4_ver_tree_bf16_tl3.metal.inc"),
+        .expected_full_sha256 = "ff395d906da435cc2b001d5ad3f739cfd60547f22fd5eee0692709db50fdc32a".*,
+        .mut_needle = "const float delta = (vt_r - kv_mem) * beta;",
+        .mut_replacement = "const float delta = (vt_r - kv_mem) * beta * 0.5f;",
+        .file_gen = "air_gdn_gdn_step_split4_ver_tree_bf16_tl3_gen.metal",
+        .file_ref = "air_gdn_gdn_step_split4_ver_tree_bf16_tl3_ref.metal",
+        .file_mut = "air_gdn_gdn_step_split4_ver_tree_bf16_tl3_mut.metal",
+    },
+    .{
+        .name = "main_e0f2f941_verbatim_gdn_step_split4_ver_tree_bf16_tl4",
+        .filename = "gdn_step_split4_ver_tree_bf16_tl4_metal.metal",
+        .fn_name = "qs_fus__gdn_step_split4_ver_tree_bf16_tl4",
+        .ref_body = @embedFile("air_refs/main_e0f2f941_gdn_step_split4_ver_tree_bf16_tl4.metal.inc"),
+        .expected_full_sha256 = "84e8a20a7222e8eb93dea1aa15618717af85838b771fbfdbbae34636bdda1c32".*,
+        .mut_needle = "const float delta = (vt_r - kv_mem) * beta;",
+        .mut_replacement = "const float delta = (vt_r - kv_mem) * beta * 0.5f;",
+        .file_gen = "air_gdn_gdn_step_split4_ver_tree_bf16_tl4_gen.metal",
+        .file_ref = "air_gdn_gdn_step_split4_ver_tree_bf16_tl4_ref.metal",
+        .file_mut = "air_gdn_gdn_step_split4_ver_tree_bf16_tl4_mut.metal",
+    },
+    .{
+        .name = "main_e0f2f941_verbatim_gdn_step_split4_ver_tree_bf16_tl5",
+        .filename = "gdn_step_split4_ver_tree_bf16_tl5_metal.metal",
+        .fn_name = "qs_fus__gdn_step_split4_ver_tree_bf16_tl5",
+        .ref_body = @embedFile("air_refs/main_e0f2f941_gdn_step_split4_ver_tree_bf16_tl5.metal.inc"),
+        .expected_full_sha256 = "fc5ae9bd028ff285f309bd31225a02f6e3773332753ad3b877f02cb01dfa3011".*,
+        .mut_needle = "const float delta = (vt_r - kv_mem) * beta;",
+        .mut_replacement = "const float delta = (vt_r - kv_mem) * beta * 0.5f;",
+        .file_gen = "air_gdn_gdn_step_split4_ver_tree_bf16_tl5_gen.metal",
+        .file_ref = "air_gdn_gdn_step_split4_ver_tree_bf16_tl5_ref.metal",
+        .file_mut = "air_gdn_gdn_step_split4_ver_tree_bf16_tl5_mut.metal",
+    },
+    .{
+        .name = "main_e0f2f941_verbatim_gdn_step_split4_ver_tree_bf16_tl6",
+        .filename = "gdn_step_split4_ver_tree_bf16_tl6_metal.metal",
+        .fn_name = "qs_fus__gdn_step_split4_ver_tree_bf16_tl6",
+        .ref_body = @embedFile("air_refs/main_e0f2f941_gdn_step_split4_ver_tree_bf16_tl6.metal.inc"),
+        .expected_full_sha256 = "4d5362432e952c4375d10426503139cc3ecdda515c4de0072405b8182b33bea7".*,
+        .mut_needle = "const float delta = (vt_r - kv_mem) * beta;",
+        .mut_replacement = "const float delta = (vt_r - kv_mem) * beta * 0.5f;",
+        .file_gen = "air_gdn_gdn_step_split4_ver_tree_bf16_tl6_gen.metal",
+        .file_ref = "air_gdn_gdn_step_split4_ver_tree_bf16_tl6_ref.metal",
+        .file_mut = "air_gdn_gdn_step_split4_ver_tree_bf16_tl6_mut.metal",
+    },
+    .{
+        .name = "main_e0f2f941_verbatim_gdn_step_split4_ver_tree_bf16_tl7",
+        .filename = "gdn_step_split4_ver_tree_bf16_tl7_metal.metal",
+        .fn_name = "qs_fus__gdn_step_split4_ver_tree_bf16_tl7",
+        .ref_body = @embedFile("air_refs/main_e0f2f941_gdn_step_split4_ver_tree_bf16_tl7.metal.inc"),
+        .expected_full_sha256 = "f5dfc4be3baa5e3aaed838391d34a8b61843a72d7e3905fe26267cd093d33a44".*,
+        .mut_needle = "const float delta = (vt_r - kv_mem) * beta;",
+        .mut_replacement = "const float delta = (vt_r - kv_mem) * beta * 0.5f;",
+        .file_gen = "air_gdn_gdn_step_split4_ver_tree_bf16_tl7_gen.metal",
+        .file_ref = "air_gdn_gdn_step_split4_ver_tree_bf16_tl7_ref.metal",
+        .file_mut = "air_gdn_gdn_step_split4_ver_tree_bf16_tl7_mut.metal",
+    },
+    .{
+        .name = "main_e0f2f941_verbatim_gdn_step_split4_ver_tree_bf16_tl8",
+        .filename = "gdn_step_split4_ver_tree_bf16_tl8_metal.metal",
+        .fn_name = "qs_fus__gdn_step_split4_ver_tree_bf16_tl8",
+        .ref_body = @embedFile("air_refs/main_e0f2f941_gdn_step_split4_ver_tree_bf16_tl8.metal.inc"),
+        .expected_full_sha256 = "7c7d6469449095e0e1d154ac6c5a44ca49a2f1b066e8ed832bc269a73b5ded93".*,
+        .mut_needle = "const float delta = (vt_r - kv_mem) * beta;",
+        .mut_replacement = "const float delta = (vt_r - kv_mem) * beta * 0.5f;",
+        .file_gen = "air_gdn_gdn_step_split4_ver_tree_bf16_tl8_gen.metal",
+        .file_ref = "air_gdn_gdn_step_split4_ver_tree_bf16_tl8_ref.metal",
+        .file_mut = "air_gdn_gdn_step_split4_ver_tree_bf16_tl8_mut.metal",
+    },
+};
 
 fn runVerbatimMainAirProof(
     allocator: std.mem.Allocator,
@@ -3615,6 +3850,7 @@ fn runVerbatimMainAirProof(
     tc: MetalToolchain,
     generated_dir: []const u8,
     work_dir: []const u8,
+    prefix: []const u8,
     proof: VerbatimMainAirProof,
 ) !void {
     const src_path = try std.fs.path.join(allocator, &.{ generated_dir, proof.filename });
@@ -3629,7 +3865,7 @@ fn runVerbatimMainAirProof(
     };
     defer allocator.free(src);
 
-    const ref_src = try buildVerbatimMainMetal(allocator, proof.ref_body);
+    const ref_src = try buildVerbatimMainMetal(allocator, prefix, proof.ref_body);
     defer allocator.free(ref_src);
 
     if (std.mem.indexOf(u8, proof.ref_body, proof.mut_needle) == null) {
@@ -3641,7 +3877,7 @@ fn runVerbatimMainAirProof(
     }
     const mut_body = try std.mem.replaceOwned(u8, allocator, proof.ref_body, proof.mut_needle, proof.mut_replacement);
     defer allocator.free(mut_body);
-    const mut_src = try buildVerbatimMainMetal(allocator, mut_body);
+    const mut_src = try buildVerbatimMainMetal(allocator, prefix, mut_body);
     defer allocator.free(mut_src);
 
     const p_gen = try std.fs.path.join(allocator, &.{ work_dir, proof.file_gen });
@@ -4329,9 +4565,13 @@ pub fn main(init: std.process.Init) !void {
         try runProof(allocator, io, cwd, tc, gen_dir, work_dir, proof);
     }
 
-    // Phase 1b: 0-byte verbatim-main (9dbc4e5b) Metal 4.0 AIR proofs for MoE prefill BM=64 (>1024 rows).
+    // Phase 1b: 0-byte verbatim-main (9dbc4e5b) Metal 4.0 AIR proofs for MoE prefill BM=64 (>1024 rows)
+    // and verbatim-main (e0f2f941) Metal 4.0 AIR proofs for all 19 pre-existing unified GDN graphs.
     for (MOE_BM64_VERBATIM_MAIN_PROOFS) |vproof| {
-        try runVerbatimMainAirProof(allocator, io, cwd, tc, gen_dir, work_dir, vproof);
+        try runVerbatimMainAirProof(allocator, io, cwd, tc, gen_dir, work_dir, MAIN_9DBC4E5B_QS_KERNEL_PREFIX, vproof);
+    }
+    for (GDN_UNIFIED_VERBATIM_MAIN_PROOFS) |vproof| {
+        try runVerbatimMainAirProof(allocator, io, cwd, tc, gen_dir, work_dir, MAIN_E0F2F941_GDN_PREFIX, vproof);
     }
 
     // Phase 2: Parallel all-shader Metal 4.0 AIR lint across every shader in turbonax_fusion_generated.zig.
@@ -5101,10 +5341,19 @@ test "turbonax-air-check: decode8_scale_shift requires safe math mode and preser
     try std.testing.expectError(error.DecodeScaleShiftRequiresSafeMath, checkDecodeScaleShiftSafeMath(sibling_msl, .fast, bad_ir));
 }
 
-test "turbonax-air-check: verbatim main 9dbc4e5b generated .metal references match pinned SHA-256s" {
+test "turbonax-air-check: verbatim main 9dbc4e5b and e0f2f941 generated .metal references match pinned SHA-256s" {
     const a = std.testing.allocator;
     for (MOE_BM64_VERBATIM_MAIN_PROOFS) |proof| {
-        const full = try buildVerbatimMainMetal(a, proof.ref_body);
+        const full = try buildVerbatimMainMetal(a, MAIN_9DBC4E5B_QS_KERNEL_PREFIX, proof.ref_body);
+        defer a.free(full);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(full, &digest, .{});
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        try std.testing.expectEqualStrings(&proof.expected_full_sha256, &hex);
+        try std.testing.expect(std.mem.indexOf(u8, proof.ref_body, proof.mut_needle) != null);
+    }
+    for (GDN_UNIFIED_VERBATIM_MAIN_PROOFS) |proof| {
+        const full = try buildVerbatimMainMetal(a, MAIN_E0F2F941_GDN_PREFIX, proof.ref_body);
         defer a.free(full);
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(full, &digest, .{});

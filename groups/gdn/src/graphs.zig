@@ -1156,6 +1156,8 @@ comptime {
             @sizeOf(unified.StepSplit4DecParams)
         else if (std.mem.startsWith(u8, rid, "gdn_step_split4_ver_"))
             @sizeOf(unified.StepSplit4VerParams)
+        else if (std.mem.eql(u8, rid, "gdn_decode_1disp_tl1_fwht256_rot_bf16"))
+            @sizeOf(unified.Decode1DispTl1Params)
         else
             @sizeOf(u32);
         if (abi.params_size != expected_size) {

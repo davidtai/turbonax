@@ -39,6 +39,7 @@ pub const NG_ROT_TG_THREADS: u32 = SIMD_WIDTH; // 32
 pub const NG_QUANT_TG_THREADS: u32 = 256; // 8 SGs
 pub const STEP_SPLIT4_TG_THREADS: u32 = 256; // (32, 8, 1)
 pub const STEP_SPLIT4_DV_SPLIT: u32 = unified.STEP_SPLIT4_DV_SPLIT; // 4
+pub const DECODE_1DISP_TL1_TG_THREADS: u32 = 1024; // (32, 32, 1)
 
 pub const SUPPORTED_HK: u32 = graphs.SUPPORTED_HK; // 16
 pub const SUPPORTED_HV: u32 = graphs.SUPPORTED_HV; // 32
@@ -85,6 +86,29 @@ pub const OutEpilogue = enum(u8) {
     bf16,
     fwht256_rot,
 };
+
+pub const DecodeDispatchRoute = enum(u8) {
+    /// Single-dispatch 16-TG fused decode + NormGate + FWHT-256 (`TL == 1`, `.fwht256_rot`, 0 `y_out` scratch).
+    decode_1disp_tl1_fwht256_rot,
+    /// Two-dispatch 128-TG `GdnStepSplit4Core` + barrier + `GdnNormGateUnifiedCore` (`TL >= 2` or `.bf16`).
+    step_split4_2disp,
+};
+
+pub const DecodeRoutePolicy = struct {
+    route: DecodeDispatchRoute,
+    /// True iff the route requires a caller-allocated `[TL, HV, DV]` BF16 intermediate `y_out` scratch buffer.
+    needs_y_scratch: bool,
+};
+
+/// Single-owner GDN BF16 decode route policy read by dispatch, prewarm, and scratch planning.
+/// Fails closed with `error.InvalidShape` for any unserved `tl` (never falls back silently).
+pub fn selectDecodeRoute(tl: u32, epilogue: OutEpilogue) op_contract.Error!DecodeRoutePolicy {
+    if (!isServedDecodeTl(tl)) return error.InvalidShape;
+    if (tl == 1 and epilogue == .fwht256_rot) {
+        return .{ .route = .decode_1disp_tl1_fwht256_rot, .needs_y_scratch = false };
+    }
+    return .{ .route = .step_split4_2disp, .needs_y_scratch = true };
+}
 
 fn isServedQsStride(qs_stride: u32) bool {
     inline for (SERVED_QS_STRIDES) |s| if (s == qs_stride) return true;
@@ -1196,10 +1220,10 @@ pub const STEP_SPLIT4_DEC_CONTRACT: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.range(3, 4),
             .dtypes = DT_BF16,
-            .dtype_as = @intFromEnum(StepSplit4DecArg.state_in),
+            .dtype_as = @backingInt(StepSplit4DecArg.state_in),
             .layout = .init(.{ .metal = .row_contiguous }),
             .extent = .exact,
-            .in_place_with = @intFromEnum(StepSplit4DecArg.state_in),
+            .in_place_with = @backingInt(StepSplit4DecArg.state_in),
         },
     }),
     .kernels = .init(.{ .metal = &.{
@@ -1254,8 +1278,9 @@ fn dispatchStepSplit4Dec(
         const r_ref = unified.graph_gdn_step_split4_dec_bf16_tl1.single;
         const r_other = unified.graph_gdn_step_split4_dec_bf16_tl8.single;
         for ([_][]const u8{
-            "qkv", "a_in", "b_in", "conv_state", "state_in", "conv_w",
-            "a_log", "dt_bias", "q_scale", "k_scale", "y_out", "conv_out", "state_out",
+            "qkv",       "a_in",    "b_in",    "conv_state", "state_in", "conv_w",
+            "a_log",     "dt_bias", "q_scale", "k_scale",    "y_out",    "conv_out",
+            "state_out",
         }) |nm| {
             if (common.bufSlot(r_ref, nm) != common.bufSlot(r_other, nm))
                 @compileError("step_split4_dec buffer slot mismatch: " ++ nm);
@@ -2181,6 +2206,425 @@ pub fn encodeStepSplit4VerifyTree2Disp(
 }
 
 // ============================================================================
+// 2D. GdnDecode1DispCore — TL == 1 Single-Dispatch Fused Decode + FWHT-256
+// ============================================================================
+
+pub const Decode1DispTl1Spec = struct {
+    /// QKV or joined QKVZ `[1, QS]` or `[1, 1, QS]`, BF16, row-contiguous (`QS` in `{8192, 12288}`).
+    qkv: qs.Tensor,
+    /// `a_in` `[1, AB]` or `[1, 1, AB]`, BF16, row-contiguous.
+    a_in: qs.Tensor,
+    /// `b_in` `[1, AB]` or `[1, 1, AB]`, BF16, row-contiguous (may alias `a_in`).
+    b_in: qs.Tensor,
+    /// Input conv state `[3, 8192]` or `[1, 3, 8192]`, BF16, row-contiguous.
+    conv_state: qs.Tensor,
+    /// Input SSM state `[32, 128, 128]` or `[1, 32, 128, 128]`, BF16, row-contiguous.
+    state_in: qs.Tensor,
+    /// Depthwise conv weights `[8192, 4]`, BF16, row-contiguous.
+    conv_w: qs.Tensor,
+    /// Per-head `A_log` `[32]`, BF16, row-contiguous.
+    a_log: qs.Tensor,
+    /// Per-head `dt_bias` `[32]`, BF16, row-contiguous.
+    dt_bias: qs.Tensor,
+    /// 1-element `q_scale` `[1]` or `[]`, BF16.
+    q_scale: qs.Tensor,
+    /// 1-element `k_scale` `[1]` or `[]`, BF16.
+    k_scale: qs.Tensor,
+    /// Gate buffer `[1, Z_STRIDE]`, `[1, 1, Z_STRIDE]`, or `[1, 32, 128]`, BF16 (may alias `qkv`).
+    z_buf: qs.Tensor,
+    /// Per-head RMSNorm weights `[128]`, BF16, row-contiguous.
+    norm_w: qs.Tensor,
+    /// Output rotated activation `[1, 4096]`, BF16, row-contiguous, 16B aligned, non-aliasing.
+    x_rot: qs.Tensor,
+    /// Output trailing conv state `[3, 8192]` or `[1, 3, 8192]`, BF16, row-contiguous, non-aliasing.
+    conv_out: qs.Tensor,
+    /// Output SSM state `[32, 128, 128]` or `[1, 32, 128, 128]`, BF16 (may alias `state_in` in-place).
+    state_out: qs.Tensor,
+    a_off: u32 = 0,
+    b_off: u32 = 0,
+    z_off: u32 = 0,
+    eps: f32 = 1e-6,
+};
+
+pub const Decode1DispTl1Arg = enum(u8) {
+    qkv,
+    a_in,
+    b_in,
+    conv_state,
+    state_in,
+    conv_w,
+    a_log,
+    dt_bias,
+    q_scale,
+    k_scale,
+    z_buf,
+    norm_w,
+    x_rot,
+    conv_out,
+    state_out,
+};
+
+pub const Decode1DispTl1Config = struct {
+    a_off: u32 = 0,
+    b_off: u32 = 0,
+    z_off: u32 = 0,
+    eps: f32 = 1e-6,
+};
+
+pub const Decode1DispTl1Dims = struct {
+    batch: u32,
+    qs_stride: u32,
+    ab_stride: u32,
+    a_off: u32,
+    b_off: u32,
+    z_off: u32,
+    z_stride: u32,
+    eps_bits: u32,
+};
+
+pub fn decode1DispTl1Bundle() qs.KernelBundle {
+    return .{
+        .fn_name_z = fusion_gen.gdn_decode_1disp_tl1_fwht256_rot_bf16_metal_fn,
+        .msl_source = fusion_gen.gdn_decode_1disp_tl1_fwht256_rot_bf16_metal_msl,
+        .math_mode = fusion_gen.gdn_decode_1disp_tl1_fwht256_rot_bf16_metal_math_mode,
+    };
+}
+
+fn validateDecode1DispTl1Dims(
+    facts: *const op_contract.Facts(Decode1DispTl1Arg),
+    cfg: Decode1DispTl1Config,
+) op_contract.Error!op_contract.Need(Decode1DispTl1Arg, Decode1DispTl1Dims) {
+    if (!std.math.isFinite(cfg.eps) or cfg.eps < 0.0) return error.InvalidShape;
+    const qkv = facts.get(.qkv) orelse return error.InvalidShape;
+    const ai = facts.get(.a_in) orelse return error.InvalidShape;
+    const bi = facts.get(.b_in) orelse return error.InvalidShape;
+    const cs = facts.get(.conv_state) orelse return error.InvalidShape;
+    const si = facts.get(.state_in) orelse return error.InvalidShape;
+    const cw = facts.get(.conv_w) orelse return error.InvalidShape;
+    const al = facts.get(.a_log) orelse return error.InvalidShape;
+    const dtb = facts.get(.dt_bias) orelse return error.InvalidShape;
+    const qsc = facts.get(.q_scale) orelse return error.InvalidShape;
+    const ksc = facts.get(.k_scale) orelse return error.InvalidShape;
+    const zb = facts.get(.z_buf) orelse return error.InvalidShape;
+    const nw = facts.get(.norm_w) orelse return error.InvalidShape;
+    const xr = facts.get(.x_rot) orelse return error.InvalidShape;
+    const co = facts.get(.conv_out) orelse return error.InvalidShape;
+    const so = facts.get(.state_out) orelse return error.InvalidShape;
+
+    const batch = try validateStateShape(si);
+    if ((try validateStateShape(so)) != batch) return error.InvalidShape;
+
+    const qkv_rc = try extract2dOr3d(qkv);
+    const tl = try op_contract.checkedPosDimU32(qkv_rc.rows);
+    const policy = try selectDecodeRoute(tl, .fwht256_rot);
+    if (policy.route != .decode_1disp_tl1_fwht256_rot) return error.InvalidShape;
+    const qs_stride = try op_contract.checkedPosDimU32(qkv_rc.cols);
+    if (!isServedQsStride(qs_stride)) return error.InvalidShape;
+
+    const a_rc = try extract2dOr3d(ai);
+    const b_rc = try extract2dOr3d(bi);
+    if (a_rc.rows != 1 or b_rc.rows != 1 or a_rc.cols != b_rc.cols) return error.InvalidShape;
+    const ab_stride = try op_contract.checkedPosDimU32(a_rc.cols);
+    if (!isValidAbLayout(ab_stride, cfg.a_off, cfg.b_off)) return error.InvalidShape;
+
+    const cs_rc = try extract2dOr3d(cs);
+    const co_rc = try extract2dOr3d(co);
+    if (cs_rc.rows != SUPPORTED_CONV_STATE_ROWS or cs_rc.cols != SUPPORTED_CONV_DIM) return error.InvalidShape;
+    if (co_rc.rows != SUPPORTED_CONV_STATE_ROWS or co_rc.cols != SUPPORTED_CONV_DIM) return error.InvalidShape;
+
+    if (cw.shape[0] != SUPPORTED_CONV_DIM or cw.shape[1] != SUPPORTED_CONV_TAPS) return error.InvalidShape;
+    if (al.shape[0] != SUPPORTED_HV or dtb.shape[0] != SUPPORTED_HV) return error.InvalidShape;
+    if (qsc.ndim == 1 and qsc.shape[0] != 1) return error.InvalidShape;
+    if (ksc.ndim == 1 and ksc.shape[0] != 1) return error.InvalidShape;
+    if (nw.shape[0] != SUPPORTED_DV) return error.InvalidShape;
+
+    var z_stride: u32 = 0;
+    if (zb.ndim == 2) {
+        if (zb.shape[0] != 1) return error.InvalidShape;
+        z_stride = try op_contract.checkedPosDimU32(zb.shape[1]);
+    } else if (zb.ndim == 3) {
+        if (zb.shape[0] == 1 and zb.shape[1] == 1) {
+            z_stride = try op_contract.checkedPosDimU32(zb.shape[2]);
+        } else if (zb.shape[0] == 1 and zb.shape[1] == SUPPORTED_HV and zb.shape[2] == SUPPORTED_DV) {
+            z_stride = SUPPORTED_ROW_DIM;
+        } else return error.InvalidShape;
+    } else return error.InvalidShape;
+
+    if ((cfg.z_off & 3) != 0 or (z_stride & 3) != 0) return error.InvalidShape;
+    if (@as(u64, z_stride) < @as(u64, cfg.z_off) + @as(u64, SUPPORTED_ROW_DIM)) return error.InvalidShape;
+    if (xr.shape[0] != 1 or xr.shape[1] != @as(i32, @intCast(SUPPORTED_ROW_DIM))) return error.InvalidShape;
+
+    if (!op_contract.isByteOffsetAligned(qkv, 8) or
+        !op_contract.isByteOffsetAligned(cs, 8) or
+        !op_contract.isByteOffsetAligned(si, 8) or
+        !op_contract.isByteOffsetAligned(cw, 8) or
+        !op_contract.isByteOffsetAligned(zb, 8) or
+        !op_contract.isByteOffsetAligned(nw, 8) or
+        !op_contract.isByteOffsetAligned(co, 8) or
+        !op_contract.isByteOffsetAligned(so, 8) or
+        !op_contract.isByteOffsetAligned(xr, 16) or
+        !op_contract.isByteOffsetAligned(ai, 2) or
+        !op_contract.isByteOffsetAligned(bi, 2) or
+        !op_contract.isByteOffsetAligned(al, 2) or
+        !op_contract.isByteOffsetAligned(dtb, 2) or
+        !op_contract.isByteOffsetAligned(qsc, 2) or
+        !op_contract.isByteOffsetAligned(ksc, 2))
+    {
+        return error.InvalidShape;
+    }
+
+    const st_elems: u64 = @as(u64, SUPPORTED_HV) * SUPPORTED_DV * SUPPORTED_DK;
+    const conv_elems: u64 = @as(u64, SUPPORTED_CONV_STATE_ROWS) * SUPPORTED_CONV_DIM;
+    return .{
+        .dims = .{
+            .batch = batch,
+            .qs_stride = qs_stride,
+            .ab_stride = ab_stride,
+            .a_off = cfg.a_off,
+            .b_off = cfg.b_off,
+            .z_off = cfg.z_off,
+            .z_stride = z_stride,
+            .eps_bits = @bitCast(cfg.eps),
+        },
+        .elems = .init(.{
+            .qkv = qs_stride,
+            .a_in = ab_stride,
+            .b_in = ab_stride,
+            .conv_state = conv_elems,
+            .state_in = st_elems,
+            .conv_w = @as(u64, SUPPORTED_CONV_DIM) * SUPPORTED_CONV_TAPS,
+            .a_log = SUPPORTED_HV,
+            .dt_bias = SUPPORTED_HV,
+            .q_scale = 1,
+            .k_scale = 1,
+            .z_buf = z_stride,
+            .norm_w = SUPPORTED_DV,
+            .x_rot = SUPPORTED_ROW_DIM,
+            .conv_out = conv_elems,
+            .state_out = st_elems,
+        }),
+    };
+}
+
+pub const DECODE_1DISP_TL1_CONTRACT: op_contract.OpContract(
+    Decode1DispTl1Arg,
+    common.Route,
+    Decode1DispTl1Config,
+    Decode1DispTl1Dims,
+) = .{
+    .args = .init(.{
+        .qkv = roArg(op_contract.Rank.range(2, 3), DT_BF16),
+        .a_in = roArg(op_contract.Rank.range(2, 3), DT_BF16),
+        .b_in = roArg(op_contract.Rank.range(2, 3), DT_BF16),
+        .conv_state = roArg(op_contract.Rank.range(2, 3), DT_BF16),
+        .state_in = roArg(op_contract.Rank.range(3, 4), DT_BF16),
+        .conv_w = roArg(op_contract.Rank.exact(2), DT_BF16),
+        .a_log = roArg(op_contract.Rank.exact(1), DT_BF16),
+        .dt_bias = roArg(op_contract.Rank.exact(1), DT_BF16),
+        .q_scale = roArg(op_contract.Rank.range(0, 1), DT_BF16),
+        .k_scale = roArg(op_contract.Rank.range(0, 1), DT_BF16),
+        .z_buf = roArg(op_contract.Rank.range(2, 3), DT_BF16),
+        .norm_w = roArg(op_contract.Rank.exact(1), DT_BF16),
+        .x_rot = woArg(op_contract.Rank.exact(2), DT_BF16),
+        .conv_out = woArg(op_contract.Rank.range(2, 3), DT_BF16),
+        // `state_out == state_in` is race-free (each SG loads its 8 disjoint state rows before storing back).
+        .state_out = .{
+            .role = .buffer_rw,
+            .required = true,
+            .rank = op_contract.Rank.range(3, 4),
+            .dtypes = DT_BF16,
+            .dtype_as = @backingInt(Decode1DispTl1Arg.state_in),
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = @backingInt(Decode1DispTl1Arg.state_in),
+        },
+    }),
+    .kernels = .init(.{ .metal = &.{fusion_gen.gdn_decode_1disp_tl1_fwht256_rot_bf16_metal_fn} }),
+    .dims = validateDecode1DispTl1Dims,
+};
+
+pub const Decode1DispTl1FcKey = struct {
+    qs_stride: u32,
+    ab_stride: u32,
+    a_off: u32,
+    b_off: u32,
+    z_off: u32,
+    z_stride: u32,
+    eps_bits: u32,
+};
+
+pub fn buildDecode1DispTl1FnConstants(key: Decode1DispTl1FcKey) qs.Error!qs.FnConstants {
+    const root = unified.graph_gdn_decode_1disp_tl1_fwht256_rot_bf16.single;
+    var fc: qs.FnConstants = .none;
+    try fusion.params.putFnConst(root, "qs_stride", &fc, key.qs_stride);
+    try fusion.params.putFnConst(root, "ab_stride", &fc, key.ab_stride);
+    try fusion.params.putFnConst(root, "a_off", &fc, key.a_off);
+    try fusion.params.putFnConst(root, "b_off", &fc, key.b_off);
+    try fusion.params.putFnConst(root, "z_off", &fc, key.z_off);
+    try fusion.params.putFnConst(root, "z_stride", &fc, key.z_stride);
+    try fusion.params.putFnConst(root, "eps_bits", &fc, key.eps_bits);
+    return fc;
+}
+
+pub fn prewarmDecode1DispTl1Fc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    key: Decode1DispTl1FcKey,
+) common.DispatchError!qs.Pipeline {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    if (!isServedQsStride(key.qs_stride)) return error.InvalidShape;
+    if (!isValidAbLayout(key.ab_stride, key.a_off, key.b_off)) return error.InvalidShape;
+    if ((key.z_off & 3) != 0 or (key.z_stride & 3) != 0) return error.InvalidShape;
+    if (@as(u64, key.z_stride) < @as(u64, key.z_off) + @as(u64, SUPPORTED_ROW_DIM)) return error.InvalidShape;
+    const eps: f32 = @bitCast(key.eps_bits);
+    if (!std.math.isFinite(eps) or eps < 0.0) return error.InvalidShape;
+    const fc = try buildDecode1DispTl1FnConstants(key);
+    const pso = try fc_pipeline.compileStaticFc(dev, cache, decode1DispTl1Bundle(), &fc);
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < DECODE_1DISP_TL1_TG_THREADS) return error.OccupancyFloorFailed;
+    return pso;
+}
+
+fn decode1DispTl1Facts(spec: Decode1DispTl1Spec) op_contract.Facts(Decode1DispTl1Arg) {
+    return .init(.{
+        .qkv = spec.qkv.facts(),
+        .a_in = spec.a_in.facts(),
+        .b_in = spec.b_in.facts(),
+        .conv_state = spec.conv_state.facts(),
+        .state_in = spec.state_in.facts(),
+        .conv_w = spec.conv_w.facts(),
+        .a_log = spec.a_log.facts(),
+        .dt_bias = spec.dt_bias.facts(),
+        .q_scale = spec.q_scale.facts(),
+        .k_scale = spec.k_scale.facts(),
+        .z_buf = spec.z_buf.facts(),
+        .norm_w = spec.norm_w.facts(),
+        .x_rot = spec.x_rot.facts(),
+        .conv_out = spec.conv_out.facts(),
+        .state_out = spec.state_out.facts(),
+    });
+}
+
+fn dispatchDecode1DispTl1(
+    enc: *qs.Encoder,
+    pso: qs.Pipeline,
+    expected_fc: *const qs.FnConstants,
+    v: anytype,
+    spec: Decode1DispTl1Spec,
+) common.DispatchError!common.DispatchResult {
+    const bundle = decode1DispTl1Bundle();
+    const root = unified.graph_gdn_decode_1disp_tl1_fwht256_rot_bf16.single;
+    try fc_pipeline.bindChecked(enc, v.ticket(), bundle, pso, expected_fc, DECODE_1DISP_TL1_TG_THREADS);
+    const p: unified.Decode1DispTl1Params = .{
+        .qs_stride = v.dims.qs_stride,
+        .ab_stride = v.dims.ab_stride,
+        .a_off = v.dims.a_off,
+        .b_off = v.dims.b_off,
+        .z_off = v.dims.z_off,
+        .z_stride = v.dims.z_stride,
+        .eps_bits = v.dims.eps_bits,
+    };
+    const grid: [3]u32 = .{ 1, SUPPORTED_HV / 2, v.dims.batch };
+    const tg: [3]u32 = .{ SIMD_WIDTH, 32, 1 };
+    try enc.setTensorReadOnly(spec.qkv, comptime common.bufSlot(root, "qkv"));
+    try enc.setTensorReadOnly(spec.a_in, comptime common.bufSlot(root, "a_in"));
+    try enc.setTensorReadOnly(spec.b_in, comptime common.bufSlot(root, "b_in"));
+    try enc.setTensorReadOnly(spec.conv_state, comptime common.bufSlot(root, "conv_state"));
+    try enc.setTensorReadOnly(spec.state_in, comptime common.bufSlot(root, "state_in"));
+    try enc.setTensorReadOnly(spec.conv_w, comptime common.bufSlot(root, "conv_w"));
+    try enc.setTensorReadOnly(spec.a_log, comptime common.bufSlot(root, "a_log"));
+    try enc.setTensorReadOnly(spec.dt_bias, comptime common.bufSlot(root, "dt_bias"));
+    try enc.setTensorReadOnly(spec.q_scale, comptime common.bufSlot(root, "q_scale"));
+    try enc.setTensorReadOnly(spec.k_scale, comptime common.bufSlot(root, "k_scale"));
+    try enc.setTensorReadOnly(spec.z_buf, comptime common.bufSlot(root, "z_buf"));
+    try enc.setTensorReadOnly(spec.norm_w, comptime common.bufSlot(root, "norm_w"));
+    try enc.setTensor(spec.x_rot, comptime common.bufSlot(root, "x_rot"));
+    try enc.setTensor(spec.conv_out, comptime common.bufSlot(root, "conv_out"));
+    try enc.setTensor(spec.state_out, comptime common.bufSlot(root, "state_out"));
+    try enc.setValue(unified.Decode1DispTl1Params, &p, comptime common.paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+    return .{
+        .graph_name = common.graphNameFromBundle(bundle),
+        .grid = grid,
+        .tg = tg,
+        .metrics = .{
+            .max_total_threads_per_threadgroup = pso.max_tg_threads,
+            .thread_execution_width = pso.simd_width,
+            .static_tg_memory_bytes = unified.DECODE_1DISP_TL1_SMEM_BYTES,
+        },
+    };
+}
+
+pub fn encodeDecode1DispTl1WithPso(
+    enc: *qs.Encoder,
+    pso: qs.Pipeline,
+    use_fc: bool,
+    spec: Decode1DispTl1Spec,
+) common.DispatchError!common.DispatchResult {
+    const facts = decode1DispTl1Facts(spec);
+    const v = try op_contract.validate(&DECODE_1DISP_TL1_CONTRACT, .metal, &facts, .{
+        .a_off = spec.a_off,
+        .b_off = spec.b_off,
+        .z_off = spec.z_off,
+        .eps = spec.eps,
+    });
+    const fc = if (use_fc) try buildDecode1DispTl1FnConstants(.{
+        .qs_stride = v.dims.qs_stride,
+        .ab_stride = v.dims.ab_stride,
+        .a_off = v.dims.a_off,
+        .b_off = v.dims.b_off,
+        .z_off = v.dims.z_off,
+        .z_stride = v.dims.z_stride,
+        .eps_bits = v.dims.eps_bits,
+    }) else qs.FnConstants.none;
+    return dispatchDecode1DispTl1(enc, pso, &fc, v, spec);
+}
+
+pub fn encodeDecode1DispTl1(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Decode1DispTl1Spec,
+) common.DispatchError!common.DispatchResult {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const facts = decode1DispTl1Facts(spec);
+    const v = try op_contract.validate(&DECODE_1DISP_TL1_CONTRACT, .metal, &facts, .{
+        .a_off = spec.a_off,
+        .b_off = spec.b_off,
+        .z_off = spec.z_off,
+        .eps = spec.eps,
+    });
+    const pso = try fc_pipeline.compileStaticFc(dev, cache, decode1DispTl1Bundle(), &qs.FnConstants.none);
+    return dispatchDecode1DispTl1(enc, pso, &qs.FnConstants.none, v, spec);
+}
+
+pub fn encodeDecode1DispTl1Fc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Decode1DispTl1Spec,
+) common.DispatchError!common.DispatchResult {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const facts = decode1DispTl1Facts(spec);
+    const v = try op_contract.validate(&DECODE_1DISP_TL1_CONTRACT, .metal, &facts, .{
+        .a_off = spec.a_off,
+        .b_off = spec.b_off,
+        .z_off = spec.z_off,
+        .eps = spec.eps,
+    });
+    const fc = try buildDecode1DispTl1FnConstants(.{
+        .qs_stride = v.dims.qs_stride,
+        .ab_stride = v.dims.ab_stride,
+        .a_off = v.dims.a_off,
+        .b_off = v.dims.b_off,
+        .z_off = v.dims.z_off,
+        .z_stride = v.dims.z_stride,
+        .eps_bits = v.dims.eps_bits,
+    });
+    const pso = try fc_pipeline.compileStaticFc(dev, cache, decode1DispTl1Bundle(), &fc);
+    return dispatchDecode1DispTl1(enc, pso, &fc, v, spec);
+}
+
+// ============================================================================
 // 3. Host Unit & Negative-Contract Tests (ABI, Rule 2 bounds, aliasing, FC)
 // ============================================================================
 
@@ -2360,4 +2804,115 @@ test "gdn/unified_step_split4: comptime ABI slots, Rule 2 TL=1..8 bounds, and al
         .conv_in = common.makeFakeFacts(&.{ 1, SUPPORTED_CONV_STATE_ROWS + 4, SUPPORTED_CONV_DIM }, .bfloat16, 4),
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&STEP_SPLIT4_VER_TREE_CONTRACT, .metal, &tree_bad_alias, {}));
+}
+
+test "gdn/decode_1disp_tl1: single-owner route policy, ABI slots, and fail-closed contracts" {
+    // Single-owner policy pins TL=1 .fwht256_rot to 1-dispatch (0 y_out scratch), TL>=2 and .bf16 to split4 2-disp.
+    const p_tl1_rot = try selectDecodeRoute(1, .fwht256_rot);
+    try std.testing.expectEqual(DecodeDispatchRoute.decode_1disp_tl1_fwht256_rot, p_tl1_rot.route);
+    try std.testing.expect(!p_tl1_rot.needs_y_scratch);
+
+    const p_tl8_rot = try selectDecodeRoute(8, .fwht256_rot);
+    try std.testing.expectEqual(DecodeDispatchRoute.step_split4_2disp, p_tl8_rot.route);
+    try std.testing.expect(p_tl8_rot.needs_y_scratch);
+
+    const p_tl1_bf16 = try selectDecodeRoute(1, .bf16);
+    try std.testing.expectEqual(DecodeDispatchRoute.step_split4_2disp, p_tl1_bf16.route);
+    try std.testing.expect(p_tl1_bf16.needs_y_scratch);
+
+    const p_tl8_bf16 = try selectDecodeRoute(8, .bf16);
+    try std.testing.expectEqual(DecodeDispatchRoute.step_split4_2disp, p_tl8_bf16.route);
+    try std.testing.expect(p_tl8_bf16.needs_y_scratch);
+
+    for ([_]u32{ 0, 2, 3, 7, 9, 16 }) |bad_tl| {
+        try std.testing.expectError(error.InvalidShape, selectDecodeRoute(bad_tl, .fwht256_rot));
+        try std.testing.expectError(error.InvalidShape, selectDecodeRoute(bad_tl, .bf16));
+    }
+
+    // Comptime ABI slot pins.
+    const r = unified.graph_gdn_decode_1disp_tl1_fwht256_rot_bf16.single;
+    try std.testing.expectEqual(@as(u32, 0), comptime common.bufSlot(r, "qkv"));
+    try std.testing.expectEqual(@as(u32, 10), comptime common.bufSlot(r, "z_buf"));
+    try std.testing.expectEqual(@as(u32, 11), comptime common.bufSlot(r, "norm_w"));
+    try std.testing.expectEqual(@as(u32, 12), comptime common.bufSlot(r, "x_rot"));
+    try std.testing.expectEqual(@as(u32, 13), comptime common.bufSlot(r, "conv_out"));
+    try std.testing.expectEqual(@as(u32, 14), comptime common.bufSlot(r, "state_out"));
+    try std.testing.expectEqual(@as(u32, 15), comptime common.paramsSlot(r));
+
+    // Positive: served joined qkvz (z_buf aliases qkv) + in-place state_out == state_in.
+    const ok: op_contract.Facts(Decode1DispTl1Arg) = .init(.{
+        .qkv = common.makeFakeFacts(&.{ 1, 1, graphs.SUPPORTED_QKV_STRIDE }, .bfloat16, 1),
+        .a_in = common.makeFakeFacts(&.{ 1, 1, SUPPORTED_HV }, .bfloat16, 2),
+        .b_in = common.makeFakeFacts(&.{ 1, 1, SUPPORTED_HV }, .bfloat16, 3),
+        .conv_state = common.makeFakeFacts(&.{ 1, SUPPORTED_CONV_STATE_ROWS, SUPPORTED_CONV_DIM }, .bfloat16, 4),
+        .state_in = common.makeFakeFacts(&.{ 1, SUPPORTED_HV, SUPPORTED_DV, SUPPORTED_DK }, .bfloat16, 5),
+        .conv_w = common.makeFakeFacts(&.{ SUPPORTED_CONV_DIM, SUPPORTED_CONV_TAPS }, .bfloat16, 6),
+        .a_log = common.makeFakeFacts(&.{SUPPORTED_HV}, .bfloat16, 7),
+        .dt_bias = common.makeFakeFacts(&.{SUPPORTED_HV}, .bfloat16, 8),
+        .q_scale = common.makeFakeFacts(&.{1}, .bfloat16, 9),
+        .k_scale = common.makeFakeFacts(&.{1}, .bfloat16, 10),
+        .z_buf = common.makeFakeFacts(&.{ 1, 1, graphs.SUPPORTED_Z_STRIDE }, .bfloat16, 1),
+        .norm_w = common.makeFakeFacts(&.{SUPPORTED_DV}, .bfloat16, 11),
+        .x_rot = common.makeFakeFacts(&.{ 1, SUPPORTED_ROW_DIM }, .bfloat16, 12),
+        .conv_out = common.makeFakeFacts(&.{ 1, SUPPORTED_CONV_STATE_ROWS, SUPPORTED_CONV_DIM }, .bfloat16, 13),
+        .state_out = common.makeFakeFacts(&.{ 1, SUPPORTED_HV, SUPPORTED_DV, SUPPORTED_DK }, .bfloat16, 5),
+    });
+    const v_ok = try op_contract.validate(&DECODE_1DISP_TL1_CONTRACT, .metal, &ok, .{
+        .z_off = graphs.SUPPORTED_Z_OFF,
+        .eps = 1e-6,
+    });
+    try std.testing.expectEqual(graphs.SUPPORTED_QKV_STRIDE, v_ok.dims.qs_stride);
+    try std.testing.expectEqual(graphs.SUPPORTED_Z_OFF, v_ok.dims.z_off);
+
+    // Positive: standalone qkv (8192) + standalone z (4096) + joined ab (64, 0, 32).
+    var sa = ok;
+    sa.set(.qkv, common.makeFakeFacts(&.{ 1, SUPPORTED_CONV_DIM }, .bfloat16, 1));
+    sa.set(.a_in, common.makeFakeFacts(&.{ 1, graphs.SUPPORTED_AB_STRIDE }, .bfloat16, 2));
+    sa.set(.b_in, common.makeFakeFacts(&.{ 1, graphs.SUPPORTED_AB_STRIDE }, .bfloat16, 2));
+    sa.set(.z_buf, common.makeFakeFacts(&.{ 1, SUPPORTED_ROW_DIM }, .bfloat16, 14));
+    _ = try op_contract.validate(&DECODE_1DISP_TL1_CONTRACT, .metal, &sa, .{
+        .a_off = graphs.SUPPORTED_A_OFF,
+        .b_off = graphs.SUPPORTED_B_OFF,
+        .z_off = 0,
+        .eps = 1e-6,
+    });
+
+    // Fail-closed negatives (named errors, never silent fallback to split4):
+    // 1. TL == 8 refused (1-dispatch serves TL == 1 only).
+    var bad_tl8 = ok;
+    bad_tl8.set(.qkv, common.makeFakeFacts(&.{ 1, 8, graphs.SUPPORTED_QKV_STRIDE }, .bfloat16, 1));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&DECODE_1DISP_TL1_CONTRACT, .metal, &bad_tl8, .{ .z_off = graphs.SUPPORTED_Z_OFF }));
+
+    // 2. F32 state refused with InvalidDType.
+    var bad_f32 = ok;
+    bad_f32.set(.state_in, common.makeFakeFacts(&.{ 1, SUPPORTED_HV, SUPPORTED_DV, SUPPORTED_DK }, .float32, 5));
+    bad_f32.set(.state_out, common.makeFakeFacts(&.{ 1, SUPPORTED_HV, SUPPORTED_DV, SUPPORTED_DK }, .float32, 5));
+    try std.testing.expectError(error.InvalidDType, op_contract.validate(&DECODE_1DISP_TL1_CONTRACT, .metal, &bad_f32, .{ .z_off = graphs.SUPPORTED_Z_OFF }));
+
+    // 3. conv_out == conv_state aliasing and x_rot aliasing refused.
+    var bad_conv_alias = ok;
+    bad_conv_alias.set(.conv_out, common.makeFakeFacts(&.{ 1, SUPPORTED_CONV_STATE_ROWS, SUPPORTED_CONV_DIM }, .bfloat16, 4));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&DECODE_1DISP_TL1_CONTRACT, .metal, &bad_conv_alias, .{ .z_off = graphs.SUPPORTED_Z_OFF }));
+
+    var bad_xr_alias = ok;
+    bad_xr_alias.set(.x_rot, common.makeFakeFacts(&.{ 1, SUPPORTED_ROW_DIM }, .bfloat16, 1));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&DECODE_1DISP_TL1_CONTRACT, .metal, &bad_xr_alias, .{ .z_off = graphs.SUPPORTED_Z_OFF }));
+
+    // 4. Alignment refusals: x_rot 8B offset (needs 16B), qkv 4B offset (needs 8B).
+    var bad_xr_align = ok;
+    var xr_f = common.makeFakeFacts(&.{ 1, SUPPORTED_ROW_DIM }, .bfloat16, 12);
+    xr_f.byte_offset = 8;
+    bad_xr_align.set(.x_rot, xr_f);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&DECODE_1DISP_TL1_CONTRACT, .metal, &bad_xr_align, .{ .z_off = graphs.SUPPORTED_Z_OFF }));
+
+    var bad_qkv_align = ok;
+    var qkv_f = common.makeFakeFacts(&.{ 1, 1, graphs.SUPPORTED_QKV_STRIDE }, .bfloat16, 1);
+    qkv_f.byte_offset = 4;
+    bad_qkv_align.set(.qkv, qkv_f);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&DECODE_1DISP_TL1_CONTRACT, .metal, &bad_qkv_align, .{ .z_off = graphs.SUPPORTED_Z_OFF }));
+
+    // 5. Invalid z_off / eps refused.
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&DECODE_1DISP_TL1_CONTRACT, .metal, &ok, .{ .z_off = 8196 }));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&DECODE_1DISP_TL1_CONTRACT, .metal, &ok, .{ .z_off = 8192, .eps = -1.0 }));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&DECODE_1DISP_TL1_CONTRACT, .metal, &ok, .{ .z_off = 8192, .eps = std.math.nan(f32) }));
 }
