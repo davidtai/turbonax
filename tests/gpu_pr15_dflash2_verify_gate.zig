@@ -1194,15 +1194,26 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                     dflash2.attn_merge_bundle.msl_source.?,
                     dflash2.attn_merge_bundle.math_mode,
                     &.{.{ .name = "out", .v1 = out_v1.gt, .v2 = out_v2.gt }},
-                    &.{.{
-                        .patch = .{
-                            .name = "attn_merge_bias",
-                            .site_class = .reduction,
-                            .needle = "num = add_split(num, p3, w3, s3);",
-                            .replacement = "num = add_split(num, p3, w3, s3) + 0.25f;",
+                    &.{
+                        .{
+                            .patch = .{
+                                .name = "attn_merge_bias",
+                                .site_class = .reduction,
+                                .needle = "num = add_split(num, p3, w3, s3);",
+                                .replacement = "num = add_split(num, p3, w3, s3) + 0.25f;",
+                            },
+                            .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
                         },
-                        .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
-                    }},
+                        .{
+                            .patch = .{
+                                .name = "attn_merge_tail_sign",
+                                .site_class = .sign_or_scale,
+                                .needle = "num = add_split(num, p, w, s_sp);",
+                                .replacement = "num = add_split(num, -p, w, s_sp);",
+                            },
+                            .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+                        },
+                    },
                     .{ .spec = m_spec, .p = part_v2.t, .ml = ml_v2.t, .o = out_v2.t },
                     struct {
                         fn run(c: *qs.Context, pso: qs.Pipeline, m: MMCtx) !void {
