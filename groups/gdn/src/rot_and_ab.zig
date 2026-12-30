@@ -496,10 +496,24 @@ fn encodeGdnInInlineRotM1Impl(
         .a_out = spec.a_out.facts(),
         .b_out = spec.b_out.facts(),
     });
-    // Fail closed atomically before the first launch if the AB half was not prewarmed.
+    // Fail closed atomically before the first launch if either half was not prewarmed.
     if (comptime require_fc) {
         _ = try requirePreparedAbOnlyParity(dev, cache);
+        _ = try nax_int8.dispatch.requireGemvInlineRotM1Fc(
+            dev,
+            cache,
+            try op_contract.checkedPosDimU32(spec.w_q.facts().shape[0]),
+            SUPPORTED_K,
+        );
     }
+    // The few long AB groups go first. Launched after the GEMV they only start once all of its
+    // groups are handed out, and then run on alone at the end.
+    const ab_res = try encodeAbOnlyParityImpl(require_fc, dev, cache, enc, .{
+        .x = spec.x,
+        .w_ab = spec.w_ab,
+        .a_out = spec.a_out,
+        .b_out = spec.b_out,
+    });
     const gemv_spec: nax_int8.dispatch.GemvSpec = .{
         .x_in = spec.x,
         .w_q = spec.w_q,
@@ -510,18 +524,12 @@ fn encodeGdnInInlineRotM1Impl(
         try nax_int8.dispatch.encodeGemvInlineRotM1Fc(dev, cache, enc, gemv_spec)
     else
         try nax_int8.dispatch.encodeGemvInlineRotM1(dev, cache, enc, gemv_spec);
-    const ab_res = try encodeAbOnlyParityImpl(require_fc, dev, cache, enc, .{
-        .x = spec.x,
-        .w_ab = spec.w_ab,
-        .a_out = spec.a_out,
-        .b_out = spec.b_out,
-    });
     return .{ .qkvz = qkvz_res, .ab = ab_res };
 }
 
 /// Fail-closed single-entry `M = 1` HINT8 `gdn_in` encoder (prewarmed FC path).
-/// Atomically validates both contracts and cross-dispatch non-aliasing, then encodes inline-FWHT
-/// `in_proj_qkvz` (`fast1`, `BN=16`) and 4-TG `gdn_ab_only_parity_2048_32_bf16` concurrently on
+/// Atomically validates both contracts and cross-dispatch non-aliasing, then encodes 4-TG
+/// `gdn_ab_only_parity_2048_32_bf16` and inline-FWHT `in_proj_qkvz` (`fast1`) concurrently on
 /// `enc` with zero barrier between them and zero `x_rot` write.
 /// Caller MUST issue `enc.memoryBarrierBuffers()` before downstream `GdnStepSplit4` reads
 /// `qkvz_out`, `a_out`, or `b_out`.
