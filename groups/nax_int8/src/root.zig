@@ -314,7 +314,7 @@ test "nax_int8: HINTv2 s16d16 exact spec hex literals, safe math mode, format fa
             .hint4v2_s16d16 => 6, // 3 (HINT8 shared) + 3 (served sh_hint6v2 for HINT6-E4-P4)
             .hint5v2_s16d16 => 3, // 3 (HINT8 shared)
             .hint6v2_s16d16 => 3, // 3 (HINT8 shared)
-            .hint3v2_s16d16 => 3, // 3 (HINT8 shared)
+            .hint3v2_s16d16 => 6, // 3 (HINT8 shared) + 3 (served sh_hint5v2 for HINT5-E3-P4)
             .hint4l => unreachable,
         };
         try std.testing.expectEqual(expected_unified, unified_count);
