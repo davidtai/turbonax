@@ -1008,8 +1008,8 @@ test "row_exact_qmv: kernel rows of every family for 1 to 16 rows, and the Q8 li
     const q8_many = [16]u32{ 1, 2, 4, 4, 5, 6, 7, 4, 5, 5, 6, 6, 7, 7, 8, 4 };
     const q8_few = [16]u32{ 1, 2, 4, 4, 5, 6, 7, 4, 4, 4, 4, 4, 4, 4, 4, 4 };
     const want = [_]struct { RowFamily, [16]u32 }{
-        .{ .{ .q8_single = 12352 }, q8_many }, // GDN input
-        .{ .{ .q8_single = 9856 }, q8_many }, // attention input
+        .{ .{ .q8_single = 12352 }, q8_many }, // joined GDN input: timed as one matrix only at 1 row
+        .{ .{ .q8_single = 9856 }, q8_many }, // joined attention input: timed as one matrix only at 1 row
         .{ .{ .q8_single = 8192 }, q8_many }, // PLE key
         .{ .{ .q8_single = 2048 }, q8_many }, // output projection, PLE value, drafter input
         .{ .{ .q8_single = 2047 }, q8_few },
