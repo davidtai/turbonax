@@ -863,8 +863,8 @@ fn verifyTreeSdpaAndMerge(
                     .patch = .{
                         .name = "tree_dec_solo_pwt_scale",
                         .site_class = .sign_or_scale,
-                        .needle = "const float p_wt = (m_new == -INFINITY) ? 0.0f : exp2(y - m_new);",
-                        .replacement = "const float p_wt = (m_new == -INFINITY) ? 0.0f : exp2(0.5f * (y - m_new));",
+                        .needle = "const float p_wt = (y == -INFINITY) ? 0.0f : exp2(y - m_new);",
+                        .replacement = "const float p_wt = (y == -INFINITY) ? 0.0f : exp2(0.5f * (y - m_new));",
                     },
                     .killed_outputs = &.{
                         .{ .output_idx = 0, .min_kills = 64 },

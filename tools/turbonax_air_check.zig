@@ -4172,10 +4172,10 @@ fn ensureDirExists(cwd: std.Io.Dir, io: std.Io, path: []const u8) !void {
 /// with `check_stale = true` so migrating any family strictly shrinks or deletes its entry.
 pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/attn/kernels/attn_dense_nax_256q8_core.qkh.hpp", .max_calls = 9, .reason = "existing integer/float min/max/clamp; migrate per kernel-nonfinite" },
-    .{ .rel_path = "groups/attn/kernels/attn_dense_nax_core.qkh.hpp", .max_calls = 9, .reason = "existing integer/float min/max/clamp; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/attn/kernels/attn_dense_nax_core.qkh.hpp", .max_calls = 9, .reason = "Family 4 fixed (QsSplitAttnRule): integer/float min/max in online softmax + canonical_ml/merge_denom/finish_rcp" },
     .{ .rel_path = "groups/attn/kernels/attn_flash_int8_d128_core.qkh.hpp", .max_calls = 8, .reason = "6 integer max + 2 softmax max that lose a NaN of the q/k scales; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/attn/kernels/attn_int8_quant_core.qkh.hpp", .max_calls = 5, .reason = "Family 6 fixed: 1 integer min + 4 clamps of the int8 codes" },
-    .{ .rel_path = "groups/attn/kernels/attn_lane_bf16_core.qkh.hpp", .max_calls = 24, .reason = "existing integer/float min/max/clamp; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/attn/kernels/attn_lane_bf16_core.qkh.hpp", .max_calls = 24, .reason = "Family 4 fixed (QsSplitAttnRule): integer/float min/max in online softmax; unconditional l/m update closes F3; canonical_ml/ml_ok/merge_denom/finish" },
     .{ .rel_path = "groups/attn/kernels/attn_qkv_mpp_core.qkh.hpp", .max_calls = 5, .reason = "existing integer min/max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/attn/kernels/attn_tiles.qkh.hpp", .max_calls = 1, .reason = "existing float max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/dense_int8/kernels/dense_int8_fold_core.qkh.hpp", .max_calls = 4, .reason = "existing integer min/max; migrate per kernel-nonfinite" },
@@ -4222,8 +4222,8 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/qsa/kernels/qsa_attn_gate_mul_quant_core.qkh.hpp", .max_calls = 8, .reason = "Family 6 fixed: 8 clamps of the int8 codes" },
     .{ .rel_path = "groups/qsa/kernels/qsa_attn_prefill_qkv_prep_core.qkh.hpp", .max_calls = 2, .reason = "Family 6 fixed: 2 clamps of the int8 codes" },
     .{ .rel_path = "groups/qsa/kernels/qsa_bf16_core.qkh.hpp", .max_calls = 4, .reason = "Family 4 fixed (exp propagates NaN/+Inf into l; 1 softmax max kept in loop); Family 5 fixed (ReLU -> qs_relu_nan_f32); 3 int min remaining" },
-    .{ .rel_path = "groups/qsa/kernels/qsa_bf16_decode_select_core.qkh.hpp", .max_calls = 14, .reason = "Family 4 fixed: 8 int min/clamp + 4 partial softmax max + 2 merge max/simd_max guarded by Z/m_ok" },
-    .{ .rel_path = "groups/qsa/kernels/qsa_decode_core.qkh.hpp", .max_calls = 30, .reason = "Family 4 fixed: 12 int min/clamp + 16 partial softmax max + 2 merge max/simd_max guarded by Z/m_ok" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_bf16_decode_select_core.qkh.hpp", .max_calls = 14, .reason = "Family 4 fixed: 8 int min/clamp + 4 partial softmax max + 2 merge max/simd_max guarded by canonical_ml + Z" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_decode_core.qkh.hpp", .max_calls = 30, .reason = "Family 4 fixed: 12 int min/clamp + 16 partial softmax max + 2 merge max/simd_max guarded by canonical_ml + Z" },
     .{ .rel_path = "groups/qsa/kernels/qsa_dense_causal_nax_i8_paired_core.qkh.hpp", .max_calls = 36, .reason = "Package D v1-exact port (integer min/max + Family 4 softmax); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_dense_sdpa_unified_core.qkh.hpp", .max_calls = 1, .reason = "online softmax max in K-loop (exp(score - new_max) propagates NaN into sum_e and o)" },
     .{ .rel_path = "groups/qsa/kernels/qsa_int8_row_quant_core.qkh.hpp", .max_calls = 3, .reason = "Family 6 fixed: 3 clamps of the int8 codes" },
@@ -4233,13 +4233,70 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/qsa/kernels/qsa_select_packed_core.qkh.hpp", .max_calls = 6, .reason = "existing select isnan/min/max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_select_split_core.qkh.hpp", .max_calls = 7, .reason = "existing select isnan/min/max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_small_s_merge_core.qkh.hpp", .max_calls = 5, .reason = "Family 4 fixed: 4 merge max + 1 simd_max in NS<=128 fast path guarded by Z/m_ok" },
-    .{ .rel_path = "groups/qsa/kernels/qsa_small_s_parts_core.qkh.hpp", .max_calls = 10, .reason = "Package D v1-exact port (integer min/max + Family 4 softmax); migrate per kernel-nonfinite" },
-    .{ .rel_path = "groups/qsa/kernels/qsa_tree_dec_solo_multiq_core.qkh.hpp", .max_calls = 15, .reason = "existing integer/float min/max; migrate per kernel-nonfinite" },
-    .{ .rel_path = "groups/qsa/kernels/qsa_tree_decode_parts_core.qkh.hpp", .max_calls = 8, .reason = "Package D v1-exact port (integer min/max + Family 4 softmax); migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_small_s_parts_core.qkh.hpp", .max_calls = 10, .reason = "Family 4 fixed (QsSplitAttnRule): integer min/max + -INFINITY online softmax + canonical_ml" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_tree_dec_solo_multiq_core.qkh.hpp", .max_calls = 15, .reason = "Family 4 fixed (QsSplitAttnRule): integer min/max + -INFINITY online softmax + canonical_ml" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_tree_decode_parts_core.qkh.hpp", .max_calls = 8, .reason = "Family 4 fixed (QsSplitAttnRule): integer min/max + -INFINITY online softmax + canonical_ml" },
     .{ .rel_path = "groups/quant/kernels/fwht_butterfly.qkh.hpp", .max_calls = 8, .reason = "Family 6 fixed: 7 float max after the rotation, where one NaN makes every value NaN, + the clamp of the int8 codes" },
     .{ .rel_path = "groups/quant/kernels/hint8_convert_core.qkh.hpp", .max_calls = 18, .reason = "Family 6 fixed: 7 float max inside one rotated block + 6 uint max over the bits of |x| between blocks + 5 clamps of the int8 codes" },
     .{ .rel_path = "groups/quant/kernels/quant_b256_core.qkh.hpp", .max_calls = 3, .reason = "Family 6 fixed: 1 integer min + 1 uint max over the bits of |x| + 1 float max after the rotation" },
 };
+
+const SPLIT_ATTN_OWNER_REL = "groups/common/kernels/split_attn_nonfinite.qkh.hpp";
+const SPLIT_ATTN_INCLUDE = "common/split_attn_nonfinite.qkh.hpp";
+
+/// Returns the 1-based line number of the first non-comment `qs_is_nonfinite_f32(` call
+/// in a `QsSplitAttnRule` consumer (any kernel file including `common/split_attn_nonfinite.qkh.hpp`
+/// other than the owner header itself), or `null` if clean.
+fn findHandWrittenSplitAttnNonfiniteLine(rel: []const u8, bytes: []const u8) ?usize {
+    if (std.mem.eql(u8, rel, SPLIT_ATTN_OWNER_REL)) return null;
+    if (std.mem.indexOf(u8, bytes, SPLIT_ATTN_INCLUDE) == null) return null;
+
+    var i: usize = 0;
+    var line: usize = 1;
+    var in_block_comment = false;
+    var in_line_comment = false;
+    const needle = "qs_is_nonfinite_f32";
+    while (i < bytes.len) {
+        const c = bytes[i];
+        if (c == '\n') {
+            line += 1;
+            in_line_comment = false;
+            i += 1;
+            continue;
+        }
+        if (in_line_comment) {
+            i += 1;
+            continue;
+        }
+        if (in_block_comment) {
+            if (c == '*' and i + 1 < bytes.len and bytes[i + 1] == '/') {
+                in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if (c == '/' and i + 1 < bytes.len and bytes[i + 1] == '/') {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if (c == '/' and i + 1 < bytes.len and bytes[i + 1] == '*') {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if (std.mem.startsWith(u8, bytes[i..], needle)) {
+            const prev_ok = (i == 0) or !(std.ascii.isAlphanumeric(bytes[i - 1]) or bytes[i - 1] == '_');
+            const end_idx = i + needle.len;
+            const next_ok = (end_idx < bytes.len) and (bytes[end_idx] == '(' or bytes[end_idx] == ' ');
+            if (prev_ok and next_ok) return line;
+        }
+        i += 1;
+    }
+    return null;
+}
 
 const NonFiniteLintSummary = struct {
     files_scanned: usize = 0,
@@ -4291,6 +4348,16 @@ fn runNonFiniteSourceLint(
         const bytes = try dir.readFileAlloc(io, sub, allocator, .limited(MAX_SRC_BYTES));
         defer allocator.free(bytes);
         summary.files_scanned += 1;
+
+        if (findHandWrittenSplitAttnNonfiniteLine(rel, bytes)) |bad_line| {
+            if (!quiet) {
+                std.debug.print(
+                    "[turbonax-air-check] NONFINITE FAIL {s}:{d}: hand-written qs_is_nonfinite_f32 in split-attention kernel; route through QsSplitAttnRule\n",
+                    .{ rel, bad_line },
+                );
+            }
+            if (first_err == null) first_err = error.HandWrittenSplitAttnNonfiniteCheck;
+        }
 
         const verdict = try nonfinite_lint.checkFile(allocator, rel, bytes, allowlist, check_stale);
         switch (verdict) {
@@ -5156,6 +5223,51 @@ test "turbonax-air-check: NONFINITE_ALLOWLIST is sorted, unique, and enforces re
     try std.testing.expectError(
         error.StaleNonfiniteAllowlist,
         runNonFiniteSourceLint(a, io, cwd, tmp_path, &stale_missing, true, true),
+    );
+}
+
+test "turbonax-air-check: refuses hand-written qs_is_nonfinite_f32 in QsSplitAttnRule producers" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+
+    try tmp.dir.createDirPath(io, "common/kernels");
+    try tmp.dir.createDirPath(io, "qsa/kernels");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "common/kernels/split_attn_nonfinite.qkh.hpp",
+        .data = "bool ok(float x) { return !qs_is_nonfinite_f32(x); }\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "qsa/kernels/clean_producer.qkh.hpp",
+        .data =
+        \\#include "common/split_attn_nonfinite.qkh.hpp"
+        \\// comment mentioning qs_is_nonfinite_f32(x) is ignored
+        \\auto ml = QsSplitAttnRule::canonical_ml_simd(r, vis, fn);
+        \\
+        ,
+    });
+
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_path);
+    const cwd = std.Io.Dir.cwd();
+    const empty_allow = [_]nonfinite_lint.AllowlistEntry{};
+
+    const clean_sum = try runNonFiniteSourceLint(a, io, cwd, tmp_path, &empty_allow, true, true);
+    try std.testing.expectEqual(@as(usize, 2), clean_sum.files_scanned);
+
+    // Negative check: planting a hand-written qs_is_nonfinite_f32 query scan in a producer must fail closed.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "qsa/kernels/planted_producer.qkh.hpp",
+        .data =
+        \\#include "common/split_attn_nonfinite.qkh.hpp"
+        \\bool q_nf = qs_is_nonfinite_f32(qf.lo.x);
+        \\
+        ,
+    });
+    try std.testing.expectError(
+        error.HandWrittenSplitAttnNonfiniteCheck,
+        runNonFiniteSourceLint(a, io, cwd, tmp_path, &empty_allow, true, true),
     );
 }
 
