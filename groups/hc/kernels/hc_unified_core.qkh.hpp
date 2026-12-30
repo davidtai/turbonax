@@ -69,6 +69,19 @@ constant int tnx_fc_hc_unified_no      [[function_constant(3)]];
 
 namespace qs_hooks {
 
+/// Value `i` of four registers, without an array (an array indexed at run time goes to the stack).
+/// The loops that use it, and the FWHT256 stage loop, must not be unrolled: consecutive launches of a
+/// layer share the GPU's instruction cache, so every straight-line copy makes the next kernel slower.
+/// The weight loads stay straight line, so they still overlap.
+struct HcSelect4 {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename T>
+    static QS_DEVICE QS_FORCEINLINE T of(uint i, T v0, T v1, T v2, T v3) {
+        return (i < 2u) ? ((i == 0u) ? v0 : v1) : ((i == 2u) ? v2 : v3);
+    }
+#endif
+};
+
 // Struct-scoped FWHT256 helpers (zero file-scope `static` functions ->
 // 0 warnings even under raw `-Wall -Wextra` across all HINT8/oQ4e instantiations).
 struct HcUnifiedFwht256 {
@@ -80,11 +93,10 @@ struct HcUnifiedFwht256 {
         b = p - q;
     }
 
-    template <ushort LB>
     static QS_DEVICE QS_FORCEINLINE void shufStage(
         thread float& v0, thread float& v1, thread float& v2, thread float& v3,
         thread float& v4, thread float& v5, thread float& v6, thread float& v7,
-        uint lane
+        uint lane, ushort LB
     ) {
         const bool neg = (lane & uint(LB)) != 0u;
         const float o0 = metal::simd_shuffle_xor(v0, LB); v0 = neg ? (o0 - v0) : (v0 + o0);
@@ -106,11 +118,10 @@ struct HcUnifiedFwht256 {
         bfly(v0, v1); bfly(v2, v3); bfly(v4, v5); bfly(v6, v7);
         bfly(v0, v2); bfly(v1, v3); bfly(v4, v6); bfly(v5, v7);
         bfly(v0, v4); bfly(v1, v5); bfly(v2, v6); bfly(v3, v7);
-        shufStage<1>(v0, v1, v2, v3, v4, v5, v6, v7, lane);
-        shufStage<2>(v0, v1, v2, v3, v4, v5, v6, v7, lane);
-        shufStage<4>(v0, v1, v2, v3, v4, v5, v6, v7, lane);
-        shufStage<8>(v0, v1, v2, v3, v4, v5, v6, v7, lane);
-        shufStage<16>(v0, v1, v2, v3, v4, v5, v6, v7, lane);
+        #pragma clang loop unroll(disable)
+        for (ushort lb = 1u; lb <= 16u; lb <<= 1u) {
+            shufStage(v0, v1, v2, v3, v4, v5, v6, v7, lane, lb);
+        }
         const float inv_s256 = as_type<float>(0x3D800000u);
         v0 *= inv_s256; v1 *= inv_s256; v2 *= inv_s256; v3 *= inv_s256;
         v4 *= inv_s256; v5 *= inv_s256; v6 *= inv_s256; v7 *= inv_s256;
@@ -307,10 +318,12 @@ struct HcHintL1DecoderImpl {
         const threadgroup bfloat* rot_s
     ) {
         float acc = 0.0f;
-        acc = metal::fma(dotStep16(rot_s, 0u, half_sg, sub, dc.wq0), dc.ds0, acc);
-        acc = metal::fma(dotStep16(rot_s, 1u, half_sg, sub, dc.wq1), dc.ds1, acc);
-        acc = metal::fma(dotStep16(rot_s, 2u, half_sg, sub, dc.wq2), dc.ds2, acc);
-        acc = metal::fma(dotStep16(rot_s, 3u, half_sg, sub, dc.wq3), dc.ds3, acc);
+        #pragma clang loop unroll(disable)
+        for (uint step_i = 0u; step_i < 4u; ++step_i) {
+            const uint4 wq = HcSelect4::of(step_i, dc.wq0, dc.wq1, dc.wq2, dc.wq3);
+            const float ds = HcSelect4::of(step_i, dc.ds0, dc.ds1, dc.ds2, dc.ds3);
+            acc = metal::fma(dotStep16(rot_s, step_i, half_sg, sub, wq), ds, acc);
+        }
         return acc;
     }
 #endif
@@ -1809,10 +1822,11 @@ struct HcL2UnifiedCore {
             float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
             float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
             const uint k_base = part << 6u;
-            Decoder::dotAccumChunk16AllRows(wv0, act_tg, k_base +  0u, k_rows, acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7);
-            Decoder::dotAccumChunk16AllRows(wv1, act_tg, k_base + 16u, k_rows, acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7);
-            Decoder::dotAccumChunk16AllRows(wv2, act_tg, k_base + 32u, k_rows, acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7);
-            Decoder::dotAccumChunk16AllRows(wv3, act_tg, k_base + 48u, k_rows, acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7);
+            #pragma clang loop unroll(disable)
+            for (uint chunk = 0u; chunk < 4u; ++chunk) {
+                const uint4 wv = ::qs_hooks::HcSelect4::of(chunk, wv0, wv1, wv2, wv3);
+                Decoder::dotAccumChunk16AllRows(wv, act_tg, k_base + (chunk << 4u), k_rows, acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7);
+            }
 
             #define TNX_HC_UNI_L2_STORE_HINT_ROW(r_, acc_r_, xnv_r_)                                     \
               if (k_rows > (r_)) {                                                                       \

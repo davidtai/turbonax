@@ -3,8 +3,7 @@
 // decoder hooks for `HcL1UnifiedCore` and `HcL2UnifiedCore` (`BM = 1..8`, `grid.z == 1`).
 //
 // Architectural invariants:
-//   1. Lives in a sibling header so `hc_unified_core.qkh.hpp` stays 0-byte unchanged, guaranteeing
-//      0-byte LLVM AIR identity on all 14 pre-existing HINT8 / Q8G64 HC unified pipelines.
+//   1. Lives in a sibling header, so the HINT8 / Q8G64 HC unified pipelines do not contain it.
 //   2. Reuses `nax_int8/hint4v2_halfbits_decode.qkh.hpp` (`HalfBitsPlaneDecode<4|5|6>::unpack16_i8`)
 //      with zero duplicated constants or formulas.
 //   3. L2 reads standard on-disk `[4, 2048, ...]` (`wrow = (h << 11) + j`) directly with ZERO
@@ -171,10 +170,12 @@ struct HcHintV2L1DecoderImpl {
     ) {
         if (!unpacksLate()) return Base::dotDownCached(dc, half_sg, sub, rot_s);
         float acc = 0.0f;
-        acc = metal::fma(dotPackedStep16(rot_s, 0u, half_sg, sub, dc.wq0), dc.ds0, acc);
-        acc = metal::fma(dotPackedStep16(rot_s, 1u, half_sg, sub, dc.wq1), dc.ds1, acc);
-        acc = metal::fma(dotPackedStep16(rot_s, 2u, half_sg, sub, dc.wq2), dc.ds2, acc);
-        acc = metal::fma(dotPackedStep16(rot_s, 3u, half_sg, sub, dc.wq3), dc.ds3, acc);
+        #pragma clang loop unroll(disable)
+        for (uint step = 0u; step < 4u; ++step) {
+            const uint4 chunk = HcSelect4::of(step, dc.wq0, dc.wq1, dc.wq2, dc.wq3);
+            const float ds = HcSelect4::of(step, dc.ds0, dc.ds1, dc.ds2, dc.ds3);
+            acc = metal::fma(dotPackedStep16(rot_s, step, half_sg, sub, chunk), ds, acc);
+        }
         return acc;
     }
 #endif
