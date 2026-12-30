@@ -10,6 +10,8 @@
 //
 // Grid `(K / 256 + 1 + E, M, 1)`, threadgroup `(32, 1, 1)`: one simdgroup reads one whole matrix row, without
 // threadgroup memory or a barrier. The loader, the rotation and the stores belong to `moe_rot_router_gate_core`.
+//
+// The outer loops stay rolled: a layer alternates between many pipelines, and that costs more with more machine code.
 
 #ifndef QS_MOE_ROT_ROUTER_GATE_EK_CORE_QKH_HPP
 #define QS_MOE_ROT_ROUTER_GATE_EK_CORE_QKH_HPP
@@ -116,7 +118,7 @@ struct MoeRotRouterGateEkCore {
 
         if (tg_x == BLOCKS) {
             float tot = 0.0f;
-#pragma clang loop unroll(full)
+#pragma clang loop unroll(disable)
             for (uint blk = 0; blk < BLOCKS; ++blk) {
                 Loader::load_x_and_wsg_8(b, m * K, blk * 256u + lane * 8u, x0, x1, w0, w1);
                 float acc = 0.0f;
@@ -133,6 +135,7 @@ struct MoeRotRouterGateEkCore {
 
         const uint e = tg_x - BLOCKS - 1u;
         float acc = 0.0f;
+#pragma clang loop unroll(disable)
         for (uint k = lane * K_CHUNK; k < (lane + 1u) * K_CHUNK; k += 8u) {
             Loader::load_x_and_wr_8(b, m, e, k, x0, x1, w0, w1);
             acc = metal::fma(float(x0[0]), float(w0[0]), acc);
@@ -145,7 +148,7 @@ struct MoeRotRouterGateEkCore {
             acc = metal::fma(float(x1[3]), float(w1[3]), acc);
         }
         float sum = 0.0f;
-#pragma clang loop unroll(full)
+#pragma clang loop unroll(disable)
         for (ushort g = 0; g < 32; ++g) sum += metal::simd_broadcast(acc, g);
         if (lane == 0u) LogitsHook::store_rlogit(b, (int)m, (int)E, (int)e, sum);
 #else
