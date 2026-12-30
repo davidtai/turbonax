@@ -697,6 +697,39 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_moe_rot_router_gate_dir.metal",
         .file_mut = "air_moe_rot_router_gate_mut.metal",
     },
+    // Proof 7b: Fused MoE Prologue on the stored `[E, K]` router matrix (`MoeRotRouterGateEkCore`).
+    .{
+        .name = "nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16",
+        .filename = "nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16(",
+        .gen_fn = "qs_fus__nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16",
+        .dir_fn = "qs_direct__nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16",
+        .direct_tail =
+        \\struct QsDirectMoeRotRouterGateEkBinding {
+        \\    typedef ::QsChain<::QsIdentityHook, ::qs_hooks::RotRouterGateEkInputLoader, ::qs_hooks::Fwht256TransformHook> in_t;
+        \\    typedef ::QsChain<::qs_hooks::RouterGateLogitsStoreHook, ::qs_hooks::XRotBf16Vec8Store, ::QsIdentityHook> store_t;
+        \\};
+        \\constant constexpr ::qs_gen__nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16__metal::Params qs__direct_empty_params__rot_router_gate_ek = { 0u };
+        \\QS_KERNEL qs_direct__nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_x_in, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_w_r, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_w_sg, 2),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_r_logits, 3),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_sg_logit, 4),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_x_rot, 5)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16__metal::Bindings qs__b = { qs__op_x_in, qs__op_w_r, qs__op_w_sg, qs__op_r_logits, qs__op_sg_logit, qs__op_x_rot };
+        \\    ::qs_cores::MoeRotRouterGateEkCore::template run<QsDirectMoeRotRouterGateEkBinding>(qs__b, qs__direct_empty_params__rot_router_gate_ek QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "sum += metal::simd_broadcast(acc, g);",
+        .mut_replacement = "sum += metal::simd_broadcast(acc, g) + 1.0f;",
+        .file_gen = "air_moe_rot_router_gate_ek_gen.metal",
+        .file_dir = "air_moe_rot_router_gate_ek_dir.metal",
+        .file_mut = "air_moe_rot_router_gate_ek_mut.metal",
+    },
     // Proof 8: QSA Prep Indexer Q (`QsaPrepIdxQCore` + chained `QsaIdxQSliceLoader` -> `QsaRmsNormRope64Hook`).
     .{
         .name = "qsa_prep_idx_q_bf16",

@@ -1119,6 +1119,18 @@ pub fn build(b: *std.Build) void {
     run_router_sort_gpu.has_side_effects = true;
     gpu_router_sort_gate_step.dependOn(&run_router_sort_gpu.step);
 
+    const router_ek_gpu_parity_test = addStrictTest(b, .{
+        .name = "turbonax-router-ek-parity",
+        .root_module = pr1_gate_mod,
+        .filters = &.{"gpu-router-ek-parity:"},
+    });
+    const gpu_router_ek_compile_step = b.step("gpu-router-ek-compile", "Compile the parity gate of the MoE router on the stored [E, K] matrix");
+    gpu_router_ek_compile_step.dependOn(&b.addInstallArtifact(router_ek_gpu_parity_test, .{}).step);
+    const gpu_router_ek_parity_step = b.step("gpu-router-ek-parity", "Run the MoE router on the stored [E, K] matrix against the transposed one: 0 ULP + GPU mutants (no timing)");
+    const run_router_ek_parity = b.addRunArtifact(router_ek_gpu_parity_test);
+    run_router_ek_parity.has_side_effects = true;
+    gpu_router_ek_parity_step.dependOn(&run_router_ek_parity.step);
+
     const prefill_router_sort_gpu_parity_test = addStrictTest(b, .{
         .name = "turbonax-prefill-router-sort-served-parity",
         .root_module = pr1_gate_mod,

@@ -852,6 +852,70 @@ pub const graph_nax_int8_moe_rot_router_gate_k2048_e256_bf16: tree.Graph = .{
     },
 };
 
+pub const node_rot_router_gate_ek_input_loader: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_rot_router_gate_ek_input_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_ROT_ROUTER_GATE,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "x_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+            .{ .name = "w_r", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "w_sg", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .col } }, .required = true },
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = SUPPORTED_K_OUT,
+        .cpp_symbol = "RotRouterGateEkInputLoader",
+        .cpp_header = "nax_int8/moe_rot_router_gate_ek_core.qkh.hpp",
+    },
+    refRotRouterGateInputLoader,
+    METAL_ONLY_BACKEND,
+    null,
+    &node_fwht256_transform_hook,
+);
+
+/// `graph_nax_int8_moe_rot_router_gate_k2048_e256_bf16` on the stored `[E, K]` router matrix.
+pub const graph_nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_ROT_ROUTER_GATE,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{},
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = SUPPORTED_K_OUT,
+                .cpp_symbol = "MoeRotRouterGateEkCore",
+                .cpp_header = "nax_int8/moe_rot_router_gate_ek_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            0,
+            refRotRouterGateCore,
+            METAL_ONLY_BACKEND,
+            .{
+                .in = &node_rot_router_gate_ek_input_loader,
+                .store = &node_xrot_bf16_vec8_store,
+            },
+            MAP_SLOTS_ROT_ROUTER_GATE,
+        ),
+    },
+};
+
 // ── Decode Router Softmax (`L29`: plain; `L12`: fused shared-expert gate) ──
 
 const TILES_ROUTER_SOFTMAX = [_]c.TileShape{.{ .m = 1, .n = SUPPORTED_EXPERTS, .k = SUPPORTED_EXPERTS }};
@@ -5186,6 +5250,7 @@ const EXTRA_GRAPHS = [_]ExtraGraphSpec{
     .{ .graph = graph_nax_int8_moe_swiglu_rot_512_bf16 },
     .{ .graph = graph_nax_int8_moe_sum_topk_shared_inv_v4_bf16 },
     .{ .graph = graph_nax_int8_moe_rot_router_gate_k2048_e256_bf16 },
+    .{ .graph = graph_nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_nax_int8_moe_router_softmax_e256_k8_bf16 },
     .{ .graph = graph_nax_int8_moe_router_softmax_gate_k2048_e256_k8_bf16 },
     .{ .graph = graph_nax_int8_moe_group_small_m_hybrid_e256_th4 },
@@ -5514,6 +5579,7 @@ comptime {
             std.mem.eql(u8, rid, "nax_int8_hint6v2_s16d16_moe_hot_s2_ws_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint3v2_s16d16_moe_hot_s2_ws_bf16") or
             std.mem.eql(u8, rid, "nax_int8_moe_det5_build_table") or
+            std.mem.eql(u8, rid, "nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16") or
             std.mem.eql(u8, rid, "nax_int8_moe_route_scan_b256_e256_bm64_ntg16") or
             std.mem.startsWith(u8, rid, "nax_int8_moe_unified_decode_") or
             (std.mem.startsWith(u8, rid, "nax_int8_f5a_") and !std.mem.startsWith(u8, rid, "nax_int8_f5a_moe_coop_")))
