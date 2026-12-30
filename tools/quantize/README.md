@@ -421,6 +421,7 @@ PLE projection suffixes. Any other 2-D/3-D linear with `K % 256 == 0` can be opt
 | `convert` | `--src`, `--out`, `--source-name`, `--gram {raw,balanced}` (`balanced`), `--format {hint4l,hint4xl,hint4v2}` (`hint4xl`) | GPU (MLX) |
 | `table` | `--artifact`, `--dst`, `--repo` | CPU (NumPy) |
 | `assemble` | `--pack`, `--dst`, `--table` or `--artifact`, `--expect-sha256` | CPU (NumPy) |
+| `verify` | `--table` or `--artifact`, `[--expect-sha256]` | CPU (NumPy) |
 | `expand` | `--artifact`, `--pack`, `--dst` | GPU (MLX) |
 
 #### `splice_trunk.py`
@@ -464,6 +465,19 @@ Every quantized pack records self-describing metadata in `config.json` (and deta
     `experts` and the base pack has both `*.down_proj` and non-`down_proj` expert banks.
   - `expand` validates every target tensor header before creating `<dst>.partial`, so a refused pack leaves no partial
     output behind.
+
+#### Pre-upload verification gate (CPU-only)
+
+Before uploading a quantized pack or standalone PLE n-gram table (e.g. to HuggingFace), run the CPU verification gate
+to confirm strict safetensors header bounds, exact byte lengths, `config.json` format records, and shard SHA-256s:
+
+```bash
+# Verify a quantized pack (strict header read of every shard + config.json record check)
+python3 -I tools/quantize/hint_v2.py restate --pack /path/to/pack --check
+
+# Verify a standalone PLE n-gram table (checks ple_ngram_table.json + every shard SHA-256 + headers)
+python3 -I tools/quantize/quantize_ple_ngram.py verify --table /path/to/Qwen4-35B-A3B-NGRAM-HINT4
+```
 
 ---
 

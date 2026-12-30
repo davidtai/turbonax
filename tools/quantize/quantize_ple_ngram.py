@@ -68,12 +68,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from format_records import NGRAM_SHARD_MARK as SHARD_MARK  # noqa: E402
 from format_records import NGRAM_TABLE_MANIFEST as TABLE_MANIFEST  # noqa: E402
-from format_records import pack_headers, write_format_records  # noqa: E402
 from formats.block_lut import HINT4_LUT_G16, _get_sym_pos_tables, nearest_level_tables  # noqa: E402
 from formats.common import bf16_round  # noqa: E402
 from formats.gpu_lut import RoundForm, is_gpu_available, round_tensor  # noqa: E402
 from formats.job_memory import admit, read_range, read_safetensors_header, sha256_file, tensor_bill  # noqa: E402
-from formats.staging import atomic_write_text  # noqa: E402
+from formats.staging import atomic_write_text, begin_pack_dir, check_pack_dir, commit_pack_dir, publish_pack  # noqa: E402
 from formats.mlx_f32 import mx as _mx  # noqa: E402
 
 ROW = 128
@@ -177,10 +176,6 @@ def fmt_of(key: str) -> Fmt:
     return _FMTS[key]
 
 
-def read_header(path: Path) -> Tuple[Dict, int]:
-    return read_safetensors_header(path)  # no page cache (formats/job_memory)
-
-
 def write_safetensors(path: Path, entries: List[Tuple[str, str, List[int], bytes]]) -> None:
     hdr: Dict = {}
     off = 0
@@ -265,7 +260,7 @@ class Source:
         for i in range(len(shards)):
             k, fname = shards[i]
             if fname not in hdrs:
-                hdrs[fname] = read_header(src / fname)
+                hdrs[fname] = read_safetensors_header(src / fname)
             hdr, base = hdrs[fname]
             t = hdr[k]
             if t["dtype"] != "BF16" or len(t["shape"]) != 2 or t["shape"][1] != ROW:
@@ -293,7 +288,7 @@ class Source:
 
     def tensor(self, name: str) -> np.ndarray:
         fname = self.wm[name]
-        hdr, base = read_header(self.src / fname)
+        hdr, base = read_safetensors_header(self.src / fname)
         t = hdr[name]
         o0, o1 = t["data_offsets"]
         raw = read_range(self.src / fname, base + o0, o1 - o0)
@@ -541,7 +536,7 @@ def cmd_proxy(args) -> int:
         out["hint4v2_over_hint4xl_worst"] = worst
         print("  HINT4v2 / HINT4XL (GPTQ), worst of key, value, keynorm: " + " ".join(f"{k} {x:.3f}" for k, x in worst.items()))
     args.out.mkdir(parents=True, exist_ok=True)
-    (args.out / "proxy.json").write_text(json.dumps(out, indent=1))
+    atomic_write_text(args.out / "proxy.json", json.dumps(out, indent=1) + "\n")
     return 0
 
 
@@ -549,14 +544,52 @@ def cmd_proxy(args) -> int:
 # convert
 
 
-def _convert_shard(i: int, dst_file: str, data_off: int, work: str, src: "Source", grams: List[np.ndarray],
-                   offsets: np.ndarray, fmt: Fmt):
-    """Round shard i on the GPU and write its rows in place into its (preallocated) artifact file; a .done file marks
-    it (a restart skips it)."""
+def _shard_slice_sha256(dst_file: Path, data_off: int, nbytes: int) -> str:
+    h = hashlib.sha256()
+    rem = nbytes
+    pos = data_off
+    while rem > 0:
+        c = min(rem, 16 * 1024 * 1024)
+        h.update(read_range(dst_file, pos, c))
+        pos += c
+        rem -= c
+    return h.hexdigest()
+
+
+def _done_matches_disk(done: Path, dst_file: Path, data_off: int, nbytes: int, file_size: int) -> bool:
+    """Return True iff `done` exists and its recorded shard_sha256 matches the exact slice currently on disk."""
+    if not done.is_file() or not dst_file.is_file():
+        return False
+    try:
+        if dst_file.stat().st_size != file_size:
+            return False
+        rec = json.loads(done.read_text())
+    except (OSError, ValueError):
+        return False
+    if not isinstance(rec, dict):
+        return False
+    if (
+        rec.get("file") != dst_file.name
+        or rec.get("data_off") != data_off
+        or rec.get("nbytes") != nbytes
+        or not isinstance(rec.get("shard_sha256"), str)
+    ):
+        return False
+    return _shard_slice_sha256(dst_file, data_off, nbytes) == rec["shard_sha256"]
+
+
+def _convert_shard(i: int, dst_file: str, data_off: int, file_size: int, work: str, src: "Source",
+                   grams: List[np.ndarray], offsets: np.ndarray, fmt: Fmt):
+    """Round shard i on the GPU and write its rows in place into its staged (preallocated) artifact file; a .done file
+    records the slice SHA-256 so a restart inside .partial skips shard i iff the bytes on disk still match."""
     done = Path(work) / f"shard_{i:04d}.done"
-    if done.exists():
-        return i, None
     n = int(src.shard_rows[i])
+    nbytes = n * fmt.row_bytes
+    dst_p = Path(dst_file)
+    if done.exists():
+        if _done_matches_disk(done, dst_p, data_off, nbytes, file_size):
+            return i, None
+        done.unlink()
     first = int(src.first[i])
     t0 = time.time()
     out = np.memmap(dst_file, dtype=np.uint8, mode="r+", offset=data_off, shape=(n, fmt.row_bytes))
@@ -577,7 +610,15 @@ def _convert_shard(i: int, dst_file: str, data_off: int, work: str, src: "Source
             obj_w += float(np.einsum("rk,rk->r", w.astype(np.float64) @ grams[hh], w.astype(np.float64)).sum())
     out.flush()
     del out
-    st = dict(seconds=time.time() - t0, obj_q=obj_q, obj_w=obj_w)
+    st = dict(
+        seconds=time.time() - t0,
+        obj_q=obj_q,
+        obj_w=obj_w,
+        file=dst_p.name,
+        data_off=data_off,
+        nbytes=nbytes,
+        shard_sha256=_shard_slice_sha256(dst_p, data_off, nbytes),
+    )
     atomic_write_text(done, json.dumps(st))
     return i, st
 
@@ -638,8 +679,13 @@ def cmd_convert(args) -> int:
         raise SystemExit(
             "convert requires an Apple Silicon Metal GPU with MLX installed "
             "(pip install -r tools/quantize/requirements.txt). "
-            "Use `table` or `assemble` on CPU-only machines."
+            "Use `table`, `assemble`, or `verify` on CPU-only machines."
         )
+    out = args.out
+    if out.resolve() == args.src.resolve():
+        raise SystemExit(f"STOP: --out ({out}) must not be the same directory as --src ({args.src})")
+    if out.exists() or out.is_symlink():
+        raise SystemExit(f"STOP {out} exists: finished artifacts are never overwritten or resumed in place")
     src = Source(args.src)
     admit(tensor_bill((CHUNK, ROW), ROW) + 3 * int(src.shard_rows.max()) * ROW * 2, f"ple n-gram convert {args.out}")
     cfg = json.loads((args.src / "config.json").read_text())
@@ -648,17 +694,17 @@ def cmd_convert(args) -> int:
     wk, wv, hp, _nk = src.ple()
     grams = head_grams(wk, wv, n_heads, args.gram)
     fmt = fmt_of(args.format)
-    out = args.out
-    if out.resolve() == args.src.resolve():
-        raise SystemExit(f"STOP: --out ({out}) must not be the same directory as --src ({args.src})")
-    work = out / "work"
+    part = out.with_name(out.name + ".partial")
+    if part.is_symlink():
+        raise SystemExit(f"STOP {part} is a symlink: refused")
+    work = part / "work"
     spec = _convert_spec(args, src, fmt, n_heads, grams)
     spec_path = work / "convert_spec.json"
     if spec_path.exists():
         try:
             prev = json.loads(spec_path.read_text())
         except (OSError, ValueError) as e:
-            raise SystemExit(f"STOP {out}: unreadable {spec_path} ({e}); use a fresh --out") from None
+            raise SystemExit(f"STOP {part}: unreadable {spec_path} ({e}); remove {part} or use a fresh --out") from None
         if not isinstance(prev, dict) or prev.get("digest") != spec["digest"]:
             diffs = [
                 f"{k}: existing={prev.get(k) if isinstance(prev, dict) else None!r} != requested={spec[k]!r}"
@@ -666,24 +712,30 @@ def cmd_convert(args) -> int:
                 if k != "digest" and (not isinstance(prev, dict) or prev.get(k) != spec[k])
             ]
             raise SystemExit(
-                f"STOP {out}: resume settings mismatch ({'; '.join(diffs) or 'digest mismatch'}); use a fresh --out"
+                f"STOP {part}: resume settings mismatch ({'; '.join(diffs) or 'digest mismatch'}); use a fresh --out"
             )
     else:
-        has_prior = (
+        has_prior = part.exists() and (
             (work.exists() and any(work.glob("shard_*.done")))
-            or (out.exists() and (any(out.glob("model-ple-ngram-*.safetensors")) or (out / "ple_ngram_quant.json").exists()))
+            or any(part.glob("model-ple-ngram-*.safetensors"))
+            or (part / "ple_ngram_quant.json").exists()
         )
         if has_prior:
             raise SystemExit(
-                f"STOP {out}: existing unlabelled conversion files without work/convert_spec.json; use a fresh --out"
+                f"STOP {part}: existing unlabelled conversion files without work/convert_spec.json; use a fresh --out"
             )
         work.mkdir(parents=True, exist_ok=True)
         atomic_write_text(spec_path, json.dumps(spec, indent=1, sort_keys=True) + "\n")
+    # Never leave stale finish markers inside .partial while shards are being written or verified.
+    for mf in ("ple_ngram_quant.json", "ple_ngram.index.json", "ple_ngram_report.json"):
+        mp = part / mf
+        if mp.exists():
+            mp.unlink()
     art_index, files = _layout(src, fmt)
     tasks = []
     for fname, items in files.items():
         hb, size = items[-1][1].encode(), items[-1][2]
-        path = out / fname
+        path = part / fname
         if not path.exists():
             with path.open("wb") as f:
                 f.write(struct.pack("<Q", len(hb)))
@@ -691,11 +743,11 @@ def cmd_convert(args) -> int:
                 f.truncate(size)
         if path.stat().st_size != size:
             raise SystemExit(f"STOP {path} size {path.stat().st_size} != {size}")
-        tasks += [(i, str(path), off, str(work)) for i, _name, off in items[:-1]]
+        tasks += [(i, str(path), off, size, str(work)) for i, _name, off in items[:-1]]
     tasks.sort()
     n_sh = len(src.names)
     print(f"[convert] {src.rows} rows in {n_sh} shards, {n_heads} heads, format {fmt.key} ({fmt.name}, {fmt.row_bytes} B), "
-          f"gram {args.gram}, on the GPU -> {out}", flush=True)
+          f"gram {args.gram}, on the GPU -> {part}", flush=True)
     stats: Dict[int, Dict] = {}
     t0 = time.time()
     for task in tasks:
@@ -704,10 +756,11 @@ def cmd_convert(args) -> int:
             stats[i] = st
             print(f"[convert] shard {i} {st['seconds']:.0f} s, objective rel {st['obj_q'] / max(st['obj_w'], 1e-30):.4e}"
                   f" ({len(stats)} done, {time.time() - t0:.0f} s)", flush=True)
+    verify_artifact(part, src, fmt, art_index=art_index)
     all_stats = {i: json.loads((work / f"shard_{i:04d}.done").read_text()) for i in range(n_sh)}
     file_sha: Dict[str, str] = {}
     for fname in files:
-        file_sha[fname] = sha256_file(out / fname)
+        file_sha[fname] = sha256_file(part / fname)
         print(f"[convert] {fname} sha256 {file_sha[fname][:16]}", flush=True)
     obj_q = sum(s["obj_q"] for s in all_stats.values())
     obj_w = sum(s["obj_w"] for s in all_stats.values())
@@ -719,25 +772,27 @@ def cmd_convert(args) -> int:
                      "G_h = Wk_h^T Wk_h / |Wk|_F^2 + Wv_h^T Wv_h / |Wv|_F^2"),
         "gram": args.gram, "damp": DAMP, "actorder": True, "start_scale_alphas": list(fmt.alphas),
         "source": args.source_name or str(args.src), "rows": src.rows, "shards": n_sh, "tool_commit": tool_commit(),
+        "verified": True, "files_sha256": file_sha,
     })
-    (out / "ple_ngram_quant.json").write_text(json.dumps(marker, indent=1))
-    (out / "ple_ngram.index.json").write_text(json.dumps(art_index, indent=1, sort_keys=True))
     report = {"marker": marker, "objective_rel_all_rows": obj_q / max(obj_w, 1e-30), "files_sha256": file_sha,
               "shards_converted_this_run": len(stats), "seconds_this_run": time.time() - t0,
               "per_shard": {str(i): s for i, s in sorted(all_stats.items())}}
-    (out / "ple_ngram_report.json").write_text(json.dumps(report, indent=1))
-    verify_artifact(out, src, fmt)
+    atomic_write_text(part / "ple_ngram_report.json", json.dumps(report, indent=1) + "\n")
+    atomic_write_text(part / "ple_ngram.index.json", json.dumps(art_index, indent=1, sort_keys=True) + "\n")
+    atomic_write_text(part / "ple_ngram_quant.json", json.dumps(marker, indent=1) + "\n")
+    commit_pack_dir(part, out)
     print(f"CONVERT DONE objective rel {report['objective_rel_all_rows']:.4e}")
     return 0
 
 
-def verify_artifact(out: Path, src: Source, fmt: Fmt, sample: int = 2048) -> None:
+def verify_artifact(out: Path, src: Source, fmt: Fmt, sample: int = 2048,
+                    art_index: Optional[Dict[str, str]] = None) -> None:
     """Every shard tensor present as U8 [rows, row_bytes]; a sample of rows per shard decodes close to the source row."""
-    idx = json.loads((out / "ple_ngram.index.json").read_text())
+    idx = art_index if art_index is not None else json.loads((out / "ple_ngram.index.json").read_text())
     rng = np.random.default_rng(7)
     worst = 0.0
     for i, name in enumerate(src.names):
-        hdr, base = read_header(out / idx[name])
+        hdr, base = read_safetensors_header(out / idx[name])
         t = hdr[name]
         if t["dtype"] != "U8" or t["shape"] != [int(src.shard_rows[i]), fmt.row_bytes]:
             raise SystemExit(f"STOP artifact {name}: {t['dtype']} {t['shape']}")
@@ -753,33 +808,158 @@ def verify_artifact(out: Path, src: Source, fmt: Fmt, sample: int = 2048) -> Non
         raise SystemExit("STOP sampled decode error above 0.05")
 
 
+def _read_json_dict(path: Path) -> Dict:
+    try:
+        obj = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"STOP {path}: unreadable or invalid JSON ({exc})") from None
+    if not isinstance(obj, dict):
+        raise SystemExit(f"STOP {path}: expected a JSON object")
+    return obj
+
+
+def _require_row_bytes(obj: Dict, path: Path) -> int:
+    rb = obj.get("row_bytes")
+    if not isinstance(rb, int) or isinstance(rb, bool) or rb <= 0:
+        raise SystemExit(f"STOP {path}: missing or invalid integer row_bytes ({rb!r})")
+    return rb
+
+
+def verify_ple_artifact(art: Path) -> Tuple[Dict, Dict[str, str], Dict]:
+    """Single verification owner for a converted PLE artifact directory (called by table, assemble, expand, verify).
+
+    Checks that ple_ngram_quant.json has `verified: true` and `files_sha256`, that index/report/marker agree on the
+    file set, that every shard file's live SHA-256 matches `files_sha256`, and that every tensor passes strict
+    `read_safetensors_header` as `U8 [rows, row_bytes]`.
+    """
+    for req in ("ple_ngram_quant.json", "ple_ngram.index.json", "ple_ngram_report.json"):
+        if not (art / req).is_file():
+            raise SystemExit(f"STOP {art}: missing {req} (incomplete or unverified PLE artifact)")
+    marker = _read_json_dict(art / "ple_ngram_quant.json")
+    art_idx = _read_json_dict(art / "ple_ngram.index.json")
+    report = _read_json_dict(art / "ple_ngram_report.json")
+    if marker.get("verified") is not True:
+        raise SystemExit(f"STOP {art}: ple_ngram_quant.json is not marked verified=true")
+    files_sha = marker.get("files_sha256")
+    if not isinstance(files_sha, dict) or not files_sha:
+        raise SystemExit(f"STOP {art}: ple_ngram_quant.json missing files_sha256")
+    files = sorted(set(art_idx.values()))
+    if sorted(files_sha) != files or sorted(report.get("files_sha256") or {}) != files:
+        raise SystemExit(f"STOP {art}: artifact marker, report, and index name different files")
+    if report.get("files_sha256") != files_sha:
+        raise SystemExit(f"STOP {art}: artifact marker and report files_sha256 disagree")
+    row_bytes = _require_row_bytes(marker, art / "ple_ngram_quant.json")
+    hdrs: Dict[str, Dict] = {}
+    for fname in files:
+        p = art / fname
+        if not p.is_file():
+            raise SystemExit(f"STOP {art}: missing shard file {fname}")
+        got = sha256_file(p)
+        if got != files_sha[fname]:
+            raise SystemExit(f"STOP {art}/{fname}: sha256 {got} != recorded {files_sha[fname]}")
+        hdrs[fname] = read_safetensors_header(p)[0]
+    for tname, fname in art_idx.items():
+        t = hdrs[fname].get(tname)
+        if t is None or t["dtype"] != "U8" or len(t["shape"]) != 2 or int(t["shape"][1]) != row_bytes:
+            raise SystemExit(f"STOP {art}: tensor {tname} in {fname} does not match U8 [rows, {row_bytes}]")
+    return marker, art_idx, report
+
+
+def verify_ple_table(table_dir: Path, expect_sha256: Optional[str] = None) -> Tuple[Dict, Dict[str, str], str]:
+    """Single verification owner for a standalone publishable PLE table directory (called by assemble, verify)."""
+    manifest_path = table_dir / TABLE_MANIFEST
+    index_path = table_dir / "model.safetensors.index.json"
+    if not manifest_path.is_file():
+        raise SystemExit(f"STOP {table_dir}: missing {TABLE_MANIFEST}")
+    if not index_path.is_file():
+        raise SystemExit(f"STOP {table_dir}: missing model.safetensors.index.json")
+    try:
+        raw = manifest_path.read_bytes()
+    except OSError as exc:
+        raise SystemExit(f"STOP {manifest_path}: unreadable ({exc})") from None
+    got_manifest = hashlib.sha256(raw).hexdigest()
+    if expect_sha256 is not None and got_manifest != expect_sha256.strip().lower():
+        raise SystemExit(
+            f"STOP {manifest_path} sha256 {got_manifest}, --expect-sha256 {expect_sha256}: refused "
+            "(not the expected table); nothing written"
+        )
+    try:
+        manifest = json.loads(raw)
+    except ValueError as exc:
+        raise SystemExit(f"STOP {manifest_path}: invalid JSON ({exc})") from None
+    if not isinstance(manifest, dict):
+        raise SystemExit(f"STOP {manifest_path}: expected a JSON object")
+    files_sha = manifest.get("files_sha256")
+    if not isinstance(files_sha, dict) or not files_sha:
+        raise SystemExit(f"STOP {table_dir}: {TABLE_MANIFEST} missing files_sha256")
+    fmt_obj = manifest.get("format")
+    if not isinstance(fmt_obj, dict):
+        raise SystemExit(f"STOP {manifest_path}: missing or invalid 'format' object")
+    row_bytes = _require_row_bytes(fmt_obj, manifest_path)
+    idx_obj = _read_json_dict(index_path)
+    wm = idx_obj.get("weight_map")
+    if not isinstance(wm, dict) or not wm:
+        raise SystemExit(f"STOP {index_path}: missing or empty weight_map")
+    files = sorted(set(wm.values()))
+    if sorted(files_sha) != files:
+        raise SystemExit(f"STOP {table_dir}: {TABLE_MANIFEST} and index name different files")
+    hdrs: Dict[str, Dict] = {}
+    for fname in files:
+        p = table_dir / fname
+        if not p.is_file():
+            raise SystemExit(f"STOP {table_dir}: missing shard file {fname}")
+        got = sha256_file(p)
+        if got != files_sha[fname]:
+            raise SystemExit(f"STOP {table_dir}/{fname}: sha256 {got} != manifest {files_sha[fname]}")
+        hdrs[fname] = read_safetensors_header(p)[0]
+    for tname, fname in wm.items():
+        t = hdrs[fname].get(tname)
+        if t is None or t["dtype"] != "U8" or len(t["shape"]) != 2 or int(t["shape"][1]) != row_bytes:
+            raise SystemExit(f"STOP {table_dir}: tensor {tname} in {fname} does not match U8 [rows, {row_bytes}]")
+    return manifest, wm, got_manifest
+
+
+def cmd_verify(args) -> int:
+    if (args.artifact is None) == (args.table is None):
+        raise SystemExit("STOP verify takes exactly one of --table or --artifact")
+    if args.table is not None:
+        manifest, wm, sha = verify_ple_table(args.table, expect_sha256=args.expect_sha256)
+        print(f"VERIFY PASS table {args.table}: {len(manifest['files_sha256'])} files, {len(wm)} shards, "
+              f"{TABLE_MANIFEST} sha256 {sha}")
+    else:
+        if args.expect_sha256 is not None:
+            raise SystemExit(f"STOP --expect-sha256 applies to --table ({TABLE_MANIFEST}), not --artifact")
+        marker, art_idx, _report = verify_ple_artifact(args.artifact)
+        print(f"VERIFY PASS artifact {args.artifact}: {len(marker['files_sha256'])} files, {len(art_idx)} shards, "
+              f"{marker['format']}")
+    return 0
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # assemble
 
 
 def cmd_table(args) -> int:
     art, dst = args.artifact, args.dst
-    if dst.exists():
-        raise SystemExit(f"STOP {dst} exists")
-    marker = json.loads((art / "ple_ngram_quant.json").read_text())
-    art_idx = json.loads((art / "ple_ngram.index.json").read_text())
-    report = json.loads((art / "ple_ngram_report.json").read_text())
+    check_pack_dir(dst, src=art)
+    marker, art_idx, _report = verify_ple_artifact(art)
     files = sorted(set(art_idx.values()))
-    if sorted(report["files_sha256"]) != files:
-        raise SystemExit("STOP the artifact's report and index name different files")
-    dst.mkdir(parents=False)
+    part = begin_pack_dir(dst, src=art)
     total = 0
     for fname in files:
-        os.link(art / fname, dst / fname)
-        hdr, _base = read_header(dst / fname)
+        os.link(art / fname, part / fname)
+        hdr, _base = read_safetensors_header(part / fname)
         total += sum(t["data_offsets"][1] - t["data_offsets"][0] for k, t in hdr.items() if k != "__metadata__")
-    os.link(art / "ple_ngram_report.json", dst / "ple_ngram_report.json")
-    (dst / "model.safetensors.index.json").write_text(json.dumps({"metadata": {"total_size": total},
-                                                                  "weight_map": dict(sorted(art_idx.items()))}, indent=2))
+    os.link(art / "ple_ngram_report.json", part / "ple_ngram_report.json")
+    atomic_write_text(
+        part / "model.safetensors.index.json",
+        json.dumps({"metadata": {"total_size": total}, "weight_map": dict(sorted(art_idx.items()))}, indent=2) + "\n",
+    )
     manifest = {"repo": args.repo, "format": marker, "rows": marker["rows"], "shards": marker["shards"],
-                "files_sha256": report["files_sha256"], "total_size": total}
+                "files_sha256": marker["files_sha256"], "total_size": total}
     raw = json.dumps(manifest, indent=1).encode()
-    (dst / TABLE_MANIFEST).write_bytes(raw)
+    atomic_write_text(part / TABLE_MANIFEST, raw.decode("utf-8"))
+    commit_pack_dir(part, dst)
     print(f"TABLE {dst}: {len(files)} files, {total / 1e9:.2f} GB, {marker['format']}; {TABLE_MANIFEST} sha256 "
           f"{hashlib.sha256(raw).hexdigest()}")
     return 0
@@ -787,31 +967,22 @@ def cmd_table(args) -> int:
 
 def cmd_assemble(args) -> int:
     pack, dst = args.pack, args.dst
-    if dst.exists():
-        raise SystemExit(f"STOP {dst} exists")
+    check_pack_dir(dst, src=pack)
     if (args.artifact is None) == (args.table is None):
         raise SystemExit("STOP assemble takes one of --artifact (the table in the pack) and --table (the table beside it)")
     expect = args.expect_sha256
     if expect is not None and args.table is None:
         raise SystemExit(f"STOP --expect-sha256 checks the {TABLE_MANIFEST} of --table; --artifact has no manifest")
     if args.table is not None:
-        manifest_path = args.table / TABLE_MANIFEST
-        if not manifest_path.is_file():
-            raise SystemExit(f"STOP {args.table}: missing {TABLE_MANIFEST}")
-        raw = manifest_path.read_bytes()
-        got = hashlib.sha256(raw).hexdigest()
-        if expect is not None and got != expect.strip().lower():
-            raise SystemExit(f"STOP {args.table / TABLE_MANIFEST} sha256 {got}, --expect-sha256 {expect}: refused "
-                             f"(not the expected table); nothing written")
-        manifest = json.loads(raw)
+        check_pack_dir(dst, src=args.table)
+        manifest, art_idx, got = verify_ple_table(args.table, expect_sha256=expect)
         marker = manifest["format"]
-        art_idx = json.loads((args.table / "model.safetensors.index.json").read_text())["weight_map"]
         ext = {"repo": manifest["repo"], "dir": args.table.name, "sha256": got}
         art = None
     else:
         art = args.artifact
-        marker = json.loads((art / "ple_ngram_quant.json").read_text())
-        art_idx = json.loads((art / "ple_ngram.index.json").read_text())
+        check_pack_dir(dst, src=art)
+        marker, art_idx, _report = verify_ple_artifact(art)
         ext = None
     src_index = json.loads((pack / "model.safetensors.index.json").read_text())
     wm = src_index["weight_map"]
@@ -821,16 +992,14 @@ def cmd_assemble(args) -> int:
         raise SystemExit("STOP the pack's n-gram tensor names differ from the artifact's")
     ng_files = {wm[k] for k in ng}
     other_files = {wm[k] for k in wm if k not in ng}
-    dst.mkdir(parents=False)
+    part = begin_pack_dir(dst, src=pack)
     rewritten = []
-    for entry in sorted(os.listdir(pack)):
+    for entry in sorted(set(wm.values())):
         p = pack / entry
-        if entry in ("model.safetensors.index.json", "config.json"):
-            continue
         if entry in ng_files and entry not in other_files:
             continue
         if entry in ng_files:
-            hdr, base = read_header(p)
+            hdr, base = read_safetensors_header(p)
             keep = sorted((k for k in hdr if k != "__metadata__" and k not in ng), key=lambda k: hdr[k]["data_offsets"][0])
             entries = []
             with p.open("rb") as f:
@@ -838,41 +1007,34 @@ def cmd_assemble(args) -> int:
                     o0, o1 = hdr[k]["data_offsets"]
                     f.seek(base + o0)
                     entries.append((k, hdr[k]["dtype"], hdr[k]["shape"], f.read(o1 - o0)))
-            write_safetensors(dst / entry, entries)
+            write_safetensors(part / entry, entries)
             rewritten.append(entry)
-            continue
-        if p.is_dir():
-            for root, _dirs, files in os.walk(p):
-                rel = Path(root).relative_to(pack)
-                (dst / rel).mkdir(parents=True, exist_ok=True)
-                for fn in files:
-                    os.link(Path(root) / fn, dst / rel / fn)
         else:
-            os.link(p, dst / entry)
+            os.link(p, part / entry)
     new_wm = {k: v for k, v in wm.items() if k not in ng}
     if art is not None:
         for fname in sorted(set(art_idx.values())):
-            os.link(art / fname, dst / fname)
+            os.link(art / fname, part / fname)
         new_wm.update(art_idx)
     total = 0
     hdrs: Dict[str, Tuple[Dict, int]] = {}
     for k, fname in new_wm.items():
         if fname not in hdrs:
-            hdrs[fname] = read_header(dst / fname)
+            hdrs[fname] = read_safetensors_header(part / fname)
         t = hdrs[fname][0].get(k)
         if t is None:
             raise SystemExit(f"STOP {k} missing from {fname}")
         if k in ng and (t["dtype"] != "U8" or t["shape"][1] != int(marker["row_bytes"])):
             raise SystemExit(f"STOP {k} is {t['dtype']} {t['shape']}")
         if k not in ng:
-            s_hdr = read_header(pack / wm[k])[0][k] if wm[k] in rewritten or wm[k] != fname else t
+            s_hdr = read_safetensors_header(pack / wm[k])[0][k] if wm[k] in rewritten or wm[k] != fname else t
             if s_hdr["dtype"] != t["dtype"] or s_hdr["shape"] != t["shape"]:
                 raise SystemExit(f"STOP {k} changed")
         total += t["data_offsets"][1] - t["data_offsets"][0]
     for entry in rewritten:  # every kept tensor byte-identical to the pack's
-        a_hdr, a_base = read_header(pack / entry)
-        b_hdr, b_base = read_header(dst / entry)
-        with (pack / entry).open("rb") as fa, (dst / entry).open("rb") as fb:
+        a_hdr, a_base = read_safetensors_header(pack / entry)
+        b_hdr, b_base = read_safetensors_header(part / entry)
+        with (pack / entry).open("rb") as fa, (part / entry).open("rb") as fb:
             for k, t in b_hdr.items():
                 if k == "__metadata__":
                     continue
@@ -882,14 +1044,8 @@ def cmd_assemble(args) -> int:
                 n = t["data_offsets"][1] - t["data_offsets"][0]
                 if hashlib.sha256(fa.read(n)).digest() != hashlib.sha256(fb.read(n)).digest():
                     raise SystemExit(f"STOP {k} bytes differ in {entry}")
-    out_index = dict(src_index)
-    out_index["metadata"] = dict(src_index.get("metadata", {}), total_size=total)
-    out_index["weight_map"] = dict(sorted(new_wm.items()))
-    (dst / "model.safetensors.index.json").write_text(json.dumps(out_index, indent=2))
     cfg = json.loads((pack / "config.json").read_text())
-    cfg, _notes = write_format_records(cfg, pack_headers(dst, new_wm), {"ple_ngram": {"record": marker, "table": ext}},
-                                       args.table)
-    (dst / "config.json").write_text(json.dumps(cfg, indent=2))
+    publish_pack(pack, part, dst, new_wm, cfg, {"ple_ngram": {"record": marker, "table": ext}}, table=args.table)
     where = (f"table beside it: {ext['dir']} ({ext['repo']}, {TABLE_MANIFEST} sha256 {ext['sha256'][:16]})" if ext
              else f"table files {sorted(set(art_idx.values()))[0]}..")
     print(f"ASSEMBLED {dst}: {len(new_wm)} tensors, {total / 1e9:.2f} GB, rewritten {rewritten}, {where}")
@@ -905,9 +1061,9 @@ def cmd_expand(args) -> int:
         )
 
     art, pack, dst = args.artifact, args.pack, args.dst
-    if dst.exists():
-        raise SystemExit(f"STOP {dst} exists")
-    marker = json.loads((art / "ple_ngram_quant.json").read_text())
+    check_pack_dir(dst, src=pack)
+    check_pack_dir(dst, src=art)
+    marker, art_idx, _report = verify_ple_artifact(art)
     fmt = next((f for f in map(fmt_of, FORMAT_KEYS) if f.lut_name == marker["lut"] and f.name == marker["format"]), None)
     if fmt is None or fmt.lut_sha256 != marker["lut_sha256"]:
         raise SystemExit(f"STOP the artifact's row format {marker['format']} / {marker['lut']} is not known here")
@@ -915,14 +1071,12 @@ def cmd_expand(args) -> int:
     cfg = json.loads((pack / "config.json").read_text())
     if any(SHARD_MARK in k for k in wm["weight_map"]) or "ple_ngram_table" not in cfg:
         raise SystemExit("STOP --pack must be a pack whose table lies beside it")
-    dst.mkdir()
-    for p in sorted(pack.iterdir()):
-        if p.is_file() and p.name not in ("config.json", "model.safetensors.index.json"):
-            os.link(p, dst / p.name)
+    part = begin_pack_dir(dst, src=pack)
+    for fname in sorted(set(wm["weight_map"].values())):
+        os.link(pack / fname, part / fname)
     lut = mx.array(fmt.lut.astype(np.float32).reshape(-1))
-    art_idx = json.loads((art / "ple_ngram.index.json").read_text())
     for fname in sorted(set(art_idx.values())):
-        hdr, base = read_header(art / fname)
+        hdr, base = read_safetensors_header(art / fname)
         names = sorted((k for k in hdr if k != "__metadata__"), key=lambda k: hdr[k]["data_offsets"][0])
         out_name, off, new = "bf16-" + fname, 0, {}
         for k in names:
@@ -931,7 +1085,7 @@ def cmd_expand(args) -> int:
             off += n
         hb = json.dumps(new, separators=(",", ":")).encode()
         hb += b" " * ((8 - len(hb) % 8) % 8)
-        with (dst / out_name).open("xb") as f:
+        with (part / out_name).open("xb") as f:
             f.write(struct.pack("<Q", len(hb)) + hb)
             for k in names:
                 rows = hdr[k]["shape"][0]
@@ -954,10 +1108,7 @@ def cmd_expand(args) -> int:
                 wm["weight_map"][k] = out_name
         mx.clear_cache()
         print(f"[expand] {out_name} {off / 1e9:.2f} GB", flush=True)
-    cfg, _notes = write_format_records(cfg, pack_headers(dst, wm["weight_map"]), {"ple_ngram": {"record": None, "origin": marker}})
-    wm["weight_map"] = dict(sorted(wm["weight_map"].items()))
-    (dst / "model.safetensors.index.json").write_text(json.dumps(wm, indent=2))
-    (dst / "config.json").write_text(json.dumps(cfg, indent=2))
+    publish_pack(pack, part, dst, wm["weight_map"], cfg, {"ple_ngram": {"record": None, "origin": marker}})
     print(f"EXPANDED {dst}")
     return 0
 
@@ -998,14 +1149,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--artifact", type=Path, required=True, help="Converted PLE n-gram artifact directory")
     p.add_argument("--dst", type=Path, required=True, help="Destination standalone table directory (must not exist)")
     p.add_argument("--repo", required=True, help="HuggingFace repo ID recorded in ple_ngram_table.json")
+    p = sub.add_parser("verify", help="Verify a standalone PLE table or converted artifact SHA-256s and headers (CPU)")
+    p.add_argument("--table", type=Path, help="Standalone PLE table directory (checks ple_ngram_table.json + shard hashes)")
+    p.add_argument("--artifact", type=Path, help="Converted PLE artifact directory (checks verified marker + shard hashes)")
+    p.add_argument("--expect-sha256", default=None, help=f"With --table: required sha256 of {TABLE_MANIFEST}")
     return ap
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     a = build_parser().parse_args(argv)
     return {"selftest": cmd_selftest, "proxy": cmd_proxy, "convert": cmd_convert, "assemble": cmd_assemble,
-            "expand": cmd_expand,
-            "table": cmd_table}[a.cmd](a)
+            "expand": cmd_expand, "table": cmd_table, "verify": cmd_verify}[a.cmd](a)
 
 
 if __name__ == "__main__":

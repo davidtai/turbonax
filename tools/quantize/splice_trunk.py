@@ -61,10 +61,11 @@ sys.path.insert(0, str(HERE))
 
 import hint_spec  # noqa: E402
 import quantize_hint4l as qh  # noqa: E402
-from format_records import is_mtp_tensor, pack_headers, read_records, write_format_records  # noqa: E402
+from format_records import is_mtp_tensor, read_records  # noqa: E402
 from formats.gpu_lut import RoundForm, round_tensor  # noqa: E402
-from formats.job_memory import admit, read_range, tensor_bill  # noqa: E402
+from formats.job_memory import admit, read_range, read_safetensors_header, tensor_bill  # noqa: E402
 from formats.job_memory import sha256_file as sha256_nocache  # noqa: E402
+from formats.staging import begin_pack_dir, check_pack_dir, publish_pack  # noqa: E402
 
 _DEFAULT_ROUND_TENSOR = round_tensor
 PACK_FILES = ("config.json", "model.safetensors.index.json", "hint4l_report.json")
@@ -95,7 +96,7 @@ class Source:
     def read(self, name: str) -> Tuple[str, List[int], bytes]:
         f = self.root / self.wm[name]
         if f.name not in self.hdrs:
-            self.hdrs[f.name] = qh.read_safetensors_header(f)
+            self.hdrs[f.name] = read_safetensors_header(f)
         hdr, base = self.hdrs[f.name]
         m = hdr[name]
         o0, o1 = m["data_offsets"]
@@ -119,7 +120,7 @@ def write_shard(path: Path, meta: Optional[Dict[str, str]], entries: List[Tuple[
 
 
 def splice_shard(base_file: Path, dst_file: Path, src_root: Path, hessians: Path, damp: float):
-    hdr, off = qh.read_safetensors_header(base_file)
+    hdr, off = read_safetensors_header(base_file)
     meta = hdr.pop("__metadata__", None)
     lin = hint8_linears(hdr)
     if not lin:
@@ -170,8 +171,8 @@ def splice_shard(base_file: Path, dst_file: Path, src_root: Path, hessians: Path
 
 def build(a: argparse.Namespace) -> int:
     t0 = time.time()
-    if a.dst.exists():
-        raise SystemExit(f"{a.dst} exists: never overwritten")
+    check_pack_dir(a.dst, src=a.base)
+    check_pack_dir(a.dst, src=a.src)
     for f in PACK_FILES:
         if not (a.base / f).exists():
             raise SystemExit(f"{a.base}: no {f}")
@@ -182,7 +183,7 @@ def build(a: argparse.Namespace) -> int:
     shards = sorted(set(idx["weight_map"].values()))
     peak = 0
     for sname in shards:
-        hdr_s, _ = qh.read_safetensors_header(a.base / sname)
+        hdr_s, _ = read_safetensors_header(a.base / sname)
         for b in hint8_linears(hdr_s):
             peak = max(peak, tensor_bill(hdr_s[f"{b}.weight"]["shape"], hdr_s[f"{b}.weight"]["shape"][-1]))
     if round_tensor is _DEFAULT_ROUND_TENSOR and not qh.is_gpu_available():
@@ -192,10 +193,7 @@ def build(a: argparse.Namespace) -> int:
             "Subcommands `check`, `donor`, `donor-check`, `layers`, and `layers-check` run on CPU."
         )
     admit(peak + max(os.path.getsize(a.base / sname) for sname in shards), f"splice_trunk build {a.dst}")
-    part = a.dst.with_name(a.dst.name + ".partial")
-    if part.exists():
-        raise SystemExit(f"{part} exists: remove or rename the leftover .partial directory first")
-    part.mkdir(parents=True)
+    part = begin_pack_dir(a.dst, src=a.base)
     rep: List[Dict[str, Any]] = []
     for s in shards:
         _name, r, msg = splice_shard(a.base / s, part / s, a.src, a.hessians, a.gptq_damp)
@@ -213,9 +211,6 @@ def build(a: argparse.Namespace) -> int:
                    "kept": "every tensor but the GPTQ HINT8 linears is the base pack's bytes"},
     })
     cfg["hint4l_quant"]["hint8_rounding"] = summary
-    cfg, _notes = write_format_records(cfg, pack_headers(part, idx["weight_map"]), {"trunk": {"format": "hint8"}})
-    (part / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
-    shutil.copy2(a.base / "model.safetensors.index.json", part / "model.safetensors.index.json")
     report = json.loads((a.base / "hint4l_report.json").read_text())
     by_name = {r["name"]: r for r in rep}
     for t in report.get("tensors", []):
@@ -223,16 +218,7 @@ def build(a: argparse.Namespace) -> int:
             r = by_name[t["name"]]
             t.update({k: r[k] for k in ("rounding", "gptq", "hessian", "sqnr_db", "rel_l2", "worst_row_rel_l2", "codes_changed")})
     report["hint8_rounding"] = summary
-    (part / "hint4l_report.json").write_text(json.dumps(report, indent=2) + "\n")
-    for p in sorted(a.base.iterdir()):
-        if p.name in PACK_FILES or p.name in shards or p.name.endswith(".safetensors"):
-            continue
-        d = part / p.name
-        if p.is_dir():
-            shutil.copytree(p, d, symlinks=True)
-        else:
-            shutil.copy2(p, d, follow_symlinks=False)
-    part.rename(a.dst)
+    publish_pack(a.base, part, a.dst, idx["weight_map"], cfg, {"trunk": {"format": "hint8"}}, report=report)
     print(f"wrote {a.dst}: {summary['gptq']} HINT8 linears GPTQ, {summary['rtn']} RTN {summary['rtn_tensors']} "
           f"({time.time() - t0:.0f} s)", flush=True)
     return 0
@@ -251,7 +237,7 @@ def check(a: argparse.Namespace) -> int:
     same = gptq = 0
     expert_same = 0
     for s in sorted(set(wb.values())):
-        hb[s], hd[s] = qh.read_safetensors_header(a.base / s), qh.read_safetensors_header(a.dst / s)
+        hb[s], hd[s] = read_safetensors_header(a.base / s), read_safetensors_header(a.dst / s)
         if hb[s][0].get("__metadata__") != hd[s][0].get("__metadata__"):
             fails.append(f"{s}: __metadata__ differs from the base's")
     lin = set()
@@ -342,7 +328,7 @@ def bank_names(wm: Dict[str, str], b: str) -> List[str]:
 
 def donor_shard(base_file: Path, dst_file: Path, donors: Dict[str, Path]):
     """One shard of a donor splice: each bank named in donors (bank -> donor pack) takes that donor's tensors."""
-    hdr, off = qh.read_safetensors_header(base_file)
+    hdr, off = read_safetensors_header(base_file)
     meta = hdr.pop("__metadata__", None)
     mine = [b for b in donors if f"{b}.weight" in hdr or b in hdr]
     if not mine:
@@ -387,11 +373,8 @@ def donor(a: argparse.Namespace) -> int:
     """The routed expert banks of --layers taken byte for byte from --donor (another pack of the same model, or the
     BF16 release); every other tensor is the base's bytes; shards without such a bank are hard links."""
     t0 = time.time()
-    if a.dst.exists():
-        raise SystemExit(f"{a.dst} exists: never overwritten")
-    part = a.dst.with_name(a.dst.name + ".partial")
-    if part.exists():
-        raise SystemExit(f"{part} exists: remove or rename the leftover .partial directory first")
+    check_pack_dir(a.dst, src=a.base)
+    check_pack_dir(a.dst, src=a.donor)
     layers = qh._parse_layer_set(a.layers)
     if not layers:
         raise SystemExit("--layers names no layer")
@@ -403,7 +386,7 @@ def donor(a: argparse.Namespace) -> int:
     shards = sorted(set(idx["weight_map"].values()))
     cfg, _changes, _notes = read_records(a.base)
     donor_formats = expert_formats(a.donor, layers)
-    part.mkdir(parents=True)
+    part = begin_pack_dir(a.dst, src=a.base)
     rep: List[Dict[str, Any]] = []
     dropped: List[str] = []
     added: Dict[str, str] = {}
@@ -420,8 +403,6 @@ def donor(a: argparse.Namespace) -> int:
         raise SystemExit(f"spliced {len(rep)} banks, want {len(bases)}")
     wm = {k: v for k, v in idx["weight_map"].items() if k not in set(dropped)}
     wm.update(added)
-    idx["weight_map"] = dict(sorted(wm.items()))
-    (part / "model.safetensors.index.json").write_text(json.dumps(idx, indent=2) + "\n")
     cfg["hint_donor_splice"] = {
         "layers": sorted(layers), "banks": [r["bank"] for r in rep], "donor_dtypes": sorted({r["donor_dtype"] for r in rep}),
         "base": str(a.base), "base_config_sha256": sha256_file(a.base / "config.json"), "donor": str(a.donor),
@@ -429,17 +410,7 @@ def donor(a: argparse.Namespace) -> int:
         "tool": "splice_trunk.py donor", "tool_commit": qh._tool_commit(),
         "kept": "every other tensor is the base's bytes; the MTP head's tensors are kept",
     }
-    cfg, _notes = write_format_records(cfg, pack_headers(part, wm), {"mixed_layers": {li: donor_formats[li] for li in layers}})
-    (part / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
-    for p in sorted(a.base.iterdir()):
-        if p.name in ("config.json", "model.safetensors.index.json") or p.name in shards or p.name.endswith(".safetensors"):
-            continue
-        d = part / p.name
-        if p.is_dir():
-            shutil.copytree(p, d, symlinks=True)
-        else:
-            shutil.copy2(p, d, follow_symlinks=False)
-    part.rename(a.dst)
+    publish_pack(a.base, part, a.dst, wm, cfg, {"mixed_layers": {li: donor_formats[li] for li in layers}})
     print(f"wrote {a.dst}: {len(rep)} expert banks of layers {a.layers} from {a.donor} ({time.time() - t0:.0f} s)", flush=True)
     return 0
 
@@ -537,13 +508,11 @@ def layers_splice(a: argparse.Namespace) -> int:
     plan names, byte for byte from that format's pack (all of them GPTQ from the same Hessians); every other tensor, the
     MTP head's included, the base's bytes. The plugin decodes each layer's banks by their own dtypes."""
     t0 = time.time()
-    if a.dst.exists():
-        raise SystemExit(f"{a.dst} exists: never overwritten")
-    part = a.dst.with_name(a.dst.name + ".partial")
-    if part.exists():
-        raise SystemExit(f"{part} exists: remove or rename the leftover .partial directory first")
+    check_pack_dir(a.dst, src=a.base)
     plan = json.loads(a.plan.read_text())["layers"]
     packs = {k: Path(v) for k, v in (x.split("=", 1) for x in a.pack)}
+    for p_dir in packs.values():
+        check_pack_dir(a.dst, src=p_dir)
     if not getattr(a, "pack_name", None):
         raise SystemExit("--pack-name is required: the spliced pack's marker names it (the base's name would be stale)")
     src_of = {"base": hessian_source_sha(a.base), **{k: hessian_source_sha(v) for k, v in packs.items()}}
@@ -556,7 +525,7 @@ def layers_splice(a: argparse.Namespace) -> int:
     donors = layer_donors(plan, packs, a.base, bases)
     cfg, _changes, _notes = read_records(a.base)
     shards = sorted(set(idx["weight_map"].values()))
-    part.mkdir(parents=True)
+    part = begin_pack_dir(a.dst, src=a.base)
     rep: List[Dict[str, Any]] = []
     dropped: List[str] = []
     added: Dict[str, str] = {}
@@ -573,8 +542,6 @@ def layers_splice(a: argparse.Namespace) -> int:
         raise SystemExit(f"spliced {len(rep)} banks, want {len(donors)}")
     wm = {k: v for k, v in idx["weight_map"].items() if k not in set(dropped)}
     wm.update(added)
-    idx["weight_map"] = dict(sorted(wm.items()))
-    (part / "model.safetensors.index.json").write_text(json.dumps(idx, indent=2) + "\n")
     bpw = float(np.mean([FMT_BPW[LAYER_FORMATS[plan[str(li)]]] for li in sorted(layers)]))
     base_name = cfg.get("hint4l_quant", {}).get("pack_name")
     cfg.setdefault("hint4l_quant", {})["pack_name"] = a.pack_name
@@ -590,17 +557,7 @@ def layers_splice(a: argparse.Namespace) -> int:
                 "head's tensors are kept",
     }
     spliced = {li: LAYER_FORMATS[plan[str(li)]] for li in {qh._layer_idx_of(b) for b in donors}}
-    cfg, _notes = write_format_records(cfg, pack_headers(part, wm), {"mixed_layers": spliced})
-    (part / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
-    for p in sorted(a.base.iterdir()):
-        if p.name in ("config.json", "model.safetensors.index.json") or p.name in shards or p.name.endswith(".safetensors"):
-            continue
-        d = part / p.name
-        if p.is_dir():
-            shutil.copytree(p, d, symlinks=True)
-        else:
-            shutil.copy2(p, d, follow_symlinks=False)
-    part.rename(a.dst)
+    publish_pack(a.base, part, a.dst, wm, cfg, {"mixed_layers": spliced})
     print(f"wrote {a.dst}: {len(rep)} expert banks from {len(set(donors.values()))} donor packs, expert bpw {bpw:.4f} "
           f"({time.time() - t0:.0f} s)", flush=True)
     return 0

@@ -34,6 +34,7 @@ sys.path.insert(0, str(HERE))
 from formats import trellis as tr  # noqa: E402
 from formats.block_lut import HINT4_LUT_G16  # noqa: E402
 from formats.formula_lut import HINT_V2_TABLES  # noqa: E402
+from formats.staging import atomic_write_text  # noqa: E402
 
 
 def hadamard_256(x: np.ndarray) -> np.ndarray:
@@ -245,7 +246,7 @@ def main() -> int:
         out[name] = (bpw, round(val, 2))
         print(f"{name:34s} | {bpw:6.4f} bpw | {val:6.2f} dB", flush=True)
     if args.json:
-        args.json.write_text(json.dumps(out, indent=2) + "\n")
+        atomic_write_text(args.json, json.dumps(out, indent=2) + "\n")
     return 0
 
 
