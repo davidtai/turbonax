@@ -27,7 +27,6 @@ VALID_BITS = (2, 3, 4, 5, 6)
 Headers = Dict[str, Dict[str, Any]]
 
 
-# ---------------------------------------------------------------------------------------------------------------
 # Format and layout names
 
 
@@ -127,7 +126,6 @@ def is_mtp_tensor(name: str) -> bool:
     return "mtp." in name
 
 
-# ---------------------------------------------------------------------------------------------------------------
 # HINT v2 records
 
 
@@ -245,7 +243,6 @@ def stored_record(cfg: Dict[str, Any], scope: str, tensors: Sequence[str]) -> Di
     return {k: copy.deepcopy(v) for k, v in rec.items() if k != "emit_as_hint8"}
 
 
-# ---------------------------------------------------------------------------------------------------------------
 # Headers
 
 
@@ -314,7 +311,6 @@ def _bank_problem(headers: Headers, base: str, fmt: str) -> Optional[str]:
     return None
 
 
-# ---------------------------------------------------------------------------------------------------------------
 # The records
 
 
@@ -457,7 +453,6 @@ def _counts(headers: Headers, banks: Dict[str, List[str]]) -> Dict[str, int]:
     return out
 
 
-# ---------------------------------------------------------------------------------------------------------------
 # The n-gram table
 
 
@@ -539,7 +534,6 @@ def _write_ngram(cfg: Dict[str, Any], headers: Headers, new: Dict[str, Any], tab
     return []
 
 
-# ---------------------------------------------------------------------------------------------------------------
 # The owner
 
 
