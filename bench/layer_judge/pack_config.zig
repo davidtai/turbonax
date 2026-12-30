@@ -56,6 +56,7 @@ pub const LayerMode = enum {
     gdn,
     attn,
     verify,
+    prompt,
 
     pub fn name(self: LayerMode) []const u8 {
         return @tagName(self);
@@ -65,6 +66,7 @@ pub const LayerMode = enum {
         if (std.mem.eql(u8, s, "gdn")) return .gdn;
         if (std.mem.eql(u8, s, "attn")) return .attn;
         if (std.mem.eql(u8, s, "verify")) return .verify;
+        if (std.mem.eql(u8, s, "prompt")) return .prompt;
         return error.InvalidJudgeMode;
     }
 };
@@ -263,10 +265,14 @@ pub const JudgeConfig = struct {
             try std.fmt.parseInt(u32, std.mem.span(ms), 10)
         else if (mode == .verify)
             4
+        else if (mode == .prompt)
+            512
         else
             1;
         if (mode == .verify) {
             if (verify_m != 2 and verify_m != 4 and verify_m != 8) return error.UnsupportedVerifyRowCount;
+        } else if (mode == .prompt) {
+            if (verify_m != 512 and verify_m != 4096) return error.UnsupportedPromptRowCount;
         } else if (verify_m != 1) {
             return error.InvalidRowCountForM1Mode;
         }
@@ -279,7 +285,7 @@ pub const JudgeConfig = struct {
         const allow_ident = envFlag("JUDGE_ALLOW_IDENTICAL");
 
         const use_gdn_1disp = (mode == .gdn) and !gdn_2disp;
-        const use_mid_in_s2 = (mode != .verify) and (pack == .hint8) and !mid_unfused;
+        const use_mid_in_s2 = (mode == .gdn or mode == .attn) and (pack == .hint8) and !mid_unfused;
 
         var extra_rows: ExtraRowSet = .{};
         if (std.c.getenv("JUDGE_EXTRA_ROWS")) |raw_rows| {
@@ -297,6 +303,7 @@ pub const JudgeConfig = struct {
             .gdn => &Role.ALL,
             .attn => &Role.ATTN_ALL,
             .verify => &Role.VERIFY_ALL,
+            .prompt => &.{},
         };
 
         var roles_override: ?RoleSet = null;
@@ -356,6 +363,7 @@ pub const JudgeConfig = struct {
             .gdn => &Role.ALL,
             .attn => &Role.ATTN_ALL,
             .verify => &Role.VERIFY_ALL,
+            .prompt => &.{},
         };
         for (list) |x| {
             if (x == r) return true;
