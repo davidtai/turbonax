@@ -265,13 +265,48 @@ def sweep_only_sketch():
     by_dir = refusal(argparse.Namespace(**base, rounding="gptq", sketch=Path("sketch-dir")))
     by_mem = refusal(argparse.Namespace(**base, rounding="gptq", sketch=None), mem=True)
     by_yaqa = refusal(argparse.Namespace(**base, rounding="yaqa", sketch=None))
+    by_no_h = refusal(argparse.Namespace(**base, no_hessians=True))
+    by_exp_g16b = refusal(argparse.Namespace(**base, expert_format="hint4l-g16b"))
+    by_trk_g16b = refusal(argparse.Namespace(**base, trunk_format="hint4l-g16b"))
     plain = qh.round_settings(argparse.Namespace(**base, rounding="gptq", sketch=None))[4] is None
     sketched_default = qh.round_settings(argparse.Namespace(fast=False, cd_iters=None, rounding="gptq",
                                                             sketch=Path("sketch-dir")), in_memory_sketch=True)[4] == 2
-    ok = by_dir and by_mem and by_yaqa and plain and sketched_default
-    case("sweep-only-sketch", ok, f"refused by name: --rounding gptq --sketch {by_dir}, in-memory sketch store {by_mem}, "
-         f"--rounding yaqa {by_yaqa}; without a sketch: None {plain}; a sketch without the switch: cd_iters 2 "
-         f"{sketched_default}")
+    ok = (by_dir and by_mem and by_yaqa and by_no_h and by_exp_g16b and by_trk_g16b
+          and plain and sketched_default)
+    case("sweep-only-sketch", ok,
+         f"refused by name: --sketch {by_dir}, in-memory {by_mem}, yaqa {by_yaqa}, --no-hessians {by_no_h}, "
+         f"expert=hint4l-g16b {by_exp_g16b}, trunk=hint4l-g16b {by_trk_g16b}; plain {plain}; default {sketched_default}")
+
+
+def options_guards():
+    import argparse
+
+    import quantize_hint4l as qh
+
+    # F1: hint4l-g16-m6 removed from argparse choices.
+    m6_refused = False
+    try:
+        qh.build_parser().parse_args(["--expert-format", "hint4l-g16-m6"])
+    except SystemExit as e:
+        m6_refused = e.code != 0
+
+    # F1/F5: --lut-npy refused unless expert_format == hint4l-g16-m8, before any file is read.
+    lut_non_m8_refused = False
+    try:
+        qh.convert_settings(argparse.Namespace(
+            expert_format="hint4l-g16", lut_npy=Path("/nonexistent/lut.npy"), no_hessians=True,
+        ))
+    except ValueError as e:
+        lut_non_m8_refused = "--lut-npy" in str(e)
+
+    # Positive control: --lut-npy accepted with hint4l-g16-m8 (no file read inside convert_settings).
+    m8_ok = qh.convert_settings(argparse.Namespace(
+        expert_format="hint4l-g16-m8", lut_npy=Path("/nonexistent/lut.npy"), no_hessians=True,
+    ))["lut_npy"] == Path("/nonexistent/lut.npy")
+
+    ok = m6_refused and lut_non_m8_refused and m8_ok
+    case("options-guards", ok,
+         f"m6 refused {m6_refused}, --lut-npy with hint4l-g16 refused {lut_non_m8_refused}, m8 accepted {m8_ok}")
 
 
 def sweep_only_gpu():
@@ -326,7 +361,7 @@ def records():
 
 
 CASES = {"factor-cpu": factor_cpu, "factor-gpu": factor_gpu, "missing-h": missing_h, "expert-dtype": expert_dtype,
-         "forward": forward, "records": records,
+         "forward": forward, "records": records, "options-guards": options_guards,
          "hint8-actorder": hint8_actorder, "sweep-only-cpu": sweep_only_cpu, "sweep-only-gpu": sweep_only_gpu,
          "sweep-only-sketch": sweep_only_sketch}
 
