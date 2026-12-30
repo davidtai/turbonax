@@ -148,7 +148,10 @@ def test_f1b_convert_staging_and_atomic_commit() -> None:
                 raise RuntimeError("injected shard 2 failure")
             return real_one(*args, **kwargs)
 
-        with mock.patch.object(qh, "_convert_one_shard", side_effect=boom):
+        with (
+            mock.patch.object(qh, "admit", return_value=None),
+            mock.patch.object(qh, "_convert_one_shard", side_effect=boom),
+        ):
             try:
                 qh.convert(_convert_ns(src, dst_fail))
                 raise AssertionError("expected injected failure")
@@ -159,7 +162,8 @@ def test_f1b_convert_staging_and_atomic_commit() -> None:
 
         # Clean run commits atomically from .partial -> dst
         dst_ok = root / "dst_ok"
-        qh.convert(_convert_ns(src, dst_ok))
+        with mock.patch.object(qh, "admit", return_value=None):
+            qh.convert(_convert_ns(src, dst_ok))
         assert dst_ok.is_dir()
         assert not (root / "dst_ok.partial").exists()
         for req in ("config.json", "model.safetensors.index.json", "hint4l_report.json", "tokenizer.json"):
