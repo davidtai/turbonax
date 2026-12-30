@@ -162,10 +162,9 @@ struct Bf16InlineFwht256ActLoader {
             o = metal::simd_shuffle_xor(v14, lb); v14 = hi ? (o - v14) : (v14 + o);
             o = metal::simd_shuffle_xor(v15, lb); v15 = hi ? (o - v15) : (v15 + o);
         };
-        sh16(1u);
-        sh16(2u);
-        sh16(4u);
-        sh16(8u);
+        // Not unrolled: consecutive launches of a layer share the GPU's instruction cache.
+#pragma clang loop unroll(disable)
+        for (ushort lb = 1u; lb <= 8u; lb <<= 1u) sh16(lb);
 
         // Preserve exact BF16 rounding point (`x_rot` intermediate buffer in `GdnRotAndAbCore`).
         x0_f = float4(float(bfloat(v0 * 0.0625f)),  float(bfloat(v1 * 0.0625f)),  float(bfloat(v2 * 0.0625f)),  float(bfloat(v3 * 0.0625f)));

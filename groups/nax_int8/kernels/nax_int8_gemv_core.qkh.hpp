@@ -558,17 +558,21 @@ struct NaxInt8GemvCore {
                         pk_n1 = WeightLoader::load_gemv_pack(b, n_safe, blk + 3, lk, nb, K);
                         ws_n1 = WeightLoader::load_gemv_scale(b, n_safe, blk + 3, N);
                     }
-                    {
-                        const int k = blk * (int)FG + lk * 16;
+                    // One copy of decode and dot product for both blocks of the pair. It must not be
+                    // unrolled: consecutive launches of a layer share the GPU's instruction cache, so
+                    // a second copy makes the next kernel slower. The loads above stay straight line.
+#pragma clang loop unroll(disable)
+                    for (int pi = 0; pi < 2; ++pi) {
+                        if (blk + pi >= nb) break;
+                        Pack16 pk = pk_c0;
+                        float ws = ws_c0;
+                        if (pi != 0) {
+                            pk = pk_c1;
+                            ws = ws_c1;
+                        }
                         float4 w0, w1, w2, w3;
-                        WeightLoader::decode_gemv_pack(pk_c0, w0, w1, w2, w3);
-                        accum_all(k, w0, w1, w2, w3, ws_c0);
-                    }
-                    if (blk + 1 < nb) {
-                        const int k1 = (blk + 1) * (int)FG + lk * 16;
-                        float4 w0, w1, w2, w3;
-                        WeightLoader::decode_gemv_pack(pk_c1, w0, w1, w2, w3);
-                        accum_all(k1, w0, w1, w2, w3, ws_c1);
+                        WeightLoader::decode_gemv_pack(pk, w0, w1, w2, w3);
+                        accum_all((blk + pi) * (int)FG + lk * 16, w0, w1, w2, w3, ws);
                     }
                     pk_c0 = pk_n0;
                     pk_c1 = pk_n1;

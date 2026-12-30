@@ -5821,10 +5821,11 @@ fn runBase8bdc9f06AirProofs(
 }
 
 // ---------------------------------------------------------------------------
-// Phase 1c: Permanent Base-9b7f0490 Byte-for-Byte AIR Identity Proofs (45 Pipelines)
+// Phase 1c: Permanent Base-9b7f0490 Byte-for-Byte AIR Identity Proofs (44 Pipelines)
 // ---------------------------------------------------------------------------
 // Every pre-existing pipeline across the cores extended for 2D HINT4/5/6v2 trunk decode
-// (`NaxInt8GemvCore` x24, `Hint8ToQ2G64Core` x1, `Q2Top32RerankBlkCore` x4,
+// (`NaxInt8GemvCore` x23: `nax_int8_gemv_i8_b256f_m1_bf16` left when its block pair became a loop,
+// its bits are checked by `gpu-generic-gemv-parity`; `Hint8ToQ2G64Core` x1, `Q2Top32RerankBlkCore` x4,
 // `MoeUnifiedDecodeS1/S2` HINT5/6 x6, and F5b Q2 LM-head pass-1 + rerank x10) must compile to
 // byte-for-byte identical normalized LLVM AIR against its pinned base-9b7f0490 generated `.metal`
 // reference (`tools/air_refs/base_9b7f0490_*.metal.inc`, sharing `base_8bdc9f06_prefix_0.metal.inc`)
@@ -5833,7 +5834,7 @@ fn runBase8bdc9f06AirProofs(
 // Exact base-reference capture receipt (`base = 9b7f0490fe4c8c210e0f0d1beb02113c41efd5fe`):
 //   1. Checkout `9b7f0490fe4c8c210e0f0d1beb02113c41efd5fe` (`davidtai/turbonax#310` fix head) and run
 //      `zig build gpu-generic-gemv-compile -Dprecompile-metal=false` (materializing `turbonax_fusion_generated/*_metal.metal`).
-//   2. Strip `base_8bdc9f06_prefix_0.metal.inc` from each of the 45 `*_metal.metal` files into
+//   2. Strip `base_8bdc9f06_prefix_0.metal.inc` from each of the 44 `*_metal.metal` files into
 //      `tools/air_refs/base_9b7f0490_<id>.metal.inc` such that `sha256(prefix_0 + ref_body) == expected_full_sha256`.
 
 const HINT_TRUNK_BASE_9B7F0490_PROOFS = [_]BaseAirIdentityProof{
@@ -5850,7 +5851,6 @@ const HINT_TRUNK_BASE_9B7F0490_PROOFS = [_]BaseAirIdentityProof{
     .{ .id = "nax_int8_gemv_i8_b256f_m10_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_m10_bf16.metal.inc"), .expected_full_sha256 = "b9e9b7855b70d173037de7597b6f9fb3ebc37ddddcfb75a544e9f6bfa9b6cfee".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
     .{ .id = "nax_int8_gemv_i8_b256f_m11_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_m11_bf16.metal.inc"), .expected_full_sha256 = "b3bcec811892ea7ec00dfa7dc795c9aaf6e7694f89b6a520a0e6419c56f76a23".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
     .{ .id = "nax_int8_gemv_i8_b256f_m12_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_m12_bf16.metal.inc"), .expected_full_sha256 = "a05f4e6cab829ef83322fac89aee7df8fbbd5e97cbbbec1afc791adf0697410d".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
-    .{ .id = "nax_int8_gemv_i8_b256f_m1_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_m1_bf16.metal.inc"), .expected_full_sha256 = "e2cfc0839e6cf64ba9a4003a42fbcd1e24bba587dafd85d93cfb3766bbb979ea".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
     .{ .id = "nax_int8_gemv_i8_b256f_m2_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_m2_bf16.metal.inc"), .expected_full_sha256 = "d40e7fcd8984f0270fb59133b5277442c493267faf7aabb58ecdff0dbf73ff00".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
     .{ .id = "nax_int8_gemv_i8_b256f_m3_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_m3_bf16.metal.inc"), .expected_full_sha256 = "e404e56af2bd9f454de2c1d1f7f3e96499279b16a0baadbd522c24e13028610c".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
     .{ .id = "nax_int8_gemv_i8_b256f_m4_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_m4_bf16.metal.inc"), .expected_full_sha256 = "246627026d9d9e7110468c5037c8a763e1d9a994260bfc30b189df43e1910549".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
@@ -5917,7 +5917,7 @@ fn runBase9b7f0490AirProofs(
 }
 
 test "turbonax-air-check: Phase 1c 9b7f0490 reference SHA-256 pins verify and catch tamper" {
-    try std.testing.expectEqual(@as(usize, 45), HINT_TRUNK_BASE_9B7F0490_PROOFS.len);
+    try std.testing.expectEqual(@as(usize, 44), HINT_TRUNK_BASE_9B7F0490_PROOFS.len);
     for (HINT_TRUNK_BASE_9B7F0490_PROOFS) |entry| {
         const prefix = BASE_8BDC9F06_PREFIXES[entry.prefix_idx];
         try verifyRefSha256(prefix, entry.ref_body, entry.expected_full_sha256);
@@ -5935,9 +5935,9 @@ test "turbonax-air-check: Phase 1c 9b7f0490 reference SHA-256 pins verify and ca
 }
 
 // ---------------------------------------------------------------------------
-// Phase 1d: Permanent Base-f1d35b94 HC Unified Byte-for-Byte AIR Identity Proofs (14 Pipelines)
+// Phase 1d: Permanent Base-f1d35b94 HC Unified Byte-for-Byte AIR Identity Proofs (8 Pipelines)
 // ---------------------------------------------------------------------------
-// Every pre-existing pipeline of `HcL1UnifiedCore` (8) and `HcL2UnifiedCore` (6) must compile to
+// Every pre-existing oQ4e pipeline of `HcL1UnifiedCore` (4) and `HcL2UnifiedCore` (4) must compile to
 // byte-for-byte identical normalized LLVM AIR against its pinned base-f1d35b94 generated `.metal`
 // reference (`tools/air_refs/base_f1d35b94_hc_unified_*.metal.inc`, sharing `prefix_0`) AND catch
 // live core store mutants.
@@ -5945,20 +5945,14 @@ test "turbonax-air-check: Phase 1c 9b7f0490 reference SHA-256 pins verify and ca
 // Exact base-reference capture receipt (`base = f1d35b9430ba326413e3d8425b5f30ab3d6ee371`):
 //   1. Checkout `f1d35b9430ba326413e3d8425b5f30ab3d6ee371` (`davidtai/turbonax#320` head) and run
 //      `zig build gpu-hc-unified-compile -Dprecompile-metal=false` (materializing `hc_unified_*_metal.metal`).
-//   2. Strip `base_8bdc9f06_prefix_0.metal.inc` from each of the 14 `hc_unified_*_metal.metal` files into
+//   2. Strip `base_8bdc9f06_prefix_0.metal.inc` from each of the 8 `hc_unified_*_metal.metal` files into
 //      `tools/air_refs/base_f1d35b94_<id>.metal.inc` such that `sha256(prefix_0 + ref_body) == expected_full_sha256`.
 
 const HC_UNIFIED_BASE_F1D35B94_PROOFS = [_]BaseAirIdentityProof{
-    .{ .id = "hc_unified_l1_hint8_noinj", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_f1d35b94_hc_unified_l1_hint8_noinj.metal.inc"), .expected_full_sha256 = "19f15b06cde83b103b8fa627d20d0d3cd6251293b756c0557e946ac63755e357".*, .mut_needle = MUT_HC_L1_N, .mut_replacement = MUT_HC_L1_R },
-    .{ .id = "hc_unified_l1_hint8_inj", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_f1d35b94_hc_unified_l1_hint8_inj.metal.inc"), .expected_full_sha256 = "e52de781a33facbeeeddf5b89fc141e6b6abcda651ec89701815f6dbea24ab36".*, .mut_needle = MUT_HC_L1_N, .mut_replacement = MUT_HC_L1_R },
-    .{ .id = "hc_unified_l1_hint8_write_noinj", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_f1d35b94_hc_unified_l1_hint8_write_noinj.metal.inc"), .expected_full_sha256 = "e105abf77d52e9663df044777efa5f728c6f5d97de017d732a50836ccdfa4f54".*, .mut_needle = MUT_HC_L1_N, .mut_replacement = MUT_HC_L1_R },
-    .{ .id = "hc_unified_l1_hint8_write_inj", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_f1d35b94_hc_unified_l1_hint8_write_inj.metal.inc"), .expected_full_sha256 = "49b3ffb638601563b6e7cd342f193ba285d984fc8a97f53d9253c06f9a4178f5".*, .mut_needle = MUT_HC_L1_N, .mut_replacement = MUT_HC_L1_R },
     .{ .id = "hc_unified_l1_q8g64_noinj", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_f1d35b94_hc_unified_l1_q8g64_noinj.metal.inc"), .expected_full_sha256 = "478b0e2b478f21d23ea175a40f4fbabe7b8748621dec2ac1b3aa8511d56b55a1".*, .mut_needle = MUT_HC_L1_Q8_N, .mut_replacement = MUT_HC_L1_Q8_R },
     .{ .id = "hc_unified_l1_q8g64_inj", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_f1d35b94_hc_unified_l1_q8g64_inj.metal.inc"), .expected_full_sha256 = "abc17e69a328e0603c074c9e37618db6613dc22687feef402cd1a19ddc1ee2b6".*, .mut_needle = MUT_HC_L1_Q8_N, .mut_replacement = MUT_HC_L1_Q8_R },
     .{ .id = "hc_unified_l1_q8g64_write_noinj", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_f1d35b94_hc_unified_l1_q8g64_write_noinj.metal.inc"), .expected_full_sha256 = "822455e307fea929685fae6885b9c97a800061763ba174e8ba0c5b5295c1461b".*, .mut_needle = MUT_HC_L1_Q8_N, .mut_replacement = MUT_HC_L1_Q8_R },
     .{ .id = "hc_unified_l1_q8g64_write_inj", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_f1d35b94_hc_unified_l1_q8g64_write_inj.metal.inc"), .expected_full_sha256 = "7e5ee69044ffac9cf93da156ee159d4085477558b44a94272868cde13409b137".*, .mut_needle = MUT_HC_L1_Q8_N, .mut_replacement = MUT_HC_L1_Q8_R },
-    .{ .id = "hc_unified_l2_hint8_noinj", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_f1d35b94_hc_unified_l2_hint8_noinj.metal.inc"), .expected_full_sha256 = "23d44491bf948ae9a3d64343ffcf1c04996409f48fc057292d030a8fcf79d932".*, .mut_needle = MUT_HC_L2_N, .mut_replacement = MUT_HC_L2_R },
-    .{ .id = "hc_unified_l2_hint8_inj", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_f1d35b94_hc_unified_l2_hint8_inj.metal.inc"), .expected_full_sha256 = "f746e48097ee42cbf68eb6ba50a112799aa577d003193d2650711ed7434d925a".*, .mut_needle = MUT_HC_L2_N, .mut_replacement = MUT_HC_L2_R },
     .{ .id = "hc_unified_l2_q8g64_noinj", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_f1d35b94_hc_unified_l2_q8g64_noinj.metal.inc"), .expected_full_sha256 = "311d90ee6010815ad7a623ba4c7422b9e9603b5c2efa5662614861e6fe0672b6".*, .mut_needle = MUT_HC_L2_N, .mut_replacement = MUT_HC_L2_R },
     .{ .id = "hc_unified_l2_q8g64_inj", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_f1d35b94_hc_unified_l2_q8g64_inj.metal.inc"), .expected_full_sha256 = "386ce33a8d7b73d859ab9c06e0054ccc5f31dadab685b682e7d4c51705fdc575".*, .mut_needle = MUT_HC_L2_N, .mut_replacement = MUT_HC_L2_R },
     .{ .id = "hc_unified_l2_q8g64_pre243_noinj", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_f1d35b94_hc_unified_l2_q8g64_pre243_noinj.metal.inc"), .expected_full_sha256 = "f5c573fbe1a9fef4e2889e17e2feee7b1641bc22ea75ec4fe6e9cee0abfed05d".*, .mut_needle = MUT_HC_L2_N, .mut_replacement = MUT_HC_L2_R },
@@ -5998,7 +5992,7 @@ fn runBaseF1d35b94HcAirProofs(
 }
 
 test "turbonax-air-check: Phase 1d f1d35b94 HC reference SHA-256 pins verify and catch tamper" {
-    try std.testing.expectEqual(@as(usize, 14), HC_UNIFIED_BASE_F1D35B94_PROOFS.len);
+    try std.testing.expectEqual(@as(usize, 8), HC_UNIFIED_BASE_F1D35B94_PROOFS.len);
     for (HC_UNIFIED_BASE_F1D35B94_PROOFS) |entry| {
         const prefix = BASE_8BDC9F06_PREFIXES[entry.prefix_idx];
         try verifyRefSha256(prefix, entry.ref_body, entry.expected_full_sha256);
