@@ -290,6 +290,23 @@ struct Stage2Hint6v2S16D16WeightHook {
 #endif
 };
 
+struct Stage2Hint3v2S16D16WeightHook {
+    typedef Stage2HintV2PlaneWeightHook<3u> Impl;
+    QS_STATIC_CONSTEXPR bool uses_tgp_b = Impl::uses_tgp_b;
+    QS_STATIC_CONSTEXPR int kBK = Impl::kBK;
+    QS_STATIC_CONSTEXPR bool kMs8Bit = Impl::kMs8Bit;
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void unpack_tile(
+        QS_CONST_REF(Bindings) b, threadgroup int8_t* wb,
+        size_t r0, size_t r1, size_t r2, size_t r3, ulong m0, ulong m1, ulong m2, ulong m3,
+        uint r_local, uint c_in_row, int g, int hk, int k_in
+    ) {
+        Impl::unpack_tile(b, wb, r0, r1, r2, r3, m0, m1, m2, m3, r_local, c_in_row, g, hk, k_in);
+    }
+#endif
+};
+
 /// Swappable Stage-2 tile-height & weight-source policy hooks (`L187` BM=32 / SUB_N=2, `L213` BM=64 / SUB_N=1).
 struct Stage2Bm32PolicyHook {
     QS_STATIC_CONSTEXPR int kBM = 32;
@@ -373,6 +390,20 @@ struct Stage2Bm64Hint6v2S16D16PolicyHook {
     QS_STATIC_CONSTEXPR int kBMIn = TNX_COOP_S2_BM_IN;
     QS_STATIC_CONSTEXPR int kSubN = kBMIn / kBM;
     typedef Stage2Hint6v2S16D16WeightHook weight_t;
+};
+
+struct Stage2Bm32Hint3v2S16D16PolicyHook {
+    QS_STATIC_CONSTEXPR int kBM = 32;
+    QS_STATIC_CONSTEXPR int kBMIn = TNX_COOP_S2_BM_IN;
+    QS_STATIC_CONSTEXPR int kSubN = kBMIn / kBM;
+    typedef Stage2Hint3v2S16D16WeightHook weight_t;
+};
+
+struct Stage2Bm64Hint3v2S16D16PolicyHook {
+    QS_STATIC_CONSTEXPR int kBM = 64;
+    QS_STATIC_CONSTEXPR int kBMIn = TNX_COOP_S2_BM_IN;
+    QS_STATIC_CONSTEXPR int kSubN = kBMIn / kBM;
+    typedef Stage2Hint3v2S16D16WeightHook weight_t;
 };
 
 /// Input loader for Coop Stage-2 DET5 B256 (`act_q, w_dn, act_s, ws_dn, tiles, tcount, order, scores`).

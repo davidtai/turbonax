@@ -112,6 +112,21 @@ struct Hint6v2S16D16UnpackLoader {
 #endif
 };
 
+struct Hint3v2S16D16UnpackLoader {
+    typedef HintV2PlaneUnpackLoader<3u> Impl;
+    typedef Impl::Plane Plane;
+    QS_STATIC_CONSTEXPR bool kMs8Bit = Impl::kMs8Bit;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = Impl::kBits;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_u8 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uchar loadMScaleU8(QS_CONST_REF(Bindings) b, size_t idx16) {
+        return Impl::loadMScaleU8(b, idx16);
+    }
+#endif
+};
+
 struct Hint4v2UnpackStore {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_i8 apply(qs_i8 v, QS_CONST_REF(CtxT) ctx) {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Fail-closed `op_contract` dispatcher for HINTv2 (16s x 16d: HINT4/HINT5/HINT6) G16 -> INT8 Unpack
+//! Fail-closed `op_contract` dispatcher for HINTv2 (16s x 16d: HINT3/HINT4/HINT5/HINT6) G16 -> INT8 Unpack
 //! (HINT4v2 `S1: 5121..63488`, `S2: 7169..63488`, capped by `graphs.COOP_B256_MAX_M`, paired with
 //! `encodeMoeCoopStage1DirectB256` / `encodeMoeCoopStage2Det5B256`).
 //!
@@ -56,6 +56,12 @@ pub const UNPACK_HINT6_S16D16_BUNDLE: qs.KernelBundle = .{
     .math_mode = fusion_gen.nax_int8_hint6v2_s16d16_unpack_g16_i8_metal_math_mode,
 };
 
+pub const UNPACK_HINT3_S16D16_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint3v2_s16d16_unpack_g16_i8_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint3v2_s16d16_unpack_g16_i8_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint3v2_s16d16_unpack_g16_i8_metal_math_mode,
+};
+
 pub fn hint4v2UnpackBundle(fmt: HintPromptFormat) op_contract.Error!qs.KernelBundle {
     return switch (fmt) {
         .hint4l => error.InvalidDType,
@@ -63,6 +69,7 @@ pub fn hint4v2UnpackBundle(fmt: HintPromptFormat) op_contract.Error!qs.KernelBun
         .hint4v2_s16d16 => UNPACK_S16D16_BUNDLE,
         .hint5v2_s16d16 => UNPACK_HINT5_S16D16_BUNDLE,
         .hint6v2_s16d16 => UNPACK_HINT6_S16D16_BUNDLE,
+        .hint3v2_s16d16 => UNPACK_HINT3_S16D16_BUNDLE,
     };
 }
 
@@ -187,6 +194,7 @@ pub const HINT4V2_UNPACK_CONTRACT: op_contract.OpContract(Hint4v2UnpackArg, disp
         UNPACK_S16D16_BUNDLE.fn_name_z,
         UNPACK_HINT5_S16D16_BUNDLE.fn_name_z,
         UNPACK_HINT6_S16D16_BUNDLE.fn_name_z,
+        UNPACK_HINT3_S16D16_BUNDLE.fn_name_z,
     } }),
     .dims = validateHint4v2UnpackDims,
 };
@@ -251,6 +259,7 @@ pub fn encodeHint4v2UnpackWithPso(
             graphs.graph_nax_int8_hint2v2_g8m5_unpack_g16_i8.single,
             graphs.graph_nax_int8_hint5v2_s16d16_unpack_g16_i8.single,
             graphs.graph_nax_int8_hint6v2_s16d16_unpack_g16_i8.single,
+            graphs.graph_nax_int8_hint3v2_s16d16_unpack_g16_i8.single,
         }) |r| {
             if (paramsSlot(r) != paramsSlot(root_s16)) @compileError("hint unpack params slot mismatch");
             for ([_][]const u8{ "w_pack", "m_scales", "q_out" }) |nm| {
@@ -403,10 +412,10 @@ test "hint4v2_unpack: s16d16 contract accepts valid shapes and refuses mismatche
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f_2d_bad_m, .{ .format = .hint4v2_s16d16, .total_rows = 2048, .k_dim = k }));
 
-    // Served HINT2v2, HINT5v2 & HINT6v2 prompt widths accept exact `K*B/8` width and refuse wrong width
-    // and misaligned `w_pack`/`m_scales` (including HINT2's 4 B `m_scales` accept / 2 B `m_scales` refuse)
-    // on the live `HINT4V2_UNPACK_CONTRACT`.
-    for ([_]HintPromptFormat{ .hint2v2_g8m5, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
+    // Served HINT2v2, HINT3v2, HINT5v2 & HINT6v2 prompt widths accept exact `K*B/8` width and refuse wrong
+    // width and misaligned `w_pack`/`m_scales` (including HINT2's 4 B `m_scales` accept / 2 B `m_scales`
+    // refuse) on the live `HINT4V2_UNPACK_CONTRACT`.
+    for ([_]HintPromptFormat{ .hint2v2_g8m5, .hint3v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
         try hint4l_moe_hybrid.requireServedPromptFormatDispatch(fmt);
         const w_cols: usize = fmt.weightBytesPerRow(k);
         const ms_cols: usize = fmt.msLastDim(k);

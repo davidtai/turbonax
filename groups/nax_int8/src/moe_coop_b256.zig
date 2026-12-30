@@ -716,6 +716,7 @@ pub const COOP_STAGE1_HINT4L_KO32_CONTRACT: op_contract.OpContract(CoopStage1Hin
         fusion_gen.nax_int8_moe_coop_stage1_hint4v2_s16d16_ko32_f2_b256_bf16_metal_fn,
         fusion_gen.nax_int8_moe_coop_stage1_hint5v2_s16d16_ko32_f2_b256_bf16_metal_fn,
         fusion_gen.nax_int8_moe_coop_stage1_hint6v2_s16d16_ko32_f2_b256_bf16_metal_fn,
+        fusion_gen.nax_int8_moe_coop_stage1_hint3v2_s16d16_ko32_f2_b256_bf16_metal_fn,
     } }),
     .dims = validateCoopStage1Hint4lDims,
 };
@@ -728,6 +729,7 @@ pub const COOP_STAGE1_HINT4L_KO64_CONTRACT: op_contract.OpContract(CoopStage1Hin
         fusion_gen.nax_int8_moe_coop_stage1_hint4v2_s16d16_ko64_f1_b256_bf16_metal_fn,
         fusion_gen.nax_int8_moe_coop_stage1_hint5v2_s16d16_ko64_f1_b256_bf16_metal_fn,
         fusion_gen.nax_int8_moe_coop_stage1_hint6v2_s16d16_ko64_f1_b256_bf16_metal_fn,
+        fusion_gen.nax_int8_moe_coop_stage1_hint3v2_s16d16_ko64_f1_b256_bf16_metal_fn,
     } }),
     .dims = validateCoopStage1Hint4lDims,
 };
@@ -794,6 +796,18 @@ pub const COOP_STAGE1_HINT6V2_S16D16_KO64_BUNDLE: qs.KernelBundle = .{
     .math_mode = fusion_gen.nax_int8_moe_coop_stage1_hint6v2_s16d16_ko64_f1_b256_bf16_metal_math_mode,
 };
 
+pub const COOP_STAGE1_HINT3V2_S16D16_KO32_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_moe_coop_stage1_hint3v2_s16d16_ko32_f2_b256_bf16_metal_fn,
+    .msl_source = fusion_gen.nax_int8_moe_coop_stage1_hint3v2_s16d16_ko32_f2_b256_bf16_metal_msl,
+    .math_mode = fusion_gen.nax_int8_moe_coop_stage1_hint3v2_s16d16_ko32_f2_b256_bf16_metal_math_mode,
+};
+
+pub const COOP_STAGE1_HINT3V2_S16D16_KO64_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_moe_coop_stage1_hint3v2_s16d16_ko64_f1_b256_bf16_metal_fn,
+    .msl_source = fusion_gen.nax_int8_moe_coop_stage1_hint3v2_s16d16_ko64_f1_b256_bf16_metal_msl,
+    .math_mode = fusion_gen.nax_int8_moe_coop_stage1_hint3v2_s16d16_ko64_f1_b256_bf16_metal_math_mode,
+};
+
 pub fn stage1Hint4Bundle(fmt: HintPromptFormat, variant: Stage1Hint4lVariant) qs.KernelBundle {
     return switch (fmt) {
         .hint4l => switch (variant) {
@@ -815,6 +829,10 @@ pub fn stage1Hint4Bundle(fmt: HintPromptFormat, variant: Stage1Hint4lVariant) qs
         .hint6v2_s16d16 => switch (variant) {
             .ko32_f2 => COOP_STAGE1_HINT6V2_S16D16_KO32_BUNDLE,
             .ko64_f1 => COOP_STAGE1_HINT6V2_S16D16_KO64_BUNDLE,
+        },
+        .hint3v2_s16d16 => switch (variant) {
+            .ko32_f2 => COOP_STAGE1_HINT3V2_S16D16_KO32_BUNDLE,
+            .ko64_f1 => COOP_STAGE1_HINT3V2_S16D16_KO64_BUNDLE,
         },
     };
 }
@@ -872,6 +890,8 @@ pub fn encodeMoeCoopStage1Hint4lB256VariantWithPso(
             graphs.graph_nax_int8_moe_coop_stage1_hint5v2_s16d16_ko64_f1_b256_bf16.single,
             graphs.graph_nax_int8_moe_coop_stage1_hint6v2_s16d16_ko32_f2_b256_bf16.single,
             graphs.graph_nax_int8_moe_coop_stage1_hint6v2_s16d16_ko64_f1_b256_bf16.single,
+            graphs.graph_nax_int8_moe_coop_stage1_hint3v2_s16d16_ko32_f2_b256_bf16.single,
+            graphs.graph_nax_int8_moe_coop_stage1_hint3v2_s16d16_ko64_f1_b256_bf16.single,
         };
         for (roots) |r| {
             if (paramsSlot(r) != paramsSlot(root)) @compileError("Stage-1 HINT4 params slot mismatch");
@@ -1370,6 +1390,8 @@ pub const COOP_STAGE2_DET5_HINT4L_CONTRACT: op_contract.OpContract(CoopStage2Det
         fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint5v2_s16d16_bm64_metal_fn,
         fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint6v2_s16d16_bm32_metal_fn,
         fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint6v2_s16d16_bm64_metal_fn,
+        fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint3v2_s16d16_bm32_metal_fn,
+        fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint3v2_s16d16_bm64_metal_fn,
     } }),
     .dims = validateCoopStage2Hint4lDims,
 };
@@ -1434,6 +1456,18 @@ pub const COOP_STAGE2_HINT6V2_S16D16_BM64_BUNDLE: qs.KernelBundle = .{
     .math_mode = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint6v2_s16d16_bm64_metal_math_mode,
 };
 
+pub const COOP_STAGE2_HINT3V2_S16D16_BM32_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint3v2_s16d16_bm32_metal_fn,
+    .msl_source = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint3v2_s16d16_bm32_metal_msl,
+    .math_mode = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint3v2_s16d16_bm32_metal_math_mode,
+};
+
+pub const COOP_STAGE2_HINT3V2_S16D16_BM64_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint3v2_s16d16_bm64_metal_fn,
+    .msl_source = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint3v2_s16d16_bm64_metal_msl,
+    .math_mode = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint3v2_s16d16_bm64_metal_math_mode,
+};
+
 pub fn stage2Hint4Bundle(fmt: HintPromptFormat, variant: Stage2BmVariant) qs.KernelBundle {
     return switch (fmt) {
         .hint4l => switch (variant) {
@@ -1455,6 +1489,10 @@ pub fn stage2Hint4Bundle(fmt: HintPromptFormat, variant: Stage2BmVariant) qs.Ker
         .hint6v2_s16d16 => switch (variant) {
             .bm32 => COOP_STAGE2_HINT6V2_S16D16_BM32_BUNDLE,
             .bm64 => COOP_STAGE2_HINT6V2_S16D16_BM64_BUNDLE,
+        },
+        .hint3v2_s16d16 => switch (variant) {
+            .bm32 => COOP_STAGE2_HINT3V2_S16D16_BM32_BUNDLE,
+            .bm64 => COOP_STAGE2_HINT3V2_S16D16_BM64_BUNDLE,
         },
     };
 }
@@ -1519,6 +1557,8 @@ pub fn encodeMoeCoopStage2Det5Hint4lB256WithPso(
             graphs.graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint5v2_s16d16_bm64.single,
             graphs.graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint6v2_s16d16_bm32.single,
             graphs.graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint6v2_s16d16_bm64.single,
+            graphs.graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint3v2_s16d16_bm32.single,
+            graphs.graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint3v2_s16d16_bm64.single,
         };
         for (roots) |r| {
             if (paramsSlot(r) != paramsSlot(root)) @compileError("Stage-2 HINT4 params slot mismatch");
@@ -1980,10 +2020,10 @@ test "host: Coop Stage-1 HINT4L inline contract accepts min/max bounds and refus
         bad_s16_ws.set(.ws_gu, makeFacts(&.{ 2, 2 * INTER_DIM, S1_KG }, .float32, 5, 2));
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE1_HINT4L_CONTRACT, .metal, &bad_s16_ws, .hint4v2_s16d16));
 
-        // Served HINT2v2, HINT5v2 & HINT6v2 prompt widths accept exact `K*B/8` width and refuse wrong width
-        // and misaligned `w_gu_pack`/`ms_gu` (including HINT2's 4 B `ms_gu` accept / 2 B `ms_gu` refuse)
+        // Served HINT2v2, HINT3v2, HINT5v2 & HINT6v2 prompt widths accept exact `K*B/8` width and refuse wrong
+        // width and misaligned `w_gu_pack`/`ms_gu` (including HINT2's 4 B `ms_gu` accept / 2 B `ms_gu` refuse)
         // on both KO32 and KO64 contracts.
-        for ([_]HintPromptFormat{ .hint2v2_g8m5, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
+        for ([_]HintPromptFormat{ .hint2v2_g8m5, .hint3v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
             try hint4l_moe_hybrid.requireServedPromptFormatDispatch(fmt);
             const wb: usize = fmt.weightBytesPerRow(K_DIM);
             const mb: usize = fmt.msLastDim(K_DIM);
@@ -2161,10 +2201,10 @@ test "host: Coop Stage-2 DET5 HINT4L inline contract accepts min/max bounds for 
             bad_s16_ms.set(.ms_dn, makeFacts(&.{ 2, K_DIM, INTER_DIM / 16 }, .uint8, 3, 8));
             try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE2_DET5_HINT4L_CONTRACT, .metal, &bad_s16_ms, m_s16));
 
-            // Served HINT2v2, HINT5v2 & HINT6v2 prompt widths accept exact `K*B/8` width and refuse wrong width
-            // and misaligned `w_dn_pack`/`ms_dn` (including HINT2's 4 B `ms_dn` accept / 2 B `ms_dn` refuse)
-            // on the live `COOP_STAGE2_DET5_HINT4L_CONTRACT`.
-            for ([_]HintPromptFormat{ .hint2v2_g8m5, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
+            // Served HINT2v2, HINT3v2, HINT5v2 & HINT6v2 prompt widths accept exact `K*B/8` width and refuse
+            // wrong width and misaligned `w_dn_pack`/`ms_dn` (including HINT2's 4 B `ms_dn` accept / 2 B
+            // `ms_dn` refuse) on the live `COOP_STAGE2_DET5_HINT4L_CONTRACT`.
+            for ([_]HintPromptFormat{ .hint2v2_g8m5, .hint3v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
                 const m_fmt: Stage2Hint4Meta = .{ .variant = variant, .format = fmt };
                 const wb: usize = fmt.weightBytesPerRow(INTER_DIM);
                 const mb: usize = fmt.msLastDim(INTER_DIM);

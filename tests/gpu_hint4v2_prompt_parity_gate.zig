@@ -62,6 +62,7 @@ fn isNaxMetal(ctx: *qs.Context) bool {
 // and for HINT2 (`b=2, G8, 4s x 8d`, `101c56a3`) via `HINT2V2_TABLE.table().astype(np.int8).tobytes()`.
 
 const DECODER_301_HINT2_BYTES = @embedFile("testdata/hint2v2_301_decode_packed.bin");
+const DECODER_301_HINT3_BYTES = @embedFile("testdata/hint3v2_301_decode_packed.bin");
 const DECODER_301_HINT4_BYTES = @embedFile("testdata/hint4v2_301_decode_packed.bin");
 const DECODER_301_HINT5_BYTES = @embedFile("testdata/hint5v2_301_decode_packed.bin");
 const DECODER_301_HINT6_BYTES = @embedFile("testdata/hint6v2_301_decode_packed.bin");
@@ -82,11 +83,13 @@ const PACKED_301_HINT2_BYTES = @embedFile("testdata/hint2v2_301_packed_golden.bi
 const PACKED_301_HINT2_SHA256 = "e945d5985989ac1e873aed97edcf3a9f7968a003e1bbfaeafc091343bc3cd7e3";
 
 const DECODER_301_HINT2_SHA256 = "e69cecb6748a8ff712b2b0082796c9d27fe0e279f5e1baf8e787066a50cac90f";
+const DECODER_301_HINT3_SHA256 = "3f50b2d71d453c717425d89ba359994a26c35f06d37eb0a9af24d373fd011cd5";
 const DECODER_301_HINT4_SHA256 = "0e7a84528fea7ce9a4a66a2f9001367d61b5b54fcf74aed8bb216321232f629e";
 const DECODER_301_HINT5_SHA256 = "a50643c4eff5a3370f5ec71e71a6bb5d84c75056feb6d39565285c9edb389c49";
 const DECODER_301_HINT6_SHA256 = "f1d4fe8d38b5f297f87ab8d6604bcb7e40060e5a5776946ec65fb16e0a86b8b5";
 
 const DECODER_301_HINT2_I8: *const [128]i8 = @ptrCast(DECODER_301_HINT2_BYTES);
+const DECODER_301_HINT3_I8: *const [2048]i8 = @ptrCast(DECODER_301_HINT3_BYTES);
 const DECODER_301_HINT4_I8: *const [4096]i8 = @ptrCast(DECODER_301_HINT4_BYTES);
 const DECODER_301_HINT5_I8: *const [8192]i8 = @ptrCast(DECODER_301_HINT5_BYTES);
 const DECODER_301_HINT6_I8: *const [16384]i8 = @ptrCast(DECODER_301_HINT6_BYTES);
@@ -96,6 +99,7 @@ const ALL_V2_PROMPT_FMTS = [_]hyb.HintPromptFormat{
     .hint4v2_s16d16,
     .hint5v2_s16d16,
     .hint6v2_s16d16,
+    .hint3v2_s16d16,
 };
 
 const H4L_LUT_G16 = [256]f64{
@@ -125,7 +129,7 @@ fn numSels(fmt: hyb.HintPromptFormat) usize {
     return switch (fmt) {
         .hint2v2_g8m5 => 32,
         .hint4l => 16,
-        .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => 256,
+        .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => 256,
     };
 }
 
@@ -144,7 +148,15 @@ fn cpuHintLevelI8(fmt: hyb.HintPromptFormat, sel: usize, code: usize) i8 {
         .hint4v2_s16d16 => DECODER_301_HINT4_I8[(sel & 0xFF) * 16 + (code & 0xF)],
         .hint5v2_s16d16 => DECODER_301_HINT5_I8[(sel & 0xFF) * 32 + (code & 0x1F)],
         .hint6v2_s16d16 => DECODER_301_HINT6_I8[(sel & 0xFF) * 64 + (code & 0x3F)],
+        .hint3v2_s16d16 => DECODER_301_HINT3_I8[(sel & 0xFF) * 8 + (code & 0x7)],
     };
+}
+
+/// Byte and shift of weight `j` (0..255) in a pair-interleaved 2-bit plane
+/// (`tools/quantize/formats/block_lut.py:250-273`): the HINT3 low plane and the HINT6 high plane.
+fn pairInterleaved2b(j: usize) struct { byte: usize, sh: u3 } {
+    const l = j & 15;
+    return .{ .byte = (j >> 4) * 4 + (((l >> 3) & 1) | (((l >> 2) & 1) << 1)), .sh = @intCast((l & 3) * 2) };
 }
 
 fn cpuHintLevelF64(fmt: hyb.HintPromptFormat, sel: usize, code: usize) f64 {
@@ -172,7 +184,7 @@ fn writePackedMScale(fmt: hyb.HintPromptFormat, ms_row: []u8, k: usize, sel: u8)
                 ms_row[hi_idx] &= ~bit_mask;
             }
         },
-        .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => {
+        .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => {
             ms_row[k / 16] = sel;
         },
         .hint4l => unreachable,
@@ -191,7 +203,7 @@ fn readPackedMScale(fmt: hyb.HintPromptFormat, ms_row: []const u8, k: usize) usi
             const hi_bit: u8 = (ms_row[blk_off + 16 + (g8 >> 3)] >> @intCast(g8 & 7)) & 1;
             break :blk2 @as(usize, lo_nib | (hi_bit << 4));
         },
-        .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => ms_row[k / 16],
+        .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => ms_row[k / 16],
         .hint4l => unreachable,
     };
 }
@@ -210,6 +222,15 @@ fn writePackedCode(fmt: hyb.HintPromptFormat, w_row: []u8, k: usize, code: u8) v
         const sh: u3 = @intCast((l & 3) * 2);
         const idx = blk_off + sub * 4 + byte_off;
         w_row[idx] = (w_row[idx] & ~(@as(u8, 3) << sh)) | ((code & 3) << sh);
+        return;
+    }
+    if (fmt == .hint3v2_s16d16) {
+        const lo = pairInterleaved2b(j);
+        const lo2_idx = blk_off + lo.byte;
+        w_row[lo2_idx] = (w_row[lo2_idx] & ~(@as(u8, 3) << lo.sh)) | ((code & 3) << lo.sh);
+        const sign_idx = blk_off + 64 + (j >> 3);
+        const sign_sh: u3 = @intCast(j & 7);
+        w_row[sign_idx] = (w_row[sign_idx] & ~(@as(u8, 1) << sign_sh)) | (((code >> 2) & 1) << sign_sh);
         return;
     }
     const lo_idx = blk_off + (j >> 1);
@@ -231,14 +252,11 @@ fn writePackedCode(fmt: hyb.HintPromptFormat, w_row: []u8, k: usize, code: u8) v
             }
         },
         .hint6v2_s16d16 => {
-            const sub = j >> 4;
-            const l = j & 15;
-            const byte_off = ((l >> 3) & 1) | (((l >> 2) & 1) << 1);
-            const sh: u3 = @intCast((l & 3) * 2);
-            const hi_idx = blk_off + 128 + sub * 4 + byte_off;
-            w_row[hi_idx] = (w_row[hi_idx] & ~(@as(u8, 3) << sh)) | (((code >> 4) & 3) << sh);
+            const hi = pairInterleaved2b(j);
+            const hi_idx = blk_off + 128 + hi.byte;
+            w_row[hi_idx] = (w_row[hi_idx] & ~(@as(u8, 3) << hi.sh)) | (((code >> 4) & 3) << hi.sh);
         },
-        .hint2v2_g8m5 => unreachable,
+        .hint2v2_g8m5, .hint3v2_s16d16 => unreachable,
     }
 }
 
@@ -255,20 +273,22 @@ fn readPackedCode(fmt: hyb.HintPromptFormat, w_row: []const u8, k: usize) u8 {
         const sh: u3 = @intCast((l & 3) * 2);
         return (w_row[blk_off + sub * 4 + byte_off] >> sh) & 3;
     }
+    if (fmt == .hint3v2_s16d16) {
+        const lo = pairInterleaved2b(j);
+        const sign = (w_row[blk_off + 64 + (j >> 3)] >> @intCast(j & 7)) & 1;
+        return ((w_row[blk_off + lo.byte] >> lo.sh) & 3) | (sign << 2);
+    }
     const lo_byte = w_row[blk_off + (j >> 1)];
     const lo_nib: u8 = if ((j & 1) == 0) (lo_byte & 0xF) else (lo_byte >> 4);
     return switch (fmt) {
         .hint4l, .hint4v2_s16d16 => lo_nib,
         .hint5v2_s16d16 => lo_nib | (((w_row[blk_off + 128 + (j >> 3)] >> @intCast(j & 7)) & 1) << 4),
         .hint6v2_s16d16 => blk6: {
-            const sub = j >> 4;
-            const l = j & 15;
-            const byte_off = ((l >> 3) & 1) | (((l >> 2) & 1) << 1);
-            const sh: u3 = @intCast((l & 3) * 2);
-            const hi2 = (w_row[blk_off + 128 + sub * 4 + byte_off] >> sh) & 3;
+            const hi = pairInterleaved2b(j);
+            const hi2 = (w_row[blk_off + 128 + hi.byte] >> hi.sh) & 3;
             break :blk6 lo_nib | (hi2 << 4);
         },
-        .hint2v2_g8m5 => unreachable,
+        .hint2v2_g8m5, .hint3v2_s16d16 => unreachable,
     };
 }
 
@@ -346,9 +366,10 @@ const cpuHalfBitsShiftTableF64 = @import("hint_v2_oracle_f64.zig").cpuHalfBitsSh
 
 // ── Host Exact-Level Expression Tests (Pinned vs `#301` `decode_packed` + f64 `table()`) ──
 
-test "hint4v2 prompt parity: HINT2/4/5/6 f64 table() + f32 FMA == #301 decode_packed int8 levels + signed-zero counts" {
+test "hint4v2 prompt parity: HINT2/3/4/5/6 f64 table() + f32 FMA == #301 decode_packed int8 levels + signed-zero counts" {
     try verifySha256Hex(DECODER_301_HINT2_BYTES, DECODER_301_HINT2_SHA256);
     try verifySha256Hex(PACKED_301_HINT2_BYTES, PACKED_301_HINT2_SHA256);
+    try verifySha256Hex(DECODER_301_HINT3_BYTES, DECODER_301_HINT3_SHA256);
     try verifySha256Hex(DECODER_301_HINT4_BYTES, DECODER_301_HINT4_SHA256);
     try verifySha256Hex(DECODER_301_HINT5_BYTES, DECODER_301_HINT5_SHA256);
     try verifySha256Hex(DECODER_301_HINT6_BYTES, DECODER_301_HINT6_SHA256);
@@ -368,6 +389,7 @@ test "hint4v2 prompt parity: HINT2/4/5/6 f64 table() + f32 FMA == #301 decode_pa
     };
     const specs = [_]WidthSpec{
         .{ .fmt = .hint2v2_g8m5, .bits = 2, .step = 1792, .off = 1536, .n_scale = 4, .n_shift = 8, .b_off = 3, .dm_bp = 44, .k_scale = 0x1.77b426p+15, .k_shift = 0x1.623c24p+2, .expected_neg_zeros = 0 },
+        .{ .fmt = .hint3v2_s16d16, .bits = 3, .step = 672, .off = 320, .n_scale = 16, .n_shift = 16, .b_off = 10, .dm_bp = 26, .k_scale = 0x1.9225a0p+14, .k_shift = 0x1.be8cfap+0, .expected_neg_zeros = 9 },
         .{ .fmt = .hint4v2_s16d16, .bits = 4, .step = 384, .off = 192, .n_scale = 16, .n_shift = 16, .b_off = 13, .dm_bp = 18, .k_scale = 0x1.0f06b0p+14, .k_shift = 0x1.4a1c1ep+0, .expected_neg_zeros = 16 },
         .{ .fmt = .hint5v2_s16d16, .bits = 5, .step = 212, .off = 80, .n_scale = 16, .n_shift = 16, .b_off = 17, .dm_bp = 12, .k_scale = 0x1.7e9caap+13, .k_shift = 0x1.cfb9c8p-1, .expected_neg_zeros = 36 },
         .{ .fmt = .hint6v2_s16d16, .bits = 6, .step = 104, .off = 40, .n_scale = 16, .n_shift = 16, .b_off = 18, .dm_bp = 8, .k_scale = 0x1.7f7e50p+13, .k_shift = 0x1.4099bap-1, .expected_neg_zeros = 75 },
@@ -442,21 +464,25 @@ const TestPromptShim = struct {
         hyb.COLD_S1_HINT2_G8M5_BUNDLE.fn_name_z,
         hyb.COLD_S1_HINT5_S16D16_BUNDLE.fn_name_z,
         hyb.COLD_S1_HINT6_S16D16_BUNDLE.fn_name_z,
+        hyb.COLD_S1_HINT3_S16D16_BUNDLE.fn_name_z,
     });
     const HOT_S1_C = makeContract(&.{
         hyb.HOT_S1_HINT2_G8M5_BUNDLE.fn_name_z,
         hyb.HOT_S1_HINT5_S16D16_BUNDLE.fn_name_z,
         hyb.HOT_S1_HINT6_S16D16_BUNDLE.fn_name_z,
+        hyb.HOT_S1_HINT3_S16D16_BUNDLE.fn_name_z,
     });
     const COLD_S2_C = makeContract(&.{
         hyb.COLD_S2_HINT2_G8M5_BUNDLE.fn_name_z,
         hyb.COLD_S2_HINT5_S16D16_BUNDLE.fn_name_z,
         hyb.COLD_S2_HINT6_S16D16_BUNDLE.fn_name_z,
+        hyb.COLD_S2_HINT3_S16D16_BUNDLE.fn_name_z,
     });
     const HOT_S2_C = makeContract(&.{
         hyb.HOT_S2_HINT2_G8M5_BUNDLE.fn_name_z,
         hyb.HOT_S2_HINT5_S16D16_BUNDLE.fn_name_z,
         hyb.HOT_S2_HINT6_S16D16_BUNDLE.fn_name_z,
+        hyb.HOT_S2_HINT3_S16D16_BUNDLE.fn_name_z,
     });
     const COOP_S1_C = makeContract(&.{
         coop.COOP_STAGE1_HINT2V2_G8M5_KO32_BUNDLE.fn_name_z,
@@ -465,6 +491,8 @@ const TestPromptShim = struct {
         coop.COOP_STAGE1_HINT5V2_S16D16_KO64_BUNDLE.fn_name_z,
         coop.COOP_STAGE1_HINT6V2_S16D16_KO32_BUNDLE.fn_name_z,
         coop.COOP_STAGE1_HINT6V2_S16D16_KO64_BUNDLE.fn_name_z,
+        coop.COOP_STAGE1_HINT3V2_S16D16_KO32_BUNDLE.fn_name_z,
+        coop.COOP_STAGE1_HINT3V2_S16D16_KO64_BUNDLE.fn_name_z,
     });
     const COOP_S2_C = makeContract(&.{
         coop.COOP_STAGE2_HINT2V2_G8M5_BM32_BUNDLE.fn_name_z,
@@ -473,11 +501,14 @@ const TestPromptShim = struct {
         coop.COOP_STAGE2_HINT5V2_S16D16_BM64_BUNDLE.fn_name_z,
         coop.COOP_STAGE2_HINT6V2_S16D16_BM32_BUNDLE.fn_name_z,
         coop.COOP_STAGE2_HINT6V2_S16D16_BM64_BUNDLE.fn_name_z,
+        coop.COOP_STAGE2_HINT3V2_S16D16_BM32_BUNDLE.fn_name_z,
+        coop.COOP_STAGE2_HINT3V2_S16D16_BM64_BUNDLE.fn_name_z,
     });
     const UNPACK_C = makeContract(&.{
         nax_int8.hint4v2_unpack.UNPACK_HINT2_G8M5_BUNDLE.fn_name_z,
         nax_int8.hint4v2_unpack.UNPACK_HINT5_S16D16_BUNDLE.fn_name_z,
         nax_int8.hint4v2_unpack.UNPACK_HINT6_S16D16_BUNDLE.fn_name_z,
+        nax_int8.hint4v2_unpack.UNPACK_HINT3_S16D16_BUNDLE.fn_name_z,
     });
 
     fn ticketFor(comptime contract: *const oc.OpContract(Arg, Route, Meta, Dims), out: qs.Tensor) !oc.DispatchTicket {
@@ -1404,6 +1435,31 @@ fn compileOneLevelMutant(
             \\        if (s > 398000.0f && d > 8.7f && (p.lo.x & 0xFu) == 15u && (p.hi & 3u) == 1u) w0.x -= 1.0f;
             ,
         },
+        .hint3v2_s16d16 => .{
+            .needle =
+            \\        const uint4 t23 = (uint4(p.lo) >> uint4(8u, 10u, 12u, 14u)) & 0x00030003u;
+            \\        const uint su = uint(p.hi);
+            \\        const uint s01 = su | (su << 12u);
+            \\        const uint s23 = (su >> 8u) | (su << 4u);
+            \\        const uint4 sg01 = (uint4(s01) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+            \\        const uint4 sg23 = (uint4(s23) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+            \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
+            \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
+            \\        w0 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01))), s, d));
+            ,
+            .patch =
+            \\        const uint4 t23 = (uint4(p.lo) >> uint4(8u, 10u, 12u, 14u)) & 0x00030003u;
+            \\        const uint su = uint(p.hi);
+            \\        const uint s01 = su | (su << 12u);
+            \\        const uint s23 = (su >> 8u) | (su << 4u);
+            \\        const uint4 sg01 = (uint4(s01) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+            \\        const uint4 sg23 = (uint4(s23) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+            \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
+            \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
+            \\        w0 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01))), s, d));
+            \\        if (s > 630000.0f && d > 24.0f && (p.lo & 3u) == 3u && (p.hi & 1u) == 0u) w0.x -= 1.0f;
+            ,
+        },
         .hint4l => return error.InvalidFormat,
     };
     const pos = std.mem.indexOf(u8, src, spec.needle) orelse return error.MutantNeedleNotFound;
@@ -1458,6 +1514,18 @@ fn compileSelectorSwapMutant(
             .replacement =
             \\        constexpr float kScale = 0x1.7f7e50p+13f;
             \\        constexpr float kShift = 0x1.4099bap-1f;
+            \\        s = float(((sel >> 4u) & 0xFu) + kBOff) * kScale;
+            ,
+        },
+        .hint3v2_s16d16 => .{
+            .needle =
+            \\        constexpr float kScale = 0x1.9225a0p+14f;
+            \\        constexpr float kShift = 0x1.be8cfap+0f;
+            \\        s = float((sel & 0xFu) + kBOff) * kScale;
+            ,
+            .replacement =
+            \\        constexpr float kScale = 0x1.9225a0p+14f;
+            \\        constexpr float kShift = 0x1.be8cfap+0f;
             \\        s = float(((sel >> 4u) & 0xFu) + kBOff) * kScale;
             ,
         },
@@ -2516,7 +2584,7 @@ test "hint4v2 prompt parity: S2 cancelling-sum order + all -0.0 row + half-cance
 
     const act_row = act.slice(u16)[ex0_row * INTER ..][0..INTER];
 
-    for ([_]hyb.HintPromptFormat{ .hint4l, .hint2v2_g8m5, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
+    for ([_]hyb.HintPromptFormat{ .hint4l, .hint2v2_g8m5, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
         const w_row_b = rowBytes(fmt, INTER);
         var w2 = try allocGuarded(&ctx, &.{ E_FULL, S2_N, @intCast(w_row_b) }, .uint8, false);
         defer w2.deinit();
@@ -2530,6 +2598,7 @@ test "hint4v2 prompt parity: S2 cancelling-sum order + all -0.0 row + half-cance
             .hint4v2_s16d16 => 24,
             .hint5v2_s16d16 => 1,
             .hint6v2_s16d16 => 46,
+            .hint3v2_s16d16 => 130,
         };
         const pos_w: u8 = switch (fmt) {
             .hint4l => 8,
@@ -2537,6 +2606,7 @@ test "hint4v2 prompt parity: S2 cancelling-sum order + all -0.0 row + half-cance
             .hint4v2_s16d16 => 2,
             .hint5v2_s16d16 => 6,
             .hint6v2_s16d16 => 4,
+            .hint3v2_s16d16 => 0, // +8
         };
         const neg_c: u8 = switch (fmt) {
             .hint4l => 7, // -4
@@ -2544,17 +2614,24 @@ test "hint4v2 prompt parity: S2 cancelling-sum order + all -0.0 row + half-cance
             .hint4v2_s16d16 => 1, // -4
             .hint5v2_s16d16 => 3, // -4
             .hint6v2_s16d16 => 1, // -4
+            .hint3v2_s16d16 => 4, // -4
         };
-        const w_mag: f32 = if (fmt == .hint2v2_g8m5) 16.0 else 4.0;
-        const x_big: f32 = 16777216.0 / w_mag;
-        const x_unit: f32 = 1.0 / w_mag;
+        // HINT2 has no negative code matching +16 on sel=14 (negated via x[12]);
+        // HINT3 has no selector with both +4 and -4, so its positive level is +8 with half the input.
+        const pos_val: f32 = switch (fmt) {
+            .hint2v2_g8m5 => 16.0,
+            .hint3v2_s16d16 => 8.0,
+            else => 4.0,
+        };
+        const x_big: f32 = 16777216.0 / pos_val;
+        const x_unit: f32 = 1.0 / pos_val;
         act_row[0] = f32ToBf16Bits(x_big);
         act_row[4] = f32ToBf16Bits(x_unit);
         act_row[8] = f32ToBf16Bits(x_unit);
-        act_row[12] = f32ToBf16Bits(if (fmt == .hint2v2_g8m5) -x_big else x_big);
-        try std.testing.expectEqual(@as(f64, w_mag), cpuHintLevelF64(fmt, sel, pos_w));
+        act_row[12] = f32ToBf16Bits(if (fmt == .hint2v2_g8m5) -x_big else 4194304.0);
+        try std.testing.expectEqual(@as(f64, pos_val), cpuHintLevelF64(fmt, sel, pos_w));
         if (fmt != .hint2v2_g8m5) {
-            try std.testing.expectEqual(@as(f64, -w_mag), cpuHintLevelF64(fmt, sel, neg_c));
+            try std.testing.expectEqual(@as(f64, -4.0), cpuHintLevelF64(fmt, sel, neg_c));
         }
 
         @memset(w2.slice(u8), 0);
@@ -2626,6 +2703,7 @@ test "hint4v2 prompt parity: S2 cancelling-sum order + all -0.0 row + half-cance
         // before `+ 0.0f` canonicalization) AND non-zero (`+64`) pairs verified against `#301`'s tables.
         const zspecs = [_]ZeroSpec{
             .{ .fmt = .hint2v2_g8m5, .has_neg0 = false, .neg0_sel = 0, .neg0_code = 0, .nz_sel = 17, .nz_code = 1 },
+            .{ .fmt = .hint3v2_s16d16, .has_neg0 = true, .neg0_sel = 96, .neg0_code = 0, .nz_sel = 157, .nz_code = 2 },
             .{ .fmt = .hint4v2_s16d16, .has_neg0 = true, .neg0_sel = 6, .neg0_code = 2, .nz_sel = 24, .nz_code = 7 },
             .{ .fmt = .hint5v2_s16d16, .has_neg0 = true, .neg0_sel = 3, .neg0_code = 4, .nz_sel = 5, .nz_code = 15 },
             .{ .fmt = .hint6v2_s16d16, .has_neg0 = true, .neg0_sel = 1, .neg0_code = 6, .nz_sel = 46, .nz_code = 24 },
@@ -3680,7 +3758,8 @@ test "hint4v2 prompt parity: UnpackG16 HINT4/5/6 s16d16 0-ULP + 4096/8192/16384 
         const nc = numCodes(fmt);
         const n_sel = numSels(fmt);
         const swap_min: usize = if (fmt == .hint2v2_g8m5) 20 else 100;
-        const max_code: usize = (nc / 2) - 1; // 1 / 7 / 15 / 31 (+127 at sel={31,255})
+        const chunks_per_sel = @max(1, nc / 16); // 1 for HINT3 (each code twice) and HINT4, 2 for HINT5, 4 for HINT6
+        const max_code: usize = (nc / 2) - 1; // 1 / 3 / 7 / 15 / 31 (+127 at sel={31,255})
 
         for (Shapes, 0..) |sh, s_idx| {
             const rows: usize = sh.rows;
@@ -3720,9 +3799,8 @@ test "hint4v2 prompt parity: UnpackG16 HINT4/5/6 s16d16 0-ULP + 4096/8192/16384 
                         }
                     }
                 } else {
-                    const chunks_per_sel = nc / 16; // 1 for HINT4, 2 for HINT5, 4 for HINT6
-                    // Plant ALL 4096 / 8192 / 16384 (sel, code) pairs across `256 * chunks_per_sel` chunks16,
-                    // with `max_code` (7/15/31) explicitly at element 0 of `sel=255`'s first chunk for the 1-level mutant!
+                    // Plant ALL 2048 / 4096 / 8192 / 16384 (sel, code) pairs across `256 * chunks_per_sel` chunks16,
+                    // with `max_code` (3/7/15/31) explicitly at element 0 of `sel=255`'s first chunk for the 1-level mutant!
                     const max_chunks = rows * (k / 16);
                     try std.testing.expect(max_chunks >= 256 * chunks_per_sel);
                     for (0..256) |sel| {
@@ -4086,8 +4164,8 @@ test "hint4v2 prompt parity: regime borders 511/512, 2048/2049, 5120/5121, 7168/
     const oc = qs.op_contract;
     const fmt = hyb.HintPromptFormat.hint4v2_s16d16;
 
-    // 0. Single-owner prompt picker (`selectHintPromptPath`) across all served HINT2/4/5/6v2 borders
-    //    (HINT2/5/6 use HINT4v2's borders as starting values, borders not measured yet) and out-of-domain bounds,
+    // 0. Single-owner prompt picker (`selectHintPromptPath`) across all served HINT2/3/4/5/6v2 borders
+    //    (HINT2/3/5/6 use HINT4v2's borders as starting values, borders not measured yet) and out-of-domain bounds,
     //    PLUS fail-closed `error.UnservedPromptWidth` when `served_expert_prompt = false`.
     for (ALL_V2_PROMPT_FMTS) |f_v2| {
         for ([_]hyb.HintPromptStage{ .stage1, .stage2 }) |st| {
