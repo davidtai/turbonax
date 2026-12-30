@@ -326,27 +326,31 @@ struct GdnDecode1DispCore {
             Store::storeConvOut4(b, b_idx, 2u, ch_base, tap3);
 
             const device bfloat* conv_w = reinterpret_cast<const device bfloat*>(b.qs__op_conv_w);
+            const bfloat act0 = GdnStepSplit4Core::conv_silu_elem(conv_w, ch_base, 0u, tap0, tap1, tap2, tap3);
+            const bfloat act1 = GdnStepSplit4Core::conv_silu_elem(conv_w, ch_base, 1u, tap0, tap1, tap2, tap3);
+            const bfloat act2 = GdnStepSplit4Core::conv_silu_elem(conv_w, ch_base, 2u, tap0, tap1, tap2, tap3);
+            const bfloat act3 = GdnStepSplit4Core::conv_silu_elem(conv_w, ch_base, 3u, tap0, tap1, tap2, tap3);
             if (comp < 2u) {
                 float sumsq = 0.0f;
-                const bfloat act0 = GdnStepSplit4Core::conv_silu_qk_elem(conv_w, ch_base, 0u, tap0, tap1, tap2, tap3, sumsq);
-                const bfloat act1 = GdnStepSplit4Core::conv_silu_qk_elem(conv_w, ch_base, 1u, tap0, tap1, tap2, tap3, sumsq);
-                const bfloat act2 = GdnStepSplit4Core::conv_silu_qk_elem(conv_w, ch_base, 2u, tap0, tap1, tap2, tap3, sumsq);
-                const bfloat act3 = GdnStepSplit4Core::conv_silu_qk_elem(conv_w, ch_base, 3u, tap0, tap1, tap2, tap3, sumsq);
+                const float v0 = float(act0);
+                sumsq += v0 * v0;
+                const float v1 = float(act1);
+                sumsq += v1 * v1;
+                const float v2 = float(act2);
+                sumsq += v2 * v2;
+                const float v3 = float(act3);
+                sumsq += v3 * v3;
                 sumsq = metal::simd_sum(sumsq);
                 const float inv = metal::precise::rsqrt(sumsq / 128.0f + 1e-6f);
                 const bfloat scale = (comp == 0u) ? InLoader::loadQScale(b) : InLoader::loadKScale(b);
                 const metal::vec<bfloat, 4> qkv_v = metal::vec<bfloat, 4>(
-                    scale * bfloat(1) * bfloat(float(act0) * inv),
-                    scale * bfloat(1) * bfloat(float(act1) * inv),
-                    scale * bfloat(1) * bfloat(float(act2) * inv),
-                    scale * bfloat(1) * bfloat(float(act3) * inv));
+                    scale * bfloat(1) * bfloat(v0 * inv),
+                    scale * bfloat(1) * bfloat(v1 * inv),
+                    scale * bfloat(1) * bfloat(v2 * inv),
+                    scale * bfloat(1) * bfloat(v3 * inv));
                 threadgroup bfloat* sm = (comp == 0u) ? smem.q_smem : smem.k_smem;
                 *reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(sm + (lane << 2u)) = qkv_v;
             } else {
-                const bfloat act0 = GdnStepSplit4Core::conv_silu_elem(conv_w, ch_base, 0u, tap0, tap1, tap2, tap3);
-                const bfloat act1 = GdnStepSplit4Core::conv_silu_elem(conv_w, ch_base, 1u, tap0, tap1, tap2, tap3);
-                const bfloat act2 = GdnStepSplit4Core::conv_silu_elem(conv_w, ch_base, 2u, tap0, tap1, tap2, tap3);
-                const bfloat act3 = GdnStepSplit4Core::conv_silu_elem(conv_w, ch_base, 3u, tap0, tap1, tap2, tap3);
                 threadgroup bfloat* vm = smem.v_smem + (size_t(slot) << 7u);
                 *reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(vm + (lane << 2u)) =
                     metal::vec<bfloat, 4>(act0, act1, act2, act3);

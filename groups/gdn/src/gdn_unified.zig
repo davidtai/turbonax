@@ -1454,13 +1454,30 @@ fn compileAndCheckPso(
     return pso;
 }
 
-/// Fail-closed 2-dispatch decode (`GdnStepSplit4Core` 128-TG -> barrier -> `GdnNormGateUnifiedCore`).
-/// Validates BOTH Stage 1 and Stage 2 AND compiles + occupancy-checks BOTH PSOs BEFORE launching Stage 1.
-pub fn encodeStepSplit4Decode2Disp(
+fn lookupAndCheckPso(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    bundle: qs.KernelBundle,
+    fc: *const qs.FnConstants,
+    min_tg_threads: u32,
+    require_prepared: bool,
+) common.DispatchError!qs.Pipeline {
+    const pso = if (require_prepared)
+        try cache.requireBundleFc(dev, bundle, fc)
+    else
+        try compileAndCheckPso(dev, cache, bundle, fc, min_tg_threads);
+    if (pso.simd_width != 32 or pso.max_tg_threads < min_tg_threads) {
+        return error.OccupancyFloorFailed;
+    }
+    return pso;
+}
+
+fn encodeStepSplit4Decode2DispImpl(
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
     spec: StepSplit4Decode2DispSpec,
+    require_prepared_fc: bool,
 ) common.DispatchError!common.DispatchResult {
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
     // 1. Validate Stage 1 contract upfront.
@@ -1484,8 +1501,19 @@ pub fn encodeStepSplit4Decode2Disp(
         .b_off = spec.step.b_off,
     });
     const b1 = try stepDecBundle(v1.dims.state_dtype, v1.dims.tl);
+    const fc1: qs.FnConstants = if (require_prepared_fc)
+        try buildStepSplit4DecFnConstants(.{
+            .state_dtype = v1.dims.state_dtype,
+            .tl = v1.dims.tl,
+            .qs_stride = v1.dims.qs_stride,
+            .ab_stride = v1.dims.ab_stride,
+            .a_off = v1.dims.a_off,
+            .b_off = v1.dims.b_off,
+        })
+    else
+        qs.FnConstants.none;
 
-    // 2. Validate Stage 2 contract AND compile + occupancy-check BOTH PSOs BEFORE launching Stage 1.
+    // 2. Validate Stage 2 contract AND lookup + occupancy-check BOTH PSOs BEFORE launching Stage 1.
     switch (spec.epilogue) {
         .bf16 => {
             const f2: op_contract.Facts(NormGateUnifiedBf16Arg) = .init(.{
@@ -1498,11 +1526,21 @@ pub fn encodeStepSplit4Decode2Disp(
                 .z_off = spec.z_off,
                 .eps = spec.eps,
             });
-            const pso1 = try compileAndCheckPso(dev, cache, b1, &qs.FnConstants.none, STEP_SPLIT4_TG_THREADS);
-            const pso2 = try compileAndCheckPso(dev, cache, normGateUnifiedBf16Bundle(), &qs.FnConstants.none, NG_BF16_TG_THREADS);
-            const res1 = try dispatchStepSplit4Dec(enc, pso1, &qs.FnConstants.none, v1, spec.step);
+            const fc2: qs.FnConstants = if (require_prepared_fc)
+                try buildNormGateUnifiedBf16FnConstants(.{
+                    .hv = v2.dims.hv,
+                    .head_dim = v2.dims.head_dim,
+                    .z_off = v2.dims.z_off,
+                    .z_stride = v2.dims.z_stride,
+                    .eps_bits = v2.dims.eps_bits,
+                })
+            else
+                qs.FnConstants.none;
+            const pso1 = try lookupAndCheckPso(dev, cache, b1, &fc1, STEP_SPLIT4_TG_THREADS, require_prepared_fc);
+            const pso2 = try lookupAndCheckPso(dev, cache, normGateUnifiedBf16Bundle(), &fc2, NG_BF16_TG_THREADS, require_prepared_fc);
+            const res1 = try dispatchStepSplit4Dec(enc, pso1, &fc1, v1, spec.step);
             enc.memoryBarrierBuffers();
-            _ = try dispatchNormGateUnifiedBf16(enc, pso2, &qs.FnConstants.none, v2, .{
+            _ = try dispatchNormGateUnifiedBf16(enc, pso2, &fc2, v2, .{
                 .y_in = spec.step.y_out,
                 .z_buf = spec.z_buf,
                 .norm_w = spec.norm_w,
@@ -1523,11 +1561,20 @@ pub fn encodeStepSplit4Decode2Disp(
                 .z_off = spec.z_off,
                 .eps = spec.eps,
             });
-            const pso1 = try compileAndCheckPso(dev, cache, b1, &qs.FnConstants.none, STEP_SPLIT4_TG_THREADS);
-            const pso2 = try compileAndCheckPso(dev, cache, normGateUnifiedRotBundle(), &qs.FnConstants.none, NG_ROT_TG_THREADS);
-            const res1 = try dispatchStepSplit4Dec(enc, pso1, &qs.FnConstants.none, v1, spec.step);
+            const fc2: qs.FnConstants = if (require_prepared_fc)
+                try buildNormGateUnifiedRotFnConstants(.{
+                    .hv = v2.dims.hv,
+                    .z_off = v2.dims.z_off,
+                    .z_stride = v2.dims.z_stride,
+                    .eps_bits = v2.dims.eps_bits,
+                })
+            else
+                qs.FnConstants.none;
+            const pso1 = try lookupAndCheckPso(dev, cache, b1, &fc1, STEP_SPLIT4_TG_THREADS, require_prepared_fc);
+            const pso2 = try lookupAndCheckPso(dev, cache, normGateUnifiedRotBundle(), &fc2, NG_ROT_TG_THREADS, require_prepared_fc);
+            const res1 = try dispatchStepSplit4Dec(enc, pso1, &fc1, v1, spec.step);
             enc.memoryBarrierBuffers();
-            _ = try dispatchNormGateUnifiedRot(enc, pso2, &qs.FnConstants.none, v2, .{
+            _ = try dispatchNormGateUnifiedRot(enc, pso2, &fc2, v2, .{
                 .y_in = spec.step.y_out,
                 .z_buf = spec.z_buf,
                 .norm_w = spec.norm_w,
@@ -1538,6 +1585,17 @@ pub fn encodeStepSplit4Decode2Disp(
             return res1;
         },
     }
+}
+
+/// Fail-closed 2-dispatch decode (`GdnStepSplit4Core` 128-TG -> barrier -> `GdnNormGateUnifiedCore`).
+/// Validates BOTH Stage 1 and Stage 2 AND compiles + occupancy-checks BOTH PSOs BEFORE launching Stage 1.
+pub fn encodeStepSplit4Decode2Disp(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: StepSplit4Decode2DispSpec,
+) common.DispatchError!common.DispatchResult {
+    return encodeStepSplit4Decode2DispImpl(dev, cache, enc, spec, false);
 }
 
 // ============================================================================
@@ -2791,115 +2849,31 @@ pub fn encodeDecodeRouteFc(
         }),
         .step_split4_2disp => {
             const y_out = spec.y_scratch orelse return error.InvalidShape;
-            const step_spec: StepSplit4DecodeSpec = .{
-                .qkv = spec.qkv,
-                .a_in = spec.a_in,
-                .b_in = spec.b_in,
-                .conv_state = spec.conv_state,
-                .state_in = spec.state_in,
-                .conv_w = spec.conv_w,
-                .a_log = spec.a_log,
-                .dt_bias = spec.dt_bias,
-                .q_scale = spec.q_scale,
-                .k_scale = spec.k_scale,
-                .y_out = y_out,
-                .conv_out = spec.conv_out,
-                .state_out = spec.state_out,
-                .a_off = spec.a_off,
-                .b_off = spec.b_off,
-            };
-            const f1: op_contract.Facts(StepSplit4DecArg) = .init(.{
-                .qkv = step_spec.qkv.facts(),
-                .a_in = step_spec.a_in.facts(),
-                .b_in = step_spec.b_in.facts(),
-                .conv_state = step_spec.conv_state.facts(),
-                .state_in = step_spec.state_in.facts(),
-                .conv_w = step_spec.conv_w.facts(),
-                .a_log = step_spec.a_log.facts(),
-                .dt_bias = step_spec.dt_bias.facts(),
-                .q_scale = step_spec.q_scale.facts(),
-                .k_scale = step_spec.k_scale.facts(),
-                .y_out = step_spec.y_out.facts(),
-                .conv_out = step_spec.conv_out.facts(),
-                .state_out = step_spec.state_out.facts(),
-            });
-            const v1 = try op_contract.validate(&STEP_SPLIT4_DEC_CONTRACT, .metal, &f1, .{
-                .a_off = step_spec.a_off,
-                .b_off = step_spec.b_off,
-            });
-            const b1 = try stepDecBundle(v1.dims.state_dtype, v1.dims.tl);
-            const fc1 = try buildStepSplit4DecFnConstants(.{
-                .state_dtype = v1.dims.state_dtype,
-                .tl = v1.dims.tl,
-                .qs_stride = v1.dims.qs_stride,
-                .ab_stride = v1.dims.ab_stride,
-                .a_off = v1.dims.a_off,
-                .b_off = v1.dims.b_off,
-            });
-            const pso1 = try cache.requireBundleFc(dev, b1, &fc1);
-            switch (spec.epilogue) {
-                .bf16 => {
-                    const f2: op_contract.Facts(NormGateUnifiedBf16Arg) = .init(.{
-                        .y_in = y_out.facts(),
-                        .z_buf = spec.z_buf.facts(),
-                        .norm_w = spec.norm_w.facts(),
-                        .y_out = spec.out.facts(),
-                    });
-                    const v2 = try op_contract.validate(&NORM_GATE_UNIFIED_BF16_CONTRACT, .metal, &f2, .{
-                        .z_off = spec.z_off,
-                        .eps = spec.eps,
-                    });
-                    const fc2 = try buildNormGateUnifiedBf16FnConstants(.{
-                        .hv = v2.dims.hv,
-                        .head_dim = v2.dims.head_dim,
-                        .z_off = v2.dims.z_off,
-                        .z_stride = v2.dims.z_stride,
-                        .eps_bits = v2.dims.eps_bits,
-                    });
-                    const pso2 = try cache.requireBundleFc(dev, normGateUnifiedBf16Bundle(), &fc2);
-                    const res1 = try dispatchStepSplit4Dec(enc, pso1, &fc1, v1, step_spec);
-                    enc.memoryBarrierBuffers();
-                    _ = try dispatchNormGateUnifiedBf16(enc, pso2, &fc2, v2, .{
-                        .y_in = y_out,
-                        .z_buf = spec.z_buf,
-                        .norm_w = spec.norm_w,
-                        .y_out = spec.out,
-                        .z_off = spec.z_off,
-                        .eps = spec.eps,
-                    });
-                    return res1;
+            return encodeStepSplit4Decode2DispImpl(dev, cache, enc, .{
+                .step = .{
+                    .qkv = spec.qkv,
+                    .a_in = spec.a_in,
+                    .b_in = spec.b_in,
+                    .conv_state = spec.conv_state,
+                    .state_in = spec.state_in,
+                    .conv_w = spec.conv_w,
+                    .a_log = spec.a_log,
+                    .dt_bias = spec.dt_bias,
+                    .q_scale = spec.q_scale,
+                    .k_scale = spec.k_scale,
+                    .y_out = y_out,
+                    .conv_out = spec.conv_out,
+                    .state_out = spec.state_out,
+                    .a_off = spec.a_off,
+                    .b_off = spec.b_off,
                 },
-                .fwht256_rot => {
-                    const f2: op_contract.Facts(NormGateUnifiedRotArg) = .init(.{
-                        .y_in = y_out.facts(),
-                        .z_buf = spec.z_buf.facts(),
-                        .norm_w = spec.norm_w.facts(),
-                        .x_rot = spec.out.facts(),
-                    });
-                    const v2 = try op_contract.validate(&NORM_GATE_UNIFIED_ROT_CONTRACT, .metal, &f2, .{
-                        .z_off = spec.z_off,
-                        .eps = spec.eps,
-                    });
-                    const fc2 = try buildNormGateUnifiedRotFnConstants(.{
-                        .hv = v2.dims.hv,
-                        .z_off = v2.dims.z_off,
-                        .z_stride = v2.dims.z_stride,
-                        .eps_bits = v2.dims.eps_bits,
-                    });
-                    const pso2 = try cache.requireBundleFc(dev, normGateUnifiedRotBundle(), &fc2);
-                    const res1 = try dispatchStepSplit4Dec(enc, pso1, &fc1, v1, step_spec);
-                    enc.memoryBarrierBuffers();
-                    _ = try dispatchNormGateUnifiedRot(enc, pso2, &fc2, v2, .{
-                        .y_in = y_out,
-                        .z_buf = spec.z_buf,
-                        .norm_w = spec.norm_w,
-                        .x_rot_out = spec.out,
-                        .z_off = spec.z_off,
-                        .eps = spec.eps,
-                    });
-                    return res1;
-                },
-            }
+                .z_buf = spec.z_buf,
+                .norm_w = spec.norm_w,
+                .out = spec.out,
+                .epilogue = spec.epilogue,
+                .z_off = spec.z_off,
+                .eps = spec.eps,
+            }, true);
         },
     }
 }
