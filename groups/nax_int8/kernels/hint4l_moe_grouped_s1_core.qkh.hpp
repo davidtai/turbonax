@@ -58,6 +58,7 @@ struct Hint4lGroupedS1Bf16Loader {
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool is_cold_offset = false;
     QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 0u;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = 4u;
 
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE qs_u32 expert_u(QS_CONST_REF(Bindings) b, qs_u32 z) {
@@ -76,6 +77,7 @@ struct Hint4lColdS1Bf16Loader {
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool is_cold_offset = true;
     QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 0u;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = 4u;
 
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE qs_u32 expert_u(QS_CONST_REF(Bindings) b, qs_u32 z) {
@@ -93,6 +95,43 @@ struct Hint4v2S16D16ColdS1Bf16Loader {
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool is_cold_offset = true;
     QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 2u;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = 4u;
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE qs_u32 expert_u(QS_CONST_REF(Bindings) b, qs_u32 z) {
+        return z + b.qs__op_hot_meta[0];
+    }
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_rot[(size_t)ctx.row_idx * (size_t)TNX_H4_DECODE_S1_K + (size_t)ctx.col_idx];
+    }
+};
+
+struct Hint5v2S16D16ColdS1Bf16Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool is_cold_offset = true;
+    QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 2u;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = 5u;
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE qs_u32 expert_u(QS_CONST_REF(Bindings) b, qs_u32 z) {
+        return z + b.qs__op_hot_meta[0];
+    }
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_rot[(size_t)ctx.row_idx * (size_t)TNX_H4_DECODE_S1_K + (size_t)ctx.col_idx];
+    }
+};
+
+struct Hint6v2S16D16ColdS1Bf16Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool is_cold_offset = true;
+    QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 2u;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = 6u;
 
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE qs_u32 expert_u(QS_CONST_REF(Bindings) b, qs_u32 z) {
@@ -284,8 +323,9 @@ struct Hint4lMoeGroupedS1Core {
         const uint p_hi = b.qs__op_exp_off[u + 1u];
 
         const size_t row_idx0 = size_t(ex) * size_t(N) + size_t(n0);
-        const device uchar* w_row0 = b.qs__op_w + row_idx0 * size_t(K / 2);
-        const device uchar* w_row1 = w_row0 + size_t(K / 2);
+        constexpr size_t W_ROW_BYTES = (Loader::kBits == 4u) ? size_t(K / 2) : (size_t(NB) * size_t(32u * Loader::kBits));
+        const device uchar* w_row0 = b.qs__op_w + row_idx0 * W_ROW_BYTES;
+        const device uchar* w_row1 = w_row0 + W_ROW_BYTES;
         const size_t ms_base0 = row_idx0 * size_t(NB);
         const size_t ms_base1 = ms_base0 + size_t(NB);
 
@@ -311,8 +351,11 @@ struct Hint4lMoeGroupedS1Core {
             for (int g0 = 0; g0 < NB; g0 += 4) {
                 const size_t g_idx0 = ms_base0 + size_t(g0) + size_t(blk4);
                 const size_t g_idx1 = ms_base1 + size_t(g0) + size_t(blk4);
-                const uint4 pw0 = *reinterpret_cast<const device uint4*>(w_row0 + size_t(g0) * 128u + w_lane_off);
-                const uint4 pw1 = *reinterpret_cast<const device uint4*>(w_row1 + size_t(g0) * 128u + w_lane_off);
+                uint4 pw0 = uint4(0u), pw1 = uint4(0u);
+                if constexpr (Loader::kBits == 4u) {
+                    pw0 = *reinterpret_cast<const device uint4*>(w_row0 + size_t(g0) * 128u + w_lane_off);
+                    pw1 = *reinterpret_cast<const device uint4*>(w_row1 + size_t(g0) * 128u + w_lane_off);
+                }
                 uint m00, m10, m01, m11;
                 load_sel_pair<Loader::kHint4Format>(b, g_idx0, chunk32, m_sh0, m_sh1, m00, m10);
                 load_sel_pair<Loader::kHint4Format>(b, g_idx1, chunk32, m_sh0, m_sh1, m01, m11);
@@ -320,14 +363,33 @@ struct Hint4lMoeGroupedS1Core {
                 const float ws1 = WS[g_idx1];
                 const device bfloat* xp = x_ptr0 + size_t(g0) * 256u + x_lane_off;
                 float4 x0, x1, x2, x3;
-                load_x16_bf16(xp, x0, x1, x2, x3);
-                const float d0_0 = dot16_fmt_regs<Loader::kHint4Format>(pw0.xy, m00, x0, x1, x2, x3);
-                const float d0_1 = dot16_fmt_regs<Loader::kHint4Format>(pw1.xy, m01, x0, x1, x2, x3);
-                load_x16_bf16(xp + 16u, x0, x1, x2, x3);
-                const float d1_0 = dot16_fmt_regs<Loader::kHint4Format>(pw0.zw, m10, x0, x1, x2, x3);
-                const float d1_1 = dot16_fmt_regs<Loader::kHint4Format>(pw1.zw, m11, x0, x1, x2, x3);
-                a00 = fma(d0_0 + d1_0, ws0, a00);
-                a01 = fma(d0_1 + d1_1, ws1, a01);
+                if constexpr (Loader::kBits == 4u) {
+                    load_x16_bf16(xp, x0, x1, x2, x3);
+                    const float d0_0 = dot16_fmt_regs<Loader::kHint4Format>(pw0.xy, m00, x0, x1, x2, x3);
+                    const float d0_1 = dot16_fmt_regs<Loader::kHint4Format>(pw1.xy, m01, x0, x1, x2, x3);
+                    load_x16_bf16(xp + 16u, x0, x1, x2, x3);
+                    const float d1_0 = dot16_fmt_regs<Loader::kHint4Format>(pw0.zw, m10, x0, x1, x2, x3);
+                    const float d1_1 = dot16_fmt_regs<Loader::kHint4Format>(pw1.zw, m11, x0, x1, x2, x3);
+                    a00 = fma(d0_0 + d1_0, ws0, a00);
+                    a01 = fma(d0_1 + d1_1, ws1, a01);
+                } else {
+                    typedef ::qs_hooks::HalfBitsPlaneDecode<Loader::kBits> Plane;
+                    const typename Plane::Pack32 pw0 = Plane::load32(w_row0, uint(g0) + blk4, chunk32);
+                    const typename Plane::Pack32 pw1 = Plane::load32(w_row1, uint(g0) + blk4, chunk32);
+                    float4 w0_0, w0_1, w0_2, w0_3, w1_0, w1_1, w1_2, w1_3;
+                    Plane::decode16_canonical(Plane::sub0_of(pw0), m00, w0_0, w0_1, w0_2, w0_3);
+                    Plane::decode16_canonical(Plane::sub0_of(pw1), m01, w1_0, w1_1, w1_2, w1_3);
+                    load_x16_bf16(xp, x0, x1, x2, x3);
+                    const float d0_0 = dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3);
+                    const float d0_1 = dot16_wregs_f32(w1_0, w1_1, w1_2, w1_3, x0, x1, x2, x3);
+                    Plane::decode16_canonical(Plane::sub1_of(pw0), m10, w0_0, w0_1, w0_2, w0_3);
+                    Plane::decode16_canonical(Plane::sub1_of(pw1), m11, w1_0, w1_1, w1_2, w1_3);
+                    load_x16_bf16(xp + 16u, x0, x1, x2, x3);
+                    const float d1_0 = dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3);
+                    const float d1_1 = dot16_wregs_f32(w1_0, w1_1, w1_2, w1_3, x0, x1, x2, x3);
+                    a00 = fma(d0_0 + d1_0, ws0, a00);
+                    a01 = fma(d0_1 + d1_1, ws1, a01);
+                }
             }
             const float t00 = simd_sum(a00);
             const float t01 = simd_sum(a01);
@@ -369,8 +431,11 @@ struct Hint4lMoeGroupedS1Core {
 
             for (int g0 = 0; g0 < NB; g0 += 4) {
                 const size_t ms_off = size_t(g0) + size_t(blk4);
-                const uint4 pw0 = *reinterpret_cast<const device uint4*>(w_row0 + size_t(g0) * 128u + w_lane_off);
-                const uint4 pw1 = *reinterpret_cast<const device uint4*>(w_row1 + size_t(g0) * 128u + w_lane_off);
+                uint4 pw0 = uint4(0u), pw1 = uint4(0u);
+                if constexpr (Loader::kBits == 4u) {
+                    pw0 = *reinterpret_cast<const device uint4*>(w_row0 + size_t(g0) * 128u + w_lane_off);
+                    pw1 = *reinterpret_cast<const device uint4*>(w_row1 + size_t(g0) * 128u + w_lane_off);
+                }
                 uint m00, m10, m01, m11;
                 load_sel_pair<Loader::kHint4Format>(b, ms_base0 + ms_off, chunk32, m_sh0, m_sh1, m00, m10);
                 load_sel_pair<Loader::kHint4Format>(b, ms_base1 + ms_off, chunk32, m_sh0, m_sh1, m01, m11);
@@ -380,8 +445,16 @@ struct Hint4lMoeGroupedS1Core {
 
                 float4 w0_0, w0_1, w0_2, w0_3;
                 float4 w1_0, w1_1, w1_2, w1_3;
-                decode16_fmt<Loader::kHint4Format>(pw0.xy, m00, w0_0, w0_1, w0_2, w0_3);
-                decode16_fmt<Loader::kHint4Format>(pw1.xy, m01, w1_0, w1_1, w1_2, w1_3);
+                if constexpr (Loader::kBits == 4u) {
+                    decode16_fmt<Loader::kHint4Format>(pw0.xy, m00, w0_0, w0_1, w0_2, w0_3);
+                    decode16_fmt<Loader::kHint4Format>(pw1.xy, m01, w1_0, w1_1, w1_2, w1_3);
+                } else {
+                    typedef ::qs_hooks::HalfBitsPlaneDecode<Loader::kBits> Plane;
+                    const typename Plane::Pack32 p0_32 = Plane::load32(w_row0, uint(g0) + blk4, chunk32);
+                    const typename Plane::Pack32 p1_32 = Plane::load32(w_row1, uint(g0) + blk4, chunk32);
+                    Plane::decode16_canonical(Plane::sub0_of(p0_32), m00, w0_0, w0_1, w0_2, w0_3);
+                    Plane::decode16_canonical(Plane::sub0_of(p1_32), m01, w1_0, w1_1, w1_2, w1_3);
+                }
                 float4 x0, x1, x2, x3;
 
                 load_x16_bf16(x_ptr0 + xk, x0, x1, x2, x3);
@@ -409,8 +482,16 @@ struct Hint4lMoeGroupedS1Core {
                 const float d70_0 = dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3);
                 const float d71_0 = dot16_wregs_f32(w1_0, w1_1, w1_2, w1_3, x0, x1, x2, x3);
 
-                decode16_fmt<Loader::kHint4Format>(pw0.zw, m10, w0_0, w0_1, w0_2, w0_3);
-                decode16_fmt<Loader::kHint4Format>(pw1.zw, m11, w1_0, w1_1, w1_2, w1_3);
+                if constexpr (Loader::kBits == 4u) {
+                    decode16_fmt<Loader::kHint4Format>(pw0.zw, m10, w0_0, w0_1, w0_2, w0_3);
+                    decode16_fmt<Loader::kHint4Format>(pw1.zw, m11, w1_0, w1_1, w1_2, w1_3);
+                } else {
+                    typedef ::qs_hooks::HalfBitsPlaneDecode<Loader::kBits> Plane;
+                    const typename Plane::Pack16 p0_hi = Plane::load16(w_row0, uint(g0) + blk4, (chunk32 << 1u) + 1u);
+                    const typename Plane::Pack16 p1_hi = Plane::load16(w_row1, uint(g0) + blk4, (chunk32 << 1u) + 1u);
+                    Plane::decode16_canonical(p0_hi, m10, w0_0, w0_1, w0_2, w0_3);
+                    Plane::decode16_canonical(p1_hi, m11, w1_0, w1_1, w1_2, w1_3);
+                }
 
                 load_x16_bf16(x_ptr0 + xk + 16u, x0, x1, x2, x3);
                 a00 = fma(d00_0 + dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3), ws0, a00);
@@ -487,8 +568,11 @@ struct Hint4lMoeGroupedS1Core {
             for (int g0 = 0; g0 < NB; g0 += 4) {
                 const size_t g_idx0 = ms_base0 + size_t(g0) + size_t(blk4);
                 const size_t g_idx1 = ms_base1 + size_t(g0) + size_t(blk4);
-                const uint4 pw0 = *reinterpret_cast<const device uint4*>(w_row0 + size_t(g0) * 128u + w_lane_off);
-                const uint4 pw1 = *reinterpret_cast<const device uint4*>(w_row1 + size_t(g0) * 128u + w_lane_off);
+                uint4 pw0 = uint4(0u), pw1 = uint4(0u);
+                if constexpr (Loader::kBits == 4u) {
+                    pw0 = *reinterpret_cast<const device uint4*>(w_row0 + size_t(g0) * 128u + w_lane_off);
+                    pw1 = *reinterpret_cast<const device uint4*>(w_row1 + size_t(g0) * 128u + w_lane_off);
+                }
                 uint m00, m10, m01, m11;
                 load_sel_pair<Loader::kHint4Format>(b, g_idx0, chunk32, m_sh0, m_sh1, m00, m10);
                 load_sel_pair<Loader::kHint4Format>(b, g_idx1, chunk32, m_sh0, m_sh1, m01, m11);
@@ -549,8 +633,16 @@ struct Hint4lMoeGroupedS1Core {
                 } else {
                     float4 w0_0, w0_1, w0_2, w0_3;
                     float4 w1_0, w1_1, w1_2, w1_3;
-                    decode16_fmt<Loader::kHint4Format>(pw0.xy, m00, w0_0, w0_1, w0_2, w0_3);
-                    decode16_fmt<Loader::kHint4Format>(pw1.xy, m01, w1_0, w1_1, w1_2, w1_3);
+                    if constexpr (Loader::kBits == 4u) {
+                        decode16_fmt<Loader::kHint4Format>(pw0.xy, m00, w0_0, w0_1, w0_2, w0_3);
+                        decode16_fmt<Loader::kHint4Format>(pw1.xy, m01, w1_0, w1_1, w1_2, w1_3);
+                    } else {
+                        typedef ::qs_hooks::HalfBitsPlaneDecode<Loader::kBits> Plane;
+                        const typename Plane::Pack32 p0_32 = Plane::load32(w_row0, uint(g0) + blk4, chunk32);
+                        const typename Plane::Pack32 p1_32 = Plane::load32(w_row1, uint(g0) + blk4, chunk32);
+                        Plane::decode16_canonical(Plane::sub0_of(p0_32), m00, w0_0, w0_1, w0_2, w0_3);
+                        Plane::decode16_canonical(Plane::sub0_of(p1_32), m01, w1_0, w1_1, w1_2, w1_3);
+                    }
 
                     load_x16_bf16(x_ptr0 + xk, x0, x1, x2, x3);
                     const float d00_0 = dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3);
@@ -574,8 +666,16 @@ struct Hint4lMoeGroupedS1Core {
                         d31_0 = dot16_wregs_f32(w1_0, w1_1, w1_2, w1_3, x0, x1, x2, x3);
                     }
 
-                    decode16_fmt<Loader::kHint4Format>(pw0.zw, m10, w0_0, w0_1, w0_2, w0_3);
-                    decode16_fmt<Loader::kHint4Format>(pw1.zw, m11, w1_0, w1_1, w1_2, w1_3);
+                    if constexpr (Loader::kBits == 4u) {
+                        decode16_fmt<Loader::kHint4Format>(pw0.zw, m10, w0_0, w0_1, w0_2, w0_3);
+                        decode16_fmt<Loader::kHint4Format>(pw1.zw, m11, w1_0, w1_1, w1_2, w1_3);
+                    } else {
+                        typedef ::qs_hooks::HalfBitsPlaneDecode<Loader::kBits> Plane;
+                        const typename Plane::Pack16 p0_hi = Plane::load16(w_row0, uint(g0) + blk4, (chunk32 << 1u) + 1u);
+                        const typename Plane::Pack16 p1_hi = Plane::load16(w_row1, uint(g0) + blk4, (chunk32 << 1u) + 1u);
+                        Plane::decode16_canonical(p0_hi, m10, w0_0, w0_1, w0_2, w0_3);
+                        Plane::decode16_canonical(p1_hi, m11, w1_0, w1_1, w1_2, w1_3);
+                    }
 
                     load_x16_bf16(x_ptr0 + xk + 16u, x0, x1, x2, x3);
                     a00 = fma(d00_0 + dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3), ws0, a00);

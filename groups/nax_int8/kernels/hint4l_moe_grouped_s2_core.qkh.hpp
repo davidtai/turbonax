@@ -60,6 +60,7 @@ struct Hint4lGroupedS2Bf16Loader {
     QS_STATIC_CONSTEXPR bool is_cold_offset = false;
     QS_STATIC_CONSTEXPR bool is_sorted_x = false;
     QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 0u;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = 4u;
 
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE qs_u32 expert_u(QS_CONST_REF(Bindings) b, qs_u32 z) {
@@ -79,6 +80,7 @@ struct Hint4lColdS2Bf16Loader {
     QS_STATIC_CONSTEXPR bool is_cold_offset = true;
     QS_STATIC_CONSTEXPR bool is_sorted_x = true;
     QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 0u;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = 4u;
 
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE qs_u32 expert_u(QS_CONST_REF(Bindings) b, qs_u32 z) {
@@ -97,6 +99,45 @@ struct Hint4v2S16D16ColdS2Bf16Loader {
     QS_STATIC_CONSTEXPR bool is_cold_offset = true;
     QS_STATIC_CONSTEXPR bool is_sorted_x = true;
     QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 2u;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = 4u;
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE qs_u32 expert_u(QS_CONST_REF(Bindings) b, qs_u32 z) {
+        return z + b.qs__op_hot_meta[0];
+    }
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_rot[(size_t)ctx.row_idx * (size_t)TNX_H4_DECODE_S2_INTER + (size_t)ctx.col_idx];
+    }
+};
+
+struct Hint5v2S16D16ColdS2Bf16Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool is_cold_offset = true;
+    QS_STATIC_CONSTEXPR bool is_sorted_x = true;
+    QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 2u;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = 5u;
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE qs_u32 expert_u(QS_CONST_REF(Bindings) b, qs_u32 z) {
+        return z + b.qs__op_hot_meta[0];
+    }
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_rot[(size_t)ctx.row_idx * (size_t)TNX_H4_DECODE_S2_INTER + (size_t)ctx.col_idx];
+    }
+};
+
+struct Hint6v2S16D16ColdS2Bf16Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool is_cold_offset = true;
+    QS_STATIC_CONSTEXPR bool is_sorted_x = true;
+    QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 2u;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = 6u;
 
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE qs_u32 expert_u(QS_CONST_REF(Bindings) b, qs_u32 z) {
@@ -327,7 +368,10 @@ struct Hint4lMoeGroupedS2Core {
         for (int it = 0; it < S2_ITERS; ++it) {
             const int n0 = n0_base + it * 2;
             const size_t row_my = size_t(ex) * size_t(N) + size_t(n0) + size_t(half_sg);
-            const uint4 pw = *reinterpret_cast<const device uint4*>(W + row_my * 256u + w_off);
+            uint4 pw = uint4(0u);
+            if constexpr (Loader::kBits == 4u) {
+                pw = *reinterpret_cast<const device uint4*>(W + row_my * 256u + w_off);
+            }
             const size_t ms_idx = row_my * 2u + size_t(g);
             uint m0, m1;
             if constexpr (Loader::kHint4Format == 2u) {
@@ -344,8 +388,16 @@ struct Hint4lMoeGroupedS2Core {
             uint p_idx = p_lo;
             if (p_hi - p_idx >= 2u) {
                 float4 a, b4, c4, d4, e4, f4, g1, h4;
-                decode16_fmt<Loader::kHint4Format>(pw.xy, m0, a, b4, c4, d4);
-                decode16_fmt<Loader::kHint4Format>(pw.zw, m1, e4, f4, g1, h4);
+                if constexpr (Loader::kBits == 4u) {
+                    decode16_fmt<Loader::kHint4Format>(pw.xy, m0, a, b4, c4, d4);
+                    decode16_fmt<Loader::kHint4Format>(pw.zw, m1, e4, f4, g1, h4);
+                } else {
+                    typedef ::qs_hooks::HalfBitsPlaneDecode<Loader::kBits> Plane;
+                    constexpr size_t W_ROW_BYTES = 2u * size_t(Plane::kBlockBytes);
+                    const typename Plane::Pack32 pw = Plane::load32(W + row_my * W_ROW_BYTES, g, chunk32);
+                    Plane::decode16_canonical(Plane::sub0_of(pw), m0, a, b4, c4, d4);
+                    Plane::decode16_canonical(Plane::sub1_of(pw), m1, e4, f4, g1, h4);
+                }
 #define H4_M17_S2R2_PAIR(P_IDX_)                                                    \
                 do {                                                                \
                     const uint p_cur_ = (P_IDX_);                                   \
@@ -405,8 +457,22 @@ struct Hint4lMoeGroupedS2Core {
                 const uint id = Loader::is_sorted_x ? 0u : SORTED_PAIR[p_idx];
                 const uint x_row = Loader::is_sorted_x ? p_idx : id;
                 const device bfloat* xp = X_ROT + size_t(x_row) * size_t(K) + x_off;
-                const float d0 = dot16_fmt_dev<Loader::kHint4Format>(pw.xy, m0, xp);
-                const float d1 = dot16_fmt_dev<Loader::kHint4Format>(pw.zw, m1, xp + 16u);
+                float d0, d1;
+                if constexpr (Loader::kBits == 4u) {
+                    d0 = dot16_fmt_dev<Loader::kHint4Format>(pw.xy, m0, xp);
+                    d1 = dot16_fmt_dev<Loader::kHint4Format>(pw.zw, m1, xp + 16u);
+                } else {
+                    typedef ::qs_hooks::HalfBitsPlaneDecode<Loader::kBits> Plane;
+                    constexpr size_t W_ROW_BYTES = 2u * size_t(Plane::kBlockBytes);
+                    const typename Plane::Pack32 pw = Plane::load32(W + row_my * W_ROW_BYTES, g, chunk32);
+                    float4 w0, w1, w2, w3, x0, x1, x2, x3;
+                    Plane::decode16_canonical(Plane::sub0_of(pw), m0, w0, w1, w2, w3);
+                    load_x16_bf16(xp, x0, x1, x2, x3);
+                    d0 = dot16_wregs_f32(w0, w1, w2, w3, x0, x1, x2, x3);
+                    Plane::decode16_canonical(Plane::sub1_of(pw), m1, w0, w1, w2, w3);
+                    load_x16_bf16(xp + 16u, x0, x1, x2, x3);
+                    d1 = dot16_wregs_f32(w0, w1, w2, w3, x0, x1, x2, x3);
+                }
                 float tot = (d0 + d1) * ws;
                 tot += simd_shuffle_xor(tot, ushort(8));
                 tot += simd_shuffle_xor(tot, ushort(4));

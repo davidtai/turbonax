@@ -155,10 +155,11 @@ selectors):
 | `mscales` | `U8 [E, N, (K / 256) × M_B]` | `U8 [N, (K / 256) × M_B]` |
 | `scales` | `F32 [E, N, K / 256]` | `F32 [K / 256, N]` |
 
-`K` is a multiple of 256. Every `HINT v2` `mscales` tensor in the model — both 3-D routed experts and 2-D
-trunk/shared-expert linears — is stored **row-major per output row** (`[..., N, (K / 256) × M_B]`), eliminating
-load-time transposes and allowing one `UnpackG16` and `SharedDecoder` layout across all scopes. Trunk `scales` remain
-block-major `F32 [K / 256, N]`, matching `HINT8`.
+`K` is a multiple of 256 on disk (served unified routed Stage-1 / fused-router decode & verify in
+`groups/nax_int8/src/moe_unified.zig` additionally require `K % 1024 == 0`). Every `HINT v2` `mscales` tensor in the
+model — both 3-D routed experts and 2-D trunk/shared-expert linears — is stored **row-major per output row**
+(`[..., N, (K / 256) × M_B]`), eliminating load-time transposes and allowing one `UnpackG16` and `SharedDecoder` layout
+across all scopes. Trunk `scales` remain block-major `F32 [K / 256, N]`, matching `HINT8`.
 
 **SSD-streaming invariants (zero load-time transpose, exact page-multiple expert strides):**
 
