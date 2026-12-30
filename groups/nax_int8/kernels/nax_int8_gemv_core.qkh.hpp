@@ -38,6 +38,7 @@ namespace qs_hooks {
 struct Bf16DenseActLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool requires_bm1 = false;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
@@ -332,6 +333,7 @@ struct NaxInt8GemvCore {
         typedef typename qs_i8_gemv_unwrap_store<typename Binding::store_t>::type Store;
 
         constexpr qs_u32 BM = T::BM;
+        static_assert(!ActLoader::requires_bm1 || BM == 1u, "Bf16InlineFwht256ActLoader requires BM == 1");
         constexpr qs_u32 FG = T::FG;
         constexpr qs_u32 NSG = T::NSG;
         constexpr qs_u32 RPT = T::RPT;

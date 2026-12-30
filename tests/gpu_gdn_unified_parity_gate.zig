@@ -2211,6 +2211,33 @@ fn fillF32Scales(dst: []f32, seed: u64) void {
     }
 }
 
+fn fillFwhtOrderProbe(
+    xu: []u16,
+    wqs: []i8,
+    n_edge: usize,
+    k_dim: usize,
+) void {
+    @memset(xu, 0);
+    for (0..k_dim / 256) |blk| {
+        const base = blk * 256;
+        const big: f32 = 65536.0;
+        const small: f32 = 1.0 / 512.0;
+        const s0: f32 = if (sign_lut.splitmixSignBit(@intCast(base + 0)) != 0) -1.0 else 1.0;
+        const s1: f32 = if (sign_lut.splitmixSignBit(@intCast(base + 1)) != 0) -1.0 else 1.0;
+        const s128: f32 = if (sign_lut.splitmixSignBit(@intCast(base + 128)) != 0) -1.0 else 1.0;
+        const s129: f32 = if (sign_lut.splitmixSignBit(@intCast(base + 129)) != 0) -1.0 else 1.0;
+        xu[base + 0] = f32ToBf16Bits(s0 * big);
+        xu[base + 128] = f32ToBf16Bits(s128 * (-big));
+        xu[base + 1] = f32ToBf16Bits(s1 * small);
+        xu[base + 129] = f32ToBf16Bits(s129 * small);
+    }
+    for (0..n_edge / 2) |n| {
+        for (0..k_dim / 256) |blk| {
+            @memset(wqs[n * k_dim + blk * 256 + 128 .. n * k_dim + blk * 256 + 256], 0);
+        }
+    }
+}
+
 test "gpu-gdn-unified-parity: gdn_in_inlrot_m1 0-ULP vs served + CPU ref + edge values + mutants" {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
@@ -2252,7 +2279,8 @@ test "gpu-gdn-unified-parity: gdn_in_inlrot_m1 0-ULP vs served + CPU ref + edge 
         const fc_a = try harness.allocGuardedTensor(&arena, &.{ 1, 1, @intCast(HV) }, .bfloat16, true);
         const fc_b = try harness.allocGuardedTensor(&arena, &.{ 1, 1, @intCast(HV) }, .bfloat16, true);
 
-        // Fail-closed: FC encoder MUST refuse with PipelineNotPrepared before prewarm (0 compiles).
+        // Fail-closed: FC encoder MUST refuse with PipelineNotPrepared (0 compiles) when neither,
+        // only GEMV, or only AB was prewarmed.
         {
             const jit_before = ctx.dev.runtimeCompileCount();
             var cb_un = try ctx.beginCommandBuffer(false);
@@ -2269,6 +2297,48 @@ test "gpu-gdn-unified-parity: gdn_in_inlrot_m1 0-ULP vs served + CPU ref + edge 
             enc_un.end();
             _ = try cb_un.commitAndWait();
             try std.testing.expectEqual(jit_before, ctx.dev.runtimeCompileCount());
+        }
+        if (sh.n == 12288) {
+            // Prewarm ONLY the GEMV half in an isolated cache -> AB half missing MUST fail closed
+            // with PipelineNotPrepared (0 compiles, zero half-encoded launches).
+            var gemv_only_cache = qs.PipelineCache.init(allocator);
+            defer gemv_only_cache.deinit();
+            _ = try nax_int8.prewarmGemvInlineRotM1Fc(ctx.dev, &gemv_only_cache, @intCast(sh.n), @intCast(K_DIM));
+            const jit_before = ctx.dev.runtimeCompileCount();
+            var cb_go = try ctx.beginCommandBuffer(false);
+            var enc_go = try cb_go.beginComputeConcurrent();
+            try std.testing.expectError(error.PipelineNotPrepared, gdn.encodeGdnInInlineRotM1Fc(ctx.dev, &gemv_only_cache, &enc_go, .{
+                .x = x,
+                .w_q = w_q,
+                .w_s = w_s,
+                .w_ab = w_ab,
+                .qkvz_out = fc_qkvz.view,
+                .a_out = fc_a.view,
+                .b_out = fc_b.view,
+            }));
+            enc_go.end();
+            _ = try cb_go.commitAndWait();
+            try std.testing.expectEqual(jit_before, ctx.dev.runtimeCompileCount());
+
+            // Prewarm ONLY the AB half in an isolated cache -> GEMV half missing MUST fail closed.
+            var ab_only_cache = qs.PipelineCache.init(allocator);
+            defer ab_only_cache.deinit();
+            _ = try gdn.prewarmAbOnlyParity(ctx.dev, &ab_only_cache);
+            const jit_before_ab = ctx.dev.runtimeCompileCount();
+            var cb_ao = try ctx.beginCommandBuffer(false);
+            var enc_ao = try cb_ao.beginComputeConcurrent();
+            try std.testing.expectError(error.PipelineNotPrepared, gdn.encodeGdnInInlineRotM1Fc(ctx.dev, &ab_only_cache, &enc_ao, .{
+                .x = x,
+                .w_q = w_q,
+                .w_s = w_s,
+                .w_ab = w_ab,
+                .qkvz_out = fc_qkvz.view,
+                .a_out = fc_a.view,
+                .b_out = fc_b.view,
+            }));
+            enc_ao.end();
+            _ = try cb_ao.commitAndWait();
+            try std.testing.expectEqual(jit_before_ab, ctx.dev.runtimeCompileCount());
         }
 
         // Prewarm FC pipelines for both served reference and new inline-rot M=1 path.
@@ -2414,7 +2484,9 @@ test "gpu-gdn-unified-parity: gdn_in_inlrot_m1 0-ULP vs served + CPU ref + edge 
                     fillBf16Canceling(w_ab.hostSlice(u16).?, 10421, 2.0, 0.02);
                 },
                 .fwht_half_cancel => {
-                    // Exact raw half-block cancelling input: x[blk*256 + 128 + i] = -x[blk*256 + i].
+                    // Raw half-block antisymmetric input: x[blk*256 + 128 + i] = -x[blk*256 + i]
+                    // (exercises signed-zero / cancellation parity; stage order is proved by
+                    // `fwht_dyn_range_20` + the live `stage_reorder` GPU mutant below).
                     const xu = x.hostSlice(u16).?;
                     fillBf16Rand(xu, 10422, 3.0);
                     for (0..K_DIM / 256) |blk| {
@@ -2426,8 +2498,9 @@ test "gpu-gdn-unified-parity: gdn_in_inlrot_m1 0-ULP vs served + CPU ref + edge 
                     fillBf16Canceling(w_ab.hostSlice(u16).?, 10423, 2.0, 0.02);
                 },
                 .fwht_post_sign_cancel => {
-                    // Exact post-SplitMix64 half-block cancellation: signed_x[128..256) = -signed_x[0..128)
-                    // so stage-8 butterfly additions cancel exactly to 0 while lower stages remain non-zero.
+                    // Post-SplitMix64 half-block cancellation: signed_x[128..256) = -signed_x[0..128)
+                    // (exercises exact zero-cancellation parity across the 256-pt butterfly; stage
+                    // order sensitivity is proved by `fwht_dyn_range_20` + the live `stage_reorder` mutant).
                     const xu = x.hostSlice(u16).?;
                     fillBf16Rand(xu, 10426, 3.0);
                     for (0..K_DIM / 256) |blk| {
@@ -2441,25 +2514,12 @@ test "gpu-gdn-unified-parity: gdn_in_inlrot_m1 0-ULP vs served + CPU ref + edge 
                     fillBf16Canceling(w_ab.hostSlice(u16).?, 10427, 2.0, 0.02);
                 },
                 .fwht_dyn_range_20 => {
-                    // ~2^20 dynamic range within every 256-block: mixes +-2048.0 with +-1/512.0 so any
-                    // FWHT stage-order difference changes f32 rounding and fails 0-ULP immediately.
-                    const xu = x.hostSlice(u16).?;
-                    var s: u64 = 10424;
-                    for (0..K_DIM) |i| {
-                        s = s *% 6364136223846793005 +% 1442695040888963407;
-                        const sign: f32 = if ((s & 1) == 0) 1.0 else -1.0;
-                        const mag: f32 = switch (i & 7) {
-                            0 => 2048.0,
-                            1 => 1.0 / 512.0,
-                            2 => 1024.0,
-                            3 => 1.0 / 256.0,
-                            4 => 512.0,
-                            5 => 1.0 / 128.0,
-                            6 => 0.125,
-                            else => 1.0 / 512.0,
-                        };
-                        xu[i] = f32ToBf16Bits(sign * mag);
-                    }
+                    // Wide dynamic range (65536 vs 1/512, 25 binades) with stride-128 cancellation
+                    // after SplitMix64 sign flips: ascending stages (1..128) round 65536 +/- 1/512
+                    // to 65536 before stride 128 cancels to 0.0 on [0..128); reordering stride 128
+                    // first leaves +/-1/4096 on [0..128). Zeroing w_q[0..n_edge/2, 128..256) keeps
+                    // [128..256) from masking the difference in BF16 output (killed by Mutant 3).
+                    fillFwhtOrderProbe(x.hostSlice(u16).?, w_q.hostSlice(i8).?, n_edge, K_DIM);
                     fillBf16Rand(w_ab.hostSlice(u16).?, 10425, 0.9);
                 },
                 .neg_zero => {
@@ -2529,7 +2589,9 @@ test "gpu-gdn-unified-parity: gdn_in_inlrot_m1 0-ULP vs served + CPU ref + edge 
             }
         }
 
-        // 10C. 3 Planted Live GPU Mutants (dropped BF16 round, flipped sign bit, perturbed AB chunk).
+        // 10C. 4 Planted Live GPU Mutants:
+        //   1) dropped BF16 round, 2) flipped sign bit, 3) stage-reorder (sh16(8u) before local
+        //      stages, killed specifically on `fwht_dyn_range_20`), 4) perturbed AB chunk.
         fillBf16Rand(x.hostSlice(u16).?, 10501, 1.3);
         fillI8Rand(w_q.hostSlice(i8).?, 10502);
         fillF32Scales(w_s.hostSlice(f32).?, 10503);
@@ -2592,6 +2654,116 @@ test "gpu-gdn-unified-parity: gdn_in_inlrot_m1 0-ULP vs served + CPU ref + edge 
             try std.testing.expect(!std.mem.eql(u16, fc_qkvz.view.hostSlice(u16).?, mut_qkvz.hostSlice(u16).?));
         }
 
+        // Mutant 3: FWHT stage-reorder (`sh16(8u)` moved BEFORE local stages 1..4) tested directly
+        // on the `fwht_dyn_range_20` row to prove that row is sensitive to butterfly stage order.
+        var stage_reorder_diffs: usize = 0;
+        {
+            fillI8Rand(w_q.hostSlice(i8).?, 10403);
+            fillFwhtOrderProbe(x.hostSlice(u16).?, w_q.hostSlice(i8).?, n_edge, K_DIM);
+            fillF32Scales(w_s.hostSlice(f32).?, 10413);
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginComputeConcurrent();
+                _ = try gdn.encodeGdnInInlineRotM1Fc(ctx.dev, &ctx.pipelines, &enc, .{
+                    .x = x,
+                    .w_q = w_q,
+                    .w_s = w_s,
+                    .w_ab = w_ab,
+                    .qkvz_out = fc_qkvz.view,
+                    .a_out = fc_a.view,
+                    .b_out = fc_b.view,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            const pre_needle = "// Exact TNX_FWHT256 stages 1..4 (local strides 1, 2, 4, 8).";
+            const pre_repl =
+                \\const uint lk_m = uint((k_offset >> 4) & 15);
+                \\        {
+                \\            const bool hi_m = (lk_m & 8u) != 0u;
+                \\            float o;
+                \\            o = metal::simd_shuffle_xor(v0,  8u); v0  = hi_m ? (o - v0)  : (v0  + o);
+                \\            o = metal::simd_shuffle_xor(v1,  8u); v1  = hi_m ? (o - v1)  : (v1  + o);
+                \\            o = metal::simd_shuffle_xor(v2,  8u); v2  = hi_m ? (o - v2)  : (v2  + o);
+                \\            o = metal::simd_shuffle_xor(v3,  8u); v3  = hi_m ? (o - v3)  : (v3  + o);
+                \\            o = metal::simd_shuffle_xor(v4,  8u); v4  = hi_m ? (o - v4)  : (v4  + o);
+                \\            o = metal::simd_shuffle_xor(v5,  8u); v5  = hi_m ? (o - v5)  : (v5  + o);
+                \\            o = metal::simd_shuffle_xor(v6,  8u); v6  = hi_m ? (o - v6)  : (v6  + o);
+                \\            o = metal::simd_shuffle_xor(v7,  8u); v7  = hi_m ? (o - v7)  : (v7  + o);
+                \\            o = metal::simd_shuffle_xor(v8,  8u); v8  = hi_m ? (o - v8)  : (v8  + o);
+                \\            o = metal::simd_shuffle_xor(v9,  8u); v9  = hi_m ? (o - v9)  : (v9  + o);
+                \\            o = metal::simd_shuffle_xor(v10, 8u); v10 = hi_m ? (o - v10) : (v10 + o);
+                \\            o = metal::simd_shuffle_xor(v11, 8u); v11 = hi_m ? (o - v11) : (v11 + o);
+                \\            o = metal::simd_shuffle_xor(v12, 8u); v12 = hi_m ? (o - v12) : (v12 + o);
+                \\            o = metal::simd_shuffle_xor(v13, 8u); v13 = hi_m ? (o - v13) : (v13 + o);
+                \\            o = metal::simd_shuffle_xor(v14, 8u); v14 = hi_m ? (o - v14) : (v14 + o);
+                \\            o = metal::simd_shuffle_xor(v15, 8u); v15 = hi_m ? (o - v15) : (v15 + o);
+                \\        }
+                \\        // Exact TNX_FWHT256 stages 1..4 (local strides 1, 2, 4, 8).
+            ;
+            const post_needle = "sh16(8u);";
+            const post_repl = "/* stage 8 moved before local stages */";
+            try std.testing.expect(std.mem.indexOf(u8, gemv_src, pre_needle) != null);
+            try std.testing.expect(std.mem.indexOf(u8, gemv_src, post_needle) != null);
+            const tmp_src = try std.mem.replaceOwned(u8, allocator, gemv_src, pre_needle, pre_repl);
+            defer allocator.free(tmp_src);
+            const reorder_src = try std.mem.replaceOwned(u8, allocator, tmp_src, post_needle, post_repl);
+            defer allocator.free(reorder_src);
+            var reorder_cache = qs.PipelineCache.init(allocator);
+            defer reorder_cache.deinit();
+            const reorder_pso = try harness.compileRuntimeMslWithCache(
+                ctx.dev,
+                &reorder_cache,
+                reorder_src,
+                nax_int8.dispatch.GEMV_INLROT_FAST1_M1_BF16_BUNDLE.fn_name_z,
+                nax_int8.dispatch.GEMV_INLROT_FAST1_M1_BF16_BUNDLE.math_mode,
+                &.none,
+            );
+            const gemv_facts: qs.op_contract.Facts(nax_int8.dispatch.GemvArg) = .init(.{
+                .x_in = x.facts(),
+                .w_q = w_q.facts(),
+                .w_s = w_s.facts(),
+                .y_out = mut_qkvz.facts(),
+            });
+            const v = try qs.op_contract.validate(&nax_int8.dispatch.GEMV_INLROT_M1_CONTRACT, .metal, &gemv_facts, {});
+            const root = nax_int8.graphs.graph_nax_int8_gemv_inlrot_i8_b256f_fast1_m1_bf16.single;
+            const p: nax_int8.graphs.GemvParams = .{ .m_dim = 1, .n_dim = @intCast(n_edge), .k_dim = @intCast(K_DIM) };
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(v.ticket(), reorder_pso);
+            try enc.setTensorReadOnly(x, comptime nax_int8.dispatch.bufSlot(root, "x_in"));
+            try enc.setTensorReadOnly(w_q, comptime nax_int8.dispatch.bufSlot(root, "w_q"));
+            try enc.setTensorReadOnly(w_s, comptime nax_int8.dispatch.bufSlot(root, "w_s"));
+            try enc.setTensor(mut_qkvz, comptime nax_int8.dispatch.bufSlot(root, "y_out"));
+            try enc.setValue(nax_int8.graphs.GemvParams, &p, comptime nax_int8.dispatch.paramsSlot(root));
+            try enc.launchThreadgroups(v.ticket(), .{ @intCast((n_edge + 15) / 16), 1, 1 }, .{ 32, 4, 1 });
+            enc.end();
+            _ = try cb.commitAndWait();
+            for (fc_qkvz.view.hostSlice(u16).?, mut_qkvz.hostSlice(u16).?) |a, b| {
+                if (a != b) stage_reorder_diffs += 1;
+            }
+            try std.testing.expect(stage_reorder_diffs > 0);
+        }
+
+        // Restore random input for Mutant 4 (AB chunk perturbation).
+        fillBf16Rand(x.hostSlice(u16).?, 10501, 1.3);
+        fillBf16Rand(w_ab.hostSlice(u16).?, 10504, 0.9);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginComputeConcurrent();
+            _ = try gdn.encodeGdnInInlineRotM1Fc(ctx.dev, &ctx.pipelines, &enc, .{
+                .x = x,
+                .w_q = w_q,
+                .w_s = w_s,
+                .w_ab = w_ab,
+                .qkvz_out = fc_qkvz.view,
+                .a_out = fc_a.view,
+                .b_out = fc_b.view,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
         const ab_src = gdn.AB_ONLY_PARITY_BUNDLE.msl_source.?;
         const ab_needle = "a = metal::fma(float(x_tg[k + 0]), float(w_col[size_t(k + 0) * size_t(w_stride)]), a);";
         const ab_repl = "a = metal::fma(float(x_tg[k + 0]) + 1.0f, float(w_col[size_t(k + 0) * size_t(w_stride)]), a);";
@@ -2632,7 +2804,7 @@ test "gpu-gdn-unified-parity: gdn_in_inlrot_m1 0-ULP vs served + CPU ref + edge 
         _ = try cb_ab.commitAndWait();
         try std.testing.expect(!std.mem.eql(u16, fc_a.view.hostSlice(u16).?, mut_a.hostSlice(u16).?) or
             !std.mem.eql(u16, fc_b.view.hostSlice(u16).?, mut_b.hostSlice(u16).?));
-    }
 
-    std.debug.print("[GDN-UNIFIED] PASS gdn_in_inlrot_m1 (0-ULP vs served + CPU ref + M=4 row-inv + edge cases + 3/3 mutants caught)\n", .{});
+        std.debug.print("[GDN-UNIFIED] PASS gdn_in_inlrot_m1 (0-ULP vs served + CPU ref + M=4 row-inv + edge cases + 4/4 mutants caught; fwht_dyn_range_20 killed stage_reorder: {d}/{d} elems differ)\n", .{ stage_reorder_diffs, n_edge });
+    }
 }
