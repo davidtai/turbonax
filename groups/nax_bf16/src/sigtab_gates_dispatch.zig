@@ -46,12 +46,14 @@ fn paramsSlot(comptime root: fusion.tree.Root) u32 {
     return comptime fusion.params.deriveRootAbiLayout(root, .metal).params_buffer_index;
 }
 
+/// Rounds to nearest, ties to even. A subnormal result is zero, as on the GPU.
 fn bf16FromF32Rne(x: f32) u16 {
     const u: u32 = @bitCast(x);
     if ((u & 0x7FFF_FFFF) > 0x7F80_0000) return 0x7FC0;
     const lsb: u32 = (u >> 16) & 1;
     const rounded: u32 = u +% 0x7FFF +% lsb;
-    return @intCast(rounded >> 16);
+    const bits: u16 = @intCast(rounded >> 16);
+    return if (bits & 0x7F80 == 0) bits & 0x8000 else bits;
 }
 
 fn f32FromBf16(bits: u16) f32 {
@@ -495,6 +497,11 @@ test "sigtab host builder exhaustive 65,536-pattern MLX Sigmoid<bfloat> & Sigmoi
     defer std.testing.allocator.destroy(once);
     buildSigtabOnceHostBf16(once);
     try std.testing.expectEqual(@as(u16, 0x3F01), once[0x3C01]);
+    // -87.0 is the last input with a normal result; -87.5, -88.0 and -88.5 are zero in MLX 0.33.0 on the GPU.
+    for ([_]*const [SIGTAB_LEN]u16{ tab, once }) |t| {
+        try std.testing.expect(t[0xC2AE] >= 0x0080);
+        try std.testing.expectEqualSlices(u16, &.{ 0, 0, 0 }, t[0xC2AF..0xC2B2]);
+    }
     var f32_diff_count: usize = 0;
     for (0..SIGTAB_LEN) |raw| {
         const bits: u16 = @intCast(raw);
