@@ -534,7 +534,7 @@ const SE_PARAMS_SLOT: u32 = qsa.prep.paramsSlot(SE_ROOT);
 const SE_INV_SLOT: u32 = SE_PARAMS_SLOT + 1;
 const SE_N_Q: u32 = 8;
 const SE_NB_HIST: u32 = 4;
-const SE_N_EXTRA: u32 = 4;
+const SE_N_EXTRA: u32 = 8;
 const SE_NB_TOT: u32 = SE_NB_HIST + SE_N_EXTRA;
 
 fn scoreExtraInvElems(_: *const qs.op_contract.Facts(ScoreExtraInvArg), _: void) qs.op_contract.Error!std.EnumArray(ScoreExtraInvArg, u64) {
@@ -542,7 +542,7 @@ fn scoreExtraInvElems(_: *const qs.op_contract.Facts(ScoreExtraInvArg), _: void)
         .q = SE_N_Q * fx.IDX_NH * fx.IDX_HD,
         .pool = SE_NB_HIST * fx.IDX_HD,
         .tail = fx.IDX_RATIO * fx.IDX_HD,
-        .kraw = (SE_N_EXTRA * fx.IDX_RATIO) * fx.IDX_HD,
+        .kraw = fx.ROWS * fx.IDX_HD,
         .knorm = fx.IDX_HD,
         .gids = SE_N_EXTRA * SE_N_Q * fx.IDX_RATIO,
         .vflags = SE_N_EXTRA * SE_N_Q,
@@ -878,7 +878,7 @@ test "gpu-oq4e-stock-rounding: Index K pool norm + RoPE (Step D, rows 1..512, of
             };
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            try enc.bindPipeline(ticket, inv_pso_norm);
+            try enc.bindSpecializedPipeline(ticket, inv_pso_norm, &fc_norm);
             try IdxKInvLaunch.bindTensors(&enc, tensors);
             try enc.setValue(qsa.unified_graphs.PoolKPrepWithTailParams, &p, IDXK_PARAMS_SLOT);
             try enc.launchThreadgroups(ticket, .{ nb, 1, 1 }, .{ 32, 1, 1 });
@@ -946,7 +946,7 @@ test "gpu-oq4e-stock-rounding: Index K pool norm + RoPE (Step D, rows 1..512, of
             };
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            try enc.bindPipeline(ticket, inv_pso_norm);
+            try enc.bindSpecializedPipeline(ticket, inv_pso_norm, &fc_norm);
             try IdxKInvLaunch.bindTensors(&enc, tensors);
             try enc.setValue(qsa.unified_graphs.PoolKPrepWithTailParams, &p, IDXK_PARAMS_SLOT);
             try enc.launchThreadgroups(ticket, .{ nb, 1, 1 }, .{ 32, 1, 1 });
@@ -1022,7 +1022,7 @@ test "gpu-oq4e-stock-rounding: Index K pool norm + RoPE (Step D, rows 1..512, of
             };
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            try enc.bindPipeline(ticket, inv_pso_rot64);
+            try enc.bindSpecializedPipeline(ticket, inv_pso_rot64, &fc_rot64);
             try IdxKInvLaunch.bindTensors(&enc, tensors);
             try enc.setValue(qsa.unified_graphs.PoolKPrepWithTailParams, &p, IDXK_PARAMS_SLOT);
             try enc.launchThreadgroups(ticket, .{ nb, 1, 1 }, .{ 32, 1, 1 });
@@ -1096,7 +1096,7 @@ test "gpu-oq4e-stock-rounding: Index K pool norm + RoPE (Step D, rows 1..512, of
             };
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            try enc.bindPipeline(ticket, inv_pso_rot64);
+            try enc.bindSpecializedPipeline(ticket, inv_pso_rot64, &fc_rot64);
             try IdxKInvLaunch.bindTensors(&enc, tensors);
             try enc.setValue(qsa.unified_graphs.PoolKPrepWithTailParams, &p, IDXK_PARAMS_SLOT);
             try enc.launchThreadgroups(ticket, .{ nb, 1, 1 }, .{ 32, 1, 1 });
@@ -1140,7 +1140,7 @@ test "gpu-oq4e-stock-rounding: Index K pool norm + RoPE (Step D, rows 1..512, of
     std.debug.print("[stock-rounding] PASS Index K QsaPoolKPrepWithTail (norm + rot 0 & 2048) 0-ULP across M=1..512\n", .{});
 }
 
-test "gpu-oq4e-stock-rounding: Index K score-decode extra (Step D, rope 0 & 64 at 0 / 2048)" {
+test "gpu-oq4e-stock-rounding: Index K score-decode extra (Step D, 128 blks, rope 0 & 64 at 0 / 2048)" {
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
@@ -1152,7 +1152,7 @@ test "gpu-oq4e-stock-rounding: Index K score-decode extra (Step D, rope 0 & 64 a
     const q_t = try arena.allocTensor(&.{ 1, fx.IDX_NH, SE_N_Q, fx.IDX_HD }, .bfloat16);
     const pool_all = try arena.allocTensor(&.{ SE_NB_TOT, fx.IDX_HD }, .bfloat16);
     const tail_t = try arena.allocTensor(&.{ fx.IDX_RATIO, fx.IDX_HD }, .bfloat16);
-    const kraw_t = try arena.allocTensor(&.{ SE_N_EXTRA * fx.IDX_RATIO, fx.IDX_HD }, .bfloat16);
+    const kraw_t = try arena.allocTensor(&.{ fx.ROWS, fx.IDX_HD }, .bfloat16);
     const knorm_t = try arena.allocTensor(&.{fx.IDX_HD}, .bfloat16);
     const gids_t = try arena.allocTensor(&.{SE_N_EXTRA * SE_N_Q * fx.IDX_RATIO}, .int32);
     const vflags_t = try arena.allocTensor(&.{SE_N_EXTRA * SE_N_Q}, .int32);
@@ -1163,25 +1163,9 @@ test "gpu-oq4e-stock-rounding: Index K score-decode extra (Step D, rope 0 & 64 a
 
     @memset(tail_t.hostSlice(u16).?, 0);
     fx.indexer.rawTail(tail_t.hostSlice(u16).?[0 .. fx.IDX_TAIL_LEN * fx.IDX_HD]);
-    const full_kraw = try alloc.alloc(u16, fx.ROWS * fx.IDX_HD);
-    defer alloc.free(full_kraw);
-    fx.indexer.kRaw(full_kraw[0 .. fx.ROWS * fx.IDX_HD]);
-    @memcpy(kraw_t.hostSlice(u16).?, full_kraw[0 .. SE_N_EXTRA * fx.IDX_RATIO * fx.IDX_HD]);
-
+    fx.indexer.kRaw(kraw_t.hostSlice(u16).?[0 .. fx.ROWS * fx.IDX_HD]);
     fx.indexer.idxKNormDelta(knorm_t.hostSlice(u16).?[0..fx.IDX_HD]);
-    @memcpy(inv_se.hostSlice(f32).?, fx.indexer.inv_ik_tail[0..SE_N_EXTRA]);
-
-    const gids_sl = gids_t.hostSlice(i32).?;
-    const vf_sl = vflags_t.hostSlice(i32).?;
-    for (0..SE_N_EXTRA) |b| {
-        for (0..SE_N_Q) |r| {
-            const vis = b * SE_N_Q + r;
-            vf_sl[vis] = 1;
-            for (0..fx.IDX_RATIO) |k| {
-                gids_sl[vis * fx.IDX_RATIO + k] = @intCast(b * fx.IDX_RATIO + k);
-            }
-        }
-    }
+    @memset(vflags_t.hostSlice(i32).?, 1);
 
     const orig_se = qsa.verify_score_decode.SCORE_DECODE_EXTRA_BUNDLE;
     const se_msl = try injectStockInvMsl(
@@ -1235,6 +1219,8 @@ test "gpu-oq4e-stock-rounding: Index K score-decode extra (Step D, rope 0 & 64 a
         .{ .label = "rot2048", .rope_dims = fx.IDX_ROT, .abs_blk0 = 2048, .q_head17 = fx.indexer.iq_rot0_head17, .k_tail = fx.indexer.ik_tail_rot2048 },
     };
 
+    const gids_sl = gids_t.hostSlice(i32).?;
+    const se_extra_s: usize = SE_N_EXTRA;
     var rot_failed = false;
     for (cases) |c| {
         for (0..fx.IDX_NH) |h| {
@@ -1245,91 +1231,116 @@ test "gpu-oq4e-stock-rounding: Index K score-decode extra (Step D, rope 0 & 64 a
                 c.q_head17[src_off .. src_off + SE_N_Q * fx.IDX_HD],
             );
         }
-        @memcpy(pool_all.hostSlice(u16).?[0 .. SE_NB_HIST * fx.IDX_HD], c.k_tail[4 * fx.IDX_HD .. 8 * fx.IDX_HD]);
-        @memcpy(pool_all.hostSlice(u16).?[SE_NB_HIST * fx.IDX_HD .. SE_NB_TOT * fx.IDX_HD], c.k_tail[0 .. SE_N_EXTRA * fx.IDX_HD]);
-        @memset(out_ref.hostSlice(f32).?, 0.0);
-        @memset(out_extra.hostSlice(f32).?, 0.0);
-        @memset(out_extra_prod.hostSlice(f32).?, 0.0);
+        @memcpy(pool_all.hostSlice(u16).?[0 .. SE_NB_HIST * fx.IDX_HD], c.k_tail[0 .. SE_NB_HIST * fx.IDX_HD]);
 
-        {
-            var cb = try ctx.beginCommandBuffer(true);
-            var enc = try cb.beginCompute();
-            _ = try qsa.verify_score_decode.encodeScoreDecode(ctx.dev, &ctx.pipelines, &enc, .{
-                .q = q_t,
-                .pool = pool_all,
-                .out = out_ref,
-            });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
+        var case_diffs: usize = 0;
+        var case_own_diffs: usize = 0;
+        var case_total: usize = 0;
+        var diff_windows: usize = 0;
 
-        const se_p: qsa.graphs.ScoreDecodeExtraParams = .{
-            .n_q = SE_N_Q,
-            .nb_hist = SE_NB_HIST,
-            .n_extra = SE_N_EXTRA,
-            .ratio = fx.IDX_RATIO,
-            .n_htail = fx.IDX_TAIL_LEN,
-            .rope_dims = c.rope_dims,
-            .abs_blk0 = c.abs_blk0,
-            .rope_theta_bits = @bitCast(fx.ROPE_THETA),
-            .eps_bits = @bitCast(fx.EPS),
-            .norm_add = 1.0,
-        };
-        {
-            var cb = try ctx.beginCommandBuffer(true);
-            var enc = try cb.beginCompute();
-            try enc.bindPipeline(se_ticket, se_pso);
-            try ScoreExtraInvLaunch.bindTensors(&enc, se_tensors);
-            try enc.setValue(qsa.graphs.ScoreDecodeExtraParams, &se_p, SE_PARAMS_SLOT);
-            try enc.launchThreadgroups(se_ticket, .{ qsa.prep.ceilDiv(SE_NB_HIST, 16) + SE_N_EXTRA, 1, 1 }, .{ 256, 1, 1 });
-            _ = try qsa.verify_score_decode.encodeScoreDecodeExtra(ctx.dev, &ctx.pipelines, &enc, .{
-                .q = q_t,
-                .pool = firstRows(pool_all, SE_NB_HIST),
-                .tail = tail_t,
-                .kraw = kraw_t,
-                .knorm = knorm_t,
-                .norm_add = 1.0,
-                .gids = gids_t,
-                .vflags = vflags_t,
-                .out = out_extra_prod,
+        var blk_start: usize = 0;
+        while (blk_start < fx.IDX_TAIL_BLOCKS) : (blk_start += se_extra_s) {
+            for (0..se_extra_s) |b| {
+                for (0..SE_N_Q) |r| {
+                    const vis = b * SE_N_Q + r;
+                    for (0..fx.IDX_RATIO) |k| {
+                        gids_sl[vis * fx.IDX_RATIO + k] = @intCast((blk_start + b) * fx.IDX_RATIO + k);
+                    }
+                }
+            }
+            @memcpy(inv_se.hostSlice(f32).?, fx.indexer.inv_ik_tail[blk_start .. blk_start + se_extra_s]);
+            @memcpy(
+                pool_all.hostSlice(u16).?[SE_NB_HIST * fx.IDX_HD .. SE_NB_TOT * fx.IDX_HD],
+                c.k_tail[blk_start * fx.IDX_HD .. (blk_start + se_extra_s) * fx.IDX_HD],
+            );
+            @memset(out_ref.hostSlice(f32).?, 0.0);
+            @memset(out_extra.hostSlice(f32).?, 0.0);
+            @memset(out_extra_prod.hostSlice(f32).?, 0.0);
+
+            {
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                _ = try qsa.verify_score_decode.encodeScoreDecode(ctx.dev, &ctx.pipelines, &enc, .{
+                    .q = q_t,
+                    .pool = pool_all,
+                    .out = out_ref,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+
+            const win_abs_blk0: i32 = c.abs_blk0 + @as(i32, @intCast(blk_start * fx.IDX_RATIO));
+            const se_p: qsa.graphs.ScoreDecodeExtraParams = .{
+                .n_q = SE_N_Q,
                 .nb_hist = SE_NB_HIST,
                 .n_extra = SE_N_EXTRA,
                 .ratio = fx.IDX_RATIO,
                 .n_htail = fx.IDX_TAIL_LEN,
                 .rope_dims = c.rope_dims,
-                .abs_blk0 = c.abs_blk0,
-                .rope_theta = fx.ROPE_THETA,
-                .eps = fx.EPS,
-            });
-            enc.end();
-            _ = try cb.commitAndWait();
+                .abs_blk0 = win_abs_blk0,
+                .rope_theta_bits = @bitCast(fx.ROPE_THETA),
+                .eps_bits = @bitCast(fx.EPS),
+                .norm_add = 1.0,
+            };
+            {
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                try enc.bindPipeline(se_ticket, se_pso);
+                try ScoreExtraInvLaunch.bindTensors(&enc, se_tensors);
+                try enc.setValue(qsa.graphs.ScoreDecodeExtraParams, &se_p, SE_PARAMS_SLOT);
+                try enc.launchThreadgroups(se_ticket, .{ qsa.prep.ceilDiv(SE_NB_HIST, 16) + SE_N_EXTRA, 1, 1 }, .{ 256, 1, 1 });
+                _ = try qsa.verify_score_decode.encodeScoreDecodeExtra(ctx.dev, &ctx.pipelines, &enc, .{
+                    .q = q_t,
+                    .pool = firstRows(pool_all, SE_NB_HIST),
+                    .tail = tail_t,
+                    .kraw = kraw_t,
+                    .knorm = knorm_t,
+                    .norm_add = 1.0,
+                    .gids = gids_t,
+                    .vflags = vflags_t,
+                    .out = out_extra_prod,
+                    .nb_hist = SE_NB_HIST,
+                    .n_extra = SE_N_EXTRA,
+                    .ratio = fx.IDX_RATIO,
+                    .n_htail = fx.IDX_TAIL_LEN,
+                    .rope_dims = c.rope_dims,
+                    .abs_blk0 = win_abs_blk0,
+                    .rope_theta = fx.ROPE_THETA,
+                    .eps = fx.EPS,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+
+            const ref_s = out_ref.hostSlice(f32).?;
+            const got_s = out_extra.hostSlice(f32).?;
+            const prod_s = out_extra_prod.hostSlice(f32).?;
+            var win_diffs: usize = 0;
+            for (ref_s, got_s, prod_s) |a, b, d| {
+                if (@as(u32, @bitCast(a)) != @as(u32, @bitCast(b))) win_diffs += 1;
+                if (@as(u32, @bitCast(b)) != @as(u32, @bitCast(d))) case_own_diffs += 1;
+            }
+            if (win_diffs > 0) diff_windows += 1;
+            case_diffs += win_diffs;
+            case_total += got_s.len;
         }
 
-        const ref_s = out_ref.hostSlice(f32).?;
-        const got_s = out_extra.hostSlice(f32).?;
-        const prod_s = out_extra_prod.hostSlice(f32).?;
-        var se_diffs: usize = 0;
-        var se_own_diffs: usize = 0;
-        for (ref_s, got_s, prod_s) |a, b, d| {
-            if (@as(u32, @bitCast(a)) != @as(u32, @bitCast(b))) se_diffs += 1;
-            if (@as(u32, @bitCast(b)) != @as(u32, @bitCast(d))) se_own_diffs += 1;
-        }
         if (c.rope_dims == 0) {
-            try std.testing.expectEqual(@as(usize, 0), se_diffs);
+            try std.testing.expectEqual(@as(usize, 0), case_diffs);
             std.debug.print(
-                "[stock-rounding] PASS QsaScoreDecodeExtra {s} stock_inv 0-ULP; own_inv score diffs={d}/{d}\n",
-                .{ c.label, se_own_diffs, got_s.len },
+                "[stock-rounding] PASS QsaScoreDecodeExtra {s} (128 blks) stock_inv 0-ULP; own_inv score diffs={d}/{d}\n",
+                .{ c.label, case_own_diffs, case_total },
             );
-        } else if (se_diffs > 0) {
+        } else if (case_diffs > 0) {
             rot_failed = true;
             std.debug.print(
-                "[stock-rounding] FAIL QsaScoreDecodeExtra {s} stock_inv: {d}/{d} score diffs; own_inv score diffs={d}/{d}\n",
-                .{ c.label, se_diffs, got_s.len, se_own_diffs, got_s.len },
+                "[stock-rounding] FAIL QsaScoreDecodeExtra {s} (128 blks) stock_inv: {d}/{d} score diffs ({d}/16 windows); own_inv score diffs={d}/{d}\n",
+                .{ c.label, case_diffs, case_total, diff_windows, case_own_diffs, case_total },
             );
         } else {
             std.debug.print(
-                "[stock-rounding] PASS QsaScoreDecodeExtra {s} stock_inv 0-ULP; own_inv score diffs={d}/{d}\n",
-                .{ c.label, se_own_diffs, got_s.len },
+                "[stock-rounding] PASS QsaScoreDecodeExtra {s} (128 blks) stock_inv 0-ULP; own_inv score diffs={d}/{d}\n",
+                .{ c.label, case_own_diffs, case_total },
             );
         }
     }
