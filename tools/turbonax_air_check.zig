@@ -5371,6 +5371,7 @@ const DECODE_SCALE_SHIFT_CALLS_PLANE = [_][]const u8{
 const DECODE_SCALE_SHIFT_CALLS_RAW = [_][]const u8{
     "decode8_scale_shift_raw(",
     "decode16_raw(",
+    "decode16_raw_sel(",
     "unpack16_i8(",
 };
 
@@ -5398,15 +5399,9 @@ const CANONICAL_PLANE_HOOK_TAGS = [_][]const u8{
     "Hint6v2S16D16Cold",
     "Hint5v2S16D16Hot",
     "Hint6v2S16D16Hot",
-    "Hint4v2GemvWeightLoader",
-    "Hint5v2GemvWeightLoader",
-    "Hint6v2GemvWeightLoader",
     "Q2Top32RerankBlkHint4v2",
     "Q2Top32RerankBlkHint5v2",
     "Q2Top32RerankBlkHint6v2",
-    "MoeHint4v2S16D16SharedDecoder",
-    "MoeHint5v2S16D16SharedDecoder",
-    "MoeHint6v2S16D16SharedDecoder",
 };
 
 /// True when the generated `namespace qs_gen__` binding block instantiates an active
@@ -5436,6 +5431,8 @@ fn mslActiveCanonicalDecode(msl: []const u8, calls_4b: bool, calls_plane: bool) 
 //      `tools/air_refs/base_8bdc9f06_prefix_{0,1}.metal.inc` + `base_8bdc9f06_<id>.metal.inc`
 //      such that `sha256(prefix + ref_body) == expected_full_sha256` matches the exact generated
 //      `.metal` file from `8bdc9f06` byte for byte.
+//   3. `nax_int8_moe_unified_decode_s1_{router_,}hint4v2_s16d16_bf16` were recaptured from
+//      `03570749a6bc80a8ba69fbce3e842eaf1dea47f1` (`davidtai/turbonax#352`, M=1 non-prefetch S1).
 
 const BASE_8BDC9F06_PREFIXES = [2][]const u8{
     @embedFile("air_refs/base_8bdc9f06_prefix_0.metal.inc"),
@@ -5520,11 +5517,11 @@ const HINT_EXPERT_BASE_8BDC9F06_PROOFS = [_]BaseAirIdentityProof{
     .{ .id = "nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm32", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm32.metal.inc"), .expected_full_sha256 = "b16b317b614c26e6c02b44415f736bf6a8ea178a40ff0ca5d02e39ba894fd6d2".*, .mut_needle = MUT_COOP_S2_H4_N, .mut_replacement = MUT_COOP_S2_H4_R },
     .{ .id = "nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm64", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm64.metal.inc"), .expected_full_sha256 = "c9f2308dd1bcbed78b757dc3fb13a7e3487c0609b92179069411b019791ddd72".*, .mut_needle = MUT_COOP_S2_H4_N, .mut_replacement = MUT_COOP_S2_H4_R },
     .{ .id = "nax_int8_moe_unified_decode_s1_hint4l_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_unified_decode_s1_hint4l_bf16.metal.inc"), .expected_full_sha256 = "20f947a94c17a8e422c1383dead3e437e6774bec0021f9d25a578fc660cfb824".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
-    .{ .id = "nax_int8_moe_unified_decode_s1_hint4v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_unified_decode_s1_hint4v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "8925a1f06596231ef20c6c1379513451068c6858314e43fa0b13d16cbce235b3".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
+    .{ .id = "nax_int8_moe_unified_decode_s1_hint4v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_unified_decode_s1_hint4v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "4b0448324dc93467c2b56cc886f214013d1ae0b257efddd779815398a5864622".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
     .{ .id = "nax_int8_moe_unified_decode_s1_hint8_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_unified_decode_s1_hint8_bf16.metal.inc"), .expected_full_sha256 = "d82eab02744ebe4d817e823b5f8214848200ecc4c2613fe53b9236fd769e8f5b".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
     .{ .id = "nax_int8_moe_unified_decode_s1_oq4e_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_unified_decode_s1_oq4e_bf16.metal.inc"), .expected_full_sha256 = "c233894073568936448b40741e5c73782310c971af3a9cb2e533f20166a9c545".*, .mut_needle = MUT_UNIFIED_S1_OQ4E_N, .mut_replacement = MUT_UNIFIED_S1_OQ4E_R },
     .{ .id = "nax_int8_moe_unified_decode_s1_router_hint4l_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_unified_decode_s1_router_hint4l_bf16.metal.inc"), .expected_full_sha256 = "14e013dab51fd841c8a17dabaabf8624d7618b60d37fc8dd993119f1a8b8709f".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
-    .{ .id = "nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "a37f81c5250ba3871fb2166ee4a92546f51a05692200fd706ac5769b6c55a264".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
+    .{ .id = "nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "5f96357105bc4194af9d72263ef0c9f74dbaf7764dd3ede85811747f1a896f51".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
     .{ .id = "nax_int8_moe_unified_decode_s1_router_hint8_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_unified_decode_s1_router_hint8_bf16.metal.inc"), .expected_full_sha256 = "3c458526939870f1d7d0887f70f40d57470a60296930bd7ea931e2c3c7bd5c99".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
     .{ .id = "nax_int8_moe_unified_decode_s1_router_oq4e_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_unified_decode_s1_router_oq4e_bf16.metal.inc"), .expected_full_sha256 = "b2e7d7736b934c08e5a05645e692cebf311e543146c5887fc45de7e6f6e8a5e2".*, .mut_needle = MUT_UNIFIED_S1_OQ4E_N, .mut_replacement = MUT_UNIFIED_S1_OQ4E_R },
     .{ .id = "nax_int8_moe_unified_decode_s2_hint4l_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_unified_decode_s2_hint4l_bf16.metal.inc"), .expected_full_sha256 = "bccb8d2efd69e570ad363cf4948d71e4e21bcc89cf80f19d98088e4bfc3fbe28".*, .mut_needle = MUT_UNIFIED_S2_H4_N, .mut_replacement = MUT_UNIFIED_S2_H4_R },
@@ -5552,12 +5549,12 @@ const HINT_EXPERT_BASE_8BDC9F06_PROOFS = [_]BaseAirIdentityProof{
     .{ .id = "nax_int8_moe_coop_stage2_det5_rc_b256_hint5v2_s16d16_bm64", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_coop_stage2_det5_rc_b256_hint5v2_s16d16_bm64.metal.inc"), .expected_full_sha256 = "ea7245de0faf4801e0897892600385af95afa2004ae5d45de6e2c40416a6826c".*, .mut_needle = MUT_COOP_S2_H4_N, .mut_replacement = MUT_COOP_S2_H4_R },
     .{ .id = "nax_int8_moe_coop_stage2_det5_rc_b256_hint6v2_s16d16_bm32", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_coop_stage2_det5_rc_b256_hint6v2_s16d16_bm32.metal.inc"), .expected_full_sha256 = "2f9e874a2e699921642d200e2a91f28d6cc5e8bf82cafb99b4c08f43297cc093".*, .mut_needle = MUT_COOP_S2_H4_N, .mut_replacement = MUT_COOP_S2_H4_R },
     .{ .id = "nax_int8_moe_coop_stage2_det5_rc_b256_hint6v2_s16d16_bm64", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_coop_stage2_det5_rc_b256_hint6v2_s16d16_bm64.metal.inc"), .expected_full_sha256 = "f47e59d4e2ff1852d431fbc4589437d63f2cd6004527d526ffb52b45850cb811".*, .mut_needle = MUT_COOP_S2_H4_N, .mut_replacement = MUT_COOP_S2_H4_R },
-    .{ .id = "nax_int8_moe_unified_decode_s1_hint5v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s1_hint5v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "54698deffd4528b3ffff9067e2c4cf24e4b42470eabc9acca69ac7eb0cb59410".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
-    .{ .id = "nax_int8_moe_unified_decode_s1_hint6v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s1_hint6v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "0a766797811a1b2d225d180a253c8441b36faef38c99a2c25b306107ddef3f6c".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
-    .{ .id = "nax_int8_moe_unified_decode_s1_router_hint5v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s1_router_hint5v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "c0ab2f8a9354cdb05612bbb60badeab7bc24a7519bfe75ed3b58e68773de1460".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
-    .{ .id = "nax_int8_moe_unified_decode_s1_router_hint6v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s1_router_hint6v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "5ef15b60f9c2c6547cac8255fa5e69324d4a0a92f8a45bc9de5f800f9f77e810".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
-    .{ .id = "nax_int8_moe_unified_decode_s2_hint5v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s2_hint5v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "b45414fb5dc4769bf570ab562b268091f04fd0271cf74b4bb5f67d08e01b983b".*, .mut_needle = MUT_UNIFIED_S2_H4_N, .mut_replacement = MUT_UNIFIED_S2_H4_R },
-    .{ .id = "nax_int8_moe_unified_decode_s2_hint6v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s2_hint6v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "64f4ca542eb56ac61c720399c3d28717caeb709a28b68e289ce9779501030d6e".*, .mut_needle = MUT_UNIFIED_S2_H4_N, .mut_replacement = MUT_UNIFIED_S2_H4_R },
+    .{ .id = "nax_int8_moe_unified_decode_s1_hint5v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s1_hint5v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "0aca65a020861ff8275575cc978aef421e6131e9ec9a2d9974bada5733eadec2".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
+    .{ .id = "nax_int8_moe_unified_decode_s1_hint6v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s1_hint6v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "c4a03b59e9fd81019c0991a7096b3441f373b80ef1aff4448a5d79dbe8878be4".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
+    .{ .id = "nax_int8_moe_unified_decode_s1_router_hint5v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s1_router_hint5v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "42f5d46908c5355c8a6a56daca524c14d2fee5e10f6881ba047531feb81ed6e6".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
+    .{ .id = "nax_int8_moe_unified_decode_s1_router_hint6v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s1_router_hint6v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "e0e9ca57a1949e7bfc08364f7007867d3b5c0c96c6d9794a54bfdcf996740a9f".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
+    .{ .id = "nax_int8_moe_unified_decode_s2_hint5v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s2_hint5v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "442e3f3d9f84f80320624ab08340b1fabc54067727ea149d97b96e79c312bd52".*, .mut_needle = MUT_UNIFIED_S2_H4_N, .mut_replacement = MUT_UNIFIED_S2_H4_R },
+    .{ .id = "nax_int8_moe_unified_decode_s2_hint6v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s2_hint6v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "3facbe48cc61c9dd51794e642e785a7c6728959bc0581d4885bbd3e0181d3d0d".*, .mut_needle = MUT_UNIFIED_S2_H4_N, .mut_replacement = MUT_UNIFIED_S2_H4_R },
 };
 
 fn verifyRefSha256(prefix: []const u8, body: []const u8, expected_hex: [64]u8) !void {
@@ -5835,6 +5832,10 @@ fn runBase8bdc9f06AirProofs(
 //      `zig build gpu-generic-gemv-compile -Dprecompile-metal=false` (materializing `turbonax_fusion_generated/*_metal.metal`).
 //   2. Strip `base_8bdc9f06_prefix_0.metal.inc` from each of the 45 `*_metal.metal` files into
 //      `tools/air_refs/base_9b7f0490_<id>.metal.inc` such that `sha256(prefix_0 + ref_body) == expected_full_sha256`.
+//   3. `nax_int8_moe_unified_decode_s1_{router_,}hint{5,6}v2_s16d16_bf16` were recaptured from
+//      `03570749a6bc80a8ba69fbce3e842eaf1dea47f1` (`davidtai/turbonax#352`, M=1 non-prefetch S1).
+//   4. `nax_int8_moe_unified_decode_s{1,1_router,2}_hint{5,6}v2_s16d16_bf16` were recaptured in
+//      `davidtai/turbonax#353` (`decode16_raw_sel` dropping dead `+0.0f` in F32-dot decode).
 
 const HINT_TRUNK_BASE_9B7F0490_PROOFS = [_]BaseAirIdentityProof{
     .{ .id = "nax_int8_gemv_i8_b256f_fast1_m1_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_fast1_m1_bf16.metal.inc"), .expected_full_sha256 = "9160db5be8eb92f21745c0a06913ddf9ab5889c1ebb861abc69ca2f512c549b3".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
@@ -5862,12 +5863,12 @@ const HINT_TRUNK_BASE_9B7F0490_PROOFS = [_]BaseAirIdentityProof{
     .{ .id = "nax_int8_gemv_i8_b256f_m8_f32", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_m8_f32.metal.inc"), .expected_full_sha256 = "6483305a66c0c45dd0dec60f5ecaab8af307debc6c2727deee07e8c06478a08a".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
     .{ .id = "nax_int8_gemv_i8_b256f_m9_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_m9_bf16.metal.inc"), .expected_full_sha256 = "44bd959aa88b907aa97a936ee6e17d17a2ede0867498effa091f857dd49a0cd3".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
     .{ .id = "nax_int8_hint8_to_q2_g64", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_hint8_to_q2_g64.metal.inc"), .expected_full_sha256 = "fa8c95ec580b4e5bbc9fe492627c518d95c4b1c8277dbbd82abcc31f731095db".*, .mut_needle = MUT_Q2_QUANT_N, .mut_replacement = MUT_Q2_QUANT_R },
-    .{ .id = "nax_int8_moe_unified_decode_s1_hint5v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s1_hint5v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "54698deffd4528b3ffff9067e2c4cf24e4b42470eabc9acca69ac7eb0cb59410".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
-    .{ .id = "nax_int8_moe_unified_decode_s1_hint6v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s1_hint6v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "0a766797811a1b2d225d180a253c8441b36faef38c99a2c25b306107ddef3f6c".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
-    .{ .id = "nax_int8_moe_unified_decode_s1_router_hint5v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s1_router_hint5v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "c0ab2f8a9354cdb05612bbb60badeab7bc24a7519bfe75ed3b58e68773de1460".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
-    .{ .id = "nax_int8_moe_unified_decode_s1_router_hint6v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s1_router_hint6v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "5ef15b60f9c2c6547cac8255fa5e69324d4a0a92f8a45bc9de5f800f9f77e810".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
-    .{ .id = "nax_int8_moe_unified_decode_s2_hint5v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s2_hint5v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "b45414fb5dc4769bf570ab562b268091f04fd0271cf74b4bb5f67d08e01b983b".*, .mut_needle = MUT_UNIFIED_S2_H4_N, .mut_replacement = MUT_UNIFIED_S2_H4_R },
-    .{ .id = "nax_int8_moe_unified_decode_s2_hint6v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s2_hint6v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "64f4ca542eb56ac61c720399c3d28717caeb709a28b68e289ce9779501030d6e".*, .mut_needle = MUT_UNIFIED_S2_H4_N, .mut_replacement = MUT_UNIFIED_S2_H4_R },
+    .{ .id = "nax_int8_moe_unified_decode_s1_hint5v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s1_hint5v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "0aca65a020861ff8275575cc978aef421e6131e9ec9a2d9974bada5733eadec2".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
+    .{ .id = "nax_int8_moe_unified_decode_s1_hint6v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s1_hint6v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "c4a03b59e9fd81019c0991a7096b3441f373b80ef1aff4448a5d79dbe8878be4".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
+    .{ .id = "nax_int8_moe_unified_decode_s1_router_hint5v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s1_router_hint5v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "42f5d46908c5355c8a6a56daca524c14d2fee5e10f6881ba047531feb81ed6e6".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
+    .{ .id = "nax_int8_moe_unified_decode_s1_router_hint6v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s1_router_hint6v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "e0e9ca57a1949e7bfc08364f7007867d3b5c0c96c6d9794a54bfdcf996740a9f".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
+    .{ .id = "nax_int8_moe_unified_decode_s2_hint5v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s2_hint5v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "442e3f3d9f84f80320624ab08340b1fabc54067727ea149d97b96e79c312bd52".*, .mut_needle = MUT_UNIFIED_S2_H4_N, .mut_replacement = MUT_UNIFIED_S2_H4_R },
+    .{ .id = "nax_int8_moe_unified_decode_s2_hint6v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s2_hint6v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "3facbe48cc61c9dd51794e642e785a7c6728959bc0581d4885bbd3e0181d3d0d".*, .mut_needle = MUT_UNIFIED_S2_H4_N, .mut_replacement = MUT_UNIFIED_S2_H4_R },
     .{ .id = "nax_int8_q2_top32_rerank_blk_lse_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_q2_top32_rerank_blk_lse_bf16.metal.inc"), .expected_full_sha256 = "a386e7a74741ed4aab410a31de8afa1186dd1483eb3fac191aa6d01f0a0a6059".*, .mut_needle = MUT_Q2_RERANK_N, .mut_replacement = MUT_Q2_RERANK_R },
     .{ .id = "nax_int8_q2_top32_rerank_blk_lse_f16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_q2_top32_rerank_blk_lse_f16.metal.inc"), .expected_full_sha256 = "911194340284c16c050e1df27ded2cc62b08df223162d7df445973821f27da57".*, .mut_needle = MUT_Q2_RERANK_N, .mut_replacement = MUT_Q2_RERANK_R },
     .{ .id = "nax_int8_q2_top32_rerank_blk_nolse_k16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_q2_top32_rerank_blk_nolse_k16_bf16.metal.inc"), .expected_full_sha256 = "6b36bb5b2a032d1a45c3aecbcc83cbd147739a3ab275bb4c091dbaa2e7b6ea5a".*, .mut_needle = MUT_Q2_RERANK_N, .mut_replacement = MUT_Q2_RERANK_R },
@@ -6187,20 +6188,27 @@ test "turbonax-air-check: decode8_scale_shift requires safe math mode and preser
     // Eliminated +0.0f fadd in active Hint4v2 caller fails closed.
     try std.testing.expectError(error.DecodeScaleShiftZeroAddEliminated, checkDecodeScaleShiftSafeMath(active_msl, .mlx_safe, bad_ir));
 
-    // Active 2D trunk canonical callers (GEMV, Q2 Rerank, Unified SharedDecoder) enforce +0.0f fadd,
-    // while raw int8 unpackers (`Hint4v2ToQ2G64Loader`) require safe math without dead +0.0f fadd.
-    const trunk_gemv_msl =
+    // Active Q2 rerank canonical callers enforce +0.0f fadd, while F32-dot `decode16_raw_sel`
+    // callers (GEMV, Unified SharedDecoder) and raw int8 unpackers (`Hint4v2ToQ2G64Loader`)
+    // require safe math without dead +0.0f fadd.
+    const trunk_rerank_msl =
         \\void loader() { HalfBitsPlaneDecode<4u>::decode16_canonical(pw, sel, w0, w1, w2, w3); }
+        \\namespace qs_gen__demo { using W = Q2Top32RerankBlkHint4v2Loader; }
+    ;
+    try checkDecodeScaleShiftSafeMath(trunk_rerank_msl, .mlx_safe, good_ir);
+    try std.testing.expectError(error.DecodeScaleShiftZeroAddEliminated, checkDecodeScaleShiftSafeMath(trunk_rerank_msl, .mlx_safe, bad_ir));
+    const trunk_gemv_raw_msl =
+        \\void loader() { HalfBitsPlaneDecode<4u>::decode16_raw_sel(pw, sel, w0, w1, w2, w3); }
         \\namespace qs_gen__demo { using W = Hint4v2GemvWeightLoader; }
     ;
-    try checkDecodeScaleShiftSafeMath(trunk_gemv_msl, .mlx_safe, good_ir);
-    try std.testing.expectError(error.DecodeScaleShiftZeroAddEliminated, checkDecodeScaleShiftSafeMath(trunk_gemv_msl, .mlx_safe, bad_ir));
-    const trunk_shared_msl =
-        \\void loader() { HalfBitsPlaneDecode<6u>::decode16_canonical(pw, sel, w0, w1, w2, w3); }
+    try checkDecodeScaleShiftSafeMath(trunk_gemv_raw_msl, .mlx_safe, bad_ir);
+    try std.testing.expectError(error.DecodeScaleShiftRequiresSafeMath, checkDecodeScaleShiftSafeMath(trunk_gemv_raw_msl, .fast, bad_ir));
+    const trunk_shared_raw_msl =
+        \\void loader() { HalfBitsPlaneDecode<6u>::decode16_raw_sel(pw, sel, w0, w1, w2, w3); }
         \\namespace qs_gen__demo { using S = MoeHint6v2S16D16SharedDecoder; }
     ;
-    try checkDecodeScaleShiftSafeMath(trunk_shared_msl, .mlx_safe, good_ir);
-    try std.testing.expectError(error.DecodeScaleShiftZeroAddEliminated, checkDecodeScaleShiftSafeMath(trunk_shared_msl, .mlx_safe, bad_ir));
+    try checkDecodeScaleShiftSafeMath(trunk_shared_raw_msl, .mlx_safe, bad_ir);
+    try std.testing.expectError(error.DecodeScaleShiftRequiresSafeMath, checkDecodeScaleShiftSafeMath(trunk_shared_raw_msl, .fast, bad_ir));
     const q2_unpack_msl =
         \\void rerank_unused() { HalfBitsPlaneDecode<4u>::decode16_canonical(pw, sel, w0, w1, w2, w3); }
         \\void quant_active() { HalfBitsPlaneDecode<4u>::unpack16_i8(pw, sel); }
