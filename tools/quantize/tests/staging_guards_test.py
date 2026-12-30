@@ -171,6 +171,9 @@ def test_f1b_convert_staging_and_atomic_commit() -> None:
     print("PASS test_f1b_convert_staging_and_atomic_commit")
 
 
+from formats.staging import begin_pack_dir, publish_pack  # noqa: E402
+
+
 def _make_ple_src(root: Path) -> Path:
     src = root / "ple_src"
     src.mkdir(parents=True, exist_ok=True)
@@ -205,9 +208,42 @@ def test_f2_ple_ngram_resume_guard() -> None:
         root = Path(td)
         src = _make_ple_src(root)
         out = root / "art"
+        part = out.with_name(out.name + ".partial")
 
         def dummy_gptq_rows(w: np.ndarray, gram: np.ndarray, fmt: qn.Fmt) -> np.ndarray:
-            return np.zeros((w.shape[0], fmt.row_bytes), dtype=np.uint8)
+            out_arr = np.full((w.shape[0], fmt.row_bytes), 0x11, dtype=np.uint8)
+            out_arr[:, -4:] = np.full((w.shape[0], 1), 1.0, dtype="<f4").view(np.uint8)
+            return out_arr
+
+        # Interrupt after shard 0 so .partial holds work/convert_spec.json + shard_0000.done
+        seen = {"n": 0}
+
+        def fail_shard1(w: np.ndarray, gram: np.ndarray, fmt: qn.Fmt) -> np.ndarray:
+            seen["n"] += 1
+            if seen["n"] == 2:
+                raise RuntimeError("injected interruption on shard 1")
+            return dummy_gptq_rows(w, gram, fmt)
+
+        with (
+            mock.patch.object(qn, "ART_FILES", 1),
+            mock.patch.object(qn, "admit", return_value=None),
+            mock.patch.object(qn, "gptq_rows_gpu", side_effect=fail_shard1),
+            mock.patch.object(qn, "verify_artifact", return_value=None),
+            mock.patch.object(qn.Source, "ple", return_value=(
+                np.eye(128, dtype=np.float32) * 2.0,
+                np.eye(128, dtype=np.float32) * 0.5,
+                {"offsets": np.array([0, 16], dtype=np.int64)},
+                16,
+            )),
+        ):
+            try:
+                qn.cmd_convert(argparse.Namespace(src=src, out=out, format="hint4v2", gram="balanced", source_name="test"))
+                raise AssertionError("expected interruption")
+            except RuntimeError:
+                pass
+            assert not out.exists() and (part / "work" / "convert_spec.json").is_file()
+            assert (part / "work" / "shard_0000.done").is_file()
+            assert not list((part / "work").glob("*.partial"))
 
         with (
             mock.patch.object(qn, "ART_FILES", 1),
@@ -221,42 +257,43 @@ def test_f2_ple_ngram_resume_guard() -> None:
                 16,
             )),
         ):
-            # Initial balanced run succeeds
-            rc = qn.cmd_convert(argparse.Namespace(src=src, out=out, format="hint4v2", gram="balanced", source_name="test"))
-            assert rc == 0
-            marker_before = (out / "ple_ngram_quant.json").read_text()
-            assert json.loads(marker_before)["gram"] == "balanced"
-            assert not list((out / "work").glob("*.partial"))
-
-            # Rerun into same --out with --gram raw MUST fail closed and preserve balanced marker
+            # Resume into .partial with --gram raw MUST fail closed
             try:
                 qn.cmd_convert(argparse.Namespace(src=src, out=out, format="hint4v2", gram="raw", source_name="test"))
-                raise AssertionError("cmd_convert accepted balanced -> raw resume into same --out")
+                raise AssertionError("cmd_convert accepted balanced -> raw resume into .partial")
             except SystemExit as e:
                 assert "gram" in str(e).lower() or "mismatch" in str(e).lower(), f"unexpected refusal: {e}"
-            assert (out / "ple_ngram_quant.json").read_text() == marker_before
 
-            # Rerun with different format (same 76 B row_bytes!) MUST fail closed
+            # Resume with different format (same 76 B row_bytes!) MUST fail closed
             try:
                 qn.cmd_convert(argparse.Namespace(src=src, out=out, format="hint4xl", gram="balanced", source_name="test"))
-                raise AssertionError("cmd_convert accepted hint4v2 -> hint4xl resume into same --out")
+                raise AssertionError("cmd_convert accepted hint4v2 -> hint4xl resume into .partial")
             except SystemExit as e:
                 assert "format" in str(e).lower() or "mismatch" in str(e).lower(), f"unexpected refusal: {e}"
 
-            # Same-settings resume after removing shard_0001.done MUST succeed
-            (out / "work" / "shard_0001.done").unlink()
+            # Same-settings resume completes shard 1 only and atomically commits .partial -> out
             rc2 = qn.cmd_convert(argparse.Namespace(src=src, out=out, format="hint4v2", gram="balanced", source_name="test"))
-            assert rc2 == 0
+            assert rc2 == 0 and out.is_dir() and not part.exists()
             rep2 = json.loads((out / "ple_ngram_report.json").read_text())
             assert rep2["shards_converted_this_run"] == 1
+            marker = json.loads((out / "ple_ngram_quant.json").read_text())
+            assert marker["gram"] == "balanced" and marker["verified"] is True
 
-            # Legacy unlabelled --out (existing .done without convert_spec.json) MUST fail closed
+            # Rerun on finished --out MUST refuse (never mutated in place)
+            try:
+                qn.cmd_convert(argparse.Namespace(src=src, out=out, format="hint4v2", gram="balanced", source_name="test"))
+                raise AssertionError("cmd_convert allowed rerun on finished out")
+            except SystemExit as e:
+                assert "exists" in str(e).lower(), f"unexpected refusal: {e}"
+
+            # Legacy unlabelled .partial (existing .done without convert_spec.json) MUST fail closed
             out_legacy = root / "art_legacy"
-            (out_legacy / "work").mkdir(parents=True)
-            (out_legacy / "work" / "shard_0000.done").write_text('{"seconds":1,"obj_q":0,"obj_w":1}')
+            part_legacy = out_legacy.with_name(out_legacy.name + ".partial")
+            (part_legacy / "work").mkdir(parents=True)
+            (part_legacy / "work" / "shard_0000.done").write_text('{"seconds":1,"obj_q":0,"obj_w":1}')
             try:
                 qn.cmd_convert(argparse.Namespace(src=src, out=out_legacy, format="hint4v2", gram="balanced", source_name="test"))
-                raise AssertionError("cmd_convert accepted unlabelled existing work/ dir")
+                raise AssertionError("cmd_convert accepted unlabelled existing .partial work/ dir")
             except SystemExit as e:
                 assert "spec" in str(e).lower() or "unlabelled" in str(e).lower() or "mismatch" in str(e).lower(), f"unexpected refusal: {e}"
     print("PASS test_f2_ple_ngram_resume_guard")
@@ -340,9 +377,9 @@ def test_f4_hint_v2_finish_drops_stale_hint4l_report() -> None:
         (base / "tokenizer.json").write_text('{"keep":true}\n')
 
         dst = root / "dst"
-        part = hv2.begin(dst)
-        hv2.finish(base, part, dst, {}, {})
-        assert not (dst / "hint4l_report.json").exists(), "hint_v2.finish copied stale hint4l_report.json!"
+        part = begin_pack_dir(dst, src=base)
+        publish_pack(base, part, dst, {}, json.loads((base / "config.json").read_text()), {})
+        assert not (dst / "hint4l_report.json").exists(), "publish_pack copied stale hint4l_report.json!"
         assert (dst / "tokenizer.json").is_file()
     print("PASS test_f4_hint_v2_finish_drops_stale_hint4l_report")
 

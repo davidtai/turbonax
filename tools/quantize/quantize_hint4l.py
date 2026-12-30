@@ -61,11 +61,10 @@ from formats.block_lut import (
 from formats.common import eval_metrics, rotate_h256
 from formats.yaqa import SketchStore
 import hint_spec
-from format_records import format_layout, is_mtp_tensor, layer_index as _layer_idx_of, pack_headers, write_format_records
+from format_records import format_layout, is_mtp_tensor, layer_index as _layer_idx_of
 from formats.gpu_lut import RoundForm, YaqaFactors, is_gpu_available, rotate_h256_gpu, round_tensor
-from formats.job_memory import admit, read_file, read_npy, read_range, tensor_bill
-from formats.job_memory import read_safetensors_header as read_safetensors_header_nocache
-from formats.staging import begin_pack_dir, check_pack_dir, commit_pack_dir
+from formats.job_memory import admit, read_file, read_npy, read_range, read_safetensors_header, tensor_bill
+from formats.staging import atomic_write_text, begin_pack_dir, check_pack_dir, publish_pack
 
 MAX_I8 = np.float32(127.0)
 SCALE_FLOOR = np.float32(1e-20)
@@ -191,10 +190,6 @@ def classify_tensor(
     if force_inc:
         return "trunk_2d"
     return None
-
-
-def read_safetensors_header(path: Path) -> Tuple[Dict[str, Any], int]:
-    return read_safetensors_header_nocache(path)
 
 
 def write_safetensors(path: Path, entries: List[Tuple[str, str, List[int], bytes | memoryview]]) -> None:
@@ -1142,15 +1137,18 @@ def save_group_codes(src: Path, store: Any, shapes: Dict[str, Tuple[int, int, in
         log(f"  {store.use} {b}: saved (round trip ok, SQNR {sqnr:.2f} dB, rel L2 {rel:.4f}, {saved[b]['seconds']} s)")
         del rot, codes, msc, sc, q_enc
     sk = store.describe()
-    (dst / f"meta-{gname}.json").write_text(json.dumps({
-        "use": store.use, "kind": sk.get("kind"), "group": gname, "layers": layers, "banks": saved, "sketch": sk,
-        "model_config_sha256": store.meta.get("model_config_sha256"), "model_index_sha256": store.meta.get("model_index_sha256"),
-        "settings": {"rounding": qa.rounding, "expert_format": qa.expert_format, "gptq_damp": gptq_damp, "cd_iters": cd_iters,
-                     "actorder": actorder, "alphas": list(alphas), "row_block": qa.yaqa_row_block,
-                     "input_factor": getattr(store, "input_factor", "blocks256"),
-                     "gate_up": store.gate_up_form() if hasattr(store, "gate_up_form") else "fused",
-                     "gpu": True}},
-        indent=1, default=str) + "\n")
+    atomic_write_text(
+        dst / f"meta-{gname}.json",
+        json.dumps({
+            "use": store.use, "kind": sk.get("kind"), "group": gname, "layers": layers, "banks": saved, "sketch": sk,
+            "model_config_sha256": store.meta.get("model_config_sha256"), "model_index_sha256": store.meta.get("model_index_sha256"),
+            "settings": {"rounding": qa.rounding, "expert_format": qa.expert_format, "gptq_damp": gptq_damp, "cd_iters": cd_iters,
+                         "actorder": actorder, "alphas": list(alphas), "row_block": qa.yaqa_row_block,
+                         "input_factor": getattr(store, "input_factor", "blocks256"),
+                         "gate_up": store.gate_up_form() if hasattr(store, "gate_up_form") else "fused",
+                         "gpu": True}},
+            indent=1, default=str) + "\n",
+    )
     return saved
 
 
@@ -1178,28 +1176,17 @@ def convert_peak_bytes(src_root: Path, shards: List[str], by_file: Dict[str, Lis
 def _validate_source_shards(
     src: Path, src_root: Path, shards: List[str], wm: Dict[str, str], by_file: Dict[str, List[str]]
 ) -> None:
-    """Fail closed with named SystemExit on empty weight_map, missing shards/tensors, or truncated shards."""
+    """Fail closed with named SystemExit on empty weight_map, missing shards/tensors, or malformed shards."""
     if not wm or not shards:
         raise SystemExit(f"STOP: source {src} has no tensors (empty weight_map)")
     for fname in shards:
         sfile = src_root / fname
         if not sfile.is_file():
             raise SystemExit(f"STOP: source shard missing: {fname} (under {src_root})")
-        fsize = sfile.stat().st_size
-        try:
-            hdr, base = read_safetensors_header(sfile)
-        except Exception as e:
-            raise SystemExit(f"STOP: source shard {fname} unreadable or truncated ({e})") from None
+        hdr, _base = read_safetensors_header(sfile)
         for k in by_file.get(fname, ()):
-            meta = hdr.get(k)
-            if not isinstance(meta, dict) or "data_offsets" not in meta:
+            if k not in hdr:
                 raise SystemExit(f"STOP: source tensor {k!r} listed in index is missing from shard {fname}")
-            o0, o1 = meta["data_offsets"]
-            if o0 < 0 or o1 < o0 or base + o1 > fsize:
-                raise SystemExit(
-                    f"STOP: source shard {fname} is truncated for tensor {k!r} "
-                    f"(end {base + o1} > file size {fsize})"
-                )
 
 
 def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None) -> Dict[str, Any]:
@@ -1391,23 +1378,8 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
         report_tensors.extend(shard_rep)
 
 
-    if is_sharded:
-        (part / "model.safetensors.index.json").write_text(
-            json.dumps(
-                {
-                    "metadata": {
-                        "format": "hint8" if emit_as_hint8 else "hint4l",
-                        "trunk_format": trunk_format,
-                        "expert_format": expert_format,
-                        "emit_as_hint8": emit_as_hint8,
-                    },
-                    "weight_map": new_wm,
-                },
-                indent=2,
-            )
-            + "\n"
-        )
-
+    cfg: Optional[Dict[str, Any]] = None
+    built: Optional[Dict[str, Any]] = None
     cfg_path = src_root / "config.json"
     if cfg_path.exists():
         cfg = json.loads(cfg_path.read_text())
@@ -1428,7 +1400,7 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
             cfg["hint4l_quant"]["pack_name"] = st["pack_name"]
         if yaqa_info is not None:
             cfg["hint4l_quant"]["sketch_rounding"] = yaqa_info
-        built: Dict[str, Any] = {}
+        built = {}
         for scope, fmt in (("experts", expert_format), ("trunk", trunk_format)):
             built[scope] = {"format": fmt}
             if emit_as_hint8 and fmt.startswith("hint4l"):
@@ -1437,18 +1409,6 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
             built["mixed_layers"] = {
                 _layer_idx_of(t["name"]): "hint8" for t in report_tensors
                 if t["kind"].startswith("expert") and t["format"] == "hint8" and not is_mtp_tensor(t["name"])}
-        cfg, _notes = write_format_records(cfg, pack_headers(part, new_wm), built)
-        (part / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
-
-    for name in AUX_COPY_ITEMS:
-        sp = src_root / name
-        dp = part / name
-        if sp.is_symlink():
-            shutil.copy2(sp, dp, follow_symlinks=False)
-        elif sp.is_dir():
-            shutil.copytree(sp, dp)
-        elif sp.exists():
-            shutil.copy2(sp, dp)
 
     report = {
         "trunk_format": trunk_format,
@@ -1471,8 +1431,17 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
         "elapsed_sec": round(time.perf_counter() - t0, 3),
         "tensors": report_tensors,
     }
-    (part / "hint4l_report.json").write_text(json.dumps(report, indent=2) + "\n")
-    commit_pack_dir(part, dst)
+    publish_pack(
+        src_root,
+        part,
+        dst,
+        new_wm,
+        cfg,
+        built,
+        is_sharded=is_sharded,
+        report=report,
+        side_entries=AUX_COPY_ITEMS,
+    )
     return report
 
 

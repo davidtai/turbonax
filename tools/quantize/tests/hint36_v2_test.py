@@ -604,7 +604,7 @@ def test_round_tensor_and_hint_v2_e2e() -> None:
         bad_ms_pack.mkdir()
         for p in p_e4.iterdir():
             (bad_ms_pack / p.name).write_bytes(p.read_bytes())
-        bad_hdr, bad_off = qh.read_safetensors_header(bad_ms_pack / "a.safetensors")
+        bad_hdr, bad_off = hv2.read_safetensors_header(bad_ms_pack / "a.safetensors")
         bad_meta = bad_hdr.pop("__metadata__", None)
         bad_ents = []
         for k in sorted(bad_hdr, key=lambda kk: bad_hdr[kk]["data_offsets"][0]):

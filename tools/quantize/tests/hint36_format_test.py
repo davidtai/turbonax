@@ -821,8 +821,8 @@ def build_input_and_check_completeness_guards() -> None:
             wm_s = json.loads((skipped / "model.safetensors.index.json").read_text())
             wm_s["weight_map"].pop(f"{SHARED}.mscales", None)
             (skipped / "model.safetensors.index.json").write_text(json.dumps(wm_s))
-            hdr_b, off_b = hv2.qh.read_safetensors_header(base / "a.safetensors")
-            hdr_p, off_p = hv2.qh.read_safetensors_header(dst_ok / "a.safetensors")
+            hdr_b, off_b = hv2.read_safetensors_header(base / "a.safetensors")
+            hdr_p, off_p = hv2.read_safetensors_header(dst_ok / "a.safetensors")
             meta_p = hdr_p.pop("__metadata__", None)
             ents = []
             for k in sorted(hdr_p):
@@ -890,21 +890,22 @@ def build_input_and_check_completeness_guards() -> None:
                     raise AssertionError("build must refuse non-finite h_error after rounding")
                 assert not dst_nerr.exists()
 
-            # 9. finish() allow_nan=False rejects NaN in metadata before writing config.json.
+            # 9. publish_pack() allow_nan=False rejects NaN in metadata before writing config.json.
             part_nan = root / "fin-nan.partial"
             part_nan.mkdir()
             (part_nan / "a.safetensors").write_bytes((dst_ok / "a.safetensors").read_bytes())
             nan_rec = {**record(5, scope="trunk"), "relative_h_error": {Q_PROJ: float("nan")}}
             try:
-                hv2.finish(
+                hv2.publish_pack(
                     base, part_nan, root / "fin-nan",
-                    {"trunk": {"format": "hint5v2-g16-m8", "record": nan_rec}},
                     json.loads((dst_ok / "model.safetensors.index.json").read_text())["weight_map"],
+                    json.loads((base / "config.json").read_text()),
+                    {"trunk": {"format": "hint5v2-g16-m8", "record": nan_rec}},
                 )
             except ValueError as exc:
                 assert "NaN" in str(exc) or "Out of range" in str(exc), f"got {exc}"
             else:
-                raise AssertionError("finish must refuse NaN via allow_nan=False")
+                raise AssertionError("publish_pack must refuse NaN via allow_nan=False")
             assert not (root / "fin-nan").exists()
 
             # 10. check() catches logical shape mismatch vs base on BOTH packed U8 and emit-as-hint8 I8 packs.
@@ -914,7 +915,7 @@ def build_input_and_check_completeness_guards() -> None:
                 if p.is_file():
                     (bad_sh_pack / p.name).write_bytes(p.read_bytes())
             # Replace Q_PROJ in bad_sh_pack with N_Q + 1 rows (internally consistent 5-bit U8/mscales/scales, wrong vs base!).
-            hdr_ok, off_ok = hv2.qh.read_safetensors_header(dst_ok / "a.safetensors")
+            hdr_ok, off_ok = hv2.read_safetensors_header(dst_ok / "a.safetensors")
             meta_ok = hdr_ok.pop("__metadata__", None)
             ents_sh = []
             for k in sorted(hdr_ok):
@@ -942,7 +943,7 @@ def build_input_and_check_completeness_guards() -> None:
             for p in dst_ok_i8.iterdir():
                 if p.is_file():
                     (bad_sh_i8 / p.name).write_bytes(p.read_bytes())
-            hdr_i8, off_i8 = hv2.qh.read_safetensors_header(dst_ok_i8 / "a.safetensors")
+            hdr_i8, off_i8 = hv2.read_safetensors_header(dst_ok_i8 / "a.safetensors")
             meta_i8 = hdr_i8.pop("__metadata__", None)
             ents_i8 = []
             for k in sorted(hdr_i8):

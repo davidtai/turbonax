@@ -99,8 +99,8 @@ from formats.formula_lut import (  # noqa: E402
     parse,
 )
 from formats.gpu_lut import RoundForm, round_tensor  # noqa: E402
-from formats.job_memory import after_tensor, read_range  # noqa: E402
-from formats.staging import begin_pack_dir, commit_pack_dir  # noqa: E402
+from formats.job_memory import after_tensor, read_range, read_safetensors_header  # noqa: E402
+from formats.staging import atomic_write_text, begin_pack_dir, publish_pack  # noqa: E402
 from formats.mlx_f32 import mx as _mx  # noqa: E402
 
 _DEFAULT_ROUND_TENSOR = round_tensor
@@ -151,7 +151,7 @@ def recipe_form(lut: np.ndarray, bits: Optional[int] = None, stacked: bool = Tru
 def _src_shape(src: st.Source, key: str) -> List[int]:
     f = src.root / src.wm[key]
     if f.name not in src.hdrs:
-        src.hdrs[f.name] = qh.read_safetensors_header(f)
+        src.hdrs[f.name] = read_safetensors_header(f)
     return list(src.hdrs[f.name][0][key]["shape"])
 
 
@@ -209,7 +209,7 @@ def pack_scope_targets(
 
     if want_trunk:
         for s in shards:
-            hdr, _ = qh.read_safetensors_header(pack_dir / s)
+            hdr, _ = read_safetensors_header(pack_dir / s)
             for k in sorted(hdr):
                 if k == "__metadata__" or not k.endswith(".weight"):
                     continue
@@ -326,7 +326,7 @@ def _validate_build_targets(
     for shard, items in by_shard.items():
         if not items:
             continue
-        base_hdr, _ = qh.read_safetensors_header(base_dir / shard)
+        base_hdr, _ = read_safetensors_header(base_dir / shard)
         for b, kind in items:
             stacked = kind == "experts"
             base_sh, base_err = _base_logical_shape(base_hdr, b, kind, base_cfg)
@@ -592,7 +592,7 @@ def _spec_for_target(
 
 def new_shard(base: Path, name: str, part: Path, repl: Dict[str, List[Any]]) -> None:
     """The base's shard with the targets in repl (base_name -> tensor entries) replaced; hard link when empty."""
-    hdr, off = qh.read_safetensors_header(base / name)
+    hdr, off = read_safetensors_header(base / name)
     meta = hdr.pop("__metadata__", None)
     if not repl:
         os.link(base / name, part / name)
@@ -611,28 +611,8 @@ def new_shard(base: Path, name: str, part: Path, repl: Dict[str, List[Any]]) -> 
     st.write_shard(part / name, meta, ent + [e for b in sorted(repl) for e in repl[b]])
 
 
-def begin(dst: Path) -> Path:
-    return begin_pack_dir(dst)
-
-
-def finish(base: Path, part: Path, dst: Path, built: Dict[str, Any], wm: Dict[str, str]) -> None:
-    """The index, the records (format_records.write_format_records, which takes `built`) and the base's other files."""
-    idx = json.loads((base / "model.safetensors.index.json").read_text())
-    idx["weight_map"] = dict(sorted(wm.items()))
-    (part / "model.safetensors.index.json").write_text(json.dumps(idx, indent=2) + "\n")
-    cfg, _notes = write_format_records(json.loads((base / "config.json").read_text()), pack_headers(part, wm), built)
-    (part / "config.json").write_text(json.dumps(cfg, indent=2, allow_nan=False) + "\n")
-    for p in sorted(base.iterdir()):
-        if p.name in ("config.json", "model.safetensors.index.json", "hint4l_report.json") or p.suffix == ".safetensors":
-            continue
-        if p.is_symlink():
-            os.symlink(os.readlink(p), part / p.name)
-        elif p.is_dir():
-            shutil.copytree(p, part / p.name)
-        elif p.is_file():
-            (part / p.name).write_bytes(p.read_bytes())
-    commit_pack_dir(part, dst)
-    print(f"wrote {dst}", flush=True)
+def begin(dst: Path, *, src: Optional[Path] = None) -> Path:
+    return begin_pack_dir(dst, src=src)
 
 
 def probe(a: argparse.Namespace) -> int:
@@ -684,14 +664,17 @@ def probe(a: argparse.Namespace) -> int:
         print(b, " ".join(f"{k}={v[-1] / rel['hint4l'][-1]:.4f}" for k, v in rel.items()), flush=True)
 
     ratio = {k: float(np.exp(np.mean(np.log(np.array(v) / np.array(rel["hint4l"]))))) for k, v in rel.items()}
-    a.out.write_text(json.dumps({
-        "bits": a.bits,
-        "scope": a.scope,
-        "targets": names_done,
-        "experts": a.experts,
-        "relative_error": rel,
-        "geomean_vs_hint4l": ratio,
-    }, indent=1, allow_nan=False) + "\n")
+    atomic_write_text(
+        a.out,
+        json.dumps({
+            "bits": a.bits,
+            "scope": a.scope,
+            "targets": names_done,
+            "experts": a.experts,
+            "relative_error": rel,
+            "geomean_vs_hint4l": ratio,
+        }, indent=1, allow_nan=False) + "\n",
+    )
     for k in sorted(ratio, key=ratio.get):
         print(f"PROBE {k:46s} {ratio[k]:.4f}")
     return 0
@@ -755,7 +738,7 @@ def build(a: argparse.Namespace) -> int:
     _validate_build_targets(a.base, base_cfg, by_shard, src)
 
     emit_i8 = bool(getattr(a, "emit_as_hint8", False))
-    part = begin(a.dst)
+    part = begin(a.dst, src=a.base)
     errs: Dict[str, Dict[str, float]] = {sc: {} for sc in scopes}
     built_tensors: Dict[str, List[str]] = {sc: [] for sc in scopes}
     for shard, items in by_shard.items():
@@ -823,7 +806,8 @@ def build(a: argparse.Namespace) -> int:
             sc_fmt = expert_format_id(expert_bits, down_bits)
         built[sc] = {"format": "hint8" if emit_i8 else sc_fmt, "record": rec, "tensors": built_tensors[sc]}
 
-    finish(a.base, part, a.dst, built, wm)
+    publish_pack(a.base, part, a.dst, wm, json.loads((a.base / "config.json").read_text()), built)
+    print(f"wrote {a.dst}", flush=True)
     return 0
 
 
@@ -864,7 +848,7 @@ def expand(a: argparse.Namespace) -> int:
             raise SystemExit(f"expand: no packed targets found in {a.pack} for scope={sc}")
 
     src = st.Source(a.pack)
-    part = begin(a.dst)
+    part = begin(a.dst, src=a.pack)
     for shard, items in by_shard.items():
         repl: Dict[str, List[Any]] = {}
         for b, kind in items:
@@ -900,7 +884,8 @@ def expand(a: argparse.Namespace) -> int:
         sc: {"format": "hint8", "record": {**stored_record(cfg, sc, found[sc]), "pack": a.pack.name}, "tensors": found[sc]}
         for sc in active_scopes
     }
-    finish(a.pack, part, a.dst, built, wm)
+    publish_pack(a.pack, part, a.dst, wm, json.loads((a.pack / "config.json").read_text()), built)
+    print(f"wrote {a.dst}", flush=True)
     return 0
 
 
@@ -1038,7 +1023,7 @@ def check(a: argparse.Namespace) -> int:
         base_logical: Optional[List[int]] = None
         if b_shard is not None:
             if b_shard not in base_hdrs:
-                base_hdrs[b_shard] = qh.read_safetensors_header(a.base / b_shard)[0]
+                base_hdrs[b_shard] = read_safetensors_header(a.base / b_shard)[0]
             base_logical, b_err = _base_logical_shape(base_hdrs[b_shard], b, kind, cfg_b)
             if b_err is not None:
                 bad.append(b_err)
@@ -1108,9 +1093,7 @@ def restate(a: argparse.Namespace) -> int:
         print(f"{'FALSE' if a.check else 'changed'} {k}")
     if a.check:
         return 1
-    tmp = a.pack / "config.json.partial"
-    tmp.write_text(json.dumps(true, indent=2, allow_nan=False) + "\n")
-    os.replace(tmp, a.pack / "config.json")
+    atomic_write_text(a.pack / "config.json", json.dumps(true, indent=2, allow_nan=False) + "\n")
     print(f"restate: wrote {a.pack}/config.json")
     return 0
 

@@ -72,6 +72,8 @@ sys.path.insert(0, str(HERE))
 
 from formats.mlx_f32 import check_f32_matmul, check_split_matmul, mx, nax_f32_scope  # noqa: E402  (first: MLX_ENABLE_TF32=0)
 from formats.common import H256_MAT, splitmix64_signs  # noqa: E402
+from formats.job_memory import read_safetensors_header  # noqa: E402
+from formats.staging import atomic_write_text, begin_pack_dir, check_pack_dir, commit_pack_dir  # noqa: E402
 
 PFX = "model.language_model"
 
@@ -526,6 +528,8 @@ def mem_guard(limit_gib: Optional[float], cache_gib: Optional[float]) -> None:
 
 
 def collect(args: argparse.Namespace) -> int:
+    out = args.out
+    part = check_pack_dir(out, src=args.model)
     if mx is None:
         raise SystemExit(
             "MLX is not installed or unavailable. GPU quantization and Hessian collection require "
@@ -538,10 +542,6 @@ def collect(args: argparse.Namespace) -> int:
     mem_guard(args.mem_limit_gib, args.cache_limit_gib)
     import quantize_hint4l as qh
 
-    out = args.out
-    part = out.with_name(out.name + ".partial")
-    if out.exists() or part.exists():
-        raise SystemExit(f"{out} or {part} exists: never overwritten (remove or rename the existing directory first)")
     cfg_path = args.model / "config.json"
     if not cfg_path.is_file():
         raise SystemExit(f"{args.model}: missing config.json")
@@ -606,7 +606,7 @@ def collect(args: argparse.Namespace) -> int:
         return write_full_k(args, sums, part, out, fwd_rec, calib_meta, tok_sha, s0, n_seq, ctx, B, nll0, t_start)
 
     # ── write ──
-    part.mkdir(parents=True)
+    part = begin_pack_dir(out, src=args.model)
     (part / "sites").mkdir()
     (part / "h1").mkdir()
     if split_layers:
@@ -653,7 +653,7 @@ def collect(args: argparse.Namespace) -> int:
     src_root, shards, wm, _ = qh.discover_shards(args.model)
     covered, missing = [], []
     for fname in shards:
-        hdr, _ = qh.read_safetensors_header(src_root / fname)
+        hdr, _ = read_safetensors_header(src_root / fname)
         for k, meta in hdr.items():
             if k == "__metadata__":
                 continue
@@ -690,8 +690,8 @@ def collect(args: argparse.Namespace) -> int:
         "seconds": round(time.perf_counter() - t_start, 1),
     }
     meta["files"] = h1_files_record(part)
-    (part / "meta.json").write_text(json.dumps(meta, indent=1) + "\n")
-    part.rename(out)
+    atomic_write_text(part / "meta.json", json.dumps(meta, indent=1) + "\n")
+    commit_pack_dir(part, out)
     log(f"wrote {out} ({meta['seconds']} s)")
     return 0
 
@@ -699,6 +699,7 @@ def collect(args: argparse.Namespace) -> int:
 def write_counts(args, sums: Sums, part: Path, out: Path, fwd_rec: dict, calib_meta: dict, tok_sha: str, n_seq: int,
                  ctx: int, B: int, nll0: Optional[float], t_start: float) -> int:
     """--counts-only's output: <out>/h1/<bank>.tokens.npy (each routed expert's routed-token count) and meta.json; no H1."""
+    part = begin_pack_dir(out, src=args.model)
     (part / "h1").mkdir(parents=True)
     bank_rec: Dict[str, dict] = {}
     for bank in sorted(sums.experts):
@@ -719,8 +720,8 @@ def write_counts(args, sums: Sums, part: Path, out: Path, fwd_rec: dict, calib_m
         "site_tokens": {f"{s}/{p}": n for (s, p), n in sorted(sums.tokens.items())}, "banks": bank_rec,
         "seconds": round(time.perf_counter() - t_start, 1),
     }
-    (part / "meta.json").write_text(json.dumps(meta, indent=1) + "\n")
-    part.rename(out)
+    atomic_write_text(part / "meta.json", json.dumps(meta, indent=1) + "\n")
+    commit_pack_dir(part, out)
     log(f"wrote {out}: routed-token counts of {len(bank_rec)} banks ({meta['seconds']} s)")
     return 0
 
@@ -730,6 +731,7 @@ def write_full_k(args, sums: Sums, part: Path, out: Path, fwd_rec: dict, calib_m
     """--full-k-layers' output: per summed bank, h1/<bank>.npy f32 [E, K, K] (each expert's mean x^T x over its routed
     tokens, rotated into the H256 basis like the blocks form, quantize_hint4l.py --hessians reads it as per-expert
     full-K), h1/<bank>.bank.npy [K, K] (the token-weighted bank H) and h1/<bank>.tokens.npy; meta.json."""
+    part = begin_pack_dir(out, src=args.model)
     (part / "h1").mkdir(parents=True)
     bank_rec: Dict[str, dict] = {}
     for bank in sorted(sums.experts):
@@ -766,8 +768,8 @@ def write_full_k(args, sums: Sums, part: Path, out: Path, fwd_rec: dict, calib_m
         "basis": "H256-rotated (rotate_h256_f32's basis), mean over each expert's routed tokens, float64 rotation, stored f32",
         "banks": bank_rec, "seconds": round(time.perf_counter() - t_start, 1),
     }
-    (part / "meta.json").write_text(json.dumps(meta, indent=1) + "\n")
-    part.rename(out)
+    atomic_write_text(part / "meta.json", json.dumps(meta, indent=1) + "\n")
+    commit_pack_dir(part, out)
     log(f"wrote {out}: full-K H1 of {len(bank_rec)} banks ({meta['seconds']} s)")
     return 0
 
@@ -842,7 +844,7 @@ def compare(args: argparse.Namespace) -> int:
     out["summary"], out["fails"] = summ, fails
     print(f"summary: {json.dumps(summ)}")
     if args.json:
-        args.json.write_text(json.dumps(out, indent=1) + "\n")
+        atomic_write_text(args.json, json.dumps(out, indent=1) + "\n")
     for f in fails[:20]:
         print(f"FAIL {f}")
     print("STRUCTURE PASS" if not fails else f"STRUCTURE FAIL: {len(fails)} mismatches")

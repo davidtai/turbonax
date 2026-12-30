@@ -112,13 +112,82 @@ def read_npy(path) -> np.ndarray:
     return a.reshape(shape, order="F" if fortran else "C")
 
 
+SAFETENSORS_DTYPE_BYTES = {
+    "BOOL": 1,
+    "U8": 1,
+    "I8": 1,
+    "F8_E4M3": 1,
+    "F8_E5M2": 1,
+    "U16": 2,
+    "I16": 2,
+    "F16": 2,
+    "BF16": 2,
+    "U32": 4,
+    "I32": 4,
+    "F32": 4,
+    "U64": 8,
+    "I64": 8,
+    "F64": 8,
+}
+
+
 def read_safetensors_header(path) -> Tuple[dict, int]:
-    """(header, data base offset) of a safetensors file, read with no page cache."""
+    """(header, data base offset) of a safetensors file, read with no page cache.
+
+    Always strict: verifies file bounds, header JSON structure, known safetensors dtypes,
+    non-negative integer shapes, offset bounds inside the file payload, and exact byte length
+    `o1 - o0 == prod(shape) * dtype_size` for every tensor. Refuses any violation by file and
+    tensor name.
+    """
     import json
+    import math
     import struct
 
-    n = struct.unpack("<Q", read_range(path, 0, 8))[0]
-    return json.loads(bytes(read_range(path, 8, n))), 8 + n
+    p = Path(path)
+    try:
+        file_size = os.path.getsize(p)
+    except OSError as exc:
+        raise SystemExit(f"STOP {p}: cannot stat safetensors file ({exc})") from None
+    if file_size < 8:
+        raise SystemExit(f"STOP {p}: truncated safetensors file ({file_size} bytes, need >= 8)")
+    n = struct.unpack("<Q", read_range(p, 0, 8))[0]
+    base = 8 + n
+    if base > file_size:
+        raise SystemExit(f"STOP {p}: truncated safetensors header (header ends at {base}, file size {file_size})")
+    try:
+        hdr = json.loads(bytes(read_range(p, 8, n)))
+    except ValueError as exc:
+        raise SystemExit(f"STOP {p}: invalid safetensors JSON header ({exc})") from None
+    if not isinstance(hdr, dict):
+        raise SystemExit(f"STOP {p}: safetensors header must be a JSON object")
+    data_bytes = file_size - base
+    for name, info in hdr.items():
+        if name == "__metadata__":
+            continue
+        if not isinstance(info, dict):
+            raise SystemExit(f"STOP {p}: tensor {name!r} header entry must be an object")
+        dt = info.get("dtype")
+        if dt not in SAFETENSORS_DTYPE_BYTES:
+            raise SystemExit(f"STOP {p}: tensor {name!r} has unknown dtype {dt!r}")
+        sh = info.get("shape")
+        if not isinstance(sh, list) or any(not isinstance(d, int) or isinstance(d, bool) or d < 0 for d in sh):
+            raise SystemExit(f"STOP {p}: tensor {name!r} has invalid shape {sh!r}")
+        offs = info.get("data_offsets")
+        if not isinstance(offs, list) or len(offs) != 2 or any(not isinstance(o, int) or isinstance(o, bool) for o in offs):
+            raise SystemExit(f"STOP {p}: tensor {name!r} has invalid data_offsets {offs!r}")
+        o0, o1 = offs
+        if o0 < 0 or o1 < o0 or o1 > data_bytes:
+            raise SystemExit(
+                f"STOP {p}: truncated or out-of-bounds tensor {name!r} offsets [{o0}, {o1}) "
+                f"for payload size {data_bytes} bytes"
+            )
+        want = math.prod(sh) * SAFETENSORS_DTYPE_BYTES[dt]
+        if (o1 - o0) != want:
+            raise SystemExit(
+                f"STOP {p}: tensor {name!r} byte length {o1 - o0} does not match "
+                f"{dt} shape {sh} (expected {want} bytes)"
+            )
+    return hdr, base
 
 
 def sha256_file(path) -> str:
