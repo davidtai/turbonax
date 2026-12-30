@@ -107,6 +107,11 @@ pub const HintFormatFacts = struct {
     ms_align_bytes: usize,
     format_name: []const u8,
     layout_name: []const u8,
+    /// 2-D trunk layout ID (row-major `[N, K/16]` `m_scales`, block-major `[K/256, N]` `scales`),
+    /// matching `tools/quantize/hint_v2.py::trunk_layout_id` (#311); `null` when not a trunk format.
+    trunk_layout_name: ?[]const u8,
+    /// Kernel identifier tag for 2D trunk pipelines (`"hint4v2"`/`"hint5v2"`/`"hint6v2"`); `null` when not a trunk format.
+    trunk_kernel_tag: ?[]const u8,
     packing_name: []const u8,
     table_name: []const u8,
     /// True once unified decode/verify (`M = 1..16`) kernels are served for this width.
@@ -114,6 +119,9 @@ pub const HintFormatFacts = struct {
     /// True once prompt routes are proven and served for this width (`error.UnservedPromptWidth`
     /// stays active for any format with `served_expert_prompt = false`).
     served_expert_prompt: bool,
+    /// True once 2D trunk decode/verify (`NaxInt8GemvCore`, Q2 LM-head, Unified `SharedDecoder`,
+    /// row-major `[N, K/16]` `m_scales`) kernels are served for this width.
+    served_trunk_decode: bool,
 };
 
 /// Single-owner HINT prompt expert weight format shared across Hybrid (`M = 17..511`),
@@ -144,10 +152,13 @@ pub const HintPromptFormat = enum(u8) {
                 .ms_align_bytes = 8,
                 .format_name = "hint4l-g16",
                 .layout_name = "L4G16-H256-B256F",
+                .trunk_layout_name = null,
+                .trunk_kernel_tag = null,
                 .packing_name = "b256-nibble",
                 .table_name = "hint4l-g16-lut256",
                 .served_expert_decode = true,
                 .served_expert_prompt = true,
+                .served_trunk_decode = false,
             },
             .hint4v2_s16d16 => .{
                 .bits = 4,
@@ -159,10 +170,13 @@ pub const HintPromptFormat = enum(u8) {
                 .ms_align_bytes = 16,
                 .format_name = "hint4v2-g16-m8",
                 .layout_name = "L4G16M8-H256-B256F-V2",
+                .trunk_layout_name = "L4G16M8-H256-B256F-RM-V2",
+                .trunk_kernel_tag = "hint4v2",
                 .packing_name = "b256-plane",
                 .table_name = "halfbits-s384-o192-ns16-nd16-b13-d18-abs",
                 .served_expert_decode = true,
                 .served_expert_prompt = true,
+                .served_trunk_decode = true,
             },
             .hint5v2_s16d16 => .{
                 .bits = 5,
@@ -174,11 +188,14 @@ pub const HintPromptFormat = enum(u8) {
                 .ms_align_bytes = 16,
                 .format_name = "hint5v2-g16-m8",
                 .layout_name = "L5G16M8-H256-B256F-V2",
+                .trunk_layout_name = "L5G16M8-H256-B256F-RM-V2",
+                .trunk_kernel_tag = "hint5v2",
                 .packing_name = "b256-plane",
                 .table_name = "halfbits-w5-s212-o80-ns16-nd16-b17-d12-abs",
                 .served_expert_decode = true,
                 // Starting prompt borders copy HINT4v2 (not measured yet); short crossover gate locks per-width borders.
                 .served_expert_prompt = true,
+                .served_trunk_decode = true,
             },
             .hint6v2_s16d16 => .{
                 .bits = 6,
@@ -190,11 +207,14 @@ pub const HintPromptFormat = enum(u8) {
                 .ms_align_bytes = 16,
                 .format_name = "hint6v2-g16-m8",
                 .layout_name = "L6G16M8-H256-B256F-V2",
+                .trunk_layout_name = "L6G16M8-H256-B256F-RM-V2",
+                .trunk_kernel_tag = "hint6v2",
                 .packing_name = "b256-plane",
                 .table_name = "halfbits-w6-s104-o40-ns16-nd16-b18-d08-abs",
                 .served_expert_decode = true,
                 // Starting prompt borders copy HINT4v2 (not measured yet); short crossover gate locks per-width borders.
                 .served_expert_prompt = true,
+                .served_trunk_decode = true,
             },
             .hint3v2_s16d16 => .{
                 .bits = 3,
@@ -206,11 +226,14 @@ pub const HintPromptFormat = enum(u8) {
                 .ms_align_bytes = 16,
                 .format_name = "hint3v2-g16-m8",
                 .layout_name = "L3G16M8-H256-B256F-V2",
+                .trunk_layout_name = null,
+                .trunk_kernel_tag = null,
                 .packing_name = "b256-plane",
                 .table_name = "halfbits-w3-s672-o320-ns16-nd16-b10-d26-abs",
                 .served_expert_decode = true,
                 // Starting prompt borders copy HINT4v2 (not measured yet); short crossover gate locks per-width borders.
                 .served_expert_prompt = true,
+                .served_trunk_decode = false,
             },
             .hint2v2_g8m5 => .{
                 .bits = 2,
@@ -222,11 +245,14 @@ pub const HintPromptFormat = enum(u8) {
                 .ms_align_bytes = 4,
                 .format_name = "hint2v2-g8-m5",
                 .layout_name = "L2G8M5-H256-B256F-V2",
+                .trunk_layout_name = null,
+                .trunk_kernel_tag = null,
                 .packing_name = "b256-plane",
                 .table_name = "halfbits-w2-s1792-o1536-ns4-nd8-b3-d44-abs",
                 .served_expert_decode = true,
                 // Starting prompt borders copy HINT4v2 (borders not measured yet); short crossover gate locks per-width borders.
                 .served_expert_prompt = true,
+                .served_trunk_decode = false,
             },
         };
     }
@@ -290,6 +316,12 @@ pub fn requireServedPromptFacts(facts: HintFormatFacts) op_contract.Error!void {
 
 pub fn requireServedPromptFormat(fmt: HintPromptFormat) op_contract.Error!void {
     return requireServedPromptFacts(fmt.facts());
+}
+
+/// Single-owner fail-closed guard for 2D trunk decode/verify contracts & encoders (`NaxInt8GemvCore`,
+/// Q2 LM-head, Unified `SharedDecoder`): refuses any format without served trunk decode kernels.
+pub fn requireServedTrunkDecodeFormat(fmt: HintPromptFormat) op_contract.Error!void {
+    if (!fmt.facts().served_trunk_decode) return error.InvalidDType;
 }
 
 pub fn hintFormatFacts(fmt: HintPromptFormat) HintFormatFacts {
