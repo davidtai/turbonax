@@ -2002,20 +2002,28 @@ test "host: Coop Stage-1 HINT4L inline contract accepts min/max bounds and refus
         bad_s16_ws.set(.ws_gu, makeFacts(&.{ 2, 2 * INTER_DIM, S1_KG }, .float32, 5, 2));
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE1_HINT4L_CONTRACT, .metal, &bad_s16_ws, .hint4v2_s16d16));
 
-        // Unserved prompt widths (HINT2v2, HINT5v2 & HINT6v2 prior to M5 Ultra border sweep) fail closed on
-        // public dispatch (`UnservedPromptWidth`) and `op_contract` backstop (`InvalidDType`), while
-        // test-only `enforce_served = false` keeps their exact `K*B/8` width & byte-alignment checks pinned
+        // Exact `K*B/8` width & byte-alignment checks across HINT2v2, HINT5v2 & HINT6v2
         // (including HINT2's 4 B `ms_gu` accept / 2 B `ms_gu` refuse).
         for ([_]HintPromptFormat{ .hint2v2_g8m5, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
-            try std.testing.expectError(error.UnservedPromptWidth, hint4l_moe_hybrid.requireServedPromptFormatDispatch(fmt));
+            const served = fmt.facts().served_expert_prompt;
+            if (served) {
+                try hint4l_moe_hybrid.requireServedPromptFormatDispatch(fmt);
+            } else {
+                try std.testing.expectError(error.UnservedPromptWidth, hint4l_moe_hybrid.requireServedPromptFormatDispatch(fmt));
+            }
             const wb: usize = fmt.weightBytesPerRow(K_DIM);
             const mb: usize = fmt.msLastDim(K_DIM);
             const bad_ms_al: usize = fmt.facts().ms_align_bytes / 2;
             var ok_w = ok_s16_al;
             ok_w.set(.w_gu_pack, makeFacts(&.{ 2, 2 * INTER_DIM, wb }, .uint8, 2, 0));
             ok_w.set(.ms_gu, makeFacts(&.{ 2, 2 * INTER_DIM, mb }, .uint8, 3, 0));
-            try std.testing.expectError(error.InvalidDType, op_contract.validate(&COOP_STAGE1_HINT4L_KO32_CONTRACT, .metal, &ok_w, fmt));
-            try std.testing.expectError(error.InvalidDType, op_contract.validate(&COOP_STAGE1_HINT4L_KO64_CONTRACT, .metal, &ok_w, fmt));
+            if (served) {
+                _ = try op_contract.validate(&COOP_STAGE1_HINT4L_KO32_CONTRACT, .metal, &ok_w, fmt);
+                _ = try op_contract.validate(&COOP_STAGE1_HINT4L_KO64_CONTRACT, .metal, &ok_w, fmt);
+            } else {
+                try std.testing.expectError(error.InvalidDType, op_contract.validate(&COOP_STAGE1_HINT4L_KO32_CONTRACT, .metal, &ok_w, fmt));
+                try std.testing.expectError(error.InvalidDType, op_contract.validate(&COOP_STAGE1_HINT4L_KO64_CONTRACT, .metal, &ok_w, fmt));
+            }
             _ = try validateCoopStage1Hint4lDimsImpl(&ok_w, fmt, false);
             try std.testing.expectError(error.InvalidShape, validateCoopStage1Hint4lDimsImpl(&ok_s16_al, fmt, false));
             var bad_w8 = ok_w;
@@ -2027,7 +2035,8 @@ test "host: Coop Stage-1 HINT4L inline contract accepts min/max bounds and refus
             if (fmt == .hint2v2_g8m5) {
                 var ok_m4 = ok_w;
                 ok_m4.set(.ms_gu, makeFacts(&.{ 2, 2 * INTER_DIM, mb }, .uint8, 3, 4));
-                _ = try validateCoopStage1Hint4lDimsImpl(&ok_m4, fmt, false);
+                _ = try op_contract.validate(&COOP_STAGE1_HINT4L_KO32_CONTRACT, .metal, &ok_m4, fmt);
+                _ = try op_contract.validate(&COOP_STAGE1_HINT4L_KO64_CONTRACT, .metal, &ok_m4, fmt);
             }
         }
     }
@@ -2184,11 +2193,10 @@ test "host: Coop Stage-2 DET5 HINT4L inline contract accepts min/max bounds for 
             bad_s16_ms.set(.ms_dn, makeFacts(&.{ 2, K_DIM, INTER_DIM / 16 }, .uint8, 3, 8));
             try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE2_DET5_HINT4L_CONTRACT, .metal, &bad_s16_ms, m_s16));
 
-            // Unserved prompt widths (HINT2v2, HINT5v2 & HINT6v2 prior to M5 Ultra border sweep) fail closed on
-            // public dispatch (`UnservedPromptWidth`) and `op_contract` backstop (`InvalidDType`), while
-            // test-only `enforce_served = false` keeps their exact `K*B/8` width & byte-alignment checks pinned
+            // Exact `K*B/8` width & byte-alignment checks across HINT2v2, HINT5v2 & HINT6v2
             // (including HINT2's 4 B `ms_dn` accept / 2 B `ms_dn` refuse).
             for ([_]HintPromptFormat{ .hint2v2_g8m5, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
+                const served = fmt.facts().served_expert_prompt;
                 const m_fmt: Stage2Hint4Meta = .{ .variant = variant, .format = fmt };
                 const wb: usize = fmt.weightBytesPerRow(INTER_DIM);
                 const mb: usize = fmt.msLastDim(INTER_DIM);
@@ -2196,7 +2204,11 @@ test "host: Coop Stage-2 DET5 HINT4L inline contract accepts min/max bounds for 
                 var ok_w = ok_s16_al;
                 ok_w.set(.w_dn_pack, makeFacts(&.{ 2, K_DIM, wb }, .uint8, 2, 0));
                 ok_w.set(.ms_dn, makeFacts(&.{ 2, K_DIM, mb }, .uint8, 3, 0));
-                try std.testing.expectError(error.InvalidDType, op_contract.validate(&COOP_STAGE2_DET5_HINT4L_CONTRACT, .metal, &ok_w, m_fmt));
+                if (served) {
+                    _ = try op_contract.validate(&COOP_STAGE2_DET5_HINT4L_CONTRACT, .metal, &ok_w, m_fmt);
+                } else {
+                    try std.testing.expectError(error.InvalidDType, op_contract.validate(&COOP_STAGE2_DET5_HINT4L_CONTRACT, .metal, &ok_w, m_fmt));
+                }
                 _ = try validateCoopStage2Hint4lDimsImpl(&ok_w, m_fmt, false);
                 try std.testing.expectError(error.InvalidShape, validateCoopStage2Hint4lDimsImpl(&ok_s16_al, m_fmt, false));
                 var bad_w8 = ok_w;
@@ -2208,7 +2220,7 @@ test "host: Coop Stage-2 DET5 HINT4L inline contract accepts min/max bounds for 
                 if (fmt == .hint2v2_g8m5) {
                     var ok_m4 = ok_w;
                     ok_m4.set(.ms_dn, makeFacts(&.{ 2, K_DIM, mb }, .uint8, 3, 4));
-                    _ = try validateCoopStage2Hint4lDimsImpl(&ok_m4, m_fmt, false);
+                    _ = try op_contract.validate(&COOP_STAGE2_DET5_HINT4L_CONTRACT, .metal, &ok_m4, m_fmt);
                 }
             }
         }

@@ -411,12 +411,15 @@ test "hint4v2_unpack: s16d16 contract accepts valid shapes and refuses mismatche
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f_2d_bad_m, .{ .format = .hint4v2_s16d16, .total_rows = 2048, .k_dim = k }));
 
-    // Unserved prompt widths (HINT2v2, HINT5v2 & HINT6v2 prior to M5 Ultra border sweep) fail closed on
-    // public dispatch (`UnservedPromptWidth`) and `op_contract` backstop (`InvalidDType`), while
-    // test-only `enforce_served = false` keeps their exact `K*B/8` width & byte-alignment checks pinned
+    // Exact `K*B/8` width & byte-alignment checks across HINT2v2, HINT5v2 & HINT6v2
     // (including HINT2's 4 B `m_scales` accept / 2 B `m_scales` refuse).
     for ([_]HintPromptFormat{ .hint2v2_g8m5, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
-        try std.testing.expectError(error.UnservedPromptWidth, hint4l_moe_hybrid.requireServedPromptFormatDispatch(fmt));
+        const served = fmt.facts().served_expert_prompt;
+        if (served) {
+            try hint4l_moe_hybrid.requireServedPromptFormatDispatch(fmt);
+        } else {
+            try std.testing.expectError(error.UnservedPromptWidth, hint4l_moe_hybrid.requireServedPromptFormatDispatch(fmt));
+        }
         const w_cols: usize = fmt.weightBytesPerRow(k);
         const ms_cols: usize = fmt.msLastDim(k);
         const bad_ms_al: usize = fmt.facts().ms_align_bytes / 2;
@@ -425,7 +428,11 @@ test "hint4v2_unpack: s16d16 contract accepts valid shapes and refuses mismatche
             .m_scales = fakeFacts(&.{ 256, 1024, ms_cols }, .uint8, 2, 0),
             .q_out = fakeFacts(&.{ 256, 1024, k }, .int8, 3, 0),
         });
-        try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f_ok, .{ .format = fmt, .total_rows = rows, .k_dim = k }));
+        if (served) {
+            _ = try op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f_ok, .{ .format = fmt, .total_rows = rows, .k_dim = k });
+        } else {
+            try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f_ok, .{ .format = fmt, .total_rows = rows, .k_dim = k }));
+        }
         const v_ok = try validateHint4v2UnpackDimsImpl(&f_ok, .{ .format = fmt, .total_rows = rows, .k_dim = k }, false);
         try std.testing.expectEqual(@as(u32, 4096), v_ok.dims.total_blocks);
         try std.testing.expectEqual(@as(u64, rows) * w_cols, v_ok.elems.get(.w_pack));
@@ -441,7 +448,7 @@ test "hint4v2_unpack: s16d16 contract accepts valid shapes and refuses mismatche
         if (fmt == .hint2v2_g8m5) {
             var ok_m4 = f_ok;
             ok_m4.set(.m_scales, fakeFacts(&.{ 256, 1024, ms_cols }, .uint8, 2, 4));
-            _ = try validateHint4v2UnpackDimsImpl(&ok_m4, .{ .format = fmt, .total_rows = rows, .k_dim = k }, false);
+            _ = try op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &ok_m4, .{ .format = fmt, .total_rows = rows, .k_dim = k });
         }
     }
 }

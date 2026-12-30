@@ -204,7 +204,9 @@ pub const HintPromptFormat = enum(u8) {
                 .packing_name = "b256-plane",
                 .table_name = "halfbits-w2-s1792-o1536-ns4-nd8-b3-d44-abs",
                 .served_expert_decode = true,
-                .served_expert_prompt = false,
+                // Serve-first (`1798595807155-0`): all 9 prompt routes are 0-ULP bit-equal;
+                // crossover borders inherit HINT4v2 starting values (borders not measured yet).
+                .served_expert_prompt = true,
             },
         };
     }
@@ -248,11 +250,18 @@ pub const HintPromptFormat = enum(u8) {
     }
 };
 
+/// Internal overrideable guard used by `requireServedPromptFormatDispatch` and refusal unit tests
+/// (keeps `error.UnservedPromptWidth` tested even when all current formats are served).
+pub fn requireServedPromptFormatDispatchWithOverride(fmt: HintPromptFormat, served_override: ?bool) error{UnservedPromptWidth}!void {
+    const served = served_override orelse fmt.facts().served_expert_prompt;
+    if (!served) return error.UnservedPromptWidth;
+}
+
 /// Single-owner fail-closed guard for public prompt encoders & `prewarm*`: returns the named
-/// refusal `error.UnservedPromptWidth` for any format whose prompt borders have not yet been
-/// timed and locked (`!fmt.facts().served_expert_prompt`).
+/// refusal `error.UnservedPromptWidth` for any format whose prompt path is not yet served
+/// (`!fmt.facts().served_expert_prompt`).
 pub fn requireServedPromptFormatDispatch(fmt: HintPromptFormat) error{UnservedPromptWidth}!void {
-    if (!fmt.facts().served_expert_prompt) return error.UnservedPromptWidth;
+    return requireServedPromptFormatDispatchWithOverride(fmt, null);
 }
 
 /// Fail-closed backstop inside `op_contract` validators (`op_contract.Error` cannot carry
@@ -266,12 +275,16 @@ pub fn hintFormatFacts(fmt: HintPromptFormat) HintFormatFacts {
     return fmt.facts();
 }
 
-/// Single-owner prompt regime picker across Hybrid, Inline Coop B256, and Unpack+Direct.
-/// Returns `error.UnservedPromptWidth` for widths whose prompt crossover borders have not yet been
-/// timed on M5 Ultra, and `error.InvalidShape` for `m_rows < 17` (`1..16` belongs to `moe_unified`)
-/// or `m_rows > graphs.COOP_B256_MAX_M` (`63488`, the exact Direct B256 tile cap).
-pub fn selectHintPromptPath(fmt: HintPromptFormat, stage: HintPromptStage, m_rows: u32) HintPromptSelectError!HintPromptPath {
-    if (!fmt.facts().served_expert_prompt) return error.UnservedPromptWidth;
+/// Overrideable prompt regime picker used by `selectHintPromptPath` and `UnservedPromptWidth` refusal tests.
+/// Note: for `.hint2v2_g8m5`, the crossover borders below inherit HINT4v2's starting values
+/// (borders not measured yet; a follow-up PR replaces them with measured borders from the short gate).
+pub fn selectHintPromptPathWithOverride(
+    fmt: HintPromptFormat,
+    stage: HintPromptStage,
+    m_rows: u32,
+    served_override: ?bool,
+) HintPromptSelectError!HintPromptPath {
+    try requireServedPromptFormatDispatchWithOverride(fmt, served_override);
     if (m_rows < HYBRID_MIN_M or m_rows > graphs.COOP_B256_MAX_M) return error.InvalidShape;
     if (m_rows <= HYBRID_MAX_M) return .hybrid;
     return switch (stage) {
@@ -288,6 +301,14 @@ pub fn selectHintPromptPath(fmt: HintPromptFormat, stage: HintPromptStage, m_row
         else
             .unpack_direct,
     };
+}
+
+/// Single-owner prompt regime picker across Hybrid, Inline Coop B256, and Unpack+Direct.
+/// Returns `error.UnservedPromptWidth` for unserved widths, and `error.InvalidShape` for `m_rows < 17`
+/// (`1..16` belongs to `moe_unified`) or `m_rows > graphs.COOP_B256_MAX_M` (`63488`, the exact Direct B256 tile cap).
+/// Note: for `.hint2v2_g8m5`, crossover borders inherit HINT4v2's starting values (borders not measured yet).
+pub fn selectHintPromptPath(fmt: HintPromptFormat, stage: HintPromptStage, m_rows: u32) HintPromptSelectError!HintPromptPath {
+    return selectHintPromptPathWithOverride(fmt, stage, m_rows, null);
 }
 
 /// Single-owner validator for `ms` / `ms_gu` / `ms_dn` dtype, shape, and byte alignment
@@ -700,6 +721,7 @@ pub const HINT4L_COLD_S1_CONTRACT: op_contract.OpContract(Hint4lColdS1Arg, dispa
     .kernels = .init(.{ .metal = &.{
         COLD_S1_BUNDLE.fn_name_z,
         COLD_S1_S16D16_BUNDLE.fn_name_z,
+        COLD_S1_HINT2_G8M5_BUNDLE.fn_name_z,
         COLD_S1_HINT5_S16D16_BUNDLE.fn_name_z,
         COLD_S1_HINT6_S16D16_BUNDLE.fn_name_z,
     } }),
@@ -895,6 +917,7 @@ pub const HINT4L_HOT_S1_CONTRACT: op_contract.OpContract(Hint4lHotS1Arg, dispatc
     .kernels = .init(.{ .metal = &.{
         HOT_S1_BUNDLE.fn_name_z,
         HOT_S1_S16D16_BUNDLE.fn_name_z,
+        HOT_S1_HINT2_G8M5_BUNDLE.fn_name_z,
         HOT_S1_HINT5_S16D16_BUNDLE.fn_name_z,
         HOT_S1_HINT6_S16D16_BUNDLE.fn_name_z,
     } }),
@@ -1101,6 +1124,7 @@ pub const HINT4L_COLD_S2_CONTRACT: op_contract.OpContract(Hint4lColdS2Arg, dispa
     .kernels = .init(.{ .metal = &.{
         COLD_S2_BUNDLE.fn_name_z,
         COLD_S2_S16D16_BUNDLE.fn_name_z,
+        COLD_S2_HINT2_G8M5_BUNDLE.fn_name_z,
         COLD_S2_HINT5_S16D16_BUNDLE.fn_name_z,
         COLD_S2_HINT6_S16D16_BUNDLE.fn_name_z,
     } }),
@@ -1304,6 +1328,7 @@ pub const HINT4L_HOT_S2_CONTRACT: op_contract.OpContract(Hint4lHotS2Arg, dispatc
     .kernels = .init(.{ .metal = &.{
         HOT_S2_BUNDLE.fn_name_z,
         HOT_S2_S16D16_BUNDLE.fn_name_z,
+        HOT_S2_HINT2_G8M5_BUNDLE.fn_name_z,
         HOT_S2_HINT5_S16D16_BUNDLE.fn_name_z,
         HOT_S2_HINT6_S16D16_BUNDLE.fn_name_z,
     } }),
@@ -1542,12 +1567,18 @@ test "nax_int8/hint4l_moe_hybrid: Cold/Hot S1 & S2 contracts, boundaries, alignm
         bad_ms_hs2.set(.ms, fakeFacts(&.{ 256, S2_N, S2_K / 16 }, .uint8, 3, 8));
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &bad_ms_hs2, .hint4v2_s16d16));
 
-        // Unserved prompt widths (HINT2v2, HINT5v2 & HINT6v2 prior to M5 Ultra border sweep) fail closed on
-        // public dispatch (`UnservedPromptWidth`) and `op_contract` backstop (`InvalidDType`), while
-        // test-only `enforce_served = false` keeps their exact `K*B/8` width & byte-alignment checks pinned
-        // (including HINT2's 4 B `ms` accept / 2 B `ms` refuse).
+        // Exact `K*B/8` width & byte-alignment checks across HINT2v2, HINT5v2 & HINT6v2
+        // (including HINT2's 4 B `ms` accept / 2 B `ms` refuse). Served widths run through public
+        // `op_contract.validate`; unserved widths assert `UnservedPromptWidth` / `InvalidDType`;
+        // forced-false override keeps `UnservedPromptWidth` refusal covered even when all widths are served.
         for ([_]HintPromptFormat{ .hint2v2_g8m5, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
-            try std.testing.expectError(error.UnservedPromptWidth, requireServedPromptFormatDispatch(fmt));
+            try std.testing.expectError(error.UnservedPromptWidth, requireServedPromptFormatDispatchWithOverride(fmt, false));
+            const served = fmt.facts().served_expert_prompt;
+            if (served) {
+                try requireServedPromptFormatDispatch(fmt);
+            } else {
+                try std.testing.expectError(error.UnservedPromptWidth, requireServedPromptFormatDispatch(fmt));
+            }
             const w1_b: i32 = @intCast(fmt.weightBytesPerRow(S1_K));
             const w2_b: i32 = @intCast(fmt.weightBytesPerRow(S2_K));
             const m1_b: i32 = @intCast(fmt.msLastDim(S1_K));
@@ -1557,7 +1588,11 @@ test "nax_int8/hint4l_moe_hybrid: Cold/Hot S1 & S2 contracts, boundaries, alignm
             var cs1_ok = f_s16_cs1;
             cs1_ok.set(.w, fakeFacts(&.{ 256, S1_N, w1_b }, .uint8, 2, 0));
             cs1_ok.set(.ms, fakeFacts(&.{ 256, S1_N, m1_b }, .uint8, 3, 0));
-            try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT4L_COLD_S1_CONTRACT, .metal, &cs1_ok, fmt));
+            if (served) {
+                _ = try op_contract.validate(&HINT4L_COLD_S1_CONTRACT, .metal, &cs1_ok, fmt);
+            } else {
+                try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT4L_COLD_S1_CONTRACT, .metal, &cs1_ok, fmt));
+            }
             _ = try validateHint4lColdS1DimsImpl(&cs1_ok, fmt, false);
             try std.testing.expectError(error.InvalidShape, validateHint4lColdS1DimsImpl(&f_s16_cs1, fmt, false));
             var cs1_w8 = cs1_ok;
@@ -1569,13 +1604,17 @@ test "nax_int8/hint4l_moe_hybrid: Cold/Hot S1 & S2 contracts, boundaries, alignm
             if (fmt == .hint2v2_g8m5) {
                 var cs1_m4 = cs1_ok;
                 cs1_m4.set(.ms, fakeFacts(&.{ 256, S1_N, m1_b }, .uint8, 3, 4));
-                _ = try validateHint4lColdS1DimsImpl(&cs1_m4, fmt, false);
+                _ = try op_contract.validate(&HINT4L_COLD_S1_CONTRACT, .metal, &cs1_m4, fmt);
             }
 
             var hs1_ok = f_s16_misalign;
             hs1_ok.set(.w, fakeFacts(&.{ 256, S1_N, w1_b }, .uint8, 2, 0));
             hs1_ok.set(.ms, fakeFacts(&.{ 256, S1_N, m1_b }, .uint8, 3, 0));
-            try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT4L_HOT_S1_CONTRACT, .metal, &hs1_ok, fmt));
+            if (served) {
+                _ = try op_contract.validate(&HINT4L_HOT_S1_CONTRACT, .metal, &hs1_ok, fmt);
+            } else {
+                try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT4L_HOT_S1_CONTRACT, .metal, &hs1_ok, fmt));
+            }
             _ = try validateHint4lHotS1DimsImpl(&hs1_ok, fmt, false);
             var hs1_w4 = hs1_ok;
             hs1_w4.set(.w, fakeFacts(&.{ 256, S1_N, S1_K / 2 }, .uint8, 2, 0));
@@ -1589,13 +1628,17 @@ test "nax_int8/hint4l_moe_hybrid: Cold/Hot S1 & S2 contracts, boundaries, alignm
             if (fmt == .hint2v2_g8m5) {
                 var hs1_m4 = hs1_ok;
                 hs1_m4.set(.ms, fakeFacts(&.{ 256, S1_N, m1_b }, .uint8, 3, 4));
-                _ = try validateHint4lHotS1DimsImpl(&hs1_m4, fmt, false);
+                _ = try op_contract.validate(&HINT4L_HOT_S1_CONTRACT, .metal, &hs1_m4, fmt);
             }
 
             var cs2_ok = f_s16_cs2;
             cs2_ok.set(.w, fakeFacts(&.{ 256, S2_N, w2_b }, .uint8, 2, 0));
             cs2_ok.set(.ms, fakeFacts(&.{ 256, S2_N, m2_b }, .uint8, 3, 0));
-            try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT4L_COLD_S2_CONTRACT, .metal, &cs2_ok, fmt));
+            if (served) {
+                _ = try op_contract.validate(&HINT4L_COLD_S2_CONTRACT, .metal, &cs2_ok, fmt);
+            } else {
+                try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT4L_COLD_S2_CONTRACT, .metal, &cs2_ok, fmt));
+            }
             _ = try validateHint4lColdS2DimsImpl(&cs2_ok, fmt, false);
             try std.testing.expectError(error.InvalidShape, validateHint4lColdS2DimsImpl(&f_s16_cs2, fmt, false));
             var cs2_w8 = cs2_ok;
@@ -1607,13 +1650,17 @@ test "nax_int8/hint4l_moe_hybrid: Cold/Hot S1 & S2 contracts, boundaries, alignm
             if (fmt == .hint2v2_g8m5) {
                 var cs2_m4 = cs2_ok;
                 cs2_m4.set(.ms, fakeFacts(&.{ 256, S2_N, m2_b }, .uint8, 3, 4));
-                _ = try validateHint4lColdS2DimsImpl(&cs2_m4, fmt, false);
+                _ = try op_contract.validate(&HINT4L_COLD_S2_CONTRACT, .metal, &cs2_m4, fmt);
             }
 
             var hs2_ok = f_s16_hs2;
             hs2_ok.set(.w, fakeFacts(&.{ 256, S2_N, w2_b }, .uint8, 2, 0));
             hs2_ok.set(.ms, fakeFacts(&.{ 256, S2_N, m2_b }, .uint8, 3, 0));
-            try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &hs2_ok, fmt));
+            if (served) {
+                _ = try op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &hs2_ok, fmt);
+            } else {
+                try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &hs2_ok, fmt));
+            }
             _ = try validateHint4lHotS2DimsImpl(&hs2_ok, fmt, false);
             try std.testing.expectError(error.InvalidShape, validateHint4lHotS2DimsImpl(&f_s16_hs2, fmt, false));
             var hs2_w8 = hs2_ok;
@@ -1625,7 +1672,7 @@ test "nax_int8/hint4l_moe_hybrid: Cold/Hot S1 & S2 contracts, boundaries, alignm
             if (fmt == .hint2v2_g8m5) {
                 var hs2_m4 = hs2_ok;
                 hs2_m4.set(.ms, fakeFacts(&.{ 256, S2_N, m2_b }, .uint8, 3, 4));
-                _ = try validateHint4lHotS2DimsImpl(&hs2_m4, fmt, false);
+                _ = try op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &hs2_m4, fmt);
             }
         }
 
@@ -1849,7 +1896,7 @@ test "nax_int8/hint4l_moe_hybrid: Cold/Hot S1 & S2 contracts, boundaries, alignm
 }
 
 test "nax_int8/hint4l_moe_hybrid: selectHintPromptPath covers every border fail-closed" {
-    for ([_]HintPromptFormat{ .hint4l, .hint4v2_s16d16 }) |fmt| {
+    for ([_]HintPromptFormat{ .hint4l, .hint2v2_g8m5, .hint4v2_s16d16 }) |fmt| {
         // Out-of-domain borders fail closed (below 17 or above Direct B256 tile cap 63488).
         for ([_]HintPromptStage{ .stage1, .stage2 }) |st| {
             try std.testing.expectError(error.InvalidShape, selectHintPromptPath(fmt, st, 0));
@@ -1884,11 +1931,14 @@ test "nax_int8/hint4l_moe_hybrid: selectHintPromptPath covers every border fail-
         try std.testing.expectEqual(HintPromptPath.unpack_direct, try selectHintPromptPath(fmt, .stage2, graphs.COOP_B256_MAX_M));
     }
 
-    // Unmeasured prompt widths (HINT2/HINT5/HINT6 prior to M5 Ultra crossover timing) fail closed with named refusal.
+    // Unserved prompt widths (and forced-unserved override) fail closed with named refusal.
     for ([_]HintPromptFormat{ .hint2v2_g8m5, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
         for ([_]HintPromptStage{ .stage1, .stage2 }) |st| {
             for ([_]u32{ 17, 511, 512, 2048, 5120, 7168, 18432 }) |m| {
-                try std.testing.expectError(error.UnservedPromptWidth, selectHintPromptPath(fmt, st, m));
+                try std.testing.expectError(error.UnservedPromptWidth, selectHintPromptPathWithOverride(fmt, st, m, false));
+                if (!fmt.facts().served_expert_prompt) {
+                    try std.testing.expectError(error.UnservedPromptWidth, selectHintPromptPath(fmt, st, m));
+                }
             }
         }
     }

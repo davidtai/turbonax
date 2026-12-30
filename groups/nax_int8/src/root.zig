@@ -302,7 +302,7 @@ test "nax_int8: HINTv2 s16d16 exact spec hex literals, safe math mode, format fa
     try std.testing.expectEqual(@as(u32, 160), HintPromptFormat.hint2v2_g8m5.msLastDim(2048));
     try std.testing.expectEqual(@as(u32, 40), HintPromptFormat.hint2v2_g8m5.msLastDim(512));
     try std.testing.expect(hintFormatFacts(.hint2v2_g8m5).served_expert_decode);
-    try std.testing.expect(!hintFormatFacts(.hint2v2_g8m5).served_expert_prompt);
+    try std.testing.expect(hintFormatFacts(.hint2v2_g8m5).served_expert_prompt);
     try std.testing.expectEqualStrings("hint2v2-g8-m5", hintFormatFacts(.hint2v2_g8m5).format_name);
     try std.testing.expectEqualStrings("L2G8M5-H256-B256F-V2", hintFormatFacts(.hint2v2_g8m5).layout_name);
     try std.testing.expectEqual(HintPromptFormat.hint2v2_g8m5, moe_unified.packHintFormat(.hint2v2_g8m5).?);
@@ -328,7 +328,7 @@ test "nax_int8: HINTv2 s16d16 exact spec hex literals, safe math mode, format fa
 
     // Single-owner picker agrees with EVERY encoder's domain and variant selector at EVERY border.
     const hdom = hint4l_moe_hybrid.HINT4L_HYBRID_DOMAIN;
-    for ([_]HintPromptFormat{ .hint4l, .hint4v2_s16d16 }) |fmt| {
+    for ([_]HintPromptFormat{ .hint4l, .hint2v2_g8m5, .hint4v2_s16d16 }) |fmt| {
         // 1. Hybrid domain (17..511) for both stages.
         try std.testing.expectError(error.InvalidShape, selectHintPromptPath(fmt, .stage1, hdom.min_m - 1));
         try std.testing.expectError(error.InvalidShape, selectHintPromptPath(fmt, .stage2, hdom.min_m - 1));
@@ -376,10 +376,13 @@ test "nax_int8: HINTv2 s16d16 exact spec hex literals, safe math mode, format fa
         }
     }
 
-    // Unmeasured prompt widths (HINT5/HINT6 prior to M5 Ultra crossover timing) fail closed with named refusal.
+    // Unserved prompt widths (and forced-unserved override) fail closed with named refusal.
     for ([_]HintPromptFormat{ .hint2v2_g8m5, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
         for ([_]HintPromptStage{ .stage1, .stage2 }) |st| {
-            try std.testing.expectError(error.UnservedPromptWidth, selectHintPromptPath(fmt, st, 512));
+            try std.testing.expectError(error.UnservedPromptWidth, hint4l_moe_hybrid.selectHintPromptPathWithOverride(fmt, st, 512, false));
+            if (!fmt.facts().served_expert_prompt) {
+                try std.testing.expectError(error.UnservedPromptWidth, selectHintPromptPath(fmt, st, 512));
+            }
         }
     }
 }
