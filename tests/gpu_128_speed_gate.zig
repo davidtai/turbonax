@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Unified Standard `-Dmicrobench` 19-Row Winners Speed Gate for `davidtai/turbonax#128` (Part 1):
-//!   - Item 1 (`gdn_verify_1disp_split4`, 3 rows): linear speculative verify `TL = {2, 4, 8}`
-//!     — `main` 16-TG 1-dispatch vs 128-TG split-DV + `GdnNormGateRotCore`.
-//!   - Item 4 (`oq4e_sdpa_combine`, 8 rows): Plan 1 (`K=128, 512, 1023`) and Plan 2
-//!     (`K=1024, 2048, 4096`) at `M = {1, 4, 8}` — verbatim `origin/main` 16-TG combine vs
-//!     coalesced `p1` `float4` + 64-TG 4-way `D=256` split combine.
+//! Unified Standard `-Dmicrobench` 8-Row Winners Speed Gate for `davidtai/turbonax#128` (Part 1):
 //!   - Item 5a (`qsa_attn_prefill_qkv_prep_kv_bf16`, 4 rows): `M = {64, 256, 1024, 2048}` vs
 //!     6-dispatch dense prefill prep.
 //!   - Item 5b (`dflash2_kv_norm_rope_ring_bf16`, 4 rows): `B = {1 nowrap, 3 wrap, 8 wrap, 64 wrap}`
@@ -12,8 +7,8 @@
 //!
 //! (Joined `gdn_bf16_norm_gate_strided_z` follows on top of `#173` after `#173` merges.)
 //!
-//! Runs Phase 1 (1-round smoke & same-buffer 0-ULP parity across all 19 rows, stopping on first
-//! failure), then Phase 2 (full multi-round `-Dmicrobench` timing across all 19 rows enforcing
+//! Runs Phase 1 (1-round smoke & same-buffer 0-ULP parity across all rows, stopping on first
+//! failure), then Phase 2 (full multi-round `-Dmicrobench` timing across all rows enforcing
 //! `SpeedGate` + strict `<= 0.25%` regression ceiling).
 
 const std = @import("std");
@@ -431,7 +426,7 @@ fn runAllWinnerRows(allocator: std.mem.Allocator, ctx: *qs.Context, smoke_only: 
     if (over_025 > 0) return error.RegressionOverQuarterPercent;
 }
 
-test "gpu-128-speed-gate: smoke_then_full_19_rows" {
+test "gpu-128-speed-gate: smoke, then full timing of 8 rows" {
     if (comptime !harness.has_microbench) return error.MicrobenchRequired;
     try harness.initSpeedGate();
     var speed_done = false;
@@ -442,10 +437,9 @@ test "gpu-128-speed-gate: smoke_then_full_19_rows" {
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal) return error.UnsupportedOperation;
 
-    // Phase 1: 1-round smoke & same-buffer 0-ULP parity across all 19 winning rows.
+    // Phase 1: 1-round smoke & same-buffer 0-ULP parity across all winning rows.
     try runAllWinnerRows(allocator, &ctx, true);
-    if (std.c.getenv("TNX_128_SMOKE_ONLY") != null) return;
-    // Phase 2: Full multi-round `-Dmicrobench` speed gate across all 19 winning rows (strict <= 0.25% ceiling).
+    // Phase 2: Full multi-round `-Dmicrobench` speed gate across all winning rows (strict <= 0.25% ceiling).
     try runAllWinnerRows(allocator, &ctx, false);
 
     try harness.doneSpeedGate();
