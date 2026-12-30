@@ -95,7 +95,6 @@ pub fn build(b: *std.Build) void {
         "Pass through to Quicksilver's AOT Metal shader precompiler (default: false)",
     ) orelse false;
     const v2_filter = b.option([]const u8, "filter", "Run only tests whose names contain this text; a test step without one fails (name a step: the default step runs no tests)");
-    const v2_filters: []const []const u8 = if (v2_filter) |f| b.dupeStrings(&.{f}) else &.{};
     const quantize_python = b.option(
         []const u8,
         "quantize-python",
@@ -519,7 +518,6 @@ pub fn build(b: *std.Build) void {
         const ref_t = addStrictTest(b, .{
             .name = ref_entry[0],
             .root_module = ref_entry[1],
-            .filters = v2_filters,
         });
         const run_ref = b.addRunArtifact(ref_t);
         v2_step.dependOn(&run_ref.step);
@@ -528,7 +526,6 @@ pub fn build(b: *std.Build) void {
     const nax_int8_unit_test = addStrictTest(b, .{
         .name = "turbonax-nax-int8-test",
         .root_module = nax_int8_mod,
-        .filters = v2_filters,
     });
     const run_nax_int8_unit = b.addRunArtifact(nax_int8_unit_test);
     v2_step.dependOn(&run_nax_int8_unit.step);
@@ -537,7 +534,6 @@ pub fn build(b: *std.Build) void {
     const qsa_unit_test = addStrictTest(b, .{
         .name = "turbonax-qsa-test",
         .root_module = qsa_mod,
-        .filters = v2_filters,
     });
     const run_qsa_unit = b.addRunArtifact(qsa_unit_test);
     v2_step.dependOn(&run_qsa_unit.step);
@@ -546,7 +542,6 @@ pub fn build(b: *std.Build) void {
     const gdn_unit_test = addStrictTest(b, .{
         .name = "turbonax-gdn-test",
         .root_module = gdn_mod,
-        .filters = v2_filters,
     });
     const run_gdn_unit = b.addRunArtifact(gdn_unit_test);
     v2_step.dependOn(&run_gdn_unit.step);
@@ -555,7 +550,6 @@ pub fn build(b: *std.Build) void {
     const hc_unit_test = addStrictTest(b, .{
         .name = "turbonax-hc-test",
         .root_module = hc_mod,
-        .filters = v2_filters,
     });
     const run_hc_unit = b.addRunArtifact(hc_unit_test);
     v2_step.dependOn(&run_hc_unit.step);
@@ -577,7 +571,6 @@ pub fn build(b: *std.Build) void {
                 }) },
             },
         }),
-        .filters = v2_filters,
     });
     const run_ple_ext_refusal = b.addRunArtifact(ple_ext_refusal_test);
     v2_step.dependOn(&run_ple_ext_refusal.step);
@@ -586,7 +579,6 @@ pub fn build(b: *std.Build) void {
     const quant_unit_test = addStrictTest(b, .{
         .name = "turbonax-quant-test",
         .root_module = quant_mod,
-        .filters = v2_filters,
     });
     const run_quant_unit = b.addRunArtifact(quant_unit_test);
     v2_step.dependOn(&run_quant_unit.step);
@@ -595,7 +587,6 @@ pub fn build(b: *std.Build) void {
     const pack_unit_test = addStrictTest(b, .{
         .name = "turbonax-pack-test",
         .root_module = pack_mod,
-        .filters = v2_filters,
     });
     const run_pack_unit = b.addRunArtifact(pack_unit_test);
     run_pack_unit.setCwd(b.path("."));
@@ -605,7 +596,6 @@ pub fn build(b: *std.Build) void {
     const dense_int8_unit_test = addStrictTest(b, .{
         .name = "turbonax-dense-int8-test",
         .root_module = dense_int8_mod,
-        .filters = v2_filters,
     });
     const run_dense_int8_unit = b.addRunArtifact(dense_int8_unit_test);
     v2_step.dependOn(&run_dense_int8_unit.step);
@@ -614,7 +604,6 @@ pub fn build(b: *std.Build) void {
     const dflash2_unit_test = addStrictTest(b, .{
         .name = "turbonax-dflash2-test",
         .root_module = dflash2_mod,
-        .filters = v2_filters,
     });
     const run_dflash2_unit = b.addRunArtifact(dflash2_unit_test);
     v2_step.dependOn(&run_dflash2_unit.step);
@@ -623,7 +612,6 @@ pub fn build(b: *std.Build) void {
     const nax_bf16_unit_test = addStrictTest(b, .{
         .name = "turbonax-nax-bf16-test",
         .root_module = nax_bf16_mod,
-        .filters = v2_filters,
     });
     const run_nax_bf16_unit = b.addRunArtifact(nax_bf16_unit_test);
     v2_step.dependOn(&run_nax_bf16_unit.step);
@@ -632,7 +620,6 @@ pub fn build(b: *std.Build) void {
     const gemm_gather_unit_test = addStrictTest(b, .{
         .name = "turbonax-gemm-gather-test",
         .root_module = gemm_gather_mod,
-        .filters = v2_filters,
     });
     const run_gemm_gather_unit = b.addRunArtifact(gemm_gather_unit_test);
     v2_step.dependOn(&run_gemm_gather_unit.step);
@@ -650,7 +637,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "refusal_grid", .module = refusal_grid_mod },
             },
         }),
-        .filters = v2_filters,
     });
     const run_gemm_gather_refusal = b.addRunArtifact(gemm_gather_refusal_test);
     v2_step.dependOn(&run_gemm_gather_refusal.step);
@@ -675,7 +661,6 @@ pub fn build(b: *std.Build) void {
                 }) },
             },
         }),
-        .filters = v2_filters,
     });
     const run_quant_f3_refusal = b.addRunArtifact(quant_f3_refusal_test);
     v2_step.dependOn(&run_quant_f3_refusal.step);
@@ -684,7 +669,6 @@ pub fn build(b: *std.Build) void {
     const attn_unit_test = addStrictTest(b, .{
         .name = "turbonax-attn-test",
         .root_module = attn_mod,
-        .filters = v2_filters,
     });
     const run_attn_unit = b.addRunArtifact(attn_unit_test);
     v2_step.dependOn(&run_attn_unit.step);
@@ -718,13 +702,18 @@ pub fn build(b: *std.Build) void {
     v2_step.dependOn(&run_fc_pipeline_audit_test.step);
     step.dependOn(&run_fc_pipeline_audit_test.step);
 
+    // Filled at the end of `build`, when every step is known.
+    const test_programs = b.addOptions();
     const run_gate_audit_test = b.addRunArtifact(addStrictTest(b, .{
         .name = "turbonax-gate-audit-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gate_audit_test.zig"),
             .target = host_target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "gate_audit", .module = gate_audit_mod }},
+            .imports = &.{
+                .{ .name = "gate_audit", .module = gate_audit_mod },
+                .{ .name = "test_programs", .module = test_programs.createModule() },
+            },
         }),
     }));
     const run_gate_audit_self_test = b.addRunArtifact(addStrictTest(b, .{
@@ -759,7 +748,6 @@ pub fn build(b: *std.Build) void {
     const run_pkg_d_refusal_parity = b.addRunArtifact(addStrictTest(b, .{
         .name = "turbonax-pkg-d-refusal-parity-test",
         .root_module = pkg_d_refusal_parity_mod,
-        .filters = v2_filters,
     }));
     const pkg_d_refusal_parity_step = b.step("pkg-d-refusal-parity-test", "Run Package D host v1-vs-v2 refusal-parity grid tests");
     pkg_d_refusal_parity_step.dependOn(&run_pkg_d_refusal_parity.step);
@@ -803,7 +791,6 @@ pub fn build(b: *std.Build) void {
                 }) },
             },
         }),
-        .filters = v2_filters,
     });
     const run_f5a_refusal = b.addRunArtifact(f5a_refusal_test);
     v2_step.dependOn(&run_f5a_refusal.step);
@@ -827,7 +814,6 @@ pub fn build(b: *std.Build) void {
                 }) },
             },
         }),
-        .filters = v2_filters,
     });
     const run_f5b_refusal = b.addRunArtifact(f5b_refusal_test);
     v2_step.dependOn(&run_f5b_refusal.step);
@@ -846,7 +832,6 @@ pub fn build(b: *std.Build) void {
     const run_f4_rf_refusal_parity = b.addRunArtifact(addStrictTest(b, .{
         .name = "turbonax-f4-rf-refusal-parity-test",
         .root_module = f4_rf_refusal_parity_mod,
-        .filters = v2_filters,
     }));
     const f4_rf_refusal_parity_step = b.step("f4-rf-refusal-parity-test", "Run F4-A dense_int8 RF host v1-vs-v2 refusal-parity grid tests");
     f4_rf_refusal_parity_step.dependOn(&run_f4_rf_refusal_parity.step);
@@ -1739,7 +1724,6 @@ pub fn build(b: *std.Build) void {
     const generic_gemv_parity_test = addStrictTest(b, .{
         .name = "turbonax-generic-gemv-parity",
         .root_module = generic_gemv_parity_mod,
-        .filters = v2_filters,
     });
     const gpu_generic_gemv_compile_step = b.step("gpu-generic-gemv-compile", "Compile generic_dispatch.encodeGemv (.i8_b256f) M=1..4 GPU parity & mutant test");
     gpu_generic_gemv_compile_step.dependOn(&generic_gemv_parity_test.step);
@@ -3265,7 +3249,36 @@ pub fn build(b: *std.Build) void {
         }
     }
 
+    test_programs.addOption([]const []const []const u8, "programs", testProgramsThatRun(b));
     if (v2_filter) |filter| requireFilterMatch(b, filter);
+}
+
+/// Every test program that a named step runs: the path of its root file, then its filters. A program that is only
+/// compiled or installed is not in it.
+fn testProgramsThatRun(b: *std.Build) []const []const []const u8 {
+    var programs: std.ArrayList([]const []const u8) = .empty;
+    var seen: std.AutoHashMap(*std.Build.Step, void) = .init(b.allocator);
+    for (b.top_level_steps.values()) |tls| collectTestRuns(b, &programs, &seen, &tls.step);
+    return programs.items;
+}
+
+fn collectTestRuns(
+    b: *std.Build,
+    programs: *std.ArrayList([]const []const u8),
+    seen: *std.AutoHashMap(*std.Build.Step, void),
+    step: *std.Build.Step,
+) void {
+    if ((seen.getOrPut(step) catch @panic("OOM")).found_existing) return;
+    for (step.dependencies.items) |dep| collectTestRuns(b, programs, seen, dep);
+    const run = step.cast(std.Build.Step.Run) orelse return;
+    const program = run.producer orelse return;
+    if (program.kind != .@"test") return;
+    const root = switch (program.root_module.root_source_file orelse return) {
+        .src_path => |src| if (src.owner == b) src.sub_path else return,
+        else => return,
+    };
+    const entry = std.mem.concat(b.allocator, []const u8, &.{ &.{root}, program.filters }) catch @panic("OOM");
+    programs.append(b.allocator, entry) catch @panic("OOM");
 }
 
 /// Passes `-Dfilter` to every test program that a top-level step runs, and fails the step when no test with that text in

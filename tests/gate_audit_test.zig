@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const gate_audit = @import("gate_audit");
+const test_programs = @import("test_programs");
 
 const config: gate_audit.Config = .{
     .min_strict_tests = 40,
@@ -17,6 +18,6 @@ test "gate audit: no test returns early without an error because of the device o
     try gate_audit.expectNoSilentReturns(std.testing.allocator, std.testing.io, config);
 }
 
-test "gate audit: a filter in build.zig selects every test of a file that is run through filters" {
-    try gate_audit.expectEveryTestSelected(std.testing.allocator, std.testing.io, config);
+test "gate audit: a step runs every test in tests/" {
+    try gate_audit.expectEveryTestRuns(std.testing.allocator, std.testing.io, config, test_programs.programs);
 }

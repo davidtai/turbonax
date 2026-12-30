@@ -2,19 +2,19 @@
 //! A gate that measured nothing must not report a pass.
 //!
 //! `tools/strict_test_runner.zig` fails a run with no tests and a test that returns `error.SkipZigTest`. It cannot
-//! see a test that returns early without an error or a test that no filter selects, and it does nothing for a binary
-//! that is built without it. This audit refuses all three:
+//! see a test that returns early without an error or a test that no step runs, and it does nothing for a binary that is
+//! built without it. This audit refuses all three:
 //!   1. In `build.zig`, an `addTest(` or `Compile.create(` call outside `addStrictTest`, whatever runner it names: the
 //!      value may be null.
 //!   2. In `tests/**/*.zig`, a bare `return` in a statement, or in a block, that depends on the device or on the
 //!      environment (`device_signals`), directly or through a local variable. Return `error.SkipZigTest` or the
 //!      real error.
-//!   3. In `tests/**/*.zig`, a test whose name has none of the `.filters` texts of `build.zig`, in a file where
-//!      another test has one. A file without any is run whole.
+//!   3. In `tests/**/*.zig`, a test that no program which a step runs both compiles and selects with its filters.
+//!      `build.zig` makes the list of these programs from its own steps.
 //!
 //! `tests/ref/` is not covered: it holds the v1 code that the gates use as their reference.
 //! Other repositories use this file as the module `gate_audit`. The check reads text; it does not follow a
-//! condition into another function.
+//! condition into another function, and it takes an imported file as compiled also if nothing uses the import.
 
 const std = @import("std");
 pub const source_scan = @import("source_scan.zig");
@@ -43,6 +43,12 @@ pub const Config = struct {
     min_strict_tests: usize,
     min_test_files: usize,
 };
+
+/// A test program that a step runs: the path of its root file, then its filters.
+pub const TestProgram = []const []const u8;
+
+/// Path to text, for the files of `tests/`.
+const Sources = std.StringArrayHashMapUnmanaged([]const u8);
 
 const Result = struct { refused: usize = 0, excepted: usize = 0 };
 
@@ -281,75 +287,88 @@ pub fn expectNoSilentReturns(allocator: std.mem.Allocator, io: std.Io, config: C
     try std.testing.expectEqual(config.exceptions.len, visitor.total.excepted);
 }
 
-/// The texts in the `.filters = ...` lines of `build_src`. They point into it.
-fn filterTexts(allocator: std.mem.Allocator, build_src: []const u8) ![]const []const u8 {
-    var texts: std.ArrayList([]const u8) = .empty;
-    errdefer texts.deinit(allocator);
-    var lines = std.mem.splitScalar(u8, build_src, '\n');
-    while (lines.next()) |line| {
-        if (!std.mem.startsWith(u8, std.mem.trimStart(u8, line, " "), ".filters = ")) continue;
-        var parts = std.mem.splitScalar(u8, line, '"');
-        _ = parts.next();
-        while (parts.next()) |text| {
-            try texts.append(allocator, text);
-            _ = parts.next();
+/// The files in `sources` that a program with the root file `root` compiles: the root and all that it imports by path.
+fn compiledFiles(arena: std.mem.Allocator, sources: Sources, root: []const u8) ![]const []const u8 {
+    var files: std.StringArrayHashMapUnmanaged(void) = .empty;
+    if (sources.contains(root)) try files.put(arena, root, {});
+    var next: usize = 0;
+    while (next < files.count()) : (next += 1) {
+        const file = files.keys()[next];
+        const src = sources.get(file).?;
+        const code = try source_scan.stripCommentsAndStrings(arena, src);
+        const call = "@import(";
+        var i: usize = 0;
+        while (std.mem.indexOfPos(u8, code, i, call)) |at| {
+            i = at + call.len;
+            const name_end = std.mem.indexOfScalarPos(u8, src, i + 1, '"') orelse return error.UnbalancedSource;
+            const path = try std.fs.path.resolve(arena, &.{ std.fs.path.dirname(file).?, src[i + 1 .. name_end] });
+            if (sources.contains(path)) try files.put(arena, path, {});
         }
     }
-    return texts.toOwnedSlice(allocator);
+    return files.keys();
 }
 
-fn hasFilterText(name: []const u8, filters: []const []const u8) bool {
+fn selects(filters: []const []const u8, test_line: []const u8) bool {
+    // The compiler keeps a test without a name whatever the filters are.
+    if (filters.len == 0 or !std.mem.startsWith(u8, test_line, "test \"")) return true;
     for (filters) |text| {
-        if (std.mem.indexOf(u8, name, text) != null) return true;
+        if (std.mem.indexOf(u8, test_line, text) != null) return true;
     }
     return false;
 }
 
-fn isNamedTest(line: []const u8) bool {
-    return std.mem.startsWith(u8, line, "test \"");
-}
+/// The number of tests in `sources` that none of `programs` runs.
+fn auditTestRuns(arena: std.mem.Allocator, sources: Sources, programs: []const TestProgram, quiet: bool) !usize {
+    var filters_of: std.StringArrayHashMapUnmanaged(std.ArrayList([]const []const u8)) = .empty;
+    for (programs) |program| {
+        for (try compiledFiles(arena, sources, program[0])) |file| {
+            const entry = try filters_of.getOrPutValue(arena, file, .empty);
+            try entry.value_ptr.append(arena, program[1..]);
+        }
+    }
 
-/// The number of tests in `src` that no filter selects, if a filter selects another test of it.
-fn auditSelection(filters: []const []const u8, rel: []const u8, src: []const u8, quiet: bool) usize {
-    var lines = std.mem.splitScalar(u8, src, '\n');
-    while (lines.next()) |line| {
-        if (isNamedTest(line) and hasFilterText(line, filters)) break;
-    } else return 0;
-
-    lines.reset();
     var left_out: usize = 0;
-    var line_no: usize = 0;
-    while (lines.next()) |line| {
-        line_no += 1;
-        if (!isNamedTest(line) or hasFilterText(line, filters)) continue;
-        left_out += 1;
-        if (!quiet) std.debug.print(
-            "FAIL: {s}:{d}: no .filters text in build.zig selects this test, so no step runs it\n",
-            .{ rel, line_no },
-        );
+    for (sources.keys(), sources.values()) |file, src| {
+        const runs: []const []const []const u8 = if (filters_of.get(file)) |list| list.items else &.{};
+        var lines = std.mem.splitScalar(u8, src, '\n');
+        var line_no: usize = 0;
+        while (lines.next()) |line| {
+            line_no += 1;
+            if (!std.mem.startsWith(u8, line, "test ")) continue;
+            const selected = for (runs) |filters| {
+                if (selects(filters, line)) break true;
+            } else false;
+            if (selected) continue;
+            left_out += 1;
+            if (!quiet) std.debug.print("FAIL: {s}:{d}: no step in build.zig runs this test\n", .{ file, line_no });
+        }
     }
     return left_out;
 }
 
-/// A step can run every test in `tests/`: no file is run through filters that leave out one of its tests.
-pub fn expectEveryTestSelected(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
-    const build_src = try std.Io.Dir.cwd().readFileAlloc(io, "build.zig", allocator, .limited(4 * 1024 * 1024));
-    defer allocator.free(build_src);
-    const filters = try filterTexts(allocator, build_src);
-    defer allocator.free(filters);
-    try std.testing.expect(filters.len > 0);
+/// A step runs every test in `tests/`. `programs` are the test programs that a step runs, without those that it only
+/// compiles.
+pub fn expectEveryTestRuns(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    config: Config,
+    programs: []const TestProgram,
+) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
 
     const Visitor = struct {
-        filters: []const []const u8,
-        left_out: usize = 0,
+        arena: std.mem.Allocator,
+        sources: Sources = .empty,
 
         fn visit(v: *@This(), rel: []const u8, src: []const u8) !void {
-            v.left_out += auditSelection(v.filters, rel, src, false);
+            try v.sources.put(v.arena, try v.arena.dupe(u8, rel), try v.arena.dupe(u8, src));
         }
     };
-    var visitor: Visitor = .{ .filters = filters };
+    var visitor: Visitor = .{ .arena = arena };
     try visitTestSources(allocator, io, config, &visitor);
-    try std.testing.expectEqual(@as(usize, 0), visitor.left_out);
+    try std.testing.expectEqual(@as(usize, 0), try auditTestRuns(arena, visitor.sources, programs, false));
 }
 
 const test_exceptions = [_]Exception{.{ .file = "tests/other.zig", .text = "getenv(\"SMOKE_ONLY\")" }};
@@ -456,28 +475,50 @@ test "gate audit: self-test, ordinary returns are accepted" {
     );
 }
 
-test "gate audit: self-test, a test that the filters of its file leave out is refused" {
-    const filters = try filterTexts(std.testing.allocator,
-        \\    .name = "not-a-filter:",
-        \\    .filters = &.{"gpu-a-parity:"},
-        \\    .filters = &.{ "gpu-a-gate:", "host:" },
-        \\    .filters = v2_filters,
-    );
-    defer std.testing.allocator.free(filters);
-    try std.testing.expectEqual(@as(usize, 3), filters.len);
+fn expectLeftOut(expected: usize, files: []const [2][]const u8, programs: []const TestProgram) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sources: Sources = .empty;
+    for (files) |file| try sources.put(arena, file[0], file[1]);
+    try std.testing.expectEqual(expected, try auditTestRuns(arena, sources, programs, true));
+}
 
-    try std.testing.expectEqual(@as(usize, 2), auditSelection(filters, "tests/fake.zig",
+test "gate audit: self-test, a test that no step runs is refused" {
+    const a =
+        \\const b = @import("b.zig");
         \\test "gpu-a-parity: bits" {}
         \\test "gpu-a-gate: speed" {}
-        \\test "gpu-a-gate-3rows: speed" {}
-        \\test "host: contract" {}
-        \\test "gpu-a-paired: speed" {}
-    , true));
-    // No filter names a test of this file, so its program runs all of them.
-    try std.testing.expectEqual(@as(usize, 0), auditSelection(filters, "tests/fake.zig",
-        \\test "gpu-b-parity: bits" {}
-        \\test "not-a-filter: text" {}
-    , true));
+    ;
+    const a_parity: TestProgram = &.{ "tests/a.zig", "gpu-a-parity:" };
+    const a_gate: TestProgram = &.{ "tests/a.zig", "gpu-a-gate:" };
+    const c_host: TestProgram = &.{ "tests/c.zig", "host:" };
+    const c = "test \"host: c\" {}";
+    try expectLeftOut(0, &.{ .{ "tests/a.zig", a }, .{ "tests/c.zig", c } }, &.{ a_parity, a_gate, c_host });
+
+    // A filter has the text, but it belongs to a program that does not compile the file.
+    try expectLeftOut(1, &.{ .{ "tests/a.zig", a ++ "\ntest \"host: a\" {}" }, .{ "tests/c.zig", c } }, &.{ a_parity, a_gate, c_host });
+    try expectLeftOut(1, &.{.{ "tests/a.zig", a ++ "\ntest \"gpu-a-gate-3rows: speed\" {}" }}, &.{ a_parity, a_gate });
+    // No program that runs has the file: build.zig does not name it, or a step only compiles its program.
+    try expectLeftOut(1, &.{ .{ "tests/a.zig", a }, .{ "tests/c.zig", c } }, &.{ a_parity, a_gate });
+    try expectLeftOut(1, &.{.{ "tests/a.zig", a }}, &.{a_parity});
+    try expectLeftOut(1, &.{.{ "tests/c.zig", "test {}" }}, &.{});
+}
+
+test "gate audit: self-test, the tests of an imported file run with the filters of the program" {
+    const root =
+        \\// @import("comment.zig")
+        \\const sub = @import("sub/b.zig");
+        \\test "gpu-a: x" {}
+    ;
+    const files = [_][2][]const u8{
+        .{ "tests/a.zig", root },
+        .{ "tests/sub/b.zig", "const d = @import(\"../d.zig\");\ntest \"gpu-a: b\" {}\ntest \"gpu-b: b\" {}" },
+        .{ "tests/d.zig", "const a = @import(\"a.zig\");\ntest \"gpu-a: d\" {}\ntest {}" },
+        .{ "tests/comment.zig", "test \"gpu-a: only in a comment\" {}" },
+    };
+    try expectLeftOut(2, &files, &.{&.{ "tests/a.zig", "gpu-a:" }});
+    try expectLeftOut(1, &files, &.{&.{"tests/a.zig"}});
 }
 
 test "gate audit: self-test, only addStrictTest makes a test program" {
