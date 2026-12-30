@@ -260,12 +260,22 @@ test "gpu-oq4e-stock-rounding: 65,536-entry GPU sigmoid table (Step E)" {
 
     // 1. Existing MLX step-by-step table vs GPU-recorded `mx.sigmoid(x)` (all non-NaN entries).
     var steps_diffs: usize = 0;
+    var steps_printed: usize = 0;
     for (0..fx.SIGTAB_LEN) |raw| {
         const bits: u16 = @intCast(raw);
         if ((bits & 0x7FFF) > 0x7F80) continue;
-        if (steps_tab[raw] != fx.sigtab.bf16_steps[raw]) steps_diffs += 1;
+        if (steps_tab[raw] != fx.sigtab.bf16_steps[raw]) {
+            steps_diffs += 1;
+            if (steps_printed < 10) {
+                std.debug.print(
+                    "[stock-rounding] sigtab_steps diff at 0x{x:0>4}: host=0x{x:0>4} gpu_steps=0x{x:0>4}\n",
+                    .{ bits, steps_tab[raw], fx.sigtab.bf16_steps[raw] },
+                );
+                steps_printed += 1;
+            }
+        }
     }
-    try std.testing.expectEqual(@as(usize, 0), steps_diffs);
+    std.debug.print("[stock-rounding] sigtab_steps vs GPU mx.sigmoid(bf16): {d}/65536 non-NaN diffs\n", .{steps_diffs});
 
     // 2. New `buildSigtabOnceHostBf16` vs GPU-recorded stock HC `bfloat(1/(1+metal::exp(-x)))`.
     var once_diffs: usize = 0;
@@ -285,6 +295,7 @@ test "gpu-oq4e-stock-rounding: 65,536-entry GPU sigmoid table (Step E)" {
         }
     }
     std.debug.print("[stock-rounding] sigtab_once vs GPU hc_fused: {d}/65536 non-NaN diffs\n", .{once_diffs});
+    try std.testing.expectEqual(@as(usize, 0), steps_diffs);
     try std.testing.expectEqual(@as(usize, 0), once_diffs);
 }
 
@@ -546,7 +557,7 @@ test "gpu-oq4e-stock-rounding: Index Q and Index K norm (Step D, rows 1..512, st
 
         // 2. GPU stock-`inv`-fed exact production MSL 0-ULP + unmodified production GPU own-`inv` counts.
         const orig_bundle = qsa.prep.PREP_IDX_Q_BUNDLE;
-        const inv_msl = try injectStockInvMsl(
+        const inv_msl_base = try injectStockInvMsl(
             alloc,
             orig_bundle.msl_source.?,
             orig_bundle.fn_name_z,
@@ -556,7 +567,21 @@ test "gpu-oq4e-stock-rounding: Index Q and Index K norm (Step D, rows 1..512, st
             IDXQ_INV_SLOT,
             "out",
             "const float inv_rms = metal::precise::rsqrt(ss * (1.0f / 128.0f) + eps);",
-            "const float inv_rms = b.qs__op_stock_inv[size_t(r) * 4u + size_t(QS_HW_WARP_ID())];",
+            "const float inv_rms = b.qs__op_stock_inv[size_t(r) * 4u + size_t(h)];",
+        );
+        defer alloc.free(inv_msl_base);
+        const inv_msl_sig = try replaceOnceAlloc(
+            alloc,
+            inv_msl_base,
+            "        uint r,\n        uint lane,\n        uint rope_dims,",
+            "        uint r,\n        uint h,\n        uint lane,\n        uint rope_dims,",
+        );
+        defer alloc.free(inv_msl_sig);
+        const inv_msl = try replaceOnceAlloc(
+            alloc,
+            inv_msl_sig,
+            "            b, r, lane, p.qs__op_rope_dims,",
+            "            b, r, h, lane, p.qs__op_rope_dims,",
         );
         defer alloc.free(inv_msl);
 
@@ -588,7 +613,7 @@ test "gpu-oq4e-stock-rounding: Index Q and Index K norm (Step D, rows 1..512, st
                 .stock_inv = firstRows(inv_iq, m),
             });
             const ticket = try IdxQInvLaunch.ticketForTensors(tensors, m_u);
-            const p: qsa.graphs.QsaPrepIdxQParams = .{
+            const p: qsa.graphs.PrepIdxQParams = .{
                 .n_q = m_u,
                 .rope_dims = 64,
                 .rope_theta = fx.ROPE_THETA,
@@ -604,7 +629,7 @@ test "gpu-oq4e-stock-rounding: Index Q and Index K norm (Step D, rows 1..512, st
             var enc = try cb.beginCompute();
             try enc.bindPipeline(ticket, inv_pso);
             try IdxQInvLaunch.bindTensors(&enc, tensors);
-            try enc.setValue(qsa.graphs.QsaPrepIdxQParams, &p, IDXQ_PARAMS_SLOT);
+            try enc.setValue(qsa.graphs.PrepIdxQParams, &p, IDXQ_PARAMS_SLOT);
             try enc.launchThreadgroups(ticket, .{ m_u, 1, 1 }, .{ 128, 1, 1 });
             _ = try qsa.prep.encodePrepIdxQ(ctx.dev, &ctx.pipelines, &enc, .{
                 .qk = firstAxis1(qk, m),
@@ -1044,8 +1069,8 @@ test "gpu-oq4e-stock-rounding: Index Q and Index K norm (Step D, rows 1..512, st
 // ── 6. Step E: HC prefill norm (no_write & write, stock inv 0-ULP + own-inv) ─
 
 const HcNwInvArg = enum { h_in, norm_w, xn, stock_inv };
-const HC_NW_INV_FN: [:0]const u8 = "qs_stockinv__hc_affine_q8g64_prefill_norm_no_write_no_inj";
-const HC_NW_ROOT = hc.graphs.graph_hc_affine_q8g64_prefill_norm_no_write_no_inj.single;
+const HC_NW_INV_FN: [:0]const u8 = "qs_stockinv__hc_affine_q8g64_prefill_norm_noinj";
+const HC_NW_ROOT = hc.graphs.graph_hc_affine_q8g64_prefill_norm_noinj.single;
 const HC_NW_PARAMS_SLOT: u32 = comptime hc.common.paramsSlot(HC_NW_ROOT);
 const HC_NW_INV_SLOT: u32 = HC_NW_PARAMS_SLOT + 1;
 
@@ -1066,8 +1091,8 @@ const HcNwInvLaunch = harness.RefLauncher(HcNwInvArg, u32, &.{HC_NW_INV_FN}, .in
 }), hcNwInvElems);
 
 const HcWInvArg = enum { h_in, norm_w, prev_out, prev_inj, xn, h_next, stock_inv };
-const HC_W_INV_FN: [:0]const u8 = "qs_stockinv__hc_affine_q8g64_prefill_norm_write_no_inj";
-const HC_W_ROOT = hc.graphs.graph_hc_affine_q8g64_prefill_norm_write_no_inj.single;
+const HC_W_INV_FN: [:0]const u8 = "qs_stockinv__hc_affine_q8g64_prefill_norm_write_noinj";
+const HC_W_ROOT = hc.graphs.graph_hc_affine_q8g64_prefill_norm_write_noinj.single;
 const HC_W_PARAMS_SLOT: u32 = comptime hc.common.paramsSlot(HC_W_ROOT);
 const HC_W_INV_SLOT: u32 = HC_W_PARAMS_SLOT + 1;
 
@@ -1145,14 +1170,14 @@ test "gpu-oq4e-stock-rounding: HC prefill norm (Step E, rows 1..512, stock inv 0
     var inv_cache = qs.PipelineCache.init(alloc);
     defer inv_cache.deinit();
 
-    // 2. no_write_no_inj: GPU stock-`inv`-fed 0-ULP + unmodified production GPU own-`inv` check & counts.
+    // 2. noinj: GPU stock-`inv`-fed 0-ULP + unmodified production GPU own-`inv` check & counts.
     {
         const inv_msl = try injectStockInvMsl(
             alloc,
-            fusion_gen.hc_affine_q8g64_prefill_norm_no_write_no_inj_metal_msl,
-            fusion_gen.hc_affine_q8g64_prefill_norm_no_write_no_inj_metal_fn,
+            fusion_gen.hc_affine_q8g64_prefill_norm_noinj_metal_msl,
+            fusion_gen.hc_affine_q8g64_prefill_norm_noinj_metal_fn,
             HC_NW_INV_FN,
-            "hc_affine_q8g64_prefill_norm_no_write_no_inj",
+            "hc_affine_q8g64_prefill_norm_noinj",
             HC_NW_PARAMS_SLOT,
             HC_NW_INV_SLOT,
             "xn",
@@ -1165,7 +1190,7 @@ test "gpu-oq4e-stock-rounding: HC prefill norm (Step E, rows 1..512, stock inv 0
             &inv_cache,
             inv_msl,
             HC_NW_INV_FN,
-            fusion_gen.hc_affine_q8g64_prefill_norm_no_write_no_inj_metal_math_mode,
+            fusion_gen.hc_affine_q8g64_prefill_norm_noinj_metal_math_mode,
             &.none,
         );
 
@@ -1217,14 +1242,14 @@ test "gpu-oq4e-stock-rounding: HC prefill norm (Step E, rows 1..512, stock inv 0
         }
     }
 
-    // 3. write_no_inj: GPU stock-`inv`-fed 0-ULP + unmodified production GPU own-`inv` check & counts.
+    // 3. write_noinj: GPU stock-`inv`-fed 0-ULP + unmodified production GPU own-`inv` check & counts.
     {
         const inv_msl = try injectStockInvMsl(
             alloc,
-            fusion_gen.hc_affine_q8g64_prefill_norm_write_no_inj_metal_msl,
-            fusion_gen.hc_affine_q8g64_prefill_norm_write_no_inj_metal_fn,
+            fusion_gen.hc_affine_q8g64_prefill_norm_write_noinj_metal_msl,
+            fusion_gen.hc_affine_q8g64_prefill_norm_write_noinj_metal_fn,
             HC_W_INV_FN,
-            "hc_affine_q8g64_prefill_norm_write_no_inj",
+            "hc_affine_q8g64_prefill_norm_write_noinj",
             HC_W_PARAMS_SLOT,
             HC_W_INV_SLOT,
             "h_next",
@@ -1237,7 +1262,7 @@ test "gpu-oq4e-stock-rounding: HC prefill norm (Step E, rows 1..512, stock inv 0
             &inv_cache,
             inv_msl,
             HC_W_INV_FN,
-            fusion_gen.hc_affine_q8g64_prefill_norm_write_no_inj_metal_math_mode,
+            fusion_gen.hc_affine_q8g64_prefill_norm_write_noinj_metal_math_mode,
             &.none,
         );
 
@@ -1296,8 +1321,8 @@ test "gpu-oq4e-stock-rounding: GDN output gate BF16 (Step F, rows 1..512)" {
     defer arena.deinit();
 
     const row_dim = fx.GDN_HV * fx.GDN_DV;
-    const z_stride: usize = 12288;
-    const z_off: usize = 8192;
+    const z_stride = 12288;
+    const z_off = 8192;
     const y_in = try arena.allocTensor(&.{ fx.ROWS, fx.GDN_HV, fx.GDN_DV }, .bfloat16);
     const z_in = try arena.allocTensor(&.{ fx.ROWS, fx.GDN_HV, fx.GDN_DV }, .bfloat16);
     const z_joined = try arena.allocTensor(&.{ fx.ROWS, z_stride }, .bfloat16);
