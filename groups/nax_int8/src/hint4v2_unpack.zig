@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Fail-closed `op_contract` dispatcher for HINT4v2 (16s x 16d) G16 -> INT8 Unpack
-//! (`M = 5121..18432` paired with `encodeMoeCoopStage1DirectB256` / `encodeMoeCoopStage2Det5B256`).
+//! Fail-closed `op_contract` dispatcher for HINTv2 (16s x 16d: HINT3/HINT4/HINT5/HINT6) G16 -> INT8 Unpack
+//! (HINT4v2 `S1: 5121..63488`, `S2: 7169..63488`, capped by `graphs.COOP_B256_MAX_M`, paired with
+//! `encodeMoeCoopStage1DirectB256` / `encodeMoeCoopStage2Det5B256`).
 //!
 //! Ported from `Hint4lUnpackG16U64Core` (`UNPACK_V4=3`) with `0 B` SMEM, `0` barriers,
 //! `0` private allocas, and optional `grid_blocks` persistent stride for co-scheduled overlap.
@@ -15,7 +16,7 @@ const dispatch = @import("dispatch.zig");
 const hint4l_moe_hybrid = @import("hint4l_moe_hybrid.zig");
 
 const op_contract = qs.op_contract;
-pub const Hint4PromptFormat = hint4l_moe_hybrid.Hint4PromptFormat;
+pub const HintPromptFormat = hint4l_moe_hybrid.HintPromptFormat;
 
 pub const UNPACK_TG_THREADS: u32 = 256;
 pub const UNPACK_CHUNKS16_PER_THREAD: u32 = 32;
@@ -27,21 +28,43 @@ pub const UNPACK_S16D16_BUNDLE: qs.KernelBundle = .{
     .math_mode = fusion_gen.nax_int8_hint4v2_s16d16_unpack_g16_i8_metal_math_mode,
 };
 
-pub fn hint4v2UnpackBundle(fmt: Hint4PromptFormat) op_contract.Error!qs.KernelBundle {
+pub const UNPACK_HINT5_S16D16_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint5v2_s16d16_unpack_g16_i8_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint5v2_s16d16_unpack_g16_i8_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint5v2_s16d16_unpack_g16_i8_metal_math_mode,
+};
+
+pub const UNPACK_HINT6_S16D16_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint6v2_s16d16_unpack_g16_i8_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint6v2_s16d16_unpack_g16_i8_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint6v2_s16d16_unpack_g16_i8_metal_math_mode,
+};
+
+pub const UNPACK_HINT3_S16D16_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint3v2_s16d16_unpack_g16_i8_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint3v2_s16d16_unpack_g16_i8_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint3v2_s16d16_unpack_g16_i8_metal_math_mode,
+};
+
+pub fn hint4v2UnpackBundle(fmt: HintPromptFormat) op_contract.Error!qs.KernelBundle {
     return switch (fmt) {
         .hint4l => error.InvalidDType,
         .hint4v2_s16d16 => UNPACK_S16D16_BUNDLE,
+        .hint5v2_s16d16 => UNPACK_HINT5_S16D16_BUNDLE,
+        .hint6v2_s16d16 => UNPACK_HINT6_S16D16_BUNDLE,
+        .hint3v2_s16d16 => UNPACK_HINT3_S16D16_BUNDLE,
     };
 }
 
-pub fn prewarmHint4v2Unpack(dev: qs.Device, cache: *qs.PipelineCache, fmt: Hint4PromptFormat) dispatch.DispatchError!void {
+pub fn prewarmHint4v2Unpack(dev: qs.Device, cache: *qs.PipelineCache, fmt: HintPromptFormat) dispatch.DispatchError!void {
+    try hint4l_moe_hybrid.requireServedPromptFormatDispatch(fmt);
     const bundle = try hint4v2UnpackBundle(fmt);
     _ = try cache.getOrCompileBundle(dev, bundle);
 }
 
 pub const Hint4v2UnpackArg = enum(u8) { w_pack, m_scales, q_out };
 pub const Hint4v2UnpackMeta = struct {
-    format: Hint4PromptFormat,
+    format: HintPromptFormat,
     total_rows: u32,
     k_dim: u32,
 };
@@ -76,10 +99,34 @@ fn woArg(comptime rank: op_contract.Rank, comptime dtypes: op_contract.DTypeSet)
     };
 }
 
+fn checkRowMajorShape(f: op_contract.ArgFacts, total_rows: u64, last_dim: u64) op_contract.Error!void {
+    switch (f.ndim) {
+        1 => {
+            const d0 = try op_contract.checkedPosDimU32(f.shape[0]);
+            const need = try op_contract.checkedMulU64(total_rows, last_dim);
+            if (@as(u64, d0) != need) return error.InvalidShape;
+        },
+        2 => {
+            const d0 = try op_contract.checkedPosDimU32(f.shape[0]);
+            const d1 = try op_contract.checkedPosDimU32(f.shape[1]);
+            if (@as(u64, d0) != total_rows or @as(u64, d1) != last_dim) return error.InvalidShape;
+        },
+        3 => {
+            const d0 = try op_contract.checkedPosDimU32(f.shape[0]);
+            const d1 = try op_contract.checkedPosDimU32(f.shape[1]);
+            const d2 = try op_contract.checkedPosDimU32(f.shape[2]);
+            const prod = try op_contract.checkedMulU64(@as(u64, d0), @as(u64, d1));
+            if (prod != total_rows or @as(u64, d2) != last_dim) return error.InvalidShape;
+        },
+        else => return error.InvalidShape,
+    }
+}
+
 fn validateHint4v2UnpackDims(
     facts: *const op_contract.Facts(Hint4v2UnpackArg),
     meta: Hint4v2UnpackMeta,
 ) op_contract.Error!op_contract.Need(Hint4v2UnpackArg, Hint4v2UnpackDims) {
+    try hint4l_moe_hybrid.requireServedPromptFormat(meta.format);
     if (meta.format == .hint4l) return error.InvalidDType;
     if (meta.total_rows == 0 or meta.k_dim < 256 or (meta.k_dim % 256) != 0) return error.InvalidShape;
 
@@ -87,17 +134,22 @@ fn validateHint4v2UnpackDims(
     const mf = facts.get(.m_scales) orelse return error.InvalidShape;
     const qf = facts.get(.q_out) orelse return error.InvalidShape;
 
-    const m_want_dt: op_contract.DType = if (meta.format.isMs8Bit()) .uint8 else .uint64;
-    if (mf.dtype != m_want_dt) return error.InvalidDType;
-    if (!op_contract.isByteOffsetAligned(wf, 16) or !op_contract.isByteOffsetAligned(qf, 16))
+    const hf = meta.format.facts();
+    if (mf.dtype != hf.ms_dtype) return error.InvalidDType;
+    if (!op_contract.isByteOffsetAligned(wf, hf.w_align_bytes) or !op_contract.isByteOffsetAligned(qf, 16))
         return error.InvalidShape;
-    if (!op_contract.isByteOffsetAligned(mf, meta.format.msAlignBytes()))
+    if (!op_contract.isByteOffsetAligned(mf, hf.ms_align_bytes))
         return error.InvalidShape;
 
     const rows: u64 = meta.total_rows;
     const k: u64 = meta.k_dim;
-    const w_need = try op_contract.checkedMulU64(rows, k / 2);
-    const m_need = try op_contract.checkedMulU64(rows, meta.format.msLastDim(meta.k_dim));
+    const w_last: u64 = meta.format.weightBytesPerRow(meta.k_dim);
+    const ms_last: u64 = meta.format.msLastDim(meta.k_dim);
+    try checkRowMajorShape(wf, rows, w_last);
+    try checkRowMajorShape(mf, rows, ms_last);
+    try checkRowMajorShape(qf, rows, k);
+    const w_need = try op_contract.checkedMulU64(rows, w_last);
+    const m_need = try op_contract.checkedMulU64(rows, ms_last);
     const q_need = try op_contract.checkedMulU64(rows, k);
     const total_chunks16 = try op_contract.checkedMulU64(rows, k / 16);
     const total_blocks = std.math.cast(u32, (total_chunks16 + UNPACK_CHUNKS16_PER_TG - 1) / UNPACK_CHUNKS16_PER_TG) orelse
@@ -120,12 +172,17 @@ pub const HINT4V2_UNPACK_CONTRACT: op_contract.OpContract(Hint4v2UnpackArg, disp
         .m_scales = roArg(op_contract.Rank.range(1, 3), DT_U8),
         .q_out = woArg(op_contract.Rank.range(1, 3), DT_I8),
     }),
-    .kernels = .init(.{ .metal = &.{UNPACK_S16D16_BUNDLE.fn_name_z} }),
+    .kernels = .init(.{ .metal = &.{
+        UNPACK_S16D16_BUNDLE.fn_name_z,
+        UNPACK_HINT5_S16D16_BUNDLE.fn_name_z,
+        UNPACK_HINT6_S16D16_BUNDLE.fn_name_z,
+        UNPACK_HINT3_S16D16_BUNDLE.fn_name_z,
+    } }),
     .dims = validateHint4v2UnpackDims,
 };
 
 pub const Hint4v2UnpackSpec = struct {
-    format: Hint4PromptFormat,
+    format: HintPromptFormat,
     w_pack: qs.Tensor,
     m_scales: qs.Tensor,
     q_out: qs.Tensor,
@@ -160,6 +217,7 @@ pub fn encodeHint4v2UnpackWithPso(
     pso: qs.Pipeline,
     spec: Hint4v2UnpackSpec,
 ) dispatch.DispatchError!dispatch.DispatchResult {
+    try hint4l_moe_hybrid.requireServedPromptFormatDispatch(spec.format);
     const facts: op_contract.Facts(Hint4v2UnpackArg) = .init(.{
         .w_pack = spec.w_pack.facts(),
         .m_scales = spec.m_scales.facts(),
@@ -179,6 +237,16 @@ pub fn encodeHint4v2UnpackWithPso(
     comptime {
         if (@sizeOf(graphs.Hint4v2UnpackParams) != 12)
             @compileError("Hint4v2UnpackParams must be 12 bytes");
+        for ([_]fusion_tree.Root{
+            graphs.graph_nax_int8_hint5v2_s16d16_unpack_g16_i8.single,
+            graphs.graph_nax_int8_hint6v2_s16d16_unpack_g16_i8.single,
+            graphs.graph_nax_int8_hint3v2_s16d16_unpack_g16_i8.single,
+        }) |r| {
+            if (paramsSlot(r) != paramsSlot(root_s16)) @compileError("hint unpack params slot mismatch");
+            for ([_][]const u8{ "w_pack", "m_scales", "q_out" }) |nm| {
+                if (bufSlot(r, nm) != bufSlot(root_s16, nm)) @compileError("hint unpack buffer slot mismatch: " ++ nm);
+            }
+        }
     }
 
     const launch_blocks: u32 = if (spec.grid_blocks > 0)
@@ -201,8 +269,10 @@ pub fn encodeHint4v2UnpackWithPso(
     const grid: [3]u32 = .{ launch_blocks, 1, 1 };
     const tg: [3]u32 = .{ UNPACK_TG_THREADS, 1, 1 };
     try enc.launchThreadgroups(v.ticket(), grid, tg);
+    const raw_name: []const u8 = bundle.fn_name_z;
+    const graph_name = if (std.mem.startsWith(u8, raw_name, "qs_fus__")) raw_name[8..] else raw_name;
     return .{
-        .graph_name = "nax_int8_hint4v2_s16d16_unpack_g16_i8",
+        .graph_name = graph_name,
         .grid = grid,
         .tg = tg,
         .metrics = .{
@@ -219,6 +289,7 @@ pub fn encodeHint4v2Unpack(
     enc: *qs.Encoder,
     spec: Hint4v2UnpackSpec,
 ) dispatch.DispatchError!dispatch.DispatchResult {
+    try hint4l_moe_hybrid.requireServedPromptFormatDispatch(spec.format);
     const bundle = try hint4v2UnpackBundle(spec.format);
     const pso = try cache.getOrCompileBundle(dev, bundle);
     return encodeHint4v2UnpackWithPso(enc, pso, spec);
@@ -286,4 +357,62 @@ test "hint4v2_unpack: s16d16 contract accepts valid shapes and refuses mismatche
     var bad_alias = f_s16;
     bad_alias.set(.q_out, fakeFacts(&.{ 256, 1024, k }, .int8, 1, 0));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &bad_alias, .{ .format = .hint4v2_s16d16, .total_rows = rows, .k_dim = k }));
+
+    // Valid 2D and 1D flattened shapes accepted; mismatched 2D/3D shapes with identical element counts refused.
+    const f_2d = op_contract.Facts(Hint4v2UnpackArg).init(.{
+        .w_pack = fakeFacts(&.{ rows, k / 2 }, .uint8, 1, 0),
+        .m_scales = fakeFacts(&.{ rows, k / 16 }, .uint8, 2, 0),
+        .q_out = fakeFacts(&.{ rows, k }, .int8, 3, 0),
+    });
+    _ = try op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f_2d, .{ .format = .hint4v2_s16d16, .total_rows = rows, .k_dim = k });
+
+    const f_1d = op_contract.Facts(Hint4v2UnpackArg).init(.{
+        .w_pack = fakeFacts(&.{rows * (k / 2)}, .uint8, 1, 0),
+        .m_scales = fakeFacts(&.{rows * (k / 16)}, .uint8, 2, 0),
+        .q_out = fakeFacts(&.{rows * k}, .int8, 3, 0),
+    });
+    _ = try op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f_1d, .{ .format = .hint4v2_s16d16, .total_rows = rows, .k_dim = k });
+
+    var bad_w_shape = f_s16;
+    bad_w_shape.set(.w_pack, fakeFacts(&.{ 256, 2048, k / 4 }, .uint8, 1, 0));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &bad_w_shape, .{ .format = .hint4v2_s16d16, .total_rows = rows, .k_dim = k }));
+
+    var bad_m_shape = f_s16;
+    bad_m_shape.set(.m_scales, fakeFacts(&.{ 256, 2048, k / 32 }, .uint8, 2, 0));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &bad_m_shape, .{ .format = .hint4v2_s16d16, .total_rows = rows, .k_dim = k }));
+
+    var bad_q_shape = f_2d;
+    bad_q_shape.set(.q_out, fakeFacts(&.{ rows * 2, k / 2 }, .int8, 3, 0));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &bad_q_shape, .{ .format = .hint4v2_s16d16, .total_rows = rows, .k_dim = k }));
+
+    // Same element count, wrong row-major layout (e.g., transposed [K/16, rows] vs [rows, K/16]) must be refused.
+    const f_2d_bad_m = op_contract.Facts(Hint4v2UnpackArg).init(.{
+        .w_pack = fakeFacts(&.{ 2048, k / 2 }, .uint8, 1, 0),
+        .m_scales = fakeFacts(&.{ k / 16, 2048 }, .uint8, 2, 0),
+        .q_out = fakeFacts(&.{ 2048, k }, .int8, 3, 0),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f_2d_bad_m, .{ .format = .hint4v2_s16d16, .total_rows = 2048, .k_dim = k }));
+
+    // Served HINT3v2, HINT5v2 & HINT6v2 prompt widths accept exact `K*B/8` width and refuse wrong width
+    // and 8 B misaligned `w_pack`/`m_scales` on the live `HINT4V2_UNPACK_CONTRACT`.
+    for ([_]HintPromptFormat{ .hint5v2_s16d16, .hint6v2_s16d16, .hint3v2_s16d16 }) |fmt| {
+        try hint4l_moe_hybrid.requireServedPromptFormatDispatch(fmt);
+        const w_cols: usize = fmt.weightBytesPerRow(k);
+        const f_ok = op_contract.Facts(Hint4v2UnpackArg).init(.{
+            .w_pack = fakeFacts(&.{ 256, 1024, w_cols }, .uint8, 1, 0),
+            .m_scales = fakeFacts(&.{ 256, 1024, k / 16 }, .uint8, 2, 0),
+            .q_out = fakeFacts(&.{ 256, 1024, k }, .int8, 3, 0),
+        });
+        const v_ok = try op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f_ok, .{ .format = fmt, .total_rows = rows, .k_dim = k });
+        try std.testing.expectEqual(@as(u32, 4096), v_ok.dims.total_blocks);
+        var bad_w8 = f_ok;
+        bad_w8.set(.w_pack, fakeFacts(&.{ 256, 1024, w_cols }, .uint8, 1, 8));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &bad_w8, .{ .format = fmt, .total_rows = rows, .k_dim = k }));
+        var bad_w_width = f_ok;
+        bad_w_width.set(.w_pack, fakeFacts(&.{ 256, 1024, k / 2 }, .uint8, 1, 0));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &bad_w_width, .{ .format = fmt, .total_rows = rows, .k_dim = k }));
+        var bad_m8 = f_ok;
+        bad_m8.set(.m_scales, fakeFacts(&.{ 256, 1024, k / 16 }, .uint8, 2, 8));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &bad_m8, .{ .format = fmt, .total_rows = rows, .k_dim = k }));
+    }
 }

@@ -3,8 +3,10 @@
 [Documentation](../README.md) · [HINT8](hint8.md) · [HINT4](hint4.md) · [HINT4 v2](hint4-v2.md) · [Quantizer](../../tools/quantize/README.md)
 
 Status: `HINT4 v2` is locked, and [its own page](hint4-v2.md) holds its specification and measurements. `HINT2 v2`,
-`HINT3 v2`, `HINT5 v2` and `HINT6 v2` are candidates ([#292](https://github.com/davidtai/turbonax/issues/292)): the
-quantizer writes them, no serving kernel reads them yet, and their parameters can still change before Gate 2.
+`HINT3 v2`, `HINT5 v2` and `HINT6 v2` ([#292](https://github.com/davidtai/turbonax/issues/292)) have their formula
+constants and layouts fixed by the six published `Qwen4-35B-A3B` packs below (changing them would break those packs);
+Gate 1 3-corpus KLD is complete for all six packs, and Metal 4 serving kernels are in progress (`#284`, `#312`, `#317`,
+`#320`).
 
 ## Summary
 
@@ -76,6 +78,23 @@ The weight in the rotated basis is `q` times the f32 scale of its 256-weight blo
 (`exp ∈ {1, 3}`, ratio `0.3000` exact, matching 4-level Gaussian Lloyd-Max `0.2998`), so `HINT2` is immune to
 denormal flush-to-zero (`FTZ`) modes on any GPU.
 
+### How IEEE-754 `fp16` subnormals create a zero-LUT Gaussian curve
+
+![IEEE-754 fp16 Subnormal & Half-Bits Decoding for HINT2–HINT6 v2](assets/hint-v2-fp16-subnormal-x16x9.png)
+
+Interpreting the linear integer `bits16 = t * step + off` as an IEEE-754 `half` (`1b sign | 5b exp | 10b mantissa`)
+produces a piecewise-linear companding curve with zero lookup tables:
+
+- **Subnormal linear core (`exp = 0`, `bits16 < 0x0400`):** Every increment of `bits16` adds a constant `2^-24`,
+  placing densely spaced levels near zero where the `H256`-rotated Gaussian weight distribution peaks (`HINT3–HINT6 v2`).
+- **Seamless normal transition (`0x0400`, `exp >= 1`):** IEEE-754 subnormals meet normals with exact zero-step
+  continuity (`0x03FF = 1023 × 2^-24` -> `0x0400 = 1024 × 2^-24 = 2^-14`). Above `0x0400`, the mantissa stays linear
+  inside each octave while the step doubles at each exponent boundary (`0x0400`, `0x0800`, `0x0C00`, ...), stretching
+  outer codes into an exponential tail that closely tracks the optimal Gaussian Lloyd-Max quantizer.
+- **Why `HINT2 v2` skips subnormals:** With only two magnitude levels per sign, `HINT2 v2` only needs one inner/outer
+  ratio (`0.2998` for 4-level Gaussian Lloyd-Max). Placing `t = 0, 1` directly at normal values `0x0600` (`1.5 × 2^-14`)
+  and `0x0D00` (`5.0 × 2^-14`) achieves an exact `0.3000` ratio while staying 100% immune to `FTZ` modes.
+
 A decoder must use these hex constants as they are. Computing them again at run time can give a different last bit.
 
 Four properties hold for all selectors and all codes of each width:
@@ -136,10 +155,11 @@ selectors):
 | `mscales` | `U8 [E, N, (K / 256) × M_B]` | `U8 [N, (K / 256) × M_B]` |
 | `scales` | `F32 [E, N, K / 256]` | `F32 [K / 256, N]` |
 
-`K` is a multiple of 256. Every `mscales` tensor in the model — both 3-D routed experts and 2-D trunk/shared-expert
-linears — is stored **row-major per output row** (`[..., N, (K / 256) × M_B]`), eliminating load-time transposes and
-allowing one `UnpackG16` and `SharedDecoder` layout across all scopes. Trunk `scales` remain block-major
-`F32 [K / 256, N]`, matching `HINT8`.
+`K` is a multiple of 256 on disk (served unified routed Stage-1 / fused-router decode & verify in
+`groups/nax_int8/src/moe_unified.zig` additionally require `K % 1024 == 0`). Every `HINT v2` `mscales` tensor in the
+model — both 3-D routed experts and 2-D trunk/shared-expert linears — is stored **row-major per output row**
+(`[..., N, (K / 256) × M_B]`), eliminating load-time transposes and allowing one `UnpackG16` and `SharedDecoder` layout
+across all scopes. Trunk `scales` remain block-major `F32 [K / 256, N]`, matching `HINT8`.
 
 **SSD-streaming invariants (zero load-time transpose, exact page-multiple expert strides):**
 
@@ -159,9 +179,14 @@ allowing one `UnpackG16` and `SharedDecoder` layout across all scopes. Trunk `sc
 
 ## Pack metadata
 
-`tools/quantize/hint_v2.py` records each scope that it rounded, `experts` or `trunk`, in `config.json`:
+**A record names a format if and only if the weights are stored in it.** One function writes the format records of
+`config.json` for every tool: `write_format_records` in `tools/quantize/format_records.py`. It is told the formats and
+checks them against the names, dtypes and shapes in the finished files. A mismatch stops the tool.
 
-- `hint_v2.<scope>`: `bits`, `format`, `layout`, `packing` (`b256-plane`), `emit_as_hint8`, `table`, `k_scale_hex`,
+The scopes are `experts` (the routed experts), `trunk` and the MTP head. Tensors under `mtp.` count for the MTP head only;
+their record is `hint4l_quant.mtp_splice`.
+
+- `hint_v2.<scope>`: `bits`, `format`, `layout`, `packing` (`b256-plane`), `table`, `k_scale_hex`,
   `k_shift_hex`, `levels` (the `ns × nd` by `2^B` int8 levels), `tensors`, `tool_commit`, `rounding`, `hessians`,
   `relative_h_error`, and `kept`.
 - **Uniform scopes:** `hint4l_quant.expert_format` / `expert_layout` match `hint_v2.experts.format` and `layout`
@@ -176,17 +201,32 @@ allowing one `UnpackG16` and `SharedDecoder` layout across all scopes. Trunk `sc
   expert packs set `hint4l_quant.expert_format = "hint{B}+down{D}v2-g16-m8"` and
   `expert_layout = "L{B}+D{D}G16M8-H256-B256F-V2"` so readers that only support uniform experts fail closed. Mixing
   2-bit (`G8M5`) with `3..6`-bit (`G16M8`) via `--down-bits` is refused.
-- **Legacy mirror:** A pack with **uniform** 4-bit experts (`--bits 4` and no `--down-bits != 4`) also writes the
-  `hint4_v2` record of the [HINT4 v2 page](hint4-v2.md#pack-metadata-and-fail-closed-dispatch). Rebuilding experts at any
-  other width or with `--down-bits != 4` drops any inherited `hint4_v2` record.
+- **`hint4_v2`:** present if and only if all routed experts are stored as `hint4v2-g16-m8` (see the
+  [HINT4 v2 page](hint4-v2.md#pack-metadata-and-fail-closed-dispatch)). New packs have it beside `hint_v2.experts`. In
+  older packs it can stand alone, and it is enough.
+- **Expert layers in different formats:** `hint4l_quant.mixed_layers` maps each format that is not `expert_format` to its
+  list of layers, for example `{"hint8": [0, 1]}`. A pack with such layers and no list, or with a wrong list, is refused.
+- **`hint4l_quant.counts`:** `expert_packed`, `expert_hint8`, `trunk_packed`, `trunk_hint8` and `skipped`, counted from the
+  files.
 
-A pack that was decoded to HINT8, by `expand` or by `build --emit-as-hint8`, keeps the `hint_v2` record to show where its
-weights come from. Its `emit_as_hint8` is then `true`, and the `hint4l_quant` formats say `hint8`. The weights are HINT8.
+**Weights unpacked to HINT8** (`expand`, `build --emit-as-hint8`) are HINT8, and their `hint4l_quant` format says so. The
+record of their packed form moves to `decoded_from.<scope>`, with its table, Hessians and errors. `pack` names the pack
+that was expanded. No engine reads `decoded_from`. `decoded_from.ple_ngram` is the same for an expanded n-gram table.
+
+**Older packs.** Tools before `format_records.py` kept `hint_v2.<scope>` or `hint4_v2` beside HINT8 weights and marked them
+with `emit_as_hint8: true`, `expanded_from`, `expanded_scopes` or `ple_ngram_expanded_from`. `hint_v2.py restate` writes
+such a `config.json` again and leaves the weights alone; `restate --check` only says what is not true. A record beside HINT8
+weights without one of these marks is refused: nothing says where the weights came from.
+
+**What the files cannot show.** `hint4v2-g16-m8`, `hint4l-g16-m8` (HINT4XL) and `hint4l-g16-m6` store an expert bank with
+the same dtypes and shapes, and so do the n-gram rows of HINT4 v2 and HINT4XL. Every code is valid in each of their tables.
+So their format comes only from the tool that built them or from the record, and a wrong one cannot be found or repaired.
 
 A reader must refuse an unknown table name, any scope record (or `down_proj` sub-record) whose `bits`, `format`,
 `layout`, `packing`, `table`, `levels`, and `tensors` disagree, any `down_proj` sub-record outside `experts` or with
 `down_bits == bits` or mismatched `*.down_proj` tensor membership, or a `hint4l_quant` format that disagrees with the
-scope's expected uniform, mixed (`hint{B}+down{D}v2-*`), or `hint8` (`emit_as_hint8`) marker.
+scope's expected uniform or mixed (`hint{B}+down{D}v2-*`) marker. That includes a `hint_v2` or `hint4_v2` record beside
+`hint8`.
 
 ## Accuracy so far
 
@@ -275,9 +315,77 @@ Head-to-head layout pairs (`0-ULP` same-buffer, negative = `b256-plane` faster):
 | `HINT5`: `u4bcast` vs `b256-plane` | `+16.34%` | `+2.57%` | `+4.55%` | `u4bcast` eliminated |
 
 Model-level KLD and GPQA Diamond are measured for `HINT4 v2` ([results](hint4-v2.md#measured-quality--m5-ultra-benchmarks)).
-Full 3-text KLD runs for `HINT2`, `HINT3`, `HINT5`, `HINT6`, and mixed-width `HINT4/2`, `HINT5+HINT3`, and
-`HINT6+HINT4` arms against `oQ4e` are tracked in [#292](https://github.com/davidtai/turbonax/issues/292) and decide
-which widths advance to serving kernels.
+Below are the completed Gate 1 3-corpus KLD measurements for all six published `Qwen4-35B-A3B` HINT family packs.
+
+## Qwen4-35B-A3B Gate 1 Quality Benchmarks & Published Packs
+
+### Pack naming (`HINT<trunk>-E<experts>-P<ple>`)
+
+Published packs use the notation **`HINT<trunk>-E<experts>-P<ple>`**:
+- Leading digits = 2-D trunk width (`4`, `5`, `6`, or `8` bits on attention, DSA indexer, GDN, shared experts, hyper-connection projections, PLE key/value projections, and `lm_head`; MTP stays `HINT8`).
+- `-E<experts>` = 3-D routed MoE expert width (`E2`, `E3`, `E4`, `E5`, or `E6`).
+- `-P<ple>` = shared SSD-streamed PLE n-gram table width (`P4` = `HINT4 v2`, `76 B/row`, `11.33 GiB` on disk, shared across all packs).
+
+### 1. Measured 3-corpus KLD & Top-1 (`36 × 8,192 = 294,876` scored positions)
+
+![Qwen4-35B-A3B HINT Family — 3-Corpus KLD Comparison](assets/hint-v2-kld-bars-x16x9.png)
+
+![Qwen4-35B-A3B HINT Family — Accuracy vs. Effective Bitwidth](assets/hint-v2-kld-pareto-x16x9.png)
+
+Scored with `yaqa` KLD (`sel-rp` and `sel-code` vs. `f32` `oMLX 0.8.5`, `wikitext-2` vs. `bf16` `oMLX 0.8.5`; all six
+`HINT` packs evaluated in losslessly expanded `int8` form on the reference `HINT8` kernels with the shared `HINT4 v2`
+PLE n-gram table):
+
+| Pack (HuggingFace) | Trunk / Routed `bpw` | Eff. `bpw` | Disk Size *(excl. PLE)* | `sel-rp` KLD (top-1) | `sel-code` KLD (top-1) | `wikitext-2` KLD (top-1) |
+|---|---:|---:|---:|---:|---:|---:|
+| [`HINT8-E6-P4`](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E6-P4) | `8.125 / 6.625` | `6.704` | `29.67 GiB` | **`0.019731`** (`94.21%`) | **`0.026003`** (`96.54%`) | **`0.025637`** (`93.57%`) |
+| [`HINT8-E5-P4`](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E5-P4) | `8.125 / 5.625` | `5.756` | `25.92 GiB` | `0.021908` (`94.00%`) | `0.029013` (`96.35%`) | `0.027432` (`93.41%`) |
+| [`HINT8-E4-P4`](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4) | `8.125 / 4.625` | `4.808` | `22.17 GiB` | `0.029105` (`93.09%`) | `0.040650` (`95.73%`) | `0.035070` (`92.60%`) |
+| [`HINT6-E4-P4`](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT6-E4-P4) | `6.625 / 4.625` | `4.730` | `21.77 GiB` | `0.029752` (`93.01%`) | `0.041537` (`95.67%`) | `0.035867` (`92.53%`) |
+| [`HINT5-E3-P4`](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT5-E3-P4) | `5.625 / 3.625` | `3.730` | `17.76 GiB` | `0.059360` (`90.38%`) | `0.087456` (`93.78%`) | `0.068421` (`89.72%`) |
+| [`HINT4-E2-P4`](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT4-E2-P4) | `4.625 / 2.750` | `2.848` | `14.21 GiB` | `0.140332` (`85.28%`) | `0.188073` (`90.76%`) | `0.161626` (`84.21%`) |
+| `HINT4L` *(SMEM LUT)* | `8.125 / 4.375` | `4.571` | — | `0.033528` (`92.70%`) | `0.047800` (`95.37%`) | `0.040220` (`92.15%`) |
+| `oQ4e` *(reference)* | `8.500 / 4.500` | `4.709` | — | `0.045916` (`91.31%`) | `0.063035` (`94.66%`) | `0.052450` (`90.82%`) |
+
+Shared SSD-streamed PLE n-gram table for all six packs:
+[`OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4`](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4) (`11.33 GiB` on disk).
+
+### 2. Synthetic MSE Linear Fit & Out-of-Sample Extrapolation vs. Measured KLD
+
+Mapping each width's RTN synthetic `H256` Gaussian MSE ($\varepsilon^2_b = 10^{-\text{SQNR}_b / 10}$ from the shootout
+above) onto a per-corpus 3-parameter linear model
+($\widehat{\text{KLD}} = \text{floor}_{\text{PLE}} + a_{\text{exp}}\varepsilon^2_{\text{exp}} + a_{\text{trunk}}\varepsilon^2_{\text{trunk}}$,
+fitted separately on each corpus using the four 4–6 bit packs: `HINT8-E6-P4`, `HINT8-E5-P4`, `HINT8-E4-P4`, and
+`HINT6-E4-P4`):
+
+| Pack | Split | `sel-rp` Model / Meas. (`Δ`) | `sel-code` Model / Meas. (`Δ`) | `wikitext-2` Model / Meas. (`Δ`) | Notes |
+|---|---|---:|---:|---:|---|
+| `HINT8-E6-P4` | In-sample fit | `0.0199` / `0.0197` (`-0.9%`) | `0.0261` / `0.0260` (`-0.4%`) | `0.0256` / `0.0256` (`+0.0%`) | Near PLE/`HINT8` floor (`~0.019–0.025`) |
+| `HINT8-E5-P4` | In-sample fit | `0.0217` / `0.0219` (`+1.0%`) | `0.0289` / `0.0290` (`+0.4%`) | `0.0274` / `0.0274` (`-0.0%`) | In-sample residual on 4-point fit |
+| `HINT8-E4-P4` | In-sample fit | `0.0291` / `0.0291` (`-0.1%`) | `0.0407` / `0.0406` (`-0.1%`) | `0.0351` / `0.0351` (`+0.0%`) | `-33%..-37%` lower KLD than `oQ4e` |
+| `HINT6-E4-P4` | In-sample fit | `0.0298` / `0.0298` (`-0.0%`) | `0.0415` / `0.0415` (`-0.0%`) | `0.0359` / `0.0359` (`-0.0%`) | Trunk `8->6b` adds `+0.0006–0.0009` KLD |
+| `HINT5-E3-P4` | Out-of-sample | `0.0655` / `0.0594` (`-9.4%`) | `0.0976` / `0.0875` (`-10.4%`) | `0.0731` / `0.0684` (`-6.4%`) | Measured KLD is `6–10%` below linear RTN-MSE extrapolation |
+| `HINT4-E2-P4` | Out-of-sample | `0.1797` / `0.1403` (`-21.9%`) | `0.2764` / `0.1881` (`-32.0%`) | `0.1928` / `0.1616` (`-16.2%`) | Measured KLD is `16–32%` below linear RTN-MSE extrapolation |
+
+*Note: The 4–6 bit residuals reflect the 3-parameter per-corpus in-sample fit on 4 points (`1` degree of freedom per
+corpus). Only `HINT5-E3-P4` and `HINT4-E2-P4` are out-of-sample extrapolations; no full-model RTN control pack was run
+to separate GPTQ/LDLQ/CD gain from linear-model extrapolation error.*
+
+### 3. Apple Silicon Memory Fit (Estimated, `Qwen4-35B-A3B`)
+
+Calculated from checkpoint sizes and the Quicksilver `qwen4` memory plan (single concurrent request, including KV/GDN
+state, prompt-reuse state, and DFlash2 drafter) — these estimates have **not** been measured on every machine size.
+**"table on SSD"** streams only the `11.33 GiB` PLE table on demand; all routed experts and trunk weights stay in
+memory. **No released engine runs these packs yet** — serving support is in progress for an upcoming `qwen4` release.
+
+| Pack | Pack Size *(excl. PLE)* | 16 GB | 24 GB | 32 GB | 36 GB | 48 GB | 64 GB+ |
+|---|---:|---|---|---|---|---|---|
+| `HINT8-E6-P4` | `29.7 GiB` | Does not fit | Does not fit | Does not fit | 16K ctx, table on SSD | 32K ctx, table on SSD | 32K ctx, table in RAM |
+| `HINT8-E5-P4` | `25.9 GiB` | Does not fit | Does not fit | 16K ctx, table on SSD | 32K ctx, table on SSD | 32K ctx, table in RAM *(smaller chunk)* | 32K ctx, table in RAM |
+| `HINT8-E4-P4` | `22.2 GiB` | Does not fit | Does not fit | 32K ctx, table on SSD | 32K ctx, table on SSD | 32K ctx, table in RAM | 32K ctx, table in RAM |
+| `HINT6-E4-P4` | `21.8 GiB` | Does not fit | Does not fit | 32K ctx, table on SSD | 32K ctx, table on SSD | 32K ctx, table in RAM | 32K ctx, table in RAM |
+| `HINT5-E3-P4` | `17.8 GiB` | Does not fit | 16K ctx, table on SSD | 32K ctx, table on SSD | 32K ctx, table in RAM *(smaller chunk)* | 32K ctx, table in RAM | 32K ctx, table in RAM |
+| `HINT4-E2-P4` | `14.2 GiB` | Does not fit | 32K ctx, table on SSD | 32K ctx, table in RAM *(smaller chunk)* | 32K ctx, table in RAM | 32K ctx, table in RAM | 32K ctx, table in RAM |
 
 ## Quantizer and tests
 
@@ -300,7 +408,8 @@ enabling one-pass mixed-width packs such as:
 | `probe` | Rounds a sample of the tensors and reports their Hessian-weighted error against `HINT4L` |
 | `build` | Rounds the scope with GPTQ and writes a pack; every other tensor keeps the bytes of the base pack. With `--emit-as-hint8` it writes the decoded HINT8 weights instead of the packed ones |
 | `expand` | Decodes a pack to HINT8 without loss, to measure its quality on the HINT8 kernels |
-| `check` | Compares a pack with its base, and an expanded pack with its source |
+| `check` | Compares a pack with its base, and an expanded pack with its source; refuses a pack whose records are not true |
+| `restate` | Writes the format records of `config.json` again from the files, for a pack of an older tool or after an edit by hand |
 
 | Test | What it checks |
 |---|---|
