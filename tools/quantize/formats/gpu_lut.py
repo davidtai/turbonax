@@ -18,8 +18,85 @@ from .block_lut import (
     HINT8_GPTQ_CHUNK,
     GptqFactorError,
     _get_g16b_tables,
+    b256_plane_block_bytes,
     default_lut_for_group,
 )
+
+# Width-matched initial scale factor (Gaussian Lloyd-Max max-level / 127); bits == 4 is LM16_SIGMA_SCALE bit-for-bit.
+HINT_SIGMA_SCALE: Dict[int, float] = {
+    2: 1.5104 / 127.0,
+    3: 2.152 / 127.0,
+    4: LM16_SIGMA_SCALE,
+    5: 3.263 / 127.0,
+    6: 3.750 / 127.0,
+}
+
+_LEVELS_TO_BITS: Dict[int, int] = {4: 2, 8: 3, 16: 4, 32: 5, 64: 6}
+_HINT_FMT_BITS: Dict[str, int] = {"hint2": 2, "hint3": 3, "hint4": 4, "hint5": 5, "hint6": 6}
+
+
+def _lut_bits(lut_i8: np.ndarray) -> int:
+    if lut_i8.ndim != 2 or int(lut_i8.shape[1]) not in _LEVELS_TO_BITS:
+        raise ValueError(f"LUT shape {list(lut_i8.shape)} must be [N_LUT, 2**bits] with bits in {{2, 3, 4, 5, 6}}")
+    return _LEVELS_TO_BITS[int(lut_i8.shape[1])]
+
+
+def build_sorted_lut_u16(lut_i8: np.ndarray) -> np.ndarray:
+    """Build [N_LUT, N_LEVELS] uint16 table sorted by (int8_level_asc, code_asc), with duplicate-level runs
+    canonicalized to each run's minimum code so branchless binary search matches linear scan bit-for-bit."""
+    lut = np.asarray(lut_i8, dtype=np.int8)
+    _lut_bits(lut)
+    rows, n_lvl = lut.shape
+    lvls = lut.astype(np.int32)
+    codes = np.broadcast_to(np.arange(n_lvl, dtype=np.int32)[None, :], (rows, n_lvl))
+    keys = ((lvls + 128) << 8) | codes
+    order = np.argsort(keys, axis=1)
+    s_lvls = np.take_along_axis(lvls, order, axis=1)
+    s_codes = order.astype(np.uint16)
+    for i in range(1, n_lvl):
+        dup = s_lvls[:, i] == s_lvls[:, i - 1]
+        if np.any(dup):
+            s_codes[dup, i] = s_codes[dup, i - 1]
+    hi_byte = s_lvls.astype(np.int8).view(np.uint8).astype(np.uint16) << np.uint16(8)
+    return np.ascontiguousarray(hi_byte | s_codes, dtype=np.uint16)
+
+
+_NEAREST_CODE_HEADER = """
+template <uint N_LEVELS>
+inline ushort nearest_code(float wn, device const ushort* row_sorted) {
+    if (!(metal::abs(wn) < 4194304.0f)) {
+        ushort best = row_sorted[0];
+        float best_d = metal::abs(wn - float(as_type<char>(uchar(best >> 8))));
+        uchar best_c = uchar(best & 0xFFu);
+        for (uint i = 1u; i < N_LEVELS; ++i) {
+            ushort e = row_sorted[i];
+            float d = metal::abs(wn - float(as_type<char>(uchar(e >> 8))));
+            uchar c = uchar(e & 0xFFu);
+            if (d < best_d || (!(d > best_d) && c < best_c)) {
+                best = e;
+                best_d = d;
+                best_c = c;
+            }
+        }
+        return best;
+    }
+    uint lo = 0u;
+    for (uint s = N_LEVELS >> 1; s > 0u; s >>= 1) {
+        uint mid = lo + s;
+        if (float(as_type<char>(uchar(row_sorted[mid] >> 8))) < wn) {
+            lo = mid;
+        }
+    }
+    uint hi = metal::min(lo + 1u, N_LEVELS - 1u);
+    ushort e_lo = row_sorted[lo];
+    ushort e_hi = row_sorted[hi];
+    float d_lo = metal::abs(wn - float(as_type<char>(uchar(e_lo >> 8))));
+    float d_hi = metal::abs(wn - float(as_type<char>(uchar(e_hi >> 8))));
+    uchar c_lo = uchar(e_lo & 0xFFu);
+    uchar c_hi = uchar(e_hi & 0xFFu);
+    return (d_hi < d_lo || (d_hi == d_lo && c_hi < c_lo)) ? e_hi : e_lo;
+}
+"""
 
 
 def is_gpu_available() -> bool:
@@ -410,7 +487,7 @@ def _get_init_scales_kernel(return_assign: bool):
     if (lane == owner_start) {
         out_m[row_global * (n_blk * N_SUB) + g * N_SUB + sb] = best_sb_m;
     }
-    uint best_lut_off = uint(best_sb_m) * 16u;
+    uint best_lut_off = uint(best_sb_m) * N_LEVELS;
     for (uint u = 0; u < W_PER_LANE; ++u) {
         uchar ci = best_idx[u];
         out_idx[w_base + u] = ci;
@@ -423,6 +500,13 @@ def _get_init_scales_kernel(return_assign: bool):
     constexpr uint W_PER_LANE = OUTER_BLK / 32;
     constexpr uint N_SUB = OUTER_BLK / GROUP_SIZE;
     constexpr uint LANES_PER_SB = GROUP_SIZE / W_PER_LANE;
+    static_assert(BITS >= 2 && BITS <= 6 && N_LEVELS == (1u << BITS), "width");
+    constexpr float SIGMA_SCALE =
+        (BITS == 2) ? {HINT_SIGMA_SCALE[2]:.12f}f :
+        (BITS == 3) ? {HINT_SIGMA_SCALE[3]:.12f}f :
+        (BITS == 4) ? {HINT_SIGMA_SCALE[4]:.12f}f :
+        (BITS == 5) ? {HINT_SIGMA_SCALE[5]:.12f}f :
+                      {HINT_SIGMA_SCALE[6]:.12f}f;
 
     uint lane = thread_index_in_simdgroup;
     uint r_loc = thread_position_in_grid.y;
@@ -457,7 +541,7 @@ def _get_init_scales_kernel(return_assign: bool):
     if (LANES_PER_SB >= 8) sum_w2 += simd_shuffle_xor(sum_w2, 4);
     float sub_rms = metal::sqrt(sum_w2 / float(GROUP_SIZE));
     float max_sub_rms = metal::max(simd_max(sub_rms), 1e-20f);
-    float s0_base = max_sub_rms * {LM16_SIGMA_SCALE:.12f}f;
+    float s0_base = max_sub_rms * SIGMA_SCALE;
 
     uint sb = lane / LANES_PER_SB;
     uint owner_start = sb * LANES_PER_SB;
@@ -478,17 +562,14 @@ def _get_init_scales_kernel(return_assign: bool):
             for (uint m = 0; m < N_LUT; ++m) {{
                 float e_lane = 0.0f;
                 uchar idx_m[W_PER_LANE];
-                uint lut_off = m * 16u;
+                uint lut_off = m * N_LEVELS;
                 for (uint u = 0; u < W_PER_LANE; ++u) {{
                     float wn = w[u] * inv_s;
-                    int bc = 0;
-                    float bd = metal::abs(wn - lut_f[lut_off]);
-                    for (int c = 1; c < 16; ++c) {{
-                        float d = metal::abs(wn - lut_f[lut_off + c]);
-                        if (d < bd) {{ bd = d; bc = c; }}
-                    }}
-                    idx_m[u] = uchar(bc);
-                    float diff = w[u] - lut_f[lut_off + bc] * s_cur;
+                    ushort chosen = nearest_code<N_LEVELS>(wn, lut_sorted + lut_off);
+                    uchar bc = uchar(chosen & 0xFFu);
+                    float qf = float(as_type<char>(uchar(chosen >> 8)));
+                    idx_m[u] = bc;
+                    float diff = w[u] - qf * s_cur;
                     e_lane += diff * diff * hw[u];
                 }}
                 if (LANES_PER_SB >= 2) e_lane += simd_shuffle_xor(e_lane, 1);
@@ -503,7 +584,7 @@ def _get_init_scales_kernel(return_assign: bool):
             cur_sb_m = uchar(simd_shuffle(uint(cur_sb_m), owner_start));
             float num_l = 0.0f;
             float den_l = 0.0f;
-            uint lut_off = uint(cur_sb_m) * 16u;
+            uint lut_off = uint(cur_sb_m) * N_LEVELS;
             for (uint u = 0; u < W_PER_LANE; ++u) {{
                 float qt = lut_f[lut_off + uint(cur_idx[u])];
                 num_l += hw[u] * w[u] * qt;
@@ -520,7 +601,7 @@ def _get_init_scales_kernel(return_assign: bool):
             s_cur = s_opt;
         }}
         float err_l = 0.0f;
-        uint lut_off = uint(cur_sb_m) * 16u;
+        uint lut_off = uint(cur_sb_m) * N_LEVELS;
         for (uint u = 0; u < W_PER_LANE; ++u) {{
             float diff = w[u] - lut_f[lut_off + uint(cur_idx[u])] * s_cur;
             err_l += diff * diff * hw[u];
@@ -546,16 +627,18 @@ def _get_init_scales_kernel(return_assign: bool):
     if return_assign:
         kern = mx.fast.metal_kernel(
             name="rtn_pack_lut",
-            input_names=["W_rot", "h_diag", "lut_f", "lut_i8", "alphas", "params"],
+            input_names=["W_rot", "h_diag", "lut_f", "lut_i8", "lut_sorted", "alphas", "params"],
             output_names=["scales", "out_idx", "out_m", "out_q"],
             source=src,
+            header=_NEAREST_CODE_HEADER,
         )
     else:
         kern = mx.fast.metal_kernel(
             name="init_scales_h",
-            input_names=["W_rot", "h_diag", "lut_f", "alphas", "params"],
+            input_names=["W_rot", "h_diag", "lut_f", "lut_sorted", "alphas", "params"],
             output_names=["scales"],
             source=src,
+            header=_NEAREST_CODE_HEADER,
         )
     _KERNEL_CACHE[key] = kern
     return kern
@@ -575,9 +658,9 @@ def _get_init_scales_kernel(return_assign: bool):
 
 
 def _get_ldlq_sweep_kernel(write_err: bool):
-    """GPTQ/LDLQ sweep of HINT4 over one chunk (block_lut._ldlq_lut_sweep's steps): per group, the table row with the
-    least obs_w-weighted error, then column by column round and feed err = (w - q) / R[j, j] forward through R inside
-    the chunk. write_err: also write err (the full-K driver feeds it to the later chunks)."""
+    """GPTQ/LDLQ sweep of HINT3–HINT6 over one chunk (block_lut._ldlq_lut_sweep's steps): per group, the table row
+    with the least obs_w-weighted error, then column by column round and feed err = (w - q) / R[j, j] forward through R
+    inside the chunk. write_err: also write err (the full-K driver feeds it to the later chunks)."""
     key = ("ldlq_sweep", write_err)
     if key in _KERNEL_CACHE:
         return _KERNEL_CACHE[key]
@@ -587,6 +670,7 @@ def _get_ldlq_sweep_kernel(write_err: bool):
     constexpr uint N_SUB = OUTER_BLK / GROUP_SIZE;
     constexpr uint LANES_PER_SB = GROUP_SIZE / W_PER_LANE;
     static_assert(LANES_PER_SB >= 1 && LANES_PER_SB <= 8 && LANES_PER_SB * W_PER_LANE == GROUP_SIZE, "chunk shape");
+    static_assert(BITS >= 2 && BITS <= 6 && N_LEVELS == (1u << BITS), "width");
 
     uint lane = thread_index_in_simdgroup;
     uint r_loc = thread_position_in_grid.y;
@@ -643,16 +727,12 @@ def _get_ldlq_sweep_kernel(write_err: bool):
             uint m = m0 + tslot;
             float e_lane = 0.0f;
             if (m < N_LUT) {{
-                uint lut_off = m * 16u;
+                uint lut_off = m * N_LEVELS;
                 for (uint u = 0; u < W_PER_LANE; ++u) {{
                     float wn = gw[u] * ginv;
-                    int bc = 0;
-                    float bd = metal::abs(wn - lut_f[lut_off]);
-                    for (int cc = 1; cc < 16; ++cc) {{
-                        float d = metal::abs(wn - lut_f[lut_off + cc]);
-                        if (d < bd) {{ bd = d; bc = cc; }}
-                    }}
-                    float diff = gw[u] - lut_f[lut_off + bc] * gsg;
+                    ushort chosen = nearest_code<N_LEVELS>(wn, lut_sorted + lut_off);
+                    float qf = float(as_type<char>(uchar(chosen >> 8)));
+                    float diff = gw[u] - qf * gsg;
                     e_lane += diff * diff * gow[u];
                 }}
             }}
@@ -676,7 +756,7 @@ def _get_ldlq_sweep_kernel(write_err: bool):
         if (lane == owner_start) {{
             out_m[row * (n_chunk * N_SUB) + c * N_SUB + sb_p] = uchar(best_m);
         }}
-        uint lut_off = best_m * 16u;
+        uint lut_off = best_m * N_LEVELS;
 
         // GROUP_SIZE is a multiple of W_PER_LANE, so j % W_PER_LANE == j_loc % W_PER_LANE: a constant once the loop
         // unrolls, which keeps w[] in registers (a runtime index spills it to the stack)
@@ -689,15 +769,12 @@ def _get_ldlq_sweep_kernel(write_err: bool):
             if (lane == owner_lane) {{
                 float w_col = w[u_loc];
                 float wn = w_col * inv_sg;
-                int bc = 0;
-                float bd = metal::abs(wn - lut_f[lut_off]);
-                for (int cc = 1; cc < 16; ++cc) {{
-                    float d = metal::abs(wn - lut_f[lut_off + cc]);
-                    if (d < bd) {{ bd = d; bc = cc; }}
-                }}
-                out_idx[col0 + j] = uchar(bc);
-                out_q[col0 + j] = lut_i8[lut_off + bc];
-                float q_col = lut_f[lut_off + bc] * sg;
+                ushort chosen = nearest_code<N_LEVELS>(wn, lut_sorted + lut_off);
+                uchar bc = uchar(chosen & 0xFFu);
+                char qv = as_type<char>(uchar(chosen >> 8));
+                out_idx[col0 + j] = bc;
+                out_q[col0 + j] = qv;
+                float q_col = float(qv) * sg;
                 err = (w_col - q_col) / L_chol[l_base + j * OUTER_BLK + j];
                 {err_line}
             }}
@@ -715,9 +792,10 @@ def _get_ldlq_sweep_kernel(write_err: bool):
     outs = ["out_idx", "out_m", "out_q"] + (["err_out"] if write_err else [])
     kern = mx.fast.metal_kernel(
         name="ldlq_sweep" + ("_err" if write_err else ""),
-        input_names=["W_in", "scales", "L_chol", "obs_w", "grp_blk", "lut_f", "lut_i8", "params"],
+        input_names=["W_in", "scales", "L_chol", "obs_w", "grp_blk", "lut_sorted", "params"],
         output_names=outs,
         source=src,
+        header=_NEAREST_CODE_HEADER,
     )
     _KERNEL_CACHE[key] = kern
     return kern
@@ -739,6 +817,7 @@ def _get_cd_kernel(write_dw: bool):
     constexpr uint N_SUB = OUTER_BLK / GROUP_SIZE;
     constexpr uint LANES_PER_SB = GROUP_SIZE / W_PER_LANE;
     static_assert(LANES_PER_SB >= 1 && LANES_PER_SB <= 8 && LANES_PER_SB * W_PER_LANE == GROUP_SIZE, "chunk shape");
+    static_assert(BITS >= 2 && BITS <= 6 && N_LEVELS == (1u << BITS), "width");
 
     uint lane = thread_index_in_simdgroup;
     uint sg_id = thread_position_in_threadgroup.y;
@@ -771,7 +850,7 @@ def _get_cd_kernel(write_dw: bool):
     float h_diag_l[W_PER_LANE];
     {dw_init}
 
-    uint cur_lut_off = uint(cur_sb_m) * 16u;
+    uint cur_lut_off = uint(cur_sb_m) * N_LEVELS;
     for (uint u = 0; u < W_PER_LANE; ++u) {{
         c_idx[u] = in_idx[w_base + u];
         c_q[u] = uchar(in_q[w_base + u]);
@@ -827,17 +906,14 @@ def _get_cd_kernel(write_dw: bool):
         for (uint m0 = 0; m0 < N_LUT; m0 += TPP) {{
             uint m = m0 + tslot;
             uchar cand_m_idx[W_PER_LANE];
-            uint lut_off = (m < N_LUT ? m : 0u) * 16u;
+            uint lut_off = (m < N_LUT ? m : 0u) * N_LEVELS;
             for (uint u = 0; u < W_PER_LANE; ++u) {{
                 float wt_n = (g_init[u] + g_r[u] / g_hd[u]) * ginv;
-                int bc = 0;
-                float bd = metal::abs(wt_n - lut_f[lut_off]);
-                for (int cc = 1; cc < 16; ++cc) {{
-                    float d = metal::abs(wt_n - lut_f[lut_off + cc]);
-                    if (d < bd) {{ bd = d; bc = cc; }}
-                }}
-                cand_m_idx[u] = uchar(bc);
-                float w_m = lut_f[lut_off + bc] * gsg;
+                ushort chosen = nearest_code<N_LEVELS>(wt_n, lut_sorted + lut_off);
+                uchar bc = uchar(chosen & 0xFFu);
+                float qf = float(as_type<char>(uchar(chosen >> 8)));
+                cand_m_idx[u] = bc;
+                float w_m = qf * gsg;
                 sh_dw[sg_id][tslot * GROUP_SIZE + seg * W_PER_LANE + u] = w_m - g_init[u];
             }}
             simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -875,7 +951,7 @@ def _get_cd_kernel(write_dw: bool):
         if (m_changed) {{
             if (in_sb) {{
                 cur_sb_m = uchar(new_m);
-                uint lut_off = new_m * 16u;
+                uint lut_off = new_m * N_LEVELS;
                 for (uint u = 0; u < W_PER_LANE; ++u) {{
                     c_idx[u] = cand_idx[u];
                     c_q[u] = uchar(lut_i8[lut_off + uint(cand_idx[u])]);
@@ -898,7 +974,7 @@ def _get_cd_kernel(write_dw: bool):
             }}
         }}
 
-        uint sb_lut_off = new_m * 16u;
+        uint sb_lut_off = new_m * N_LEVELS;
         _Pragma("clang loop unroll(full)")
         for (uint j_loc = 0; j_loc < GROUP_SIZE; ++j_loc) {{
             uint j_abs = c0 + j_loc;
@@ -908,16 +984,13 @@ def _get_cd_kernel(write_dw: bool):
             if (lane == olane) {{
                 float w_old = w_hat[u_loc];
                 float wt_n = (w_old + r_vec[u_loc] / h_diag_l[u_loc]) * inv_sg;
-                int bc = 0;
-                float bd = metal::abs(wt_n - lut_f[sb_lut_off]);
-                for (int cc = 1; cc < 16; ++cc) {{
-                    float d = metal::abs(wt_n - lut_f[sb_lut_off + cc]);
-                    if (d < bd) {{ bd = d; bc = cc; }}
-                }}
-                float w_new = lut_f[sb_lut_off + bc] * sg;
+                ushort chosen = nearest_code<N_LEVELS>(wt_n, lut_sorted + sb_lut_off);
+                uchar bc = uchar(chosen & 0xFFu);
+                char qv = as_type<char>(uchar(chosen >> 8));
+                float w_new = float(qv) * sg;
                 if (w_new != w_old) {{
-                    c_idx[u_loc] = uchar(bc);
-                    c_q[u_loc] = uchar(lut_i8[sb_lut_off + bc]);
+                    c_idx[u_loc] = bc;
+                    c_q[u_loc] = uchar(qv);
                     w_hat[u_loc] = w_new;
                     dq = w_new - w_old;
                 }}
@@ -944,9 +1017,10 @@ def _get_cd_kernel(write_dw: bool):
     outs = ["out_idx", "out_m", "out_q"] + (["dw_out"] if write_dw else [])
     kern = mx.fast.metal_kernel(
         name="cd_round" + ("_dw" if write_dw else ""),
-        input_names=["in_idx", "in_m", "in_q", "R_in", "scales", "H_work", "grp_blk", "lut_f", "lut_i8", "params"],
+        input_names=["in_idx", "in_m", "in_q", "R_in", "scales", "H_work", "grp_blk", "lut_f", "lut_i8", "lut_sorted", "params"],
         output_names=outs,
         source=src,
+        header=_NEAREST_CODE_HEADER,
     )
     _KERNEL_CACHE[key] = kern
     return kern
@@ -1210,6 +1284,133 @@ def _spd_solve(A, b, reg):
     return x, ok > 0
 
 
+def _pack_2b_pair_interleaved_mx(v):
+    """MLX GPU mirror of block_lut._pack_2b_pair_interleaved_np: [..., 16, 16] u8 in 0..3 -> [..., 64] u8."""
+    s2 = mx.array(2, dtype=mx.uint8)
+    s4 = mx.array(4, dtype=mx.uint8)
+    s6 = mx.array(6, dtype=mx.uint8)
+    b0 = mx.bitwise_or(
+        mx.bitwise_or(v[..., 0], mx.left_shift(v[..., 1], s2)),
+        mx.bitwise_or(mx.left_shift(v[..., 2], s4), mx.left_shift(v[..., 3], s6)),
+    )
+    b1 = mx.bitwise_or(
+        mx.bitwise_or(v[..., 8], mx.left_shift(v[..., 9], s2)),
+        mx.bitwise_or(mx.left_shift(v[..., 10], s4), mx.left_shift(v[..., 11], s6)),
+    )
+    b2 = mx.bitwise_or(
+        mx.bitwise_or(v[..., 4], mx.left_shift(v[..., 5], s2)),
+        mx.bitwise_or(mx.left_shift(v[..., 6], s4), mx.left_shift(v[..., 7], s6)),
+    )
+    b3 = mx.bitwise_or(
+        mx.bitwise_or(v[..., 12], mx.left_shift(v[..., 13], s2)),
+        mx.bitwise_or(mx.left_shift(v[..., 14], s4), mx.left_shift(v[..., 15], s6)),
+    )
+    return mx.stack([b0, b1, b2, b3], axis=-1).reshape(*v.shape[:-2], 64)
+
+
+def _unpack_2b_pair_interleaved_mx(p):
+    """MLX GPU inverse of _pack_2b_pair_interleaved_mx: [..., 64] u8 -> [..., 16, 16] u8 in 0..3."""
+    b = p.reshape(*p.shape[:-1], 16, 4)
+    sh = mx.array([0, 2, 4, 6], dtype=mx.uint8)
+    m3 = mx.array(3, dtype=mx.uint8)
+    g0 = mx.bitwise_and(mx.right_shift(b[..., 0:1], sh), m3)
+    g1 = mx.bitwise_and(mx.right_shift(b[..., 2:3], sh), m3)
+    g2 = mx.bitwise_and(mx.right_shift(b[..., 1:2], sh), m3)
+    g3 = mx.bitwise_and(mx.right_shift(b[..., 3:4], sh), m3)
+    return mx.concatenate([g0, g1, g2, g3], axis=-1)
+
+
+def _pack_1b_sign_mx(s):
+    """MLX GPU mirror of block_lut._pack_1b_sign_np: [..., 16, 16] u8 in 0..1 -> [..., 32] u8."""
+    sh = mx.arange(8, dtype=mx.uint8)
+    lo = mx.sum(mx.left_shift(s[..., :8], sh), axis=-1).astype(mx.uint8)
+    hi = mx.sum(mx.left_shift(s[..., 8:], sh), axis=-1).astype(mx.uint8)
+    return mx.stack([lo, hi], axis=-1).reshape(*s.shape[:-2], 32)
+
+
+def _unpack_1b_sign_mx(p):
+    """MLX GPU inverse of _pack_1b_sign_mx: [..., 32] u8 -> [..., 16, 16] u8 in 0..1."""
+    b = p.reshape(*p.shape[:-1], 16, 2)
+    sh = mx.arange(8, dtype=mx.uint8)
+    m1 = mx.array(1, dtype=mx.uint8)
+    lo = mx.bitwise_and(mx.right_shift(b[..., 0:1], sh), m1)
+    hi = mx.bitwise_and(mx.right_shift(b[..., 1:2], sh), m1)
+    return mx.concatenate([lo, hi], axis=-1)
+
+
+def _pack_4b_nibble_mx(lo4):
+    """MLX GPU mirror of block_lut._pack_4b_nibble_np: [..., 16, 16] u8 in 0..15 -> [..., 128] u8."""
+    pairs = lo4.reshape(*lo4.shape[:-2], 128, 2)
+    return mx.bitwise_or(pairs[..., 0], mx.left_shift(pairs[..., 1], mx.array(4, dtype=mx.uint8)))
+
+
+def _unpack_4b_nibble_mx(p):
+    """MLX GPU inverse of _pack_4b_nibble_mx: [..., 128] u8 -> [..., 16, 16] u8 in 0..15."""
+    lo = mx.bitwise_and(p, mx.array(0x0F, dtype=mx.uint8))
+    hi = mx.bitwise_and(mx.right_shift(p, mx.array(4, dtype=mx.uint8)), mx.array(0x0F, dtype=mx.uint8))
+    return mx.stack([lo, hi], axis=-1).reshape(*p.shape[:-1], 16, 16)
+
+
+def pack_codes_b256_plane_gpu(codes_mx, bits: int):
+    """MLX GPU `b256-plane` packer matching `block_lut.pack_codes_b256_plane` bit-for-bit."""
+    _require_gpu()
+    blk_bytes = b256_plane_block_bytes(bits)
+    arr = codes_mx if isinstance(codes_mx, mx.array) else mx.array(np.asarray(codes_mx, dtype=np.uint8))
+    if arr.ndim < 1 or arr.shape[-1] % 256 != 0:
+        raise ValueError(f"pack_codes_b256_plane_gpu: last axis of shape {list(arr.shape)} must be a multiple of 256")
+    lead = arr.shape[:-1]
+    n_blk = arr.shape[-1] // 256
+    c = arr.astype(mx.uint8).reshape(*lead, n_blk, 16, 16)
+    if bits == 2:
+        out = _pack_2b_pair_interleaved_mx(mx.bitwise_and(c, mx.array(0x03, dtype=mx.uint8)))
+    elif bits == 4:
+        out = _pack_4b_nibble_mx(mx.bitwise_and(c, mx.array(0x0F, dtype=mx.uint8)))
+    elif bits == 3:
+        lo = _pack_2b_pair_interleaved_mx(mx.bitwise_and(c, mx.array(0x03, dtype=mx.uint8)))
+        hi = _pack_1b_sign_mx(mx.bitwise_and(mx.right_shift(c, mx.array(2, dtype=mx.uint8)), mx.array(0x01, dtype=mx.uint8)))
+        out = mx.concatenate([lo, hi], axis=-1)
+    elif bits == 5:
+        lo = _pack_4b_nibble_mx(mx.bitwise_and(c, mx.array(0x0F, dtype=mx.uint8)))
+        hi = _pack_1b_sign_mx(mx.bitwise_and(mx.right_shift(c, mx.array(4, dtype=mx.uint8)), mx.array(0x01, dtype=mx.uint8)))
+        out = mx.concatenate([lo, hi], axis=-1)
+    else:  # bits == 6
+        lo = _pack_4b_nibble_mx(mx.bitwise_and(c, mx.array(0x0F, dtype=mx.uint8)))
+        hi = _pack_2b_pair_interleaved_mx(mx.bitwise_and(mx.right_shift(c, mx.array(4, dtype=mx.uint8)), mx.array(0x03, dtype=mx.uint8)))
+        out = mx.concatenate([lo, hi], axis=-1)
+    return out.reshape(*lead, n_blk * blk_bytes)
+
+
+def unpack_codes_b256_plane_gpu(packed_mx, bits: int):
+    """MLX GPU `b256-plane` unpacker matching `block_lut.unpack_codes_b256_plane` bit-for-bit."""
+    _require_gpu()
+    blk_bytes = b256_plane_block_bytes(bits)
+    arr = packed_mx if isinstance(packed_mx, mx.array) else mx.array(np.asarray(packed_mx, dtype=np.uint8))
+    if arr.ndim < 1 or arr.shape[-1] % blk_bytes != 0:
+        raise ValueError(
+            f"unpack_codes_b256_plane_gpu(bits={bits}): last axis of shape {list(arr.shape)} must be a multiple of {blk_bytes}"
+        )
+    lead = arr.shape[:-1]
+    n_blk = arr.shape[-1] // blk_bytes
+    blk = arr.astype(mx.uint8).reshape(*lead, n_blk, blk_bytes)
+    if bits == 2:
+        codes = _unpack_2b_pair_interleaved_mx(blk)
+    elif bits == 4:
+        codes = _unpack_4b_nibble_mx(blk)
+    elif bits == 3:
+        lo = _unpack_2b_pair_interleaved_mx(blk[..., :64])
+        hi = _unpack_1b_sign_mx(blk[..., 64:96])
+        codes = mx.bitwise_or(lo, mx.left_shift(hi, mx.array(2, dtype=mx.uint8)))
+    elif bits == 5:
+        lo = _unpack_4b_nibble_mx(blk[..., :128])
+        hi = _unpack_1b_sign_mx(blk[..., 128:160])
+        codes = mx.bitwise_or(lo, mx.left_shift(hi, mx.array(4, dtype=mx.uint8)))
+    else:  # bits == 6
+        lo = _unpack_4b_nibble_mx(blk[..., :128])
+        hi = _unpack_2b_pair_interleaved_mx(blk[..., 128:192])
+        codes = mx.bitwise_or(lo, mx.left_shift(hi, mx.array(4, dtype=mx.uint8)))
+    return codes.reshape(*lead, n_blk * 256)
+
+
 def _pack_outputs_on_gpu(
     idx_mx,
     m_mx,
@@ -1221,11 +1422,17 @@ def _pack_outputs_on_gpu(
     outer_blk: int = 256,
     is_g16b: bool = False,
     n_lut: int = 16,
+    bits: int = 4,
 ) -> Tuple[np.ndarray, ...]:
-    """Pack uint8 codes and block-major u64/u32 micro-scales/biases on GPU."""
+    """Pack uint8 codes (nibble for 4-bit / b256-plane for 3/4/5/6-bit) and block-major micro-scales/biases on GPU."""
     n_blk = K // outer_blk
-    idx_2d = idx_mx.reshape(rows, K // 2, 2).astype(mx.uint8)
-    codes_mx = mx.bitwise_or(idx_2d[:, :, 0], mx.left_shift(idx_2d[:, :, 1], mx.array(4, dtype=mx.uint8)))
+    if bits == 4:
+        idx_2d = idx_mx.reshape(rows, K // 2, 2).astype(mx.uint8)
+        codes_mx = mx.bitwise_or(idx_2d[:, :, 0], mx.left_shift(idx_2d[:, :, 1], mx.array(4, dtype=mx.uint8)))
+    else:
+        if outer_blk != 256 or is_g16b:
+            raise ValueError(f"_pack_outputs_on_gpu(bits={bits}): b256-plane requires outer_blk=256 and is_g16b=False")
+        codes_mx = pack_codes_b256_plane_gpu(idx_mx.reshape(rows, K), bits)
     scales_bm_mx = mx.transpose(scales_mx.reshape(rows, n_blk))
 
     if is_g16b:
@@ -1246,7 +1453,17 @@ def _pack_outputs_on_gpu(
         )
 
     n_sub = outer_blk // group_size
-    if n_lut > 16:
+    if n_lut == 32 and group_size == 8 and outer_blk == 256:
+        # HINT2 G8 4s x 8d (5-bit selector/8w -> split-plane 20 B/256w: lo[0..16) u4 nibbles || hi[16..20) u32 LE mask).
+        m_dtype_np = np.uint8
+        s = m_mx.reshape(rows, n_blk, 32).astype(mx.uint8)
+        lo_p = mx.bitwise_and(s, mx.array(0x0F, dtype=mx.uint8)).reshape(rows, n_blk, 16, 2)
+        lo = mx.bitwise_or(lo_p[..., 0], mx.left_shift(lo_p[..., 1], mx.array(4, dtype=mx.uint8)))
+        hi_b = mx.bitwise_and(mx.right_shift(s, mx.array(4, dtype=mx.uint8)), mx.array(1, dtype=mx.uint8)).reshape(rows, n_blk, 4, 8)
+        sh = mx.arange(8, dtype=mx.uint8)[None, None, None, :]
+        hi = mx.sum(mx.left_shift(hi_b, sh), axis=-1).astype(mx.uint8)
+        msc_bm_mx = mx.transpose(mx.concatenate([lo, hi], axis=-1).reshape(rows, n_blk * 20))
+    elif n_lut > 16:
         m_dtype_np = np.uint8
         msc_bm_mx = mx.transpose(m_mx.reshape(rows, n_blk * n_sub).astype(mx.uint8))
     elif group_size == 8 and outer_blk == 256:
@@ -1282,7 +1499,7 @@ def gpu_gptq_factors(
     H: np.ndarray, group_size: int, outer_blk: int, damp: float, actorder: bool, n_blk: int, where: str = "a Hessian",
 ) -> Dict[str, object]:
     """GPTQ's Hessian step on the GPU for one tensor or bank, K = n_blk x outer_blk:
-      - 256-block form ("blocks"): H [n_blk, b, b] (shared) or [E, n_blk, b, b] (per expert), b = outer_blk;
+      - 256-block form ("blocks"): H [n_blk, b, b] (shared), [E, n_blk, b, b] (per expert), or [b, b] when n_blk == 1;
       - full form ("full", n_blk > 1): H [K, K] (shared) or [E, K, K] (per expert).
     The rows of a call are expert-major: rows / e_cnt rows per expert. Processing order: the blocks in order, act-order
     inside each block ("blocks"), or act-order over all K ("full")."""
@@ -1291,14 +1508,17 @@ def gpu_gptq_factors(
     sh = tuple(np.shape(H))
     if n_blk > 1 and (sh == (K, K) or (len(sh) == 3 and sh[1:] == (K, K))):
         form, n = "full", K
-    elif (len(sh) == 3 and sh[1:] == (outer_blk, outer_blk) and sh[0] % n_blk == 0) or (
-        len(sh) == 4 and sh[1:] == (n_blk, outer_blk, outer_blk)
+    elif (
+        (n_blk == 1 and sh == (outer_blk, outer_blk))
+        or (len(sh) == 3 and sh[1:] == (outer_blk, outer_blk) and sh[0] % n_blk == 0)
+        or (len(sh) == 4 and sh[1:] == (n_blk, outer_blk, outer_blk))
     ):
         form, n = "blocks", outer_blk
     else:
         raise ValueError(
-            f"{where}: Hessian shape {list(sh)} is neither 256-block ([{n_blk}, {outer_blk}, {outer_blk}] or "
-            f"[E, {n_blk}, {outer_blk}, {outer_blk}]) nor full K x K ([{K}, {K}] or [E, {K}, {K}]) for K={K}")
+            f"{where}: Hessian shape {list(sh)} is neither 256-block ([{n_blk}, {outer_blk}, {outer_blk}], "
+            f"[E, {n_blk}, {outer_blk}, {outer_blk}], or [{outer_blk}, {outer_blk}] for n_blk=1) "
+            f"nor full K x K ([{K}, {K}] or [E, {K}, {K}]) for K={K}")
     H_mx = mx.array(np.ascontiguousarray(H, dtype=np.float32)).reshape(-1, n, n)
     p = gpu_gptq_prepare(H_mx, damp, actorder, group_size, where)
     del H_mx
@@ -1371,18 +1591,21 @@ def gpu_gptq_sweep(
     n_blk = K // outer_blk
     n_sub = outer_blk // group_size
     n_lut = int(lut_i8.shape[0])
+    bits = _lut_bits(lut_i8)
+    n_levels = 1 << bits
     E = fac["e_cnt"]
     rpe = rows // E
     lut_f_mx = mx.array(np.ascontiguousarray(lut_i8, dtype=np.float32))
-    lut_i8_mx = mx.array(np.ascontiguousarray(lut_i8, dtype=np.int8))
+    lut_sorted_mx = mx.array(build_sorted_lut_u16(lut_i8))
     alphas_gptq = alphas if len(alphas) > 1 else (0.82, 0.88, 0.94, 1.00, 1.06, 1.12)
     alphas_g_mx = mx.array(np.ascontiguousarray(alphas_gptq, dtype=np.float32))
     grid_y = ((rpe + 7) // 8) * 8
-    tmpl = [("GROUP_SIZE", group_size), ("N_LUT", n_lut), ("OUTER_BLK", outer_blk)]
+    tmpl = [("GROUP_SIZE", group_size), ("N_LUT", n_lut), ("OUTER_BLK", outer_blk),
+            ("N_LEVELS", n_levels), ("BITS", bits)]
 
     # Step 1: H-weighted initial outer scale search (natural order: the scales are per 256-block)
     scales_mx = _get_init_scales_kernel(return_assign=False)(
-        inputs=[w_mx, fac["h_diag"], lut_f_mx, alphas_g_mx,
+        inputs=[w_mx, fac["h_diag"], lut_f_mx, lut_sorted_mx, alphas_g_mx,
                 mx.array(np.array([rows, n_blk, rpe, len(alphas_gptq), 2], dtype=np.uint32))],
         template=tmpl + [("BF16_ROUND_LOOP", 1 if bf16_outer else 0), ("BF16_OUT", 1 if bf16_outer else 0)],
         output_shapes=[(rows, n_blk)],
@@ -1395,7 +1618,7 @@ def gpu_gptq_sweep(
     wp = _cols(w_mx, fac)
     if fac["form"] == "blocks":
         idx_p, m_p, q_p = _get_ldlq_sweep_kernel(False)(
-            inputs=[wp, scales_mx, fac["r"], fac["obs_w"], fac["grp_blk"], lut_f_mx, lut_i8_mx,
+            inputs=[wp, scales_mx, fac["r"], fac["obs_w"], fac["grp_blk"], lut_sorted_mx,
                     _kernel_params(rows, n_blk, rpe, n_blk)],
             template=tmpl,
             output_shapes=[(rows, K), (rows, n_blk * n_sub), (rows, K)],
@@ -1419,7 +1642,7 @@ def gpu_gptq_sweep(
                 t_c = t_c - mx.matmul(e_j, R[:, j * outer_blk:(j + 1) * outer_blk, c0:c1])
             idx_c, m_c, q_c, err_c = kern(
                 inputs=[t_c.reshape(rows, outer_blk), scales_mx, R[:, c0:c1, c0:c1],
-                        fac["obs_w"][:, c0:c1], fac["grp_blk"][:, c * n_sub:(c + 1) * n_sub], lut_f_mx, lut_i8_mx, prm],
+                        fac["obs_w"][:, c0:c1], fac["grp_blk"][:, c * n_sub:(c + 1) * n_sub], lut_sorted_mx, prm],
                 template=tmpl,
                 output_shapes=[(rows, outer_blk), (rows, n_sub), (rows, outer_blk), (rows, outer_blk)],
                 output_dtypes=[mx.uint8, mx.uint8, mx.int8, mx.float32],
@@ -1435,17 +1658,19 @@ def gpu_gptq_sweep(
     return scales_mx, _cols(idx_p, fac, True), _grps(m_p, fac, True), _cols(q_p, fac, True)
 
 
-def _cd_pass(rp, idx_p, m_p, q_p, scales_mx, fac, lut_f_mx, lut_i8_mx, group_size: int, n_lut: int):
+def _cd_pass(rp, idx_p, m_p, q_p, scales_mx, fac, lut_f_mx, lut_i8_mx, lut_sorted_mx, group_size: int, n_lut: int,
+             bits: int):
     """One round of coordinate descent in processing order. rp = (W - W_hat) H [rows, K] in processing order."""
     rows, K = rp.shape
     E, ob, n_blk = fac["e_cnt"], fac["outer_blk"], fac["n_blk"]
     n_sub = ob // group_size
     rpe = rows // E
     grid_y = ((rpe + 7) // 8) * 8
-    tmpl = [("GROUP_SIZE", group_size), ("N_LUT", n_lut), ("OUTER_BLK", ob)]
+    tmpl = [("GROUP_SIZE", group_size), ("N_LUT", n_lut), ("OUTER_BLK", ob),
+            ("N_LEVELS", 1 << bits), ("BITS", bits)]
     if fac["form"] == "blocks":
         return _get_cd_kernel(False)(
-            inputs=[idx_p, m_p, q_p, rp, scales_mx, fac["hp"], fac["grp_blk"], lut_f_mx, lut_i8_mx,
+            inputs=[idx_p, m_p, q_p, rp, scales_mx, fac["hp"], fac["grp_blk"], lut_f_mx, lut_i8_mx, lut_sorted_mx,
                     _kernel_params(rows, n_blk, rpe, n_blk)],
             template=tmpl,
             output_shapes=[(rows, K), (rows, n_blk * n_sub), (rows, K)],
@@ -1465,7 +1690,8 @@ def _cd_pass(rp, idx_p, m_p, q_p, scales_mx, fac, lut_f_mx, lut_i8_mx, group_siz
             r_c = r_c - mx.matmul(dw_j, Hp[:, j * ob:(j + 1) * ob, c0:c1])
         idx_c, m_c, q_c, dw_c = kern(
             inputs=[idx_p[:, c0:c1], m_p[:, c * n_sub:(c + 1) * n_sub], q_p[:, c0:c1], r_c.reshape(rows, ob),
-                    scales_mx, Hp[:, c0:c1, c0:c1], fac["grp_blk"][:, c * n_sub:(c + 1) * n_sub], lut_f_mx, lut_i8_mx, prm],
+                    scales_mx, Hp[:, c0:c1, c0:c1], fac["grp_blk"][:, c * n_sub:(c + 1) * n_sub],
+                    lut_f_mx, lut_i8_mx, lut_sorted_mx, prm],
             template=tmpl,
             output_shapes=[(rows, ob), (rows, n_sub), (rows, ob), (rows, ob)],
             output_dtypes=[mx.uint8, mx.uint8, mx.int8, mx.float32],
@@ -1534,14 +1760,16 @@ def gpu_gptq_refine(
     rows, K = w_mx.shape
     n_blk = K // outer_blk
     n_lut = int(lut_i8.shape[0])
+    bits = _lut_bits(lut_i8)
     lut_f_mx = mx.array(np.ascontiguousarray(lut_i8, dtype=np.float32))
     lut_i8_mx = mx.array(np.ascontiguousarray(lut_i8, dtype=np.int8))
+    lut_sorted_mx = mx.array(build_sorted_lut_u16(lut_i8))
     wh = gpu_hmul(fac, w_mx) if fac["form"] == "full" else None
     for _ in range(cd_iters):
         w_hat = (q_mx.astype(mx.float32).reshape(rows, n_blk, outer_blk) * scales_mx[..., None]).reshape(rows, K)
         rp = _hmul_p(fac, _cols(w_mx - w_hat, fac))
         idx_p, m_p, q_p = _cd_pass(rp, _cols(idx_mx, fac), _grps(m_mx, fac), _cols(q_mx, fac), scales_mx, fac,
-                                   lut_f_mx, lut_i8_mx, group_size, n_lut)
+                                   lut_f_mx, lut_i8_mx, lut_sorted_mx, group_size, n_lut, bits)
         idx_mx, m_mx, q_mx = _cols(idx_p, fac, True), _grps(m_p, fac, True), _cols(q_p, fac, True)
         scales_mx = _refit(fac, w_mx, q_mx, scales_mx, bf16_outer, wh)
     if cd_iters == 0:
@@ -1568,8 +1796,11 @@ def _run_lut_core_gpu(
     n_blk = K // outer_blk
     n_sub = outer_blk // group_size
     n_lut = lut_i8.shape[0]
+    bits = _lut_bits(lut_i8)
+    n_levels = 1 << bits
     lut_f_mx = mx.array(np.ascontiguousarray(lut_i8, dtype=np.float32))
     lut_i8_mx = mx.array(np.ascontiguousarray(lut_i8, dtype=np.int8))
+    lut_sorted_mx = mx.array(build_sorted_lut_u16(lut_i8))
     alphas_arr = np.ascontiguousarray(alphas, dtype=np.float32)
     alphas_mx = mx.array(alphas_arr)
 
@@ -1583,11 +1814,13 @@ def _run_lut_core_gpu(
         params_mx = mx.array(np.array([rows, n_blk, rows_per_h, len(alphas_arr), passes], dtype=np.uint32))
         grid_y = ((rows_per_h + 7) // 8) * 8
         scales_mx, idx_mx, m_mx, q_mx = kern(
-            inputs=[w_mx, h_diag_mx, lut_f_mx, lut_i8_mx, alphas_mx, params_mx],
+            inputs=[w_mx, h_diag_mx, lut_f_mx, lut_i8_mx, lut_sorted_mx, alphas_mx, params_mx],
             template=[
                 ("GROUP_SIZE", group_size),
                 ("N_LUT", n_lut),
                 ("OUTER_BLK", outer_blk),
+                ("N_LEVELS", n_levels),
+                ("BITS", bits),
                 ("BF16_ROUND_LOOP", 0),
                 ("BF16_OUT", 1 if bf16_outer else 0),
             ],
@@ -1596,7 +1829,9 @@ def _run_lut_core_gpu(
             grid=(32, grid_y, h_cnt),
             threadgroup=(32, 8, 1),
         )
-        res = _pack_outputs_on_gpu(idx_mx, m_mx, q_mx, scales_mx, rows, K, group_size, outer_blk, is_g16b, n_lut=n_lut)
+        res = _pack_outputs_on_gpu(
+            idx_mx, m_mx, q_mx, scales_mx, rows, K, group_size, outer_blk, is_g16b, n_lut=n_lut, bits=bits
+        )
         del w_mx, scales_mx, idx_mx, m_mx, q_mx
         mx.clear_cache()
         return res
@@ -1609,7 +1844,9 @@ def _run_lut_core_gpu(
     scales_mx, idx_mx, m_mx, q_mx = gpu_gptq_refine(
         w_mx, fac, scales_mx, idx_mx, m_mx, q_mx, lut_i8, group_size, outer_blk, bf16_outer, cd_iters
     )
-    res = _pack_outputs_on_gpu(idx_mx, m_mx, q_mx, scales_mx, rows, K, group_size, outer_blk, is_g16b, n_lut=n_lut)
+    res = _pack_outputs_on_gpu(
+        idx_mx, m_mx, q_mx, scales_mx, rows, K, group_size, outer_blk, is_g16b, n_lut=n_lut, bits=bits
+    )
     del w_mx, scales_mx, idx_mx, m_mx, q_mx
     mx.clear_cache()
     return res
@@ -1632,6 +1869,9 @@ def _dispatch_chunked_2d(
 ) -> Tuple[np.ndarray, ...]:
     """One shared Hessian (256-block or full K x K; None: RTN) for every row: the factor once, the rows in chunks."""
     rows, K = W_rot.shape
+    bits = _lut_bits(lut_i8)
+    if bits != 4 and (outer_blk != 256 or is_g16b):
+        raise ValueError(f"_dispatch_chunked_2d(bits={bits}): requires outer_blk=256 and is_g16b=False")
     fac = None if H_blocks is None else gpu_gptq_factors(H_blocks, group_size, outer_blk, damp, actorder, K // outer_blk)
     if rows <= max_rows_gpu:
         return _run_lut_core_gpu(
@@ -1641,14 +1881,18 @@ def _dispatch_chunked_2d(
 
     n_blk = K // outer_blk
     n_lut = int(lut_i8.shape[0])
-    if (not is_g16b) and n_lut > 16:
+    packed_k = (K * bits) // 8
+    if (not is_g16b) and n_lut == 32 and group_size == 8 and outer_blk == 256:
+        n_ms = n_blk * 20
+        m_dtype = np.uint8
+    elif (not is_g16b) and n_lut > 16:
         n_ms = K // group_size
         m_dtype = np.uint8
     else:
         n_ms = K // 128 if (group_size == 8 and outer_blk == 256) else n_blk
         m_dtype = np.uint32 if (group_size == 32 and not is_g16b) else np.uint64
 
-    codes_all = np.empty((rows, K // 2), dtype=np.uint8)
+    codes_all = np.empty((rows, packed_k), dtype=np.uint8)
     mscales_all = np.empty((n_ms, rows), dtype=m_dtype)
     scales_all = np.empty((n_blk, rows), dtype=np.float32)
     q_all = np.empty((rows, K), dtype=np.int8)
@@ -1773,7 +2017,12 @@ def pack_lut_moe_gpu(
     n_sub = outer_blk // group_size
     lut_i8 = default_lut_for_group(group_size) if lut is None else np.asarray(lut, dtype=np.int8)
     n_lut = int(lut_i8.shape[0])
-    if n_lut > 16:
+    bits = _lut_bits(lut_i8)
+    packed_k = (K * bits) // 8
+    if n_lut == 32 and group_size == 8 and outer_blk == 256:
+        n_ms = n_blk * 20
+        m_dtype = np.uint8
+    elif n_lut > 16:
         n_ms = n_blk * n_sub
         m_dtype = np.uint8
     else:
@@ -1786,7 +2035,7 @@ def pack_lut_moe_gpu(
     if per_expert:
         if H_blocks.shape[0] != E:
             raise ValueError(f"Per-expert H_blocks E={H_blocks.shape[0]} != {E}")
-        codes_all = np.empty((E, N, K // 2), dtype=np.uint8)
+        codes_all = np.empty((E, N, packed_k), dtype=np.uint8)
         mscales_all = np.empty((E, N, n_ms), dtype=m_dtype)
         scales_all = np.empty((E, N, n_blk), dtype=np.float32)
         q_all = np.empty((E, N, K), dtype=np.int8)
@@ -1801,7 +2050,7 @@ def pack_lut_moe_gpu(
                 flat_sub, fac, lut_i8, group_size, outer_blk, passes, alphas, bf16_outer, cd_iters, False,
             )
             del fac
-            codes_all[e0:e1] = c.reshape(ec, N, K // 2)
+            codes_all[e0:e1] = c.reshape(ec, N, packed_k)
             mscales_all[e0:e1] = m.T.reshape(ec, N, n_ms)
             scales_all[e0:e1] = s.T.reshape(ec, N, n_blk)
             q_all[e0:e1] = q.reshape(ec, N, K)
@@ -1813,7 +2062,7 @@ def pack_lut_moe_gpu(
         flat, H_blocks, lut_i8, group_size, outer_blk, passes, alphas, bf16_outer, damp, actorder, cd_iters, False
     )
     return (
-        c.reshape(E, N, K // 2),
+        c.reshape(E, N, packed_k),
         m.T.reshape(E, N, n_ms),
         s.T.reshape(E, N, n_blk),
         q.reshape(E, N, K),
@@ -1927,8 +2176,9 @@ def gptq_rows_b128f_gpu(
 class RoundForm:
     """How one tensor rounds (the Hessian's form comes from h itself, see hessian_form).
 
-    fmt: "hint8" (I8-H256-B256F, the F quantizer), "hint4" (HINT4L/M/XL and L4G8: a 16-level table per group),
-    "hint4-g16b" (L4G16B), or "hint4-b128f" (the PLE n-gram table's 128-value rows: rows [R, 128], h the head's Gram).
+    fmt: "hint8" (I8-H256-B256F, the F quantizer), "hint3" / "hint4" / "hint5" / "hint6" (HINT3–HINT6 v2 and
+    HINT4L/M/XL/L4G8: a 2^bits-level table per group; fails closed if lut.shape[1] != (1 << bits)), "hint4-g16b"
+    (L4G16B), or "hint4-b128f" (the PLE n-gram table's 128-value rows: rows [R, 128], h the head's Gram).
     stacked: rows are an expert bank [E, N, K] (else [N, K]). The rest are the rounder's settings, as convert resolves
     them (round_settings): act-order is the standard and the only form (actorder False is refused)."""
     fmt: str
@@ -2015,36 +2265,51 @@ def _r_hint8_gptq(rot, h, form):
     return _hint8_layout(q.reshape(rot.shape), s, form.stacked, rot.shape)
 
 
-def _hint4_lut(form) -> np.ndarray:
-    return default_lut_for_group(form.group_size) if form.lut is None else np.asarray(form.lut, dtype=np.int8)
+def _hint_lut(form: RoundForm) -> np.ndarray:
+    bits = _HINT_FMT_BITS.get(form.fmt, 4)
+    if form.lut is None:
+        if bits != 4:
+            raise ValueError(
+                f"round_tensor: {form.fmt} requires an explicit lut of shape [N_LUT, {1 << bits}]. Refused"
+            )
+        lut = default_lut_for_group(form.group_size)
+    else:
+        lut = np.asarray(form.lut, dtype=np.int8)
+    want_cols = 1 << bits
+    if lut.ndim != 2 or int(lut.shape[1]) != want_cols:
+        raise ValueError(
+            f"round_tensor: {form.fmt} expects lut shape [N_LUT, {want_cols}], got {list(lut.shape)}. Refused"
+        )
+    return lut
 
 
 def _gptq_alphas(form) -> Tuple[float, ...]:
     return form.alphas if len(form.alphas) > 1 else (0.82, 0.88, 0.94, 1.00, 1.06, 1.12)
 
 
-def _r_hint4_2d(rot, h, form):
+def _r_hint_lut_2d(rot, h, form):
+    lut = _hint_lut(form)
     if h is None:
-        return pack_lut_b256f_gpu(rot, group_size=form.group_size, lut=_hint4_lut(form), passes=form.passes,
+        return pack_lut_b256f_gpu(rot, group_size=form.group_size, lut=lut, passes=form.passes,
                                   bf16_outer=form.bf16_outer, alphas=form.alphas)
-    return pack_lut_gptq_b256f_gpu(rot, h, group_size=form.group_size, lut=_hint4_lut(form), damp=form.damp,
+    return pack_lut_gptq_b256f_gpu(rot, h, group_size=form.group_size, lut=lut, damp=form.damp,
                                    bf16_outer=form.bf16_outer, actorder=form.actorder, alphas=_gptq_alphas(form),
                                    cd_iters=form.cd_iters)
 
 
-def _r_hint4_bank(rot, h, form):
-    return pack_lut_moe_gpu(rot, group_size=form.group_size, lut=_hint4_lut(form), passes=form.passes,
+def _r_hint_lut_bank(rot, h, form):
+    return pack_lut_moe_gpu(rot, group_size=form.group_size, lut=_hint_lut(form), passes=form.passes,
                             alphas=form.alphas, bf16_outer=form.bf16_outer, H_blocks=h, damp=form.damp,
                             actorder=form.actorder, cd_iters=form.cd_iters)
 
 
-def _r_hint4_yaqa(rot, h, form):
+def _r_hint_lut_yaqa(rot, h, form):
     from .yaqa_gpu import pack_lut_moe_yaqa_gpu  # imports this module
 
     if form.cd_iters is None:
         raise NotImplementedError("YAQA has no sweep-only form (--sweep-only): refused")
     return pack_lut_moe_yaqa_gpu(rot, h.H_in, h.H_out, H_out_lowrank=h.H_out_lowrank, group_size=form.group_size,
-                                 lut=_hint4_lut(form), damp=form.damp, damp_out=form.damp_out,
+                                 lut=_hint_lut(form), damp=form.damp, damp_out=form.damp_out,
                                  bf16_outer=form.bf16_outer, actorder=form.actorder, alphas=_gptq_alphas(form),
                                  cd_iters=form.cd_iters, row_block=form.row_block)
 
@@ -2070,16 +2335,17 @@ def _r_g16b_bank(rot, h, form):
 
 
 def _r_b128f_rows(rot, h, form):
-    return gptq_rows_b128f_gpu(rot, h, _hint4_lut(form), form.alphas, form.damp)
+    return gptq_rows_b128f_gpu(rot, h, _hint_lut(form), form.alphas, form.damp)
 
 
 _ROUNDERS = {
     **{("hint8", st, hf): _r_hint8_rtn for st in (False, True) for hf in ("none",)},
     **{("hint8", False, hf): _r_hint8_gptq for hf in ("blocks", "full")},
     **{("hint8", True, hf): _r_hint8_gptq for hf in ("blocks", "full", "blocks-per-expert", "full-per-expert")},
-    **{("hint4", False, hf): _r_hint4_2d for hf in ("none", "blocks", "full")},
-    **{("hint4", True, hf): _r_hint4_bank for hf in ("none", "blocks", "full", "blocks-per-expert", "full-per-expert")},
-    **{("hint4", True, hf): _r_hint4_yaqa for hf in ("yaqa-blocks", "yaqa-full")},
+    **{(fmt, False, hf): _r_hint_lut_2d for fmt in _HINT_FMT_BITS for hf in ("none", "blocks", "full")},
+    **{(fmt, True, hf): _r_hint_lut_bank for fmt in _HINT_FMT_BITS
+       for hf in ("none", "blocks", "full", "blocks-per-expert", "full-per-expert")},
+    **{(fmt, True, hf): _r_hint_lut_yaqa for fmt in _HINT_FMT_BITS for hf in ("yaqa-blocks", "yaqa-full")},
     **{("hint4-g16b", False, hf): _r_g16b_2d for hf in ("none", "blocks")},
     **{("hint4-g16b", True, hf): _r_g16b_bank for hf in ("none", "blocks", "blocks-per-expert")},
     ("hint4-b128f", False, "full"): _r_b128f_rows,

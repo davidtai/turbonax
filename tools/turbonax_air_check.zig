@@ -190,22 +190,29 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_moe_coop_stage1_direct_b256_splitw_bf16", 2 },
     .{ "nax_int8_moe_coop_stage1_hint4l_ko32_f2_b256_bf16", 4 },
     .{ "nax_int8_moe_coop_stage1_hint4l_ko64_f1_b256_bf16", 2 },
+    .{ "nax_int8_moe_coop_stage1_hint4v2_s16d16_ko32_f2_b256_bf16", 4 },
+    .{ "nax_int8_moe_coop_stage1_hint4v2_s16d16_ko64_f1_b256_bf16", 2 },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm32", 1 },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm64", 1 },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32", 1 },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64", 1 },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm32", 1 },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm64", 1 },
     // Prefill Dense Stage-1 SwiGLU+Quant (`L129`, `FUSED_MOE_MODE==18`) & Pre-allocated Coop
     // Stage-1 (`L367`, `FUSED_MOE_MODE==20`): verbatim-v1-matched MPP accumulators
     // (`BM=32, BN=256, NSG=8 -> CAP=32`).
     .{ "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512", 2 },
     .{ "nax_int8_moe_coop_stage1_pre_b256", 1 },
-    // Cold HINT4L MoE Stage-1 (`L167`, `HINT4_MOE_MODE==17`): verbatim-v1-matched
+    // Cold HINT4L / HINT4v2 MoE Stage-1 (`L167`, `HINT4_MOE_MODE==17`): verbatim-v1-matched
     // lane-0 store arrays (`ids_o[8]`, `v0_o[8]`, `v1_o[8]`, `src/hint4l/moe.metal:6699-6701`).
     .{ "nax_int8_hint4l_moe_s1_sorted_out_cold_bf16", 3 },
+    .{ "nax_int8_hint4v2_s16d16_moe_s1_sorted_out_cold_bf16", 3 },
     // Wave 11 Hot BF16 NAX MoE Stage-1 (`MODE 24`) & Stage-2 (`MODE 25`): verbatim-v1-matched
     // MPP accumulators (`acc0..acc3[8]`, `BM_STEP=16, BN=64, NSG=4 -> CAP=8`; `tok_r0..3` scalarized to 0 allocas).
     .{ "nax_int8_hint4l_moe_hot_s1_ws_bf16", 4 },
+    .{ "nax_int8_hint4v2_s16d16_moe_hot_s1_ws_bf16", 4 },
     .{ "nax_int8_hint4l_moe_hot_s2_ws_bf16", 4 },
+    .{ "nax_int8_hint4v2_s16d16_moe_hot_s2_ws_bf16", 4 },
     // L278 (`HINT4_MOE_MODE == 37`, `hint4l_moe_regdirect_s2_sorted`): verbatim v1 kernel body
     // (`acc[8]`, `acc0[8]`, `acc1[8]`) kept untouched for identical AIR/speed; KGDAG refactor in #189.
     .{ "nax_int8_hint4l_moe_regdirect_s2_sorted_bf16", 3 },
@@ -302,16 +309,22 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "nax_int8_moe_det5_build_table", " = alloca i32," },
     .{ "nax_int8_moe_det5_hash_build", " = alloca i32," },
     .{ "nax_int8_hint4l_moe_hot_s1_ws_bf16", " = alloca [8 x float]," },
+    .{ "nax_int8_hint4v2_s16d16_moe_hot_s1_ws_bf16", " = alloca [8 x float]," },
     .{ "nax_int8_hint4l_moe_hot_s2_ws_bf16", " = alloca [8 x float]," },
+    .{ "nax_int8_hint4v2_s16d16_moe_hot_s2_ws_bf16", " = alloca [8 x float]," },
     .{ "nax_int8_hint4l_moe_regdirect_s2_sorted_bf16", " = alloca [8 x float]," },
     .{ "nax_int8_moe_coop_stage1_direct_b256_bf16", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage1_direct_b256_splitw_bf16", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage1_hint4l_ko32_f2_b256_bf16", " = alloca [8 x float]," },
     .{ "nax_int8_moe_coop_stage1_hint4l_ko64_f1_b256_bf16", " = alloca [16 x float]," },
+    .{ "nax_int8_moe_coop_stage1_hint4v2_s16d16_ko32_f2_b256_bf16", " = alloca [8 x float]," },
+    .{ "nax_int8_moe_coop_stage1_hint4v2_s16d16_ko64_f1_b256_bf16", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm32", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm64", " = alloca [32 x float]," },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64", " = alloca [32 x float]," },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm32", " = alloca [16 x float]," },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm64", " = alloca [32 x float]," },
     .{ "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512", " = alloca [32 x float]," },
     .{ "hc_prefill_down_split_inj_f16", " = alloca [32 x float]," },
     .{ "hc_prefill_down_split_noinj_f16", " = alloca [32 x float]," },
@@ -1929,7 +1942,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_hc_affine_q8g64_pf_upmix_dir.metal",
         .file_mut = "air_hc_affine_q8g64_pf_upmix_mut.metal",
     },
-    // Proof 44: MoE Prefill Route Scan + Active-Tile Builder (`NaxBf16MoePrefillRouteScanTilesCore`).
+    // Proof 44: MoE Prefill Route Scan + Active-Tile Builder BM=64 (`NaxBf16MoePrefillRouteScanTilesCore`, verbatim main).
     .{
         .name = "nax_bf16_moe_prefill_route_scan_tiles",
         .filename = "nax_bf16_moe_prefill_route_scan_tiles_metal.metal",
@@ -1962,7 +1975,40 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_moe_pf_scan_dir.metal",
         .file_mut = "air_moe_pf_scan_mut.metal",
     },
-    // Proof 41: MoE Compact Active-Tile Q4-G64 Gate+Up SwiGLU (`NaxBf16MoeCompactQ4G64Core`).
+    // Proof 44b: MoE Prefill Route Scan + Active-Tile Builder BM=128 (`NaxBf16MoePrefillRouteScanTilesCore`).
+    .{
+        .name = "nax_bf16_moe_prefill_route_scan_tiles_bm128",
+        .filename = "nax_bf16_moe_prefill_route_scan_tiles_bm128_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_bf16_moe_prefill_route_scan_tiles_bm128(",
+        .gen_fn = "qs_fus__nax_bf16_moe_prefill_route_scan_tiles_bm128",
+        .dir_fn = "qs_direct__nax_bf16_moe_prefill_route_scan_tiles_bm128",
+        .direct_tail =
+        \\struct QsDirectMoeRouteScanTilesBm128Binding {
+        \\    typedef ::qs_hooks::NaxBf16MoeRouteScanTilesBm128Loader in_t;
+        \\    typedef ::qs_hooks::NaxBf16MoeRouteScanTilesStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_bf16_moe_prefill_route_scan_tiles_bm128(
+        \\    QS_BUF_IN(qs_u32, qs__op_counts, 0),
+        \\    QS_BUF_OUT(qs_u32, qs__op_offsets, 1),
+        \\    QS_BUF_OUT(qs_u32, qs__op_tiles, 2),
+        \\    QS_BUF_OUT(qs_u32, qs__op_tile_count, 3),
+        \\    QS_PARAM(::qs_gen__nax_bf16_moe_prefill_route_scan_tiles_bm128__metal::Params, qs__params, 4)
+        \\    QS_METAL_MIN_TIDX_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_bf16_moe_prefill_route_scan_tiles_bm128__metal::Bindings qs__b = { qs__op_counts, qs__op_offsets, qs__op_tiles, qs__op_tile_count };
+        \\    QS_SHARED(qs_u32, qs__tg_totals, 256u) __attribute__((aligned(16)));
+        \\    QS_SHARED(qs_u32, qs__tg_ntiles, 256u) __attribute__((aligned(16)));
+        \\    ::qs_cores::NaxBf16MoePrefillRouteScanTilesCore::template run<QsDirectMoeRouteScanTilesBm128Binding>(qs__b, qs__params, qs__tg_totals, qs__tg_ntiles QS_METAL_MIN_TIDX_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "Store::storeTileCount(b, total_tiles);",
+        .mut_replacement = "Store::storeTileCount(b, total_tiles + 1u);",
+        .file_gen = "air_moe_pf_scan128_gen.metal",
+        .file_dir = "air_moe_pf_scan128_dir.metal",
+        .file_mut = "air_moe_pf_scan128_mut.metal",
+    },
+    // Proof 41: MoE Compact Active-Tile Q4-G64 Gate+Up SwiGLU BM=64 (`NaxBf16MoeCompactQ4G64Core`, verbatim main).
     .{
         .name = "nax_bf16_moe_compact_q4_g64_gateup_swiglu",
         .filename = "nax_bf16_moe_compact_q4_g64_gateup_swiglu_metal.metal",
@@ -1999,7 +2045,44 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_moe_pf_gu_dir.metal",
         .file_mut = "air_moe_pf_gu_mut.metal",
     },
-    // Proof 42: MoE Compact Active-Tile Q4-G64 Down (`NaxBf16MoeCompactQ4G64Core`).
+    // Proof 41b: MoE Compact Active-Tile Q4-G64 Gate+Up SwiGLU BM=128 (`NaxBf16MoeCompactQ4G64Core`).
+    .{
+        .name = "nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128",
+        .filename = "nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128(",
+        .gen_fn = "qs_fus__nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128",
+        .dir_fn = "qs_direct__nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128",
+        .direct_tail =
+        \\struct QsDirectMoeCompactQ4GateUpBm128Binding {
+        \\    typedef ::qs_hooks::NaxBf16MoeCompactQ4GateUpSwigluBm128Loader in_t;
+        \\    typedef ::qs_hooks::NaxBf16MoeCompactQ4GateUpSwigluStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128(
+        \\    QS_BUF_IN(qs_bf16, qs__op_x, 0),
+        \\    QS_BUF_IN(qs_u32, qs__op_w_q, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_w_s, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_w_b, 3),
+        \\    QS_BUF_IN(qs_u32, qs__op_tiles, 4),
+        \\    QS_BUF_IN(qs_u32, qs__op_tile_count, 5),
+        \\    QS_BUF_IN(qs_u32, qs__op_row_map, 6),
+        \\    QS_BUF_IN(qs_bf16, qs__op_sigtab, 7),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_y, 8),
+        \\    QS_PARAM(::qs_gen__nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128__metal::Params, qs__params, 9)
+        \\    QS_METAL_MIN_TIDX_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128__metal::Bindings qs__b = { qs__op_x, qs__op_w_q, qs__op_w_s, qs__op_w_b, qs__op_tiles, qs__op_tile_count, qs__op_row_map, qs__op_sigtab, qs__op_y };
+        \\    QS_SHARED(qs_native_bf16, qs__tg_ws, 9216u) __attribute__((aligned(16)));
+        \\    ::qs_cores::NaxBf16MoeCompactQ4G64Core::template run<QsDirectMoeCompactQ4GateUpBm128Binding>(qs__b, qs__params, qs__tg_ws QS_METAL_MIN_TIDX_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "bfloat(a0 * bfloat(u4[0]))",
+        .mut_replacement = "bfloat(a0 * bfloat(u4[0]) + bfloat(1.0f))",
+        .file_gen = "air_moe_pf_gu128_gen.metal",
+        .file_dir = "air_moe_pf_gu128_dir.metal",
+        .file_mut = "air_moe_pf_gu128_mut.metal",
+    },
+    // Proof 42: MoE Compact Active-Tile Q4-G64 Down BM=64 (`NaxBf16MoeCompactQ4G64Core`, verbatim main).
     .{
         .name = "nax_bf16_moe_compact_q4_g64_down",
         .filename = "nax_bf16_moe_compact_q4_g64_down_metal.metal",
@@ -2033,6 +2116,41 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_gen = "air_moe_pf_dn_gen.metal",
         .file_dir = "air_moe_pf_dn_dir.metal",
         .file_mut = "air_moe_pf_dn_mut.metal",
+    },
+    // Proof 42b: MoE Compact Active-Tile Q4-G64 Down BM=128 (`NaxBf16MoeCompactQ4G64Core`).
+    .{
+        .name = "nax_bf16_moe_compact_q4_g64_down_bm128",
+        .filename = "nax_bf16_moe_compact_q4_g64_down_bm128_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_bf16_moe_compact_q4_g64_down_bm128(",
+        .gen_fn = "qs_fus__nax_bf16_moe_compact_q4_g64_down_bm128",
+        .dir_fn = "qs_direct__nax_bf16_moe_compact_q4_g64_down_bm128",
+        .direct_tail =
+        \\struct QsDirectMoeCompactQ4DownBm128Binding {
+        \\    typedef ::qs_hooks::NaxBf16MoeCompactQ4DownBm128Loader in_t;
+        \\    typedef ::qs_hooks::NaxBf16MoeCompactQ4DownStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_bf16_moe_compact_q4_g64_down_bm128(
+        \\    QS_BUF_IN(qs_bf16, qs__op_x, 0),
+        \\    QS_BUF_IN(qs_u32, qs__op_w_q, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_w_s, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_w_b, 3),
+        \\    QS_BUF_IN(qs_u32, qs__op_tiles, 4),
+        \\    QS_BUF_IN(qs_u32, qs__op_tile_count, 5),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_y, 6),
+        \\    QS_PARAM(::qs_gen__nax_bf16_moe_compact_q4_g64_down_bm128__metal::Params, qs__params, 7)
+        \\    QS_METAL_MIN_TIDX_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_bf16_moe_compact_q4_g64_down_bm128__metal::Bindings qs__b = { qs__op_x, qs__op_w_q, qs__op_w_s, qs__op_w_b, qs__op_tiles, qs__op_tile_count, qs__op_y };
+        \\    QS_SHARED(qs_native_bf16, qs__tg_ws, 9216u) __attribute__((aligned(16)));
+        \\    ::qs_cores::NaxBf16MoeCompactQ4G64Core::template run<QsDirectMoeCompactQ4DownBm128Binding>(qs__b, qs__params, qs__tg_ws QS_METAL_MIN_TIDX_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "bfloat(v0[0])",
+        .mut_replacement = "bfloat(v0[0] + 1.0f)",
+        .file_gen = "air_moe_pf_dn128_gen.metal",
+        .file_dir = "air_moe_pf_dn128_dir.metal",
+        .file_mut = "air_moe_pf_dn128_mut.metal",
     },
     // Proof 43: MoE Deterministic Gather-Reduce + Shared Gate (`NaxBf16MoeGatherReduceCore`).
     .{
@@ -3401,6 +3519,160 @@ fn runProof(
 }
 
 // ---------------------------------------------------------------------------
+// Phase 1b: 0-Byte Verbatim-Main Metal 4.0 AIR Proofs for MoE Prefill (>1024)
+// ---------------------------------------------------------------------------
+// Compares all 5 served kernels above 1,024 rows (hist, scan_tiles, scatter,
+// gateup_swiglu, down) directly against verbatim `main` (9dbc4e5b) generated
+// `.metal` sources — covering core, hooks, graph definitions, SMEM, signatures,
+// and codegen wrappers — plus a live mutant per kernel.
+
+const VerbatimMainAirProof = struct {
+    name: []const u8,
+    filename: []const u8,
+    fn_name: []const u8,
+    ref_body: []const u8,
+    expected_full_sha256: [64]u8,
+    mut_needle: []const u8,
+    mut_replacement: []const u8,
+    file_gen: []const u8,
+    file_ref: []const u8,
+    file_mut: []const u8,
+};
+
+const MAIN_9DBC4E5B_QS_KERNEL_PREFIX = @embedFile("air_refs/main_9dbc4e5b_qs_kernel_prefix.h");
+
+const MOE_BM64_VERBATIM_MAIN_PROOFS = [_]VerbatimMainAirProof{
+    .{
+        .name = "main_9dbc4e5b_verbatim_moe_route_hist",
+        .filename = "nax_bf16_moe_prefill_route_hist_metal.metal",
+        .fn_name = "qs_fus__nax_bf16_moe_prefill_route_hist",
+        .ref_body = @embedFile("air_refs/main_9dbc4e5b_nax_bf16_moe_prefill_route_hist.metal.inc"),
+        .expected_full_sha256 = "48bde0883c47e8ceabd738c6a9d974c77b502f6cfc8bafd289564d42f854aca6".*,
+        .mut_needle = "Store::storeCount(b, block * E + lane, c);",
+        .mut_replacement = "Store::storeCount(b, block * E + lane, c + 1u);",
+        .file_gen = "air_moe_main_hist_gen.metal",
+        .file_ref = "air_moe_main_hist_ref.metal",
+        .file_mut = "air_moe_main_hist_mut.metal",
+    },
+    .{
+        .name = "main_9dbc4e5b_verbatim_moe_route_scan_tiles_bm64",
+        .filename = "nax_bf16_moe_prefill_route_scan_tiles_metal.metal",
+        .fn_name = "qs_fus__nax_bf16_moe_prefill_route_scan_tiles",
+        .ref_body = @embedFile("air_refs/main_9dbc4e5b_nax_bf16_moe_prefill_route_scan_tiles.metal.inc"),
+        .expected_full_sha256 = "8b364984427eafbce0e2866c4fecebcbf4028f5fe8a2ce6e9d4c4b5b5b5d753c".*,
+        .mut_needle = "Store::storeTileCount(b, total_tiles);",
+        .mut_replacement = "Store::storeTileCount(b, total_tiles + 1u);",
+        .file_gen = "air_moe_main_scan64_gen.metal",
+        .file_ref = "air_moe_main_scan64_ref.metal",
+        .file_mut = "air_moe_main_scan64_mut.metal",
+    },
+    .{
+        .name = "main_9dbc4e5b_verbatim_moe_route_scatter",
+        .filename = "nax_bf16_moe_prefill_route_scatter_metal.metal",
+        .fn_name = "qs_fus__nax_bf16_moe_prefill_route_scatter",
+        .ref_body = @embedFile("air_refs/main_9dbc4e5b_nax_bf16_moe_prefill_route_scatter.metal.inc"),
+        .expected_full_sha256 = "1ff6be76dcc0143771c52dd230a0b0bcb5590e33a19ccadc97575c9d5a05aab9".*,
+        .mut_needle = "Store::storePair(b, i, pos, i / topk);",
+        .mut_replacement = "Store::storePair(b, i, pos + 1u, i / topk);",
+        .file_gen = "air_moe_main_scat_gen.metal",
+        .file_ref = "air_moe_main_scat_ref.metal",
+        .file_mut = "air_moe_main_scat_mut.metal",
+    },
+    .{
+        .name = "main_9dbc4e5b_verbatim_moe_compact_gateup_swiglu_bm64",
+        .filename = "nax_bf16_moe_compact_q4_g64_gateup_swiglu_metal.metal",
+        .fn_name = "qs_fus__nax_bf16_moe_compact_q4_g64_gateup_swiglu",
+        .ref_body = @embedFile("air_refs/main_9dbc4e5b_nax_bf16_moe_compact_q4_g64_gateup_swiglu.metal.inc"),
+        .expected_full_sha256 = "89041d4cde342fc6af009ed9a8b8ed5681848e38f4fc3a79d88a348aa5c6105f".*,
+        .mut_needle = "bfloat(a0 * bfloat(u4[0]))",
+        .mut_replacement = "bfloat(a0 * bfloat(u4[0]) + bfloat(1.0f))",
+        .file_gen = "air_moe_main_gu64_gen.metal",
+        .file_ref = "air_moe_main_gu64_ref.metal",
+        .file_mut = "air_moe_main_gu64_mut.metal",
+    },
+    .{
+        .name = "main_9dbc4e5b_verbatim_moe_compact_down_bm64",
+        .filename = "nax_bf16_moe_compact_q4_g64_down_metal.metal",
+        .fn_name = "qs_fus__nax_bf16_moe_compact_q4_g64_down",
+        .ref_body = @embedFile("air_refs/main_9dbc4e5b_nax_bf16_moe_compact_q4_g64_down.metal.inc"),
+        .expected_full_sha256 = "5cbd230fa4c08a9b284e1012f8051423a16869c5746e4af188e6d5c956d91c58".*,
+        .mut_needle = "bfloat(v0[0])",
+        .mut_replacement = "bfloat(v0[0] + 1.0f)",
+        .file_gen = "air_moe_main_dn64_gen.metal",
+        .file_ref = "air_moe_main_dn64_ref.metal",
+        .file_mut = "air_moe_main_dn64_mut.metal",
+    },
+};
+
+fn buildVerbatimMainMetal(allocator: std.mem.Allocator, ref_body: []const u8) ![]u8 {
+    return std.mem.concat(allocator, u8, &.{ MAIN_9DBC4E5B_QS_KERNEL_PREFIX, ref_body });
+}
+
+fn runVerbatimMainAirProof(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cwd: std.Io.Dir,
+    tc: MetalToolchain,
+    generated_dir: []const u8,
+    work_dir: []const u8,
+    proof: VerbatimMainAirProof,
+) !void {
+    const src_path = try std.fs.path.join(allocator, &.{ generated_dir, proof.filename });
+    defer allocator.free(src_path);
+
+    const src = cwd.readFileAlloc(io, src_path, allocator, .limited(MAX_SRC_BYTES)) catch |err| {
+        std.debug.print(
+            "[turbonax-air-check] FAIL ({s}): cannot read generated shader '{s}': {s}\n",
+            .{ proof.name, src_path, @errorName(err) },
+        );
+        return err;
+    };
+    defer allocator.free(src);
+
+    const ref_src = try buildVerbatimMainMetal(allocator, proof.ref_body);
+    defer allocator.free(ref_src);
+
+    if (std.mem.indexOf(u8, proof.ref_body, proof.mut_needle) == null) {
+        std.debug.print(
+            "[turbonax-air-check] FAIL ({s}): missing mutant anchor '{s}' in embedded main generated .metal\n",
+            .{ proof.name, proof.mut_needle },
+        );
+        return error.MissingMutantAnchor;
+    }
+    const mut_body = try std.mem.replaceOwned(u8, allocator, proof.ref_body, proof.mut_needle, proof.mut_replacement);
+    defer allocator.free(mut_body);
+    const mut_src = try buildVerbatimMainMetal(allocator, mut_body);
+    defer allocator.free(mut_src);
+
+    const p_gen = try std.fs.path.join(allocator, &.{ work_dir, proof.file_gen });
+    defer allocator.free(p_gen);
+    const p_ref = try std.fs.path.join(allocator, &.{ work_dir, proof.file_ref });
+    defer allocator.free(p_ref);
+    const p_mut = try std.fs.path.join(allocator, &.{ work_dir, proof.file_mut });
+    defer allocator.free(p_mut);
+
+    try cwd.writeFile(io, .{ .sub_path = p_gen, .data = src });
+    try cwd.writeFile(io, .{ .sub_path = p_ref, .data = ref_src });
+    try cwd.writeFile(io, .{ .sub_path = p_mut, .data = mut_src });
+
+    var out_g = try compileMetal4TextAirStdout(allocator, io, tc, p_gen, .mlx_safe, false, false, false);
+    defer out_g.deinit(allocator);
+    var out_r = try compileMetal4TextAirStdout(allocator, io, tc, p_ref, .mlx_safe, false, false, false);
+    defer out_r.deinit(allocator);
+    var out_m = try compileMetal4TextAirStdout(allocator, io, tc, p_mut, .mlx_safe, false, false, false);
+    defer out_m.deinit(allocator);
+
+    const ng = try extractNormalizedFnAndAttrsIr(allocator, out_g.stdout, proof.fn_name);
+    defer allocator.free(ng);
+    const nr = try extractNormalizedFnAndAttrsIr(allocator, out_r.stdout, proof.fn_name);
+    defer allocator.free(nr);
+    const nm = try extractNormalizedFnAndAttrsIr(allocator, out_m.stdout, proof.fn_name);
+    defer allocator.free(nm);
+
+    try checkPairAndMutant(proof.name, ng, nr, nm);
+}
+
+// ---------------------------------------------------------------------------
 // Phase 2: Parallel All-Shader Metal 4.0 AIR Lint
 // ---------------------------------------------------------------------------
 
@@ -3529,6 +3801,11 @@ fn lintWorkerCaptured(ctx: *ParallelLintCtx) void {
             ctx.outcomes[idx] = outcome;
             continue;
         };
+        checkDecodeScaleShiftSafeMathFile(ctx.allocator, ctx.io, src_path, spec.math_mode, ir_stdout) catch |err| {
+            outcome.err = err;
+            ctx.outcomes[idx] = outcome;
+            continue;
+        };
         fn_const_check.checkShader(ctx.allocator, ctx.io, src_path, ir_stdout) catch |err| {
             outcome.err = err;
         };
@@ -3653,6 +3930,14 @@ fn runAllShaderAirLint(
                 error.FastMathLeakInPreciseShader => std.debug.print(
                     "[turbonax-air-check] FAIL ({s}, {s}): fast-math op leaked into precise/safe shader (fp_fast={d}, first: {s})\n",
                     .{ spec.id, spec.math_mode.name(), outcome.diag.metrics.fp_fast, outcome.diag.detail() },
+                ),
+                error.DecodeScaleShiftRequiresSafeMath => std.debug.print(
+                    "[turbonax-air-check] FAIL ({s}, {s}): shader calling decode8_scale_shift/decode16_scale_shift/decode8_scale_shift_bf16_u4 must compile without fast math (.mlx_safe or .precise)\n",
+                    .{ spec.id, spec.math_mode.name() },
+                ),
+                error.DecodeScaleShiftZeroAddEliminated => std.debug.print(
+                    "[turbonax-air-check] FAIL ({s}, {s}): active Hint4v2 decode8_scale_shift shader lost its +0.0f canonicalization (fadd <4 x float> ..., zeroinitializer) in LLVM AIR\n",
+                    .{ spec.id, spec.math_mode.name() },
                 ),
                 error.FastMathMissingInFastShader => std.debug.print(
                     "[turbonax-air-check] FAIL ({s}, {s}): .fast shader emitted fp_fast=0 with fp_nonfast={d}\n",
@@ -4106,9 +4391,14 @@ pub fn main(init: std.process.Init) !void {
     defer maybe_tc.?.deinit(allocator);
     const tc = maybe_tc.?;
 
-    // Phase 1: 3 byte-for-byte DAG == direct + +1.0f mutant proofs.
+    // Phase 1: byte-for-byte DAG == direct + mutant proofs.
     for (TURBONAX_AIR_PROOFS) |proof| {
         try runProof(allocator, io, cwd, tc, gen_dir, work_dir, proof);
+    }
+
+    // Phase 1b: 0-byte verbatim-main (9dbc4e5b) Metal 4.0 AIR proofs for MoE prefill BM=64 (>1024 rows).
+    for (MOE_BM64_VERBATIM_MAIN_PROOFS) |vproof| {
+        try runVerbatimMainAirProof(allocator, io, cwd, tc, gen_dir, work_dir, vproof);
     }
 
     // Phase 2: Parallel all-shader Metal 4.0 AIR lint across every shader in turbonax_fusion_generated.zig.
@@ -4809,4 +5099,129 @@ test "turbonax-air-check: refuses hand-written qs_is_nonfinite_f32 in QsSplitAtt
         error.HandWrittenSplitAttnNonfiniteCheck,
         runNonFiniteSourceLint(a, io, cwd, tmp_path, &empty_allow, true, true),
     );
+}
+
+const DECODE_SCALE_SHIFT_HDR_BEGIN = "#ifndef TNX_HINT4V2_HALFBITS_DECODE_QKH_HPP";
+const DECODE_SCALE_SHIFT_HDR_END = "#endif // TNX_HINT4V2_HALFBITS_DECODE_QKH_HPP";
+const DECODE_SCALE_SHIFT_CALLS = [_][]const u8{
+    "decode8_scale_shift(",
+    "decode16_scale_shift(",
+    "decode8_scale_shift_bf16_u4(",
+};
+
+fn sliceContainsAny(haystack: []const u8, needles: []const []const u8) bool {
+    for (needles) |needle| {
+        if (std.mem.indexOf(u8, haystack, needle) != null) return true;
+    }
+    return false;
+}
+
+/// True when `msl` calls `decode8_scale_shift` (or its `decode16_scale_shift` /
+/// `decode8_scale_shift_bf16_u4` wrappers) outside the `hint4v2_halfbits_decode.qkh.hpp`
+/// header definition block.
+fn mslCallsDecodeScaleShift(msl: []const u8) bool {
+    if (std.mem.indexOf(u8, msl, DECODE_SCALE_SHIFT_HDR_BEGIN)) |hdr_start| {
+        if (std.mem.indexOfPos(u8, msl, hdr_start, DECODE_SCALE_SHIFT_HDR_END)) |hdr_end| {
+            const after = hdr_end + DECODE_SCALE_SHIFT_HDR_END.len;
+            return sliceContainsAny(msl[0..hdr_start], &DECODE_SCALE_SHIFT_CALLS) or
+                sliceContainsAny(msl[after..], &DECODE_SCALE_SHIFT_CALLS);
+        }
+    }
+    return sliceContainsAny(msl, &DECODE_SCALE_SHIFT_CALLS);
+}
+
+/// True when the generated `namespace qs_gen__` binding block instantiates a `Hint4v2` hook.
+fn mslInstantiatesHint4v2(msl: []const u8) bool {
+    const gen_idx = std.mem.indexOf(u8, msl, "namespace qs_gen__") orelse return false;
+    return std.mem.indexOf(u8, msl[gen_idx..], "Hint4v2") != null;
+}
+
+fn irHasZeroCanonicalFadd(ir: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, ir, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, "fadd <4 x float> ") != null and
+            std.mem.indexOf(u8, line, ", zeroinitializer") != null)
+            return true;
+    }
+    return false;
+}
+
+/// Enforces that every shader referencing `decode8_scale_shift` (which relies on
+/// `(-0.0f) + (+0.0f) == +0.0f`) compiles without fast math (`.mlx_safe` or `.precise`),
+/// and that every active `Hint4v2` caller preserves `fadd <4 x float> ..., zeroinitializer` in AIR.
+fn checkDecodeScaleShiftSafeMath(msl: []const u8, math_mode: MathMode, ir: []const u8) !void {
+    if (!mslCallsDecodeScaleShift(msl)) return;
+    if (math_mode != .mlx_safe and math_mode != .precise) {
+        return error.DecodeScaleShiftRequiresSafeMath;
+    }
+    if (mslInstantiatesHint4v2(msl) and !irHasZeroCanonicalFadd(ir)) {
+        return error.DecodeScaleShiftZeroAddEliminated;
+    }
+}
+
+fn checkDecodeScaleShiftSafeMathFile(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    src_path: []const u8,
+    math_mode: MathMode,
+    ir: []const u8,
+) !void {
+    const msl = try std.Io.Dir.cwd().readFileAlloc(io, src_path, allocator, .limited(MAX_SRC_BYTES));
+    defer allocator.free(msl);
+    try checkDecodeScaleShiftSafeMath(msl, math_mode, ir);
+}
+
+test "turbonax-air-check: decode8_scale_shift requires safe math mode and preserves +0.0f fadd" {
+    const hdr_only_msl =
+        \\#ifndef TNX_HINT4V2_HALFBITS_DECODE_QKH_HPP
+        \\static void decode8_scale_shift(uint w, float s, float d, float4& wa, float4& wb) { wa += 0.0f; }
+        \\#endif // TNX_HINT4V2_HALFBITS_DECODE_QKH_HPP
+        \\void other_kernel() { decode8_scale_shift_raw(w, s, d, wa, wb); }
+        \\namespace qs_gen__demo { using L = Hint4v2UnpackG16Core; }
+    ;
+    // Header definition alone + _raw caller is allowed in any math mode without fadd zeroinitializer.
+    try checkDecodeScaleShiftSafeMath(hdr_only_msl, .fast, "define void @k() { ret void }");
+
+    const active_msl =
+        \\#ifndef TNX_HINT4V2_HALFBITS_DECODE_QKH_HPP
+        \\static void decode8_scale_shift(uint w, float s, float d, float4& wa, float4& wb) { wa += 0.0f; }
+        \\#endif // TNX_HINT4V2_HALFBITS_DECODE_QKH_HPP
+        \\void loader() { HalfBitsDecode::decode16_scale_shift(pw, s, d, w0, w1, w2, w3); }
+        \\namespace qs_gen__demo { using L = Hint4v2ColdS1Loader; }
+    ;
+    const good_ir = "  %12 = fadd <4 x float> %11, zeroinitializer\n";
+    const bad_ir = "  %12 = fmul <4 x float> %11, %10\n";
+
+    // Safe math mode + preserved fadd passes.
+    try checkDecodeScaleShiftSafeMath(active_msl, .mlx_safe, good_ir);
+    try checkDecodeScaleShiftSafeMath(active_msl, .precise, good_ir);
+
+    // Fast/relaxed math modes fail closed even if IR contains fadd.
+    try std.testing.expectError(error.DecodeScaleShiftRequiresSafeMath, checkDecodeScaleShiftSafeMath(active_msl, .fast, good_ir));
+    try std.testing.expectError(error.DecodeScaleShiftRequiresSafeMath, checkDecodeScaleShiftSafeMath(active_msl, .relaxed, good_ir));
+
+    // Eliminated +0.0f fadd in active Hint4v2 caller fails closed.
+    try std.testing.expectError(error.DecodeScaleShiftZeroAddEliminated, checkDecodeScaleShiftSafeMath(active_msl, .mlx_safe, bad_ir));
+
+    // Sibling non-Hint4v2 graph that includes the same header still requires safe math mode,
+    // without requiring a dead +0.0f fadd in its AIR.
+    const sibling_msl =
+        \\void loader() { HalfBitsDecode::decode8_scale_shift_bf16_u4(w, s, d); }
+        \\namespace qs_gen__demo { using L = Hint4lHotS1Loader; }
+    ;
+    try checkDecodeScaleShiftSafeMath(sibling_msl, .mlx_safe, bad_ir);
+    try std.testing.expectError(error.DecodeScaleShiftRequiresSafeMath, checkDecodeScaleShiftSafeMath(sibling_msl, .fast, bad_ir));
+}
+
+test "turbonax-air-check: verbatim main 9dbc4e5b generated .metal references match pinned SHA-256s" {
+    const a = std.testing.allocator;
+    for (MOE_BM64_VERBATIM_MAIN_PROOFS) |proof| {
+        const full = try buildVerbatimMainMetal(a, proof.ref_body);
+        defer a.free(full);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(full, &digest, .{});
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        try std.testing.expectEqualStrings(&proof.expected_full_sha256, &hex);
+        try std.testing.expect(std.mem.indexOf(u8, proof.ref_body, proof.mut_needle) != null);
+    }
 }
