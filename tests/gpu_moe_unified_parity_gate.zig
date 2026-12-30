@@ -2646,6 +2646,8 @@ test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HI
 
     const ref_out = try std.testing.allocator.alloc(u16, M_MAX_T * H_DIM);
     defer std.testing.allocator.free(ref_out);
+    const ref_act_r01 = try std.testing.allocator.alloc(u16, 2 * (TOPK * INTER_T + NS_T));
+    defer std.testing.allocator.free(ref_act_r01);
     const ref_gate = try std.testing.allocator.alloc(u16, M_MAX_T);
     defer std.testing.allocator.free(ref_gate);
     const cpu_routed = try std.testing.allocator.alloc(f64, TOPK * INTER_T);
@@ -2786,6 +2788,9 @@ test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HI
                 ref_gate[r] = oq_as[TOPK * INTER_T + NS_T];
                 @memcpy(ref_out[r * H_DIM ..][0..H_DIM], out_oq_ref.hostSlice(u16).?);
             } else {
+                if (r < 2 and isHint4M8(pk)) {
+                    @memcpy(ref_act_r01[r * (TOPK * INTER_T + NS_T) ..][0 .. TOPK * INTER_T + NS_T], dec.act.payload()[0 .. TOPK * INTER_T + NS_T]);
+                }
                 @memcpy(ref_out[r * H_DIM ..][0..H_DIM], dec.out.payload());
             }
         }
@@ -2807,6 +2812,9 @@ test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HI
                 else => unreachable,
             };
             for ([_]usize{ 0, 1 }) |r| {
+                const act_row = ref_act_r01[r * (TOPK * INTER_T + NS_T) ..][0 .. TOPK * INTER_T + NS_T];
+                const act_routed = act_row[0 .. TOPK * INTER_T];
+                const act_shared = act_row[TOPK * INTER_T ..][0..NS_T];
                 cpuHint4lMoe1RowRef(
                     pk,
                     INTER_T,
@@ -2829,7 +2837,30 @@ test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HI
                     cpu_shared,
                     cpu_out,
                 );
-                try verifyBf16AgainstF64Oracle(ref_out[r * H_DIM ..][0..H_DIM], cpu_out, 2, 5e-3, 5e-4, "ns_ne_inter_cpu_s2_out");
+                // Check S1 against f64 on its own, then feed GPU's S1 output bits into exact-order
+                // f32 S2 reference (0 ULP), avoiding S1-rounding amplification in near-zero S2 sums.
+                try verifyBf16AgainstF64Oracle(act_routed, cpu_routed, 1, 1e-3, 1e-4, "ns_ne_inter_cpu_s1_routed");
+                try verifyBf16AgainstF64Oracle(act_shared, cpu_shared, 1, 1e-3, 1e-4, "ns_ne_inter_cpu_s1_shared");
+                var want_s2: [H_DIM]u16 = undefined;
+                for (0..H_DIM) |col| {
+                    want_s2[col] = cpuHint4v2S2ExactOrderBf16(
+                        pk,
+                        INTER_T,
+                        NS_T,
+                        act_routed,
+                        act_shared,
+                        inds_all.hostSlice(u32).?[r * TOPK ..][0..TOPK],
+                        scores_all.hostSlice(u16).?[r * TOPK ..][0..TOPK],
+                        gate_all.hostSlice(u16).?[r],
+                        w_dn_ref,
+                        h4_m8_ms_dn.hostSlice(u8).?,
+                        h4_ws_dn.hostSlice(f32).?,
+                        w_sdn.hostSlice(i8).?,
+                        ws_sdn.hostSlice(f32).?,
+                        col,
+                    );
+                }
+                try std.testing.expectEqual(@as(usize, 0), countDiffsU16(&want_s2, ref_out[r * H_DIM ..][0..H_DIM], "ns_ne_inter_exact_s2_out"));
             }
         }
 
@@ -3577,6 +3608,8 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, HINT4v2, HI
                 for (0..H_DIM) |col| {
                     const want_bf = cpuHint4v2S2ExactOrderBf16(
                         pk,
+                        INTER,
+                        NS_DIM,
                         act_s[0 .. TOPK * INTER],
                         act_s[TOPK * INTER ..][0..NS_DIM],
                         inds_row,
@@ -6048,6 +6081,8 @@ fn cpuHint4v2S2Dot16LtrF32(
 
 fn cpuHint4v2S2ExactOrderBf16(
     pack: moe_u.Pack,
+    inter: usize,
+    ns: usize,
     act_routed: []const u16,
     act_shared: []const u16,
     inds_row: []const u32,
@@ -6060,40 +6095,52 @@ fn cpuHint4v2S2ExactOrderBf16(
     ws_sdn: []const f32,
     col: usize,
 ) u16 {
-    const rb = packWeightBytesPerRow(pack, INTER);
+    const nb_i = inter / 256;
+    const nb_s = ns / 256;
+    const rb = packWeightBytesPerRow(pack, inter);
     var lane_acc: [32]f32 = @splat(0.0);
     var sh_lane: [32]f32 = @splat(0.0);
     for (0..32) |lane| {
         const half_sg = lane >> 4;
         const sub = lane & 15;
-        const k0 = half_sg * 256 + sub * 16;
-        var sd4: [4]f32 = undefined;
-        for (0..4) |q| {
-            var s: f32 = 0.0;
-            for (0..4) |j| {
-                const k = k0 + q * 4 + j;
-                const wv: f32 = @floatFromInt(w_sdn[col * NS_DIM + k]);
-                const xv: f32 = qs.bf16ToF32(act_shared[k]);
-                s = @mulAdd(f32, wv, xv, s);
+        var sh_acc: f32 = 0.0;
+        var g_s = half_sg;
+        while (g_s < nb_s) : (g_s += 2) {
+            const k0_s = g_s * 256 + sub * 16;
+            var sd4: [4]f32 = undefined;
+            for (0..4) |q| {
+                var s: f32 = 0.0;
+                for (0..4) |j| {
+                    const k = k0_s + q * 4 + j;
+                    const wv: f32 = @floatFromInt(w_sdn[col * ns + k]);
+                    const xv: f32 = qs.bf16ToF32(act_shared[k]);
+                    s = @mulAdd(f32, wv, xv, s);
+                }
+                sd4[q] = s;
             }
-            sd4[q] = s;
+            sh_acc = @mulAdd(f32, ((sd4[0] + sd4[1]) + sd4[2]) + sd4[3], ws_sdn[g_s * H_DIM + col], sh_acc);
         }
-        sh_lane[lane] = (((sd4[0] + sd4[1]) + sd4[2]) + sd4[3]) * ws_sdn[half_sg * H_DIM + col];
+        sh_lane[lane] = sh_acc;
 
         var tok_acc: f32 = 0.0;
         for (0..TOPK) |t| {
             const ex: usize = inds_row[t];
             if (ex >= E_TEST) continue;
             const row = ex * H_DIM + col;
-            const sel: usize = ms_dn[row * (INTER / 16) + half_sg * 16 + sub];
-            const d16 = cpuHint4v2S2Dot16LtrF32(
-                pack,
-                act_routed[t * INTER ..][0..INTER],
-                w_dn[row * rb ..][0..rb],
-                sel,
-                k0,
-            );
-            const expert_acc = @mulAdd(f32, d16, ws_dn[row * NB_I + half_sg], 0.0);
+            var expert_acc: f32 = 0.0;
+            var g_i = half_sg;
+            while (g_i < nb_i) : (g_i += 2) {
+                const k0_i = g_i * 256 + sub * 16;
+                const sel: usize = ms_dn[row * (inter / 16) + g_i * 16 + sub];
+                const d16 = cpuHint4v2S2Dot16LtrF32(
+                    pack,
+                    act_routed[t * inter ..][0..inter],
+                    w_dn[row * rb ..][0..rb],
+                    sel,
+                    k0_i,
+                );
+                expert_acc = @mulAdd(f32, d16, ws_dn[row * nb_i + g_i], expert_acc);
+            }
             tok_acc = @mulAdd(f32, expert_acc, qs.bf16ToF32(scores_row[t]), tok_acc);
         }
         lane_acc[lane] = tok_acc;
