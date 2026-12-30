@@ -43,6 +43,8 @@ fn TreeApi(comptime nax: type) type {
         fn promptFmt(pack: PackId) hyb.HintPromptFormat {
             return switch (pack) {
                 .hint8, .hint6 => .hint4v2_s16d16,
+                .hint8e5 => .hint5v2_s16d16,
+                .hint8e6 => .hint6v2_s16d16,
                 .hint5 => .hint3v2_s16d16,
                 .hint4 => .hint2v2_g8m5,
             };

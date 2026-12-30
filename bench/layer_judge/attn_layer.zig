@@ -93,7 +93,7 @@ fn TreeApi(comptime hc: type, comptime qsa: type, comptime quant: type, comptime
     return struct {
         fn hcQuant(pack: PackId) hc.HcQuant {
             return switch (pack) {
-                .hint8 => .hint8,
+                .hint8, .hint8e5, .hint8e6 => .hint8,
                 .hint6 => .hint6v2,
                 .hint5 => .hint5v2,
                 .hint4 => .hint4v2,
@@ -102,7 +102,7 @@ fn TreeApi(comptime hc: type, comptime qsa: type, comptime quant: type, comptime
 
         fn trunkHintFmt(pack: PackId) ?nax.HintPromptFormat {
             return switch (pack) {
-                .hint8 => null,
+                .hint8, .hint8e5, .hint8e6 => null,
                 .hint6 => .hint6v2_s16d16,
                 .hint5 => .hint5v2_s16d16,
                 .hint4 => .hint4v2_s16d16,
@@ -112,6 +112,8 @@ fn TreeApi(comptime hc: type, comptime qsa: type, comptime quant: type, comptime
         fn moePack(pack: PackId) nax.MoeUnifiedPack {
             return switch (pack) {
                 .hint8, .hint6 => .hint4v2_s16d16,
+                .hint8e5 => .hint5v2_s16d16,
+                .hint8e6 => .hint6v2_s16d16,
                 .hint5 => .hint3v2_s16d16,
                 .hint4 => .hint2v2_g8m5,
             };
@@ -119,7 +121,7 @@ fn TreeApi(comptime hc: type, comptime qsa: type, comptime quant: type, comptime
 
         fn hcL1Bundle(pack: PackId) qs.KernelBundle {
             const idx: usize = switch (pack) {
-                .hint8 => 3,
+                .hint8, .hint8e5, .hint8e6 => 3,
                 .hint4 => 11,
                 .hint5 => 15,
                 .hint6 => 19,
@@ -134,7 +136,7 @@ fn TreeApi(comptime hc: type, comptime qsa: type, comptime quant: type, comptime
 
         fn gemvBundle(pack: PackId) qs.KernelBundle {
             return switch (pack) {
-                .hint8 => pc.findBundleByFn(nax.dispatch.allServedBundles(), "qs_fus__nax_int8_gemv_i8_b256f_m1_bf16"),
+                .hint8, .hint8e5, .hint8e6 => pc.findBundleByFn(nax.dispatch.allServedBundles(), "qs_fus__nax_int8_gemv_i8_b256f_m1_bf16"),
                 .hint6 => pc.findBundleByFn(nax.dispatch.allServedHintGemvBundles(), "qs_fus__nax_int8_gemv_hint6v2_b256f_m1_bf16"),
                 .hint5 => pc.findBundleByFn(nax.dispatch.allServedHintGemvBundles(), "qs_fus__nax_int8_gemv_hint5v2_b256f_m1_bf16"),
                 .hint4 => pc.findBundleByFn(nax.dispatch.allServedHintGemvBundles(), "qs_fus__nax_int8_gemv_hint4v2_b256f_m1_bf16"),
@@ -168,6 +170,8 @@ fn TreeApi(comptime hc: type, comptime qsa: type, comptime quant: type, comptime
         fn moeS1Bundle(pack: PackId) qs.KernelBundle {
             const name: []const u8 = switch (pack) {
                 .hint8 => "qs_fus__nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_bf16",
+                .hint8e5 => "qs_fus__nax_int8_moe_unified_decode_s1_router_hint5v2_s16d16_bf16",
+                .hint8e6 => "qs_fus__nax_int8_moe_unified_decode_s1_router_hint6v2_s16d16_bf16",
                 .hint6 => "qs_fus__nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_sh_hint6v2_bf16",
                 .hint5 => "qs_fus__nax_int8_moe_unified_decode_s1_router_hint3v2_s16d16_sh_hint5v2_bf16",
                 .hint4 => "qs_fus__nax_int8_moe_unified_decode_s1_router_hint2v2_g8m5_sh_hint4v2_bf16",
@@ -179,9 +183,10 @@ fn TreeApi(comptime hc: type, comptime qsa: type, comptime quant: type, comptime
             return pc.findBundleByFn(nax.moeUnifiedAllServedBundles(), "qs_fus__nax_int8_moe_unified_mid_fwht256_bf16");
         }
 
-        fn packedS2MidName(pack: PackId) []const u8 {
+        fn packedS2MidName(pack: PackId) ?[]const u8 {
             return switch (pack) {
                 .hint8 => "qs_fus__nax_int8_moe_unified_decode_s2_mid_hint4v2_s16d16_bf16",
+                .hint8e5, .hint8e6 => null,
                 .hint6 => "qs_fus__nax_int8_moe_unified_decode_s2_mid_hint4v2_s16d16_sh_hint6v2_bf16",
                 .hint5 => "qs_fus__nax_int8_moe_unified_decode_s2_mid_hint3v2_s16d16_sh_hint5v2_bf16",
                 .hint4 => "qs_fus__nax_int8_moe_unified_decode_s2_mid_hint2v2_g8m5_sh_hint4v2_bf16",
@@ -190,15 +195,20 @@ fn TreeApi(comptime hc: type, comptime qsa: type, comptime quant: type, comptime
 
         fn supportsMidInS2(pack: PackId) bool {
             if (pack == .hint8) return true;
-            return pc.findBundleByFnOpt(nax.moeUnifiedAllServedBundles(), packedS2MidName(pack)) != null;
+            const nm = packedS2MidName(pack) orelse return false;
+            return pc.findBundleByFnOpt(nax.moeUnifiedAllServedBundles(), nm) != null;
         }
 
         fn moeS2BundleFor(pack: PackId, use_mid_in_s2: bool) qs.KernelBundle {
             if (use_mid_in_s2) {
-                if (pc.findBundleByFnOpt(nax.moeUnifiedAllServedBundles(), packedS2MidName(pack))) |b| return b;
+                if (packedS2MidName(pack)) |nm| {
+                    if (pc.findBundleByFnOpt(nax.moeUnifiedAllServedBundles(), nm)) |b| return b;
+                }
             }
             const name: []const u8 = switch (pack) {
                 .hint8 => "qs_fus__nax_int8_moe_unified_decode_s2_hint4v2_s16d16_bf16",
+                .hint8e5 => "qs_fus__nax_int8_moe_unified_decode_s2_hint5v2_s16d16_bf16",
+                .hint8e6 => "qs_fus__nax_int8_moe_unified_decode_s2_hint6v2_s16d16_bf16",
                 .hint6 => "qs_fus__nax_int8_moe_unified_decode_s2_hint4v2_s16d16_sh_hint6v2_bf16",
                 .hint5 => "qs_fus__nax_int8_moe_unified_decode_s2_hint3v2_s16d16_sh_hint5v2_bf16",
                 .hint4 => "qs_fus__nax_int8_moe_unified_decode_s2_hint2v2_g8m5_sh_hint4v2_bf16",
@@ -215,7 +225,7 @@ fn TreeApi(comptime hc: type, comptime qsa: type, comptime quant: type, comptime
         }
 
         fn fcGemv(pack: PackId, n_dim: u32, k_dim: u32) !qs.FnConstants {
-            return if (pack == .hint8)
+            return if (pack.isHint8Trunk())
                 nax.buildGemvFnConstants(n_dim, k_dim)
             else
                 nax.buildHintGemvFnConstants(n_dim, k_dim);
@@ -370,7 +380,7 @@ fn TreeApi(comptime hc: type, comptime qsa: type, comptime quant: type, comptime
 
         fn encodeGemvWithPso(enc: *qs.Encoder, pso: qs.Pipeline, fc: *const qs.FnConstants, pack: PackId, x: qs.Tensor, w_q: qs.Tensor, w_ms: ?qs.Tensor, w_s: qs.Tensor, y_out: qs.Tensor) !void {
             const d = nax.dispatch;
-            if (pack == .hint8) {
+            if (pack.isHint8Trunk()) {
                 const facts: qs.op_contract.Facts(d.GemvArg) = .init(.{
                     .x_in = x.facts(),
                     .w_q = w_q.facts(),
@@ -567,12 +577,16 @@ fn TreeApi(comptime hc: type, comptime qsa: type, comptime quant: type, comptime
         const MoeTicketRoute = enum { metal };
         const MOE_TICKET_KERNELS = [_][:0]const u8{
             "qs_fus__nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_bf16",
+            "qs_fus__nax_int8_moe_unified_decode_s1_router_hint5v2_s16d16_bf16",
+            "qs_fus__nax_int8_moe_unified_decode_s1_router_hint6v2_s16d16_bf16",
             "qs_fus__nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_sh_hint6v2_bf16",
             "qs_fus__nax_int8_moe_unified_decode_s1_router_hint3v2_s16d16_sh_hint5v2_bf16",
             "qs_fus__nax_int8_moe_unified_decode_s1_router_hint2v2_g8m5_sh_hint4v2_bf16",
             "qs_fus__nax_int8_moe_unified_mid_fwht256_bf16",
             "qs_fus__nax_int8_moe_unified_decode_s2_mid_hint4v2_s16d16_bf16",
             "qs_fus__nax_int8_moe_unified_decode_s2_hint4v2_s16d16_bf16",
+            "qs_fus__nax_int8_moe_unified_decode_s2_hint5v2_s16d16_bf16",
+            "qs_fus__nax_int8_moe_unified_decode_s2_hint6v2_s16d16_bf16",
             "qs_fus__nax_int8_moe_unified_decode_s2_hint4v2_s16d16_sh_hint6v2_bf16",
             "qs_fus__nax_int8_moe_unified_decode_s2_hint3v2_s16d16_sh_hint5v2_bf16",
             "qs_fus__nax_int8_moe_unified_decode_s2_hint2v2_g8m5_sh_hint4v2_bf16",
@@ -607,7 +621,7 @@ fn TreeApi(comptime hc: type, comptime qsa: type, comptime quant: type, comptime
         }
 
         fn encodeGemvPublic(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, pack: PackId, prewarm: bool, n_dim: u32, k_dim: u32, x: qs.Tensor, w_q: qs.Tensor, w_ms: ?qs.Tensor, w_s: qs.Tensor, y_out: qs.Tensor) !void {
-            if (pack == .hint8) {
+            if (pack.isHint8Trunk()) {
                 if (prewarm) _ = try nax.dispatch.prewarmGemvFc(dev, cache, 1, n_dim, k_dim, .bfloat16);
                 _ = try nax.dispatch.encodeGemvFc(dev, cache, enc, .{
                     .x_in = x,
@@ -747,7 +761,7 @@ fn TreeApi(comptime hc: type, comptime qsa: type, comptime quant: type, comptime
             const g = nax.moe_unified_graphs;
             const ticket = try moeTicket(sw_f32);
             try enc.bindSpecializedPipeline(ticket, pso, fc);
-            if (pack == .hint8) {
+            if (pack.isHint8Trunk()) {
                 const root = g.graph_decode_s1_router_hint4l.single;
                 try enc.setTensorReadOnly(x_rot, comptime nax.dispatch.bufSlot(root, "x_in"));
                 try enc.setTensorReadOnly(r_logits, comptime nax.dispatch.bufSlot(root, "r_logits"));
@@ -809,7 +823,7 @@ fn TreeApi(comptime hc: type, comptime qsa: type, comptime quant: type, comptime
                 try enc.setTensorReadOnly(lw.sdn_w, comptime nax.dispatch.bufSlot(root, "w_sdn"));
                 try enc.setTensorReadOnly(lw.sdn_s, comptime nax.dispatch.bufSlot(root, "ws_sdn"));
                 try enc.setTensor(br_out, comptime nax.dispatch.bufSlot(root, "out"));
-            } else if (pack == .hint8) {
+            } else if (pack.isHint8Trunk()) {
                 const root = g.graph_decode_s2_hint4l.single;
                 try enc.setTensorReadOnly(act_out, comptime nax.dispatch.bufSlot(root, "act_in"));
                 try enc.setTensorReadOnly(inds, comptime nax.dispatch.bufSlot(root, "inds"));

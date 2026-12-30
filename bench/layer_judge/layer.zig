@@ -86,7 +86,7 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
     return struct {
         fn hcQuant(pack: PackId) hc.HcQuant {
             return switch (pack) {
-                .hint8 => .hint8,
+                .hint8, .hint8e5, .hint8e6 => .hint8,
                 .hint6 => .hint6v2,
                 .hint5 => .hint5v2,
                 .hint4 => .hint4v2,
@@ -95,7 +95,7 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
 
         fn trunkHintFmt(pack: PackId) ?nax.HintPromptFormat {
             return switch (pack) {
-                .hint8 => null,
+                .hint8, .hint8e5, .hint8e6 => null,
                 .hint6 => .hint6v2_s16d16,
                 .hint5 => .hint5v2_s16d16,
                 .hint4 => .hint4v2_s16d16,
@@ -105,6 +105,8 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
         fn moePack(pack: PackId) nax.MoeUnifiedPack {
             return switch (pack) {
                 .hint8, .hint6 => .hint4v2_s16d16,
+                .hint8e5 => .hint5v2_s16d16,
+                .hint8e6 => .hint6v2_s16d16,
                 .hint5 => .hint3v2_s16d16,
                 .hint4 => .hint2v2_g8m5,
             };
@@ -112,7 +114,7 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
 
         fn hcL1Bundle(pack: PackId) qs.KernelBundle {
             const idx: usize = switch (pack) {
-                .hint8 => 3,
+                .hint8, .hint8e5, .hint8e6 => 3,
                 .hint4 => 11,
                 .hint5 => 15,
                 .hint6 => 19,
@@ -126,12 +128,12 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
         }
 
         fn gdnAbBundle(pack: PackId) qs.KernelBundle {
-            return if (pack == .hint8) gdn.AB_ONLY_PARITY_BUNDLE else gdn.ROT_AND_AB_PARITY_BUNDLE;
+            return if (pack.isHint8Trunk()) gdn.AB_ONLY_PARITY_BUNDLE else gdn.ROT_AND_AB_PARITY_BUNDLE;
         }
 
         fn gdnInBundle(pack: PackId) qs.KernelBundle {
             return switch (pack) {
-                .hint8 => pc.findBundleByFn(nax.dispatch.allServedBundles(), "qs_fus__nax_int8_gemv_inlrot_i8_b256f_fast1_m1_bf16"),
+                .hint8, .hint8e5, .hint8e6 => pc.findBundleByFn(nax.dispatch.allServedBundles(), "qs_fus__nax_int8_gemv_inlrot_i8_b256f_fast1_m1_bf16"),
                 .hint6 => pc.findBundleByFn(nax.dispatch.allServedHintGemvBundles(), "qs_fus__nax_int8_gemv_hint6v2_b256f_m1_bf16"),
                 .hint5 => pc.findBundleByFn(nax.dispatch.allServedHintGemvBundles(), "qs_fus__nax_int8_gemv_hint5v2_b256f_m1_bf16"),
                 .hint4 => pc.findBundleByFn(nax.dispatch.allServedHintGemvBundles(), "qs_fus__nax_int8_gemv_hint4v2_b256f_m1_bf16"),
@@ -140,7 +142,7 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
 
         fn gdnOutBundle(pack: PackId) qs.KernelBundle {
             return switch (pack) {
-                .hint8 => pc.findBundleByFn(nax.dispatch.allServedBundles(), "qs_fus__nax_int8_gemv_i8_b256f_m1_bf16"),
+                .hint8, .hint8e5, .hint8e6 => pc.findBundleByFn(nax.dispatch.allServedBundles(), "qs_fus__nax_int8_gemv_i8_b256f_m1_bf16"),
                 .hint6, .hint5, .hint4 => gdnInBundle(pack),
             };
         }
@@ -161,6 +163,8 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
         fn moeS1Bundle(pack: PackId) qs.KernelBundle {
             const name: []const u8 = switch (pack) {
                 .hint8 => "qs_fus__nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_bf16",
+                .hint8e5 => "qs_fus__nax_int8_moe_unified_decode_s1_router_hint5v2_s16d16_bf16",
+                .hint8e6 => "qs_fus__nax_int8_moe_unified_decode_s1_router_hint6v2_s16d16_bf16",
                 .hint6 => "qs_fus__nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_sh_hint6v2_bf16",
                 .hint5 => "qs_fus__nax_int8_moe_unified_decode_s1_router_hint3v2_s16d16_sh_hint5v2_bf16",
                 .hint4 => "qs_fus__nax_int8_moe_unified_decode_s1_router_hint2v2_g8m5_sh_hint4v2_bf16",
@@ -172,9 +176,10 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
             return pc.findBundleByFn(nax.moeUnifiedAllServedBundles(), "qs_fus__nax_int8_moe_unified_mid_fwht256_bf16");
         }
 
-        fn packedS2MidName(pack: PackId) []const u8 {
+        fn packedS2MidName(pack: PackId) ?[]const u8 {
             return switch (pack) {
                 .hint8 => "qs_fus__nax_int8_moe_unified_decode_s2_mid_hint4v2_s16d16_bf16",
+                .hint8e5, .hint8e6 => null,
                 .hint6 => "qs_fus__nax_int8_moe_unified_decode_s2_mid_hint4v2_s16d16_sh_hint6v2_bf16",
                 .hint5 => "qs_fus__nax_int8_moe_unified_decode_s2_mid_hint3v2_s16d16_sh_hint5v2_bf16",
                 .hint4 => "qs_fus__nax_int8_moe_unified_decode_s2_mid_hint2v2_g8m5_sh_hint4v2_bf16",
@@ -183,15 +188,20 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
 
         fn supportsMidInS2(pack: PackId) bool {
             if (pack == .hint8) return true;
-            return pc.findBundleByFnOpt(nax.moeUnifiedAllServedBundles(), packedS2MidName(pack)) != null;
+            const nm = packedS2MidName(pack) orelse return false;
+            return pc.findBundleByFnOpt(nax.moeUnifiedAllServedBundles(), nm) != null;
         }
 
         fn moeS2BundleFor(pack: PackId, use_mid_in_s2: bool) qs.KernelBundle {
             if (use_mid_in_s2) {
-                if (pc.findBundleByFnOpt(nax.moeUnifiedAllServedBundles(), packedS2MidName(pack))) |b| return b;
+                if (packedS2MidName(pack)) |nm| {
+                    if (pc.findBundleByFnOpt(nax.moeUnifiedAllServedBundles(), nm)) |b| return b;
+                }
             }
             const name: []const u8 = switch (pack) {
                 .hint8 => "qs_fus__nax_int8_moe_unified_decode_s2_hint4v2_s16d16_bf16",
+                .hint8e5 => "qs_fus__nax_int8_moe_unified_decode_s2_hint5v2_s16d16_bf16",
+                .hint8e6 => "qs_fus__nax_int8_moe_unified_decode_s2_hint6v2_s16d16_bf16",
                 .hint6 => "qs_fus__nax_int8_moe_unified_decode_s2_hint4v2_s16d16_sh_hint6v2_bf16",
                 .hint5 => "qs_fus__nax_int8_moe_unified_decode_s2_hint3v2_s16d16_sh_hint5v2_bf16",
                 .hint4 => "qs_fus__nax_int8_moe_unified_decode_s2_hint2v2_g8m5_sh_hint4v2_bf16",
@@ -208,14 +218,14 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
         }
 
         fn fcGdnIn(pack: PackId) !qs.FnConstants {
-            return if (pack == .hint8)
+            return if (pack.isHint8Trunk())
                 nax.buildGemvInlineRotM1FnConstants(pc.HINT_GDN_N, pc.HIDDEN)
             else
                 nax.buildHintGemvFnConstants(pc.HINT_GDN_N, pc.HIDDEN);
         }
 
         fn fcGdnOut(pack: PackId) !qs.FnConstants {
-            return if (pack == .hint8)
+            return if (pack.isHint8Trunk())
                 nax.buildGemvFnConstants(pc.HIDDEN, pc.GDN_Z)
             else
                 nax.buildHintGemvFnConstants(pc.HIDDEN, pc.GDN_Z);
@@ -324,16 +334,16 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
         fn encodeGdnAbWithPsoGeom(enc: *qs.Encoder, pso: qs.Pipeline, pack: PackId, m_rows: u32, x: qs.Tensor, w_ab: qs.Tensor, x_rot: qs.Tensor, a_out: qs.Tensor, b_out: qs.Tensor, geom_override: ?GeomOverride) !void {
             const r = gdn.rot_and_ab;
             const p: gdn.graphs.RotAndAbParams = .{ .m_rows = m_rows };
-            const grid: [3]u32 = if (geom_override) |ov| ov.grid else if (pack == .hint8)
+            const grid: [3]u32 = if (geom_override) |ov| ov.grid else if (pack.isHint8Trunk())
                 .{ (2 * r.SUPPORTED_HV) / 16, m_rows, 1 }
             else
                 .{ 1 + (2 * r.SUPPORTED_HV) / 16, m_rows, 1 };
-            const default_tg_x: u32 = if (pack == .hint8 and comptime @hasDecl(r, "AB_ONLY_TG_THREADS"))
+            const default_tg_x: u32 = if (pack.isHint8Trunk() and comptime @hasDecl(r, "AB_ONLY_TG_THREADS"))
                 r.AB_ONLY_TG_THREADS
             else
                 r.TG_THREADS;
             const tg: [3]u32 = if (geom_override) |ov| ov.tg else .{ default_tg_x, 1, 1 };
-            if (pack == .hint8) {
+            if (pack.isHint8Trunk()) {
                 const facts: qs.op_contract.Facts(r.AbOnlyArg) = .init(.{
                     .x = x.facts(),
                     .w_ab = w_ab.facts(),
@@ -376,7 +386,7 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
 
         fn encodeGdnInWithPsoGeom(enc: *qs.Encoder, pso: qs.Pipeline, fc: *const qs.FnConstants, pack: PackId, x: qs.Tensor, w_q: qs.Tensor, w_ms: ?qs.Tensor, w_s: qs.Tensor, y_out: qs.Tensor, geom_override: ?GeomOverride) !void {
             const d = nax.dispatch;
-            if (pack == .hint8) {
+            if (pack.isHint8Trunk()) {
                 const facts: qs.op_contract.Facts(d.GemvArg) = .init(.{
                     .x_in = x.facts(),
                     .w_q = w_q.facts(),
@@ -432,7 +442,7 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
 
         fn encodeGdnOutWithPsoGeom(enc: *qs.Encoder, pso: qs.Pipeline, fc: *const qs.FnConstants, pack: PackId, x: qs.Tensor, w_q: qs.Tensor, w_ms: ?qs.Tensor, w_s: qs.Tensor, y_out: qs.Tensor, geom_override: ?GeomOverride) !void {
             const d = nax.dispatch;
-            if (pack == .hint8) {
+            if (pack.isHint8Trunk()) {
                 const facts: qs.op_contract.Facts(d.GemvArg) = .init(.{
                     .x_in = x.facts(),
                     .w_q = w_q.facts(),
@@ -587,12 +597,16 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
         const MoeTicketRoute = enum { metal };
         const MOE_TICKET_KERNELS = [_][:0]const u8{
             "qs_fus__nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_bf16",
+            "qs_fus__nax_int8_moe_unified_decode_s1_router_hint5v2_s16d16_bf16",
+            "qs_fus__nax_int8_moe_unified_decode_s1_router_hint6v2_s16d16_bf16",
             "qs_fus__nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_sh_hint6v2_bf16",
             "qs_fus__nax_int8_moe_unified_decode_s1_router_hint3v2_s16d16_sh_hint5v2_bf16",
             "qs_fus__nax_int8_moe_unified_decode_s1_router_hint2v2_g8m5_sh_hint4v2_bf16",
             "qs_fus__nax_int8_moe_unified_mid_fwht256_bf16",
             "qs_fus__nax_int8_moe_unified_decode_s2_mid_hint4v2_s16d16_bf16",
             "qs_fus__nax_int8_moe_unified_decode_s2_hint4v2_s16d16_bf16",
+            "qs_fus__nax_int8_moe_unified_decode_s2_hint5v2_s16d16_bf16",
+            "qs_fus__nax_int8_moe_unified_decode_s2_hint6v2_s16d16_bf16",
             "qs_fus__nax_int8_moe_unified_decode_s2_hint4v2_s16d16_sh_hint6v2_bf16",
             "qs_fus__nax_int8_moe_unified_decode_s2_hint3v2_s16d16_sh_hint5v2_bf16",
             "qs_fus__nax_int8_moe_unified_decode_s2_hint2v2_g8m5_sh_hint4v2_bf16",
@@ -630,7 +644,7 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
         }
 
         fn encodeGdnAbPublic(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, pack: PackId, x: qs.Tensor, w_ab: qs.Tensor, x_rot: qs.Tensor, a_out: qs.Tensor, b_out: qs.Tensor) !void {
-            if (pack == .hint8) {
+            if (pack.isHint8Trunk()) {
                 _ = try gdn.encodeAbOnlyParity(dev, cache, enc, .{
                     .x = x,
                     .w_ab = w_ab,
@@ -649,7 +663,7 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
         }
 
         fn encodeGdnInPublic(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, pack: PackId, prewarm: bool, x: qs.Tensor, w_q: qs.Tensor, w_ms: ?qs.Tensor, w_s: qs.Tensor, y_out: qs.Tensor) !void {
-            if (pack == .hint8) {
+            if (pack.isHint8Trunk()) {
                 if (prewarm) _ = try nax.dispatch.prewarmGemvInlineRotM1Fc(dev, cache, pc.HINT_GDN_N, pc.HIDDEN);
                 _ = try nax.dispatch.encodeGemvInlineRotM1Fc(dev, cache, enc, .{
                     .x_in = x,
@@ -672,7 +686,7 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
         }
 
         fn encodeGdnOutPublic(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, pack: PackId, prewarm: bool, x: qs.Tensor, w_q: qs.Tensor, w_ms: ?qs.Tensor, w_s: qs.Tensor, y_out: qs.Tensor) !void {
-            if (pack == .hint8) {
+            if (pack.isHint8Trunk()) {
                 if (prewarm) _ = try nax.dispatch.prewarmGemvFc(dev, cache, 1, pc.HIDDEN, pc.GDN_Z, .bfloat16);
                 _ = try nax.dispatch.encodeGemvFc(dev, cache, enc, .{
                     .x_in = x,
@@ -842,7 +856,7 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
             const g = nax.moe_unified_graphs;
             const ticket = try moeTicket(sw_f32);
             try enc.bindSpecializedPipeline(ticket, pso, fc);
-            if (pack == .hint8) {
+            if (pack.isHint8Trunk()) {
                 const root = g.graph_decode_s1_router_hint4l.single;
                 try enc.setTensorReadOnly(x_rot, comptime nax.dispatch.bufSlot(root, "x_in"));
                 try enc.setTensorReadOnly(r_logits, comptime nax.dispatch.bufSlot(root, "r_logits"));
@@ -939,7 +953,7 @@ fn TreeApi(comptime hc: type, comptime gdn: type, comptime nax: type) type {
                 try enc.setTensorReadOnly(lw.sdn_w, comptime nax.dispatch.bufSlot(root, "w_sdn"));
                 try enc.setTensorReadOnly(lw.sdn_s, comptime nax.dispatch.bufSlot(root, "ws_sdn"));
                 try enc.setTensor(br_out, comptime nax.dispatch.bufSlot(root, "out"));
-            } else if (pack == .hint8) {
+            } else if (pack.isHint8Trunk()) {
                 const root = g.graph_decode_s2_hint4l.single;
                 try enc.setTensorReadOnly(act_out, comptime nax.dispatch.bufSlot(root, "act_in"));
                 try enc.setTensorReadOnly(inds, comptime nax.dispatch.bufSlot(root, "inds"));
@@ -1106,7 +1120,7 @@ const Bench = struct {
 
         caps.gdn_in = try pc.StubCapture.run(p.allocator, ctx, struct {
             fn f(c: Ctx, dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder) !void {
-                const x_src = if (c.p.cfg.pack == .hint8) c.p.mixed else c.p.x_rot;
+                const x_src = if (c.p.cfg.pack.isHint8Trunk()) c.p.mixed else c.p.x_rot;
                 try Api.encodeGdnInPublic(dev, cache, enc, c.p.cfg.pack, true, x_src, c.p.layers[0].qkvz_w, c.p.layers[0].qkvz_ms, c.p.layers[0].qkvz_s, c.p.qkvz);
             }
         }.f);
@@ -1700,7 +1714,7 @@ const Bench = struct {
                 }
             },
             .gdn_in => {
-                const x_src = if (p.cfg.pack == .hint8) p.mixed else p.x_rot;
+                const x_src = if (p.cfg.pack.isHint8Trunk()) p.mixed else p.x_rot;
                 if (use_cand) {
                     if (pc.bundlesEqual(BaseApi.gdnInBundle(p.cfg.pack), p.cand_caps.gdn_in.bundle)) {
                         try CandApi.encodeGdnInWithPsoGeom(enc, psos.gdn_in, &p.cand_caps.gdn_in.fc, p.cfg.pack, x_src, lw.qkvz_w, lw.qkvz_ms, lw.qkvz_s, p.qkvz, .{ .grid = p.cand_caps.gdn_in.grid, .tg = p.cand_caps.gdn_in.tg });
@@ -1835,7 +1849,7 @@ const Bench = struct {
             enc.memoryBarrierBuffers();
 
             // 2. GDN input: HINT8 runs gemv_inlrot || ab_only concurrently (0 bar between, order captured from encodeGdnInInlineRotM1Fc); packed runs rot_ab -> bar -> gemv
-            if (p.cfg.pack == .hint8) {
+            if (p.cfg.pack.isHint8Trunk()) {
                 const use_ab_first = if (arm == .cand and swap.usesCandAbOrder()) p.cand_ab_first else p.base_ab_first;
                 if (use_ab_first) {
                     try p.encodeOneRole(enc, arm, swap, .gdn_ab, lw, bank, p.h_b, p.h_a, p.inj_b, p.inj_a, 0);
@@ -1995,9 +2009,9 @@ const Bench = struct {
         const l1_t = pickTg(uc_l1, p.cand_caps.hc_l1, .{ 256, 1, 1 });
         const l2_g = pickGrid(uc_l2, p.cand_caps.hc_l2, .{ 128, 1, 1 });
         const l2_t = pickTg(uc_l2, p.cand_caps.hc_l2, .{ 256, 1, 1 });
-        const ab_g = pickGrid(uc_ab, p.cand_caps.gdn_ab, if (pack == .hint8) .{ 4, 1, 1 } else .{ 5, 1, 1 });
+        const ab_g = pickGrid(uc_ab, p.cand_caps.gdn_ab, if (pack.isHint8Trunk()) .{ 4, 1, 1 } else .{ 5, 1, 1 });
         const ab_t = pickTg(uc_ab, p.cand_caps.gdn_ab, .{ 256, 1, 1 });
-        const in_g = pickGrid(uc_in, p.cand_caps.gdn_in, if (pack == .hint8) .{ 768, 1, 1 } else .{ 1536, 1, 1 });
+        const in_g = pickGrid(uc_in, p.cand_caps.gdn_in, if (pack.isHint8Trunk()) .{ 768, 1, 1 } else .{ 1536, 1, 1 });
         const in_t = pickTg(uc_in, p.cand_caps.gdn_in, .{ 32, 4, 1 });
         const out_g = pickGrid(uc_out, p.cand_caps.gdn_out, .{ 256, 1, 1 });
         const out_t = pickTg(uc_out, p.cand_caps.gdn_out, .{ 32, 4, 1 });
@@ -2018,7 +2032,7 @@ const Bench = struct {
         // Exact served M=1 GDN+MoE layer sequence (pinned against `qwen4` `c84441eb` `served_capture.zig` on `base`).
         push(&exp_buf, &n_exp, l1_fn, l1_g, l1_t, true);
         push(&exp_buf, &n_exp, l2_fn, l2_g, l2_t, true);
-        if (pack == .hint8) {
+        if (pack.isHint8Trunk()) {
             const use_ab_first = if (is_cand) p.cand_ab_first else p.base_ab_first;
             if (use_ab_first) {
                 push(&exp_buf, &n_exp, ab_fn, ab_g, ab_t, true);
@@ -2214,7 +2228,7 @@ const Bench = struct {
             .pc_cand = pc_cand,
         };
         try b.initWeightsAndScratch();
-        if (cfg.pack == .hint8) {
+        if (cfg.pack.isHint8Trunk()) {
             b.base_ab_first = try BaseApi.detectGdnAbFirst(allocator, b.mixed, b.layers[0].qkvz_w, b.layers[0].qkvz_s, b.layers[0].w_ab, b.qkvz, b.a_out, b.b_out);
             b.cand_ab_first = try CandApi.detectGdnAbFirst(allocator, b.mixed, b.layers[0].qkvz_w, b.layers[0].qkvz_s, b.layers[0].w_ab, b.qkvz, b.a_out, b.b_out);
         }
@@ -2449,7 +2463,7 @@ pub fn runBits() !void {
             const s = &b.extra_scratches[Bench.extraRowIdx(m_u32)];
             var eouts_buf: [5]mb.ParityBuffer = undefined;
             var n_eouts: usize = 0;
-            if ((b.replaced.has(.gdn_ab) and cfg.pack != .hint8) or b.replaced.has(.router)) {
+            if ((b.replaced.has(.gdn_ab) and !cfg.pack.isHint8Trunk()) or b.replaced.has(.router)) {
                 eouts_buf[n_eouts] = .{ .name = "x_rot_m", .bytes = pc.bytes(s.x_rot) };
                 n_eouts += 1;
             }

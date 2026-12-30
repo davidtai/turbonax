@@ -98,6 +98,8 @@ pub const ExtraRowSet = struct {
 
 pub const PackId = enum {
     hint8,
+    hint8e5,
+    hint8e6,
     hint6,
     hint5,
     hint4,
@@ -105,6 +107,8 @@ pub const PackId = enum {
     pub fn name(self: PackId) []const u8 {
         return switch (self) {
             .hint8 => "hint8",
+            .hint8e5 => "hint8e5",
+            .hint8e6 => "hint8e6",
             .hint6 => "hint6",
             .hint5 => "hint5",
             .hint4 => "hint4",
@@ -112,15 +116,21 @@ pub const PackId = enum {
     }
 
     pub fn parse(s: []const u8) !PackId {
-        if (std.mem.eql(u8, s, "hint8") or std.mem.eql(u8, s, "HINT8-E4-P4")) return .hint8;
-        if (std.mem.eql(u8, s, "hint6") or std.mem.eql(u8, s, "HINT6-E4-P4")) return .hint6;
-        if (std.mem.eql(u8, s, "hint5") or std.mem.eql(u8, s, "HINT5-E3-P4")) return .hint5;
-        if (std.mem.eql(u8, s, "hint4") or std.mem.eql(u8, s, "HINT4-E2-P4")) return .hint4;
+        if (std.mem.eql(u8, s, "hint8") or std.mem.eql(u8, s, "HINT8-E4-P4") or std.mem.eql(u8, s, "HINT8-E4")) return .hint8;
+        if (std.mem.eql(u8, s, "hint8e5") or std.mem.eql(u8, s, "HINT8-E5-P4") or std.mem.eql(u8, s, "HINT8-E5")) return .hint8e5;
+        if (std.mem.eql(u8, s, "hint8e6") or std.mem.eql(u8, s, "HINT8-E6-P4") or std.mem.eql(u8, s, "HINT8-E6")) return .hint8e6;
+        if (std.mem.eql(u8, s, "hint6") or std.mem.eql(u8, s, "HINT6-E4-P4") or std.mem.eql(u8, s, "HINT6-E4")) return .hint6;
+        if (std.mem.eql(u8, s, "hint5") or std.mem.eql(u8, s, "HINT5-E3-P4") or std.mem.eql(u8, s, "HINT5-E3")) return .hint5;
+        if (std.mem.eql(u8, s, "hint4") or std.mem.eql(u8, s, "HINT4-E2-P4") or std.mem.eql(u8, s, "HINT4-E2")) return .hint4;
         return error.InvalidJudgePack;
     }
 
+    pub fn isHint8Trunk(self: PackId) bool {
+        return self == .hint8 or self == .hint8e5 or self == .hint8e6;
+    }
+
     pub fn isPackedTrunk(self: PackId) bool {
-        return self != .hint8;
+        return !self.isHint8Trunk();
     }
 };
 
