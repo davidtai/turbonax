@@ -58,6 +58,7 @@ import hint_spec
 from formats.gpu_lut import RoundForm, YaqaFactors, is_gpu_available, rotate_h256_gpu, round_tensor
 from formats.job_memory import admit, read_file, read_npy, read_range, tensor_bill
 from formats.job_memory import read_safetensors_header as read_safetensors_header_nocache
+from formats.staging import begin_pack_dir, check_pack_dir, commit_pack_dir
 
 MAX_I8 = np.float32(127.0)
 SCALE_FLOOR = np.float32(1e-20)
@@ -646,8 +647,6 @@ def _convert_one_shard(
 
     is_pure_ple = bool(keys) and all(".ngram_embedding.shard_" in k for k in keys)
     if is_pure_ple:
-        if dst_file.exists():
-            dst_file.unlink()
         os.link(src_file, dst_file)
         for k in keys:
             shard_wm[k] = out_fname
@@ -1184,6 +1183,33 @@ def convert_peak_bytes(src_root: Path, shards: List[str], by_file: Dict[str, Lis
     return peak + max((os.path.getsize(src_root / f) for f in shards), default=0)
 
 
+def _validate_source_shards(
+    src: Path, src_root: Path, shards: List[str], wm: Dict[str, str], by_file: Dict[str, List[str]]
+) -> None:
+    """Fail closed with named SystemExit on empty weight_map, missing shards/tensors, or truncated shards."""
+    if not wm or not shards:
+        raise SystemExit(f"STOP: source {src} has no tensors (empty weight_map)")
+    for fname in shards:
+        sfile = src_root / fname
+        if not sfile.is_file():
+            raise SystemExit(f"STOP: source shard missing: {fname} (under {src_root})")
+        fsize = sfile.stat().st_size
+        try:
+            hdr, base = read_safetensors_header(sfile)
+        except Exception as e:
+            raise SystemExit(f"STOP: source shard {fname} unreadable or truncated ({e})") from None
+        for k in by_file.get(fname, ()):
+            meta = hdr.get(k)
+            if not isinstance(meta, dict) or "data_offsets" not in meta:
+                raise SystemExit(f"STOP: source tensor {k!r} listed in index is missing from shard {fname}")
+            o0, o1 = meta["data_offsets"]
+            if o0 < 0 or o1 < o0 or base + o1 > fsize:
+                raise SystemExit(
+                    f"STOP: source shard {fname} is truncated for tensor {k!r} "
+                    f"(end {base + o1} > file size {fsize})"
+                )
+
+
 def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None) -> Dict[str, Any]:
     """sketch_store: an in-memory SketchStore (yaqa_sketch.py run) instead of --sketch <dir>; its use must match
     --rounding (yaqa: "yaqa", gptq: "h1"), and the shards then run in this process."""
@@ -1200,6 +1226,7 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
     by_file: Dict[str, List[str]] = {f: [] for f in shards}
     for k, fname in wm.items():
         by_file.setdefault(fname, []).append(k)
+    _validate_source_shards(src, src_root, shards, wm, by_file)
 
     includes = [re.compile(p) for p in include_pats] if include_pats else None
     excludes = [re.compile(p) for p in exclude_pats] if exclude_pats else None
@@ -1300,8 +1327,9 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
 
     if dst is None:
         raise ValueError("--dst is required unless --dry-run or --oracle is set")
+    check_pack_dir(dst, src=src)
     admit(convert_peak_bytes(src_root, shards, by_file, st), f"convert {src}")
-    dst.mkdir(parents=True, exist_ok=True)
+    part = begin_pack_dir(dst, src=src)
 
     new_wm: Dict[str, str] = {}
     report_tensors: List[Dict[str, Any]] = []
@@ -1315,7 +1343,7 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
             len(shards),
             fname,
             src_root / fname,
-            dst / (fname if not src.is_file() else "model.safetensors"),
+            part / (fname if not src.is_file() else "model.safetensors"),
             sorted(by_file[fname]),
             expert_format,
             trunk_format,
@@ -1367,7 +1395,7 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
 
 
     if is_sharded:
-        (dst / "model.safetensors.index.json").write_text(
+        (part / "model.safetensors.index.json").write_text(
             json.dumps(
                 {
                     "metadata": {
@@ -1409,18 +1437,14 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
             cfg["hint4l_quant"]["pack_name"] = st["pack_name"]
         if yaqa_info is not None:
             cfg["hint4l_quant"]["sketch_rounding"] = yaqa_info
-        (dst / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
+        (part / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
 
     for name in AUX_COPY_ITEMS:
         sp = src_root / name
-        dp = dst / name
+        dp = part / name
         if sp.is_symlink():
-            if dp.exists() or dp.is_symlink():
-                dp.unlink()
             shutil.copy2(sp, dp, follow_symlinks=False)
         elif sp.is_dir():
-            if dp.exists():
-                shutil.rmtree(dp)
             shutil.copytree(sp, dp)
         elif sp.exists():
             shutil.copy2(sp, dp)
@@ -1446,7 +1470,8 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
         "elapsed_sec": round(time.perf_counter() - t0, 3),
         "tensors": report_tensors,
     }
-    (dst / "hint4l_report.json").write_text(json.dumps(report, indent=2) + "\n")
+    (part / "hint4l_report.json").write_text(json.dumps(report, indent=2) + "\n")
+    commit_pack_dir(part, dst)
     return report
 
 

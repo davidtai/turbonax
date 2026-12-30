@@ -61,6 +61,7 @@ from formats.formula_lut import (  # noqa: E402
 )
 from formats.gpu_lut import RoundForm, round_tensor  # noqa: E402
 from formats.job_memory import after_tensor, read_range  # noqa: E402
+from formats.staging import begin_pack_dir, commit_pack_dir  # noqa: E402
 
 VALID_BITS = (2, 3, 4, 5, 6)
 VALID_SCOPES = ("experts", "trunk", "all")
@@ -682,11 +683,7 @@ def new_shard(base: Path, name: str, part: Path, repl: Dict[str, List[Any]]) -> 
 
 
 def begin(dst: Path) -> Path:
-    part = dst.with_name(dst.name + ".partial")
-    if dst.exists() or part.exists():
-        raise SystemExit(f"{dst} or its .partial exists: never overwritten")
-    part.mkdir(parents=True)
-    return part
+    return begin_pack_dir(dst)
 
 
 def finish(
@@ -716,7 +713,7 @@ def finish(
         cfg["hint4_v2"] = mirror_hint4_v2
     (part / "config.json").write_text(json.dumps(cfg, indent=2, allow_nan=False) + "\n")
     for p in sorted(base.iterdir()):
-        if p.name in ("config.json", "model.safetensors.index.json") or p.suffix == ".safetensors":
+        if p.name in ("config.json", "model.safetensors.index.json", "hint4l_report.json") or p.suffix == ".safetensors":
             continue
         if p.is_symlink():
             os.symlink(os.readlink(p), part / p.name)
@@ -724,7 +721,7 @@ def finish(
             shutil.copytree(p, part / p.name)
         elif p.is_file():
             (part / p.name).write_bytes(p.read_bytes())
-    part.rename(dst)
+    commit_pack_dir(part, dst)
     print(f"wrote {dst}", flush=True)
 
 
