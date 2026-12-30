@@ -217,6 +217,7 @@ pub const encodeMoeUnifiedVerify = moe_unified.encodeMoeUnifiedVerify;
 pub const prewarmMoeUnifiedPack = moe_unified.prewarmMoeUnifiedPack;
 pub const prewarmMoeUnifiedAll = moe_unified.prewarmMoeUnifiedAll;
 pub const FUSED_MID_S2_MAX_DIM = moe_unified.FUSED_MID_S2_MAX_DIM;
+pub const FUSED_MID_S2_MAX_M = moe_unified.FUSED_MID_S2_MAX_M;
 pub const validateS2MidFusedShape = moe_unified.validateS2MidFusedShape;
 pub const useFusedMidS2 = moe_unified.useFusedMidS2;
 pub const verifyActScratchElems = moe_unified.verifyActScratchElems;
