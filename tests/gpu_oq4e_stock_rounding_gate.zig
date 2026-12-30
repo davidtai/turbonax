@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Stock MLX 0.33.0 / oMLX `5c302a1f` 0-ULP bit-exact parity gate for `qwen4#146`
-//! stock-rounding changes (`feat/stock-rounding` @ `ff598ee5`) across rows
+//! stock-rounding changes (`feat/stock-rounding`) across rows
 //! `{1, 2, 8, 16, 17, 64, 65, 512}`:
 //!   1. Fixture inputs checksum (SplitMix64 mirror proof).
 //!   2. Exhaustive 65,536-entry GPU BF16 sigmoid tables (`buildSigtabOnceHostBf16` vs
@@ -947,6 +947,7 @@ test "gpu-oq4e-stock-rounding: Index Q and Index K norm (Step D, rows 1..512, st
         const vflags_t = try arena.allocTensor(&.{SE_N_EXTRA * SE_N_Q}, .int32);
         const out_ref = try arena.allocTensor(&.{ SE_N_Q, SE_NB_TOT }, .float32);
         const out_extra = try arena.allocTensor(&.{ SE_N_Q, SE_NB_TOT }, .float32);
+        const out_extra_prod = try arena.allocTensor(&.{ SE_N_Q, SE_NB_TOT }, .float32);
         const inv_se = try arena.allocTensor(&.{SE_N_EXTRA}, .float32);
 
         for (0..fx.IDX_NH) |h| {
@@ -1051,18 +1052,43 @@ test "gpu-oq4e-stock-rounding: Index Q and Index K norm (Step D, rows 1..512, st
             try ScoreExtraInvLaunch.bindTensors(&enc, se_tensors);
             try enc.setValue(qsa.graphs.ScoreDecodeExtraParams, &se_p, SE_PARAMS_SLOT);
             try enc.launchThreadgroups(se_ticket, .{ qsa.prep.ceilDiv(SE_NB_HIST, 16) + SE_N_EXTRA, 1, 1 }, .{ 256, 1, 1 });
+            _ = try qsa.verify_score_decode.encodeScoreDecodeExtra(ctx.dev, &ctx.pipelines, &enc, .{
+                .q = q_t,
+                .pool = firstRows(pool_all, SE_NB_HIST),
+                .tail = tail_t,
+                .kraw = kraw_t,
+                .knorm = knorm_t,
+                .norm_add = 1.0,
+                .gids = gids_t,
+                .vflags = vflags_t,
+                .out = out_extra_prod,
+                .nb_hist = SE_NB_HIST,
+                .n_extra = SE_N_EXTRA,
+                .ratio = fx.IDX_RATIO,
+                .n_htail = fx.IDX_TAIL_LEN,
+                .rope_dims = 0,
+                .abs_blk0 = 0,
+                .rope_theta = fx.ROPE_THETA,
+                .eps = fx.EPS,
+            });
             enc.end();
             _ = try cb.commitAndWait();
         }
 
         const ref_s = out_ref.hostSlice(f32).?;
         const got_s = out_extra.hostSlice(f32).?;
+        const prod_s = out_extra_prod.hostSlice(f32).?;
         var se_diffs: usize = 0;
-        for (ref_s, got_s) |a, b| {
+        var se_own_diffs: usize = 0;
+        for (ref_s, got_s, prod_s) |a, b, c| {
             if (@as(u32, @bitCast(a)) != @as(u32, @bitCast(b))) se_diffs += 1;
+            if (@as(u32, @bitCast(b)) != @as(u32, @bitCast(c))) se_own_diffs += 1;
         }
         try std.testing.expectEqual(@as(usize, 0), se_diffs);
-        std.debug.print("[stock-rounding] PASS QsaScoreDecodeExtra stock_inv 0-ULP\n", .{});
+        std.debug.print(
+            "[stock-rounding] PASS QsaScoreDecodeExtra stock_inv 0-ULP; own_inv score diffs={d}/{d}\n",
+            .{ se_own_diffs, got_s.len },
+        );
     }
 }
 
@@ -1266,6 +1292,7 @@ test "gpu-oq4e-stock-rounding: HC prefill norm (Step E, rows 1..512, stock inv 0
             &.none,
         );
 
+        var prod_w_row0_m1: [fx.K]u16 = undefined;
         for (fx.ROW_COUNTS, 0..) |m, row_idx| {
             const m_u: u32 = @intCast(m);
             @memset(xn.hostSlice(u16).?[0 .. m * fx.K], 0);
@@ -1302,10 +1329,23 @@ test "gpu-oq4e-stock-rounding: HC prefill norm (Step E, rows 1..512, stock inv 0
             enc.end();
             _ = try cb.commitAndWait();
 
+            const inv_w_sl = xn.hostSlice(u16).?[0 .. m * fx.K];
+            const prod_w_sl = xn_prod.hostSlice(u16).?[0 .. m * fx.K];
             try expectSha256("hc.prefill_norm.w.h_next", m, h_next.hostSlice(u16).?[0 .. m * fx.K], fx.hc.hNextSha256(row_idx));
             try expectSha256("hc.prefill_norm.w.prod_h_next", m, h_next_prod.hostSlice(u16).?[0 .. m * fx.K], fx.hc.hNextSha256(row_idx));
-            try expectSha256("hc.prefill_norm.w.stock_inv", m, xn.hostSlice(u16).?[0 .. m * fx.K], fx.hc.fusedWSha256(row_idx));
-            try expectSha256("hc.prefill_norm.w.canon512x4", m, xn_prod.hostSlice(u16).?[0 .. m * fx.K], fx.hc.canonWSha256(row_idx));
+            try expectSha256("hc.prefill_norm.w.stock_inv", m, inv_w_sl, fx.hc.fusedWSha256(row_idx));
+            try expectSha256("hc.prefill_norm.w.canon512x4", m, prod_w_sl, fx.hc.canonWSha256(row_idx));
+
+            const own_w_diffs = fx.differing(prod_w_sl, inv_w_sl);
+            std.debug.print(
+                "[stock-rounding] hc_w own_inv(512x4) vs hc_fused(256x8) M={d}: {d}/{d} ({d:.4e}) diffs\n",
+                .{ m, own_w_diffs, inv_w_sl.len, @as(f64, @floatFromInt(own_w_diffs)) / @as(f64, @floatFromInt(inv_w_sl.len)) },
+            );
+            if (m == 1) {
+                @memcpy(&prod_w_row0_m1, prod_w_sl);
+            } else {
+                try std.testing.expectEqualSlices(u16, &prod_w_row0_m1, prod_w_sl[0..fx.K]);
+            }
         }
     }
 }
