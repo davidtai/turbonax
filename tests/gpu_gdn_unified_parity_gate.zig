@@ -2113,6 +2113,35 @@ fn cpuDot4Exact(a0: f32, a1: f32, a2: f32, a3: f32, b0: f32, b1: f32, b2: f32, b
     return @mulAdd(f32, a3, b3, p2);
 }
 
+/// One-row HINT8 GEMV: the products and the order of the sum of `NaxInt8GemvCore`, `K = x.len`.
+fn cpuGemvHint8M1Ref(x: []const f32, w_q: []const i8, w_s: []const f32, n_out: usize, y_out: []u16) void {
+    for (0..n_out) |row| {
+        var lane_acc: [16]f32 = @splat(0.0);
+        for (0..x.len / 256) |blk| {
+            const ws = w_s[blk * n_out + row];
+            for (0..16) |lk| {
+                const k = blk * 256 + lk * 16;
+                const xr = x[k..][0..16];
+                const wr = w_q[row * x.len + k ..][0..16];
+                const d0 = cpuDot4Exact(xr[0], xr[1], xr[2], xr[3], @floatFromInt(wr[0]), @floatFromInt(wr[1]), @floatFromInt(wr[2]), @floatFromInt(wr[3]));
+                const d1 = cpuDot4Exact(xr[4], xr[5], xr[6], xr[7], @floatFromInt(wr[4]), @floatFromInt(wr[5]), @floatFromInt(wr[6]), @floatFromInt(wr[7]));
+                const d2 = cpuDot4Exact(xr[8], xr[9], xr[10], xr[11], @floatFromInt(wr[8]), @floatFromInt(wr[9]), @floatFromInt(wr[10]), @floatFromInt(wr[11]));
+                const d3 = cpuDot4Exact(xr[12], xr[13], xr[14], xr[15], @floatFromInt(wr[12]), @floatFromInt(wr[13]), @floatFromInt(wr[14]), @floatFromInt(wr[15]));
+                const d = ((d0 + d1) + d2) + d3;
+                lane_acc[lk] = @mulAdd(f32, d, ws, lane_acc[lk]);
+            }
+        }
+        // Exact 16-lane `simd_shuffle_xor` reduction (`off = 1, 2, 4, 8`).
+        var off: usize = 1;
+        while (off < 16) : (off <<= 1) {
+            var next: [16]f32 = undefined;
+            for (0..16) |lk| next[lk] = lane_acc[lk] + lane_acc[lk ^ off];
+            lane_acc = next;
+        }
+        y_out[row] = f32ToBf16Bits(lane_acc[0]);
+    }
+}
+
 fn cpuGdnInHint8Ref(
     x_bf16: []const u16,
     w_q: []const i8,
@@ -2149,31 +2178,7 @@ fn cpuGdnInHint8Ref(
         }
     }
 
-    for (0..n_out) |row| {
-        var lane_acc: [16]f32 = @splat(0.0);
-        for (0..nb) |blk| {
-            const ws = w_s[blk * n_out + row];
-            for (0..16) |lk| {
-                const k = blk * 256 + lk * 16;
-                const xr = x_rot[k .. k + 16];
-                const wr = w_q[row * K_DIM + k .. row * K_DIM + k + 16];
-                const d0 = cpuDot4Exact(xr[0], xr[1], xr[2], xr[3], @floatFromInt(wr[0]), @floatFromInt(wr[1]), @floatFromInt(wr[2]), @floatFromInt(wr[3]));
-                const d1 = cpuDot4Exact(xr[4], xr[5], xr[6], xr[7], @floatFromInt(wr[4]), @floatFromInt(wr[5]), @floatFromInt(wr[6]), @floatFromInt(wr[7]));
-                const d2 = cpuDot4Exact(xr[8], xr[9], xr[10], xr[11], @floatFromInt(wr[8]), @floatFromInt(wr[9]), @floatFromInt(wr[10]), @floatFromInt(wr[11]));
-                const d3 = cpuDot4Exact(xr[12], xr[13], xr[14], xr[15], @floatFromInt(wr[12]), @floatFromInt(wr[13]), @floatFromInt(wr[14]), @floatFromInt(wr[15]));
-                const d = ((d0 + d1) + d2) + d3;
-                lane_acc[lk] = @mulAdd(f32, d, ws, lane_acc[lk]);
-            }
-        }
-        // Exact 16-lane `simd_shuffle_xor` reduction (`off = 1, 2, 4, 8`).
-        var off: usize = 1;
-        while (off < 16) : (off <<= 1) {
-            var next: [16]f32 = undefined;
-            for (0..16) |lk| next[lk] = lane_acc[lk] + lane_acc[lk ^ off];
-            lane_acc = next;
-        }
-        qkvz_out[row] = f32ToBf16Bits(lane_acc[0]);
-    }
+    cpuGemvHint8M1Ref(&x_rot, w_q, w_s, n_out, qkvz_out);
 
     // Exact 128-chunk balanced binary-tree A/B parity reduction.
     const w_stride = 2 * HV;
@@ -2246,6 +2251,104 @@ fn fillFwhtOrderProbe(
     for (0..n_edge / 2) |n| {
         for (0..k_dim / 256) |blk| {
             @memset(wqs[n * k_dim + blk * 256 + 128 .. n * k_dim + blk * 256 + 256], 0);
+        }
+    }
+}
+
+test "gpu-gdn-unified-parity: gdn_out HINT8 GEMV M=1 K=4096 0-ULP vs CPU ref + canceling sums + block-order mutant" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (!isMetal(&ctx)) return error.SkipZigTest;
+    var arena = try ctx.createArena(32 * 1024 * 1024);
+    defer arena.deinit();
+
+    const N: usize = 2048;
+    const K: usize = 4096;
+    const x = try arena.allocTensor(&.{ 1, @intCast(K) }, .bfloat16);
+    const w_q = try arena.allocTensor(&.{ @intCast(N), @intCast(K) }, .int8);
+    const w_s = try arena.allocTensor(&.{ @intCast(K / 256), @intCast(N) }, .float32);
+    const y = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(N) }, .bfloat16, true);
+    const y_mut = try arena.allocTensor(&.{ 1, @intCast(N) }, .bfloat16);
+    const xs = x.hostSlice(u16).?;
+    const wq = w_q.hostSlice(i8).?;
+    const ws = w_s.hostSlice(f32).?;
+
+    const bundle = nax_int8.dispatch.allServedBundles()[0];
+    try std.testing.expect(std.mem.endsWith(u8, bundle.fn_name_z, "nax_int8_gemv_i8_b256f_m1_bf16"));
+    _ = try nax_int8.prewarmGemvFc(ctx.dev, &ctx.pipelines, 1, @intCast(N), @intCast(K), .bfloat16);
+
+    // The mutant takes the second block of every two first (`nb` is even).
+    const needle = "for (int blk = 0; blk < nb; ++blk) {";
+    const src = bundle.msl_source.?;
+    try std.testing.expect(std.mem.indexOf(u8, src, needle) != null);
+    const mut_src = try std.mem.replaceOwned(u8, allocator, src, needle, "for (int blk_i = 0; blk_i < nb; ++blk_i) { const int blk = blk_i ^ 1;");
+    defer allocator.free(mut_src);
+    var mut_cache = qs.PipelineCache.init(allocator);
+    defer mut_cache.deinit();
+    const mut_pso = try harness.compileRuntimeMslWithCache(ctx.dev, &mut_cache, mut_src, bundle.fn_name_z, bundle.math_mode, &.none);
+
+    const cpu_x = try allocator.alloc(f32, K);
+    defer allocator.free(cpu_x);
+    const cpu_y = try allocator.alloc(u16, N);
+    defer allocator.free(cpu_y);
+
+    for ([_]bool{ false, true }) |canceling| {
+        fillBf16Rand(xs, 10601, 1.3);
+        fillI8Rand(wq, 10602);
+        fillF32Scales(ws, 10603);
+        if (canceling) {
+            // Blocks 2 and 4 are 2^22 times larger and cancel exactly, so the small blocks before and
+            // between them are rounded at that size: the result shows the order of the sum.
+            for (0..256) |i| {
+                const big = bf16BitsToF32(xs[2 * 256 + i]) * 4194304.0;
+                xs[2 * 256 + i] = f32ToBf16Bits(big);
+                xs[4 * 256 + i] = f32ToBf16Bits(-big);
+            }
+            for (0..N) |n| {
+                @memcpy(wq[n * K + 4 * 256 ..][0..256], wq[n * K + 2 * 256 ..][0..256]);
+                ws[4 * N + n] = ws[2 * N + n];
+            }
+        }
+        @memset(y_mut.hostSlice(u16).?, 0xAAAA);
+
+        const facts: qs.op_contract.Facts(nax_int8.dispatch.GemvArg) = .init(.{
+            .x_in = x.facts(),
+            .w_q = w_q.facts(),
+            .w_s = w_s.facts(),
+            .y_out = y_mut.facts(),
+        });
+        const v = try qs.op_contract.validate(&nax_int8.dispatch.GEMV_CONTRACT, .metal, &facts, {});
+        const root = nax_int8.graphs.graph_nax_int8_gemv_i8_b256f_m1_bf16.single;
+        const p: nax_int8.graphs.GemvParams = .{ .m_dim = 1, .n_dim = @intCast(N), .k_dim = @intCast(K) };
+
+        const jit_before = ctx.dev.runtimeCompileCount();
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try nax_int8.encodeGemvFc(ctx.dev, &ctx.pipelines, &enc, .{ .x_in = x, .w_q = w_q, .w_s = w_s, .y_out = y.view });
+        try enc.bindPipeline(v.ticket(), mut_pso);
+        try enc.setTensorReadOnly(x, comptime nax_int8.dispatch.bufSlot(root, "x_in"));
+        try enc.setTensorReadOnly(w_q, comptime nax_int8.dispatch.bufSlot(root, "w_q"));
+        try enc.setTensorReadOnly(w_s, comptime nax_int8.dispatch.bufSlot(root, "w_s"));
+        try enc.setTensor(y_mut, comptime nax_int8.dispatch.bufSlot(root, "y_out"));
+        try enc.setValue(nax_int8.graphs.GemvParams, &p, comptime nax_int8.dispatch.paramsSlot(root));
+        try enc.launchThreadgroups(v.ticket(), .{ @divExact(@as(u32, N), nax_int8.dispatch.GEMV_BN), 1, 1 }, .{ 32, nax_int8.dispatch.GEMV_NSG, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+        try std.testing.expectEqual(jit_before, ctx.dev.runtimeCompileCount());
+        try harness.assertGuardTailUntouched(y);
+
+        for (cpu_x, xs) |*d, s| d.* = bf16BitsToF32(s);
+        cpuGemvHint8M1Ref(cpu_x, wq, ws, N, cpu_y);
+        try std.testing.expectEqualSlices(u16, cpu_y, y.view.hostSlice(u16).?);
+
+        if (canceling) {
+            var differ: usize = 0;
+            for (cpu_y, y_mut.hostSlice(u16).?) |a, b| differ += @intFromBool(a != b);
+            std.debug.print("[gdn-out-gemv-m1-k4096] {d} rows exact against the CPU, block-order mutant changes {d}\n", .{ N, differ });
+            // Written by the GPU, and most rows see the other order.
+            try std.testing.expect(!std.mem.allEqual(u16, y_mut.hostSlice(u16).?, 0xAAAA));
+            try std.testing.expect(differ > N / 10);
         }
     }
 }

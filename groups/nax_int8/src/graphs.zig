@@ -2,8 +2,7 @@
 //! Composable Fast 8-bit HINT8 Decode GEMV kernel-group DAG graphs (`turbonax-nax-int8`).
 //!
 //! Covers all 12 served `hint8_gemv` BF16 decode/verify rows (`BM in {1..12}`, `B_BLK=256`):
-//! - `nax_int8_gemv_i8_b256f_m1_bf16`: `BM=1, PAIR=true`  (matches `tnx_hint8_gemv_blk_fast3`)
-//! - `nax_int8_gemv_i8_b256f_m{2..12}_bf16`: `BM in {2..12}, PAIR=false` (matches `tnx_hint8_gemv_blk_nsg4`)
+//! - `nax_int8_gemv_i8_b256f_m{1..12}_bf16`: `BM in {1..12}, PAIR=false` (matches `tnx_hint8_gemv_blk_nsg4`)
 
 const std = @import("std");
 const fusion = @import("quickgroup_fusion");
@@ -5365,13 +5364,13 @@ pub const GRAPHS: [TOTAL_GEMV_GRAPHS + TOTAL_HINTV2_GEMV_GRAPHS + INLROT_GEMV_GR
     @setEvalBranchQuota(200_000);
     var entries: [TOTAL_GEMV_GRAPHS + TOTAL_HINTV2_GEMV_GRAPHS + INLROT_GEMV_GRAPHS.len + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.len + w8a16_graphs.GRAPHS.len + legacy_moe_graphs.GRAPHS.len + f5a_graphs.GRAPHS.len + f5b_graphs.GRAPHS.len + moe_unified_graphs.GRAPHS.len]GraphEntry = undefined;
     var idx: usize = 0;
-    // 1..12: small/medium-N BF16 (`BM=1` fast3 PAIR=true, `BM=2..12` nsg4 RPT=1)
+    // 1..12: small/medium-N BF16 (`nsg4` RPT=1, no lookahead)
     for (0..MAX_COMPILED_BM) |i| {
         const bm: u32 = @intCast(i + 1);
         const name = std.fmt.comptimePrint("nax_int8_gemv_i8_b256f_m{d}_bf16", .{bm});
         entries[idx] = .{
             .graph = makeGemvGraph(name, bm, 8, &node_nax_store_bf16),
-            .gemv_tile = .{ .bm = bm, .bn = 8, .fg = 256, .nsg = 4, .rpt = 1, .pair = (bm == 1), .out_f32 = false },
+            .gemv_tile = .{ .bm = bm, .bn = 8, .fg = 256, .nsg = 4, .rpt = 1, .pair = false, .out_f32 = false },
         };
         idx += 1;
     }
@@ -5420,7 +5419,7 @@ pub const GRAPHS: [TOTAL_GEMV_GRAPHS + TOTAL_HINTV2_GEMV_GRAPHS + INLROT_GEMV_GR
             const name = std.fmt.comptimePrint("nax_int8_gemv_{s}_b256f_m{d}_bf16", .{ hw.tag, bm });
             entries[idx] = .{
                 .graph = makeGemvGraphWithWeight(name, bm, 8, hw.weight_node, &node_nax_store_bf16),
-                .gemv_tile = .{ .bm = bm, .bn = 8, .fg = 256, .nsg = 4, .rpt = 1, .pair = (bm == 1), .out_f32 = false },
+                .gemv_tile = .{ .bm = bm, .bn = 8, .fg = 256, .nsg = 4, .rpt = 1, .pair = false, .out_f32 = false },
                 .unserved_math_mode = "mlx_safe",
             };
             idx += 1;
