@@ -1,0 +1,467 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Served M=1 HINT GDN+MoE pack configurations (`hint8`, `hint6`, `hint5`, `hint4`), role masks,
+//! bundle lookups, and deterministic tensor fillers for `layer_judge`.
+
+const std = @import("std");
+const qs = @import("quicksilver");
+
+pub const HC: u32 = 4;
+pub const HIDDEN: u32 = 2048;
+pub const KH: u32 = HC * HIDDEN; // 8192
+pub const N_DOWN: u32 = 256;
+pub const NB_2048: u32 = HIDDEN / 256; // 8
+pub const NB_4096: u32 = 4096 / 256; // 16
+
+pub const GDN_HV: u32 = 32;
+pub const GDN_HK: u32 = 16;
+pub const GDN_KD: u32 = 128;
+pub const GDN_QKV: u32 = 8192;
+pub const GDN_Z: u32 = 4096;
+pub const HINT_GDN_N: u32 = 12288;
+
+pub const ATTN_HQ: u32 = 16;
+pub const ATTN_HKV: u32 = 2;
+pub const ATTN_HD: u32 = 256;
+pub const ATTN_N: u32 = 9856; // 8192 Q+gate + 512 K + 512 V + 640 idx_qk
+pub const O_PROJ_K: u32 = ATTN_HQ * ATTN_HD; // 4096
+pub const QSA_NH: u32 = 4;
+pub const QSA_HD: u32 = 128;
+pub const ROPE_DIM: u32 = 64;
+pub const ROPE_THETA: f32 = 10_000_000.0;
+pub const KV_POS: u32 = 18236;
+pub const KV_LEN: u32 = KV_POS + 1;
+pub const KV_MAX_SEQ: u32 = 18240;
+pub const QSA_RATIO: u32 = 4;
+pub const NB_HIST: u32 = KV_POS / QSA_RATIO; // 4559
+pub const QSA_TOPK: u32 = 512;
+pub const SDPA_SCALE: f32 = 1.0 / 16.0;
+
+pub const E_DIM: u32 = 256;
+pub const TOPK: u32 = 8;
+pub const INTER: u32 = 512;
+pub const NS: u32 = 512;
+pub const ACT_ELEMS: u32 = TOPK * INTER + NS; // 4608
+
+pub const N_LAYERS: usize = 8;
+pub const N_ATTN_LAYERS: usize = 6;
+pub const N_KV_BANKS: usize = 4;
+pub const N_VERIFY_LAYERS: usize = 6;
+pub const N_MOE_BANKS: usize = 2;
+pub const ALONE_REPS: usize = 4;
+pub const EXTRA_COLD_SLOTS: usize = 128;
+pub const SUPPORTED_EXTRA_ROWS = [_]u32{ 2, 4, 8, 16 };
+pub const SUPPORTED_VERIFY_ROWS = [_]u32{ 2, 4, 8 };
+
+pub const LayerMode = enum {
+    gdn,
+    attn,
+    verify,
+
+    pub fn name(self: LayerMode) []const u8 {
+        return @tagName(self);
+    }
+
+    pub fn parse(s: []const u8) !LayerMode {
+        if (std.mem.eql(u8, s, "gdn")) return .gdn;
+        if (std.mem.eql(u8, s, "attn")) return .attn;
+        if (std.mem.eql(u8, s, "verify")) return .verify;
+        return error.InvalidJudgeMode;
+    }
+};
+
+pub const ExtraRowSet = struct {
+    bits: u8 = 0,
+
+    pub fn has(self: ExtraRowSet, m: u32) bool {
+        inline for (SUPPORTED_EXTRA_ROWS, 0..) |v, i| {
+            if (m == v) return (self.bits & (@as(u8, 1) << @intCast(i))) != 0;
+        }
+        return false;
+    }
+
+    pub fn add(self: *ExtraRowSet, m: u32) !void {
+        inline for (SUPPORTED_EXTRA_ROWS, 0..) |v, i| {
+            if (m == v) {
+                self.bits |= (@as(u8, 1) << @intCast(i));
+                return;
+            }
+        }
+        return error.UnsupportedExtraRowCount;
+    }
+
+    pub fn count(self: ExtraRowSet) usize {
+        return @popCount(self.bits);
+    }
+};
+
+pub const PackId = enum {
+    hint8,
+    hint6,
+    hint5,
+    hint4,
+
+    pub fn name(self: PackId) []const u8 {
+        return switch (self) {
+            .hint8 => "hint8",
+            .hint6 => "hint6",
+            .hint5 => "hint5",
+            .hint4 => "hint4",
+        };
+    }
+
+    pub fn parse(s: []const u8) !PackId {
+        if (std.mem.eql(u8, s, "hint8") or std.mem.eql(u8, s, "HINT8-E4-P4")) return .hint8;
+        if (std.mem.eql(u8, s, "hint6") or std.mem.eql(u8, s, "HINT6-E4-P4")) return .hint6;
+        if (std.mem.eql(u8, s, "hint5") or std.mem.eql(u8, s, "HINT5-E3-P4")) return .hint5;
+        if (std.mem.eql(u8, s, "hint4") or std.mem.eql(u8, s, "HINT4-E2-P4")) return .hint4;
+        return error.InvalidJudgePack;
+    }
+
+    pub fn isPackedTrunk(self: PackId) bool {
+        return self != .hint8;
+    }
+};
+
+pub const Role = enum(u5) {
+    hc_l1,
+    hc_l2,
+    gdn_ab,
+    gdn_in,
+    gdn_step,
+    gdn_ng,
+    gdn_out,
+    attn_rot,
+    qkvi,
+    qsa_prep,
+    qsa_score,
+    qsa_select,
+    qsa_parts,
+    qsa_merge,
+    o_proj,
+    router,
+    moe_s1,
+    moe_mid,
+    moe_s2,
+
+    pub const ALL = [_]Role{
+        .hc_l1,
+        .hc_l2,
+        .gdn_ab,
+        .gdn_in,
+        .gdn_step,
+        .gdn_out,
+        .router,
+        .moe_s1,
+        .moe_mid,
+        .moe_s2,
+    };
+    pub const ATTN_ALL = [_]Role{
+        .hc_l1,
+        .hc_l2,
+        .attn_rot,
+        .qkvi,
+        .qsa_prep,
+        .qsa_score,
+        .qsa_select,
+        .qsa_parts,
+        .qsa_merge,
+        .o_proj,
+        .router,
+        .moe_s1,
+        .moe_mid,
+        .moe_s2,
+    };
+    pub const VERIFY_ALL = [_]Role{
+        .hc_l1,
+        .hc_l2,
+        .attn_rot,
+        .gdn_in,
+        .gdn_step,
+        .gdn_ng,
+        .gdn_out,
+        .router,
+        .moe_s1,
+        .moe_mid,
+        .moe_s2,
+    };
+    pub const EVERY = [_]Role{
+        .hc_l1,
+        .hc_l2,
+        .gdn_ab,
+        .gdn_in,
+        .gdn_step,
+        .gdn_ng,
+        .gdn_out,
+        .attn_rot,
+        .qkvi,
+        .qsa_prep,
+        .qsa_score,
+        .qsa_select,
+        .qsa_parts,
+        .qsa_merge,
+        .o_proj,
+        .router,
+        .moe_s1,
+        .moe_mid,
+        .moe_s2,
+    };
+    pub const COUNT: usize = ALL.len;
+
+    pub fn name(self: Role) []const u8 {
+        return @tagName(self);
+    }
+};
+
+pub const RoleSet = struct {
+    bits: u32 = 0,
+
+    pub fn has(self: RoleSet, r: Role) bool {
+        return (self.bits & (@as(u32, 1) << @backingInt(r))) != 0;
+    }
+
+    pub fn add(self: *RoleSet, r: Role) void {
+        self.bits |= (@as(u32, 1) << @backingInt(r));
+    }
+
+    pub fn count(self: RoleSet) usize {
+        return @popCount(self.bits);
+    }
+
+    pub fn formatList(self: RoleSet, buf: []u8) []const u8 {
+        var pos: usize = 0;
+        for (Role.EVERY) |r| {
+            if (self.has(r)) {
+                if (pos > 0 and pos < buf.len) {
+                    buf[pos] = ',';
+                    pos += 1;
+                }
+                const nm = r.name();
+                const n = @min(nm.len, buf.len - pos);
+                @memcpy(buf[pos .. pos + n], nm[0..n]);
+                pos += n;
+            }
+        }
+        return buf[0..pos];
+    }
+};
+
+pub const JudgeConfig = struct {
+    mode: LayerMode = .gdn,
+    verify_m: u32 = 1,
+    pack: PackId,
+    use_gdn_1disp: bool,
+    use_mid_in_s2: bool,
+    run_solo: bool,
+    allow_identical: bool,
+    roles_override: ?RoleSet,
+    extra_rows: ExtraRowSet = .{},
+
+    pub fn fromEnv() !JudgeConfig {
+        const mode = if (std.c.getenv("JUDGE_MODE")) |m| try LayerMode.parse(std.mem.span(m)) else .gdn;
+        const verify_m: u32 = if (std.c.getenv("JUDGE_M")) |ms|
+            try std.fmt.parseInt(u32, std.mem.span(ms), 10)
+        else if (mode == .verify)
+            4
+        else
+            1;
+        if (mode == .verify) {
+            if (verify_m != 2 and verify_m != 4 and verify_m != 8) return error.UnsupportedVerifyRowCount;
+        } else if (verify_m != 1) {
+            return error.InvalidRowCountForM1Mode;
+        }
+
+        const pack = if (std.c.getenv("JUDGE_PACK")) |p| try PackId.parse(std.mem.span(p)) else .hint8;
+        const gdn_2disp = envFlag("JUDGE_GDN_2DISP");
+        const mid_unfused = envFlag("JUDGE_MID_UNFUSED");
+        const solo = !envFlagEq("JUDGE_SOLO", "0");
+        const allow_ident = envFlag("JUDGE_ALLOW_IDENTICAL");
+
+        const use_gdn_1disp = (mode == .gdn) and !gdn_2disp;
+        const use_mid_in_s2 = (mode != .verify) and (pack == .hint8) and !mid_unfused;
+
+        var extra_rows: ExtraRowSet = .{};
+        if (std.c.getenv("JUDGE_EXTRA_ROWS")) |raw_rows| {
+            const rval = std.mem.span(raw_rows);
+            if (rval.len > 0 and !std.mem.eql(u8, rval, "none")) {
+                var rit = std.mem.tokenizeAny(u8, rval, ", ");
+                while (rit.next()) |tok| {
+                    const m = try std.fmt.parseInt(u32, tok, 10);
+                    try extra_rows.add(m);
+                }
+            }
+        }
+
+        const active_roles: []const Role = switch (mode) {
+            .gdn => &Role.ALL,
+            .attn => &Role.ATTN_ALL,
+            .verify => &Role.VERIFY_ALL,
+        };
+
+        var roles_override: ?RoleSet = null;
+        if (std.c.getenv("JUDGE_ROLES")) |raw| {
+            const val = std.mem.span(raw);
+            if (val.len > 0 and !std.mem.eql(u8, val, "auto")) {
+                var set: RoleSet = .{};
+                var it = std.mem.tokenizeAny(u8, val, ", ");
+                while (it.next()) |tok| {
+                    if (std.mem.eql(u8, tok, "all")) {
+                        for (active_roles) |r| {
+                            if (r == .moe_mid and use_mid_in_s2) continue;
+                            set.add(r);
+                        }
+                    } else if (std.mem.eql(u8, tok, "hc")) {
+                        set.add(.hc_l1);
+                        set.add(.hc_l2);
+                    } else if (std.mem.eql(u8, tok, "moe")) {
+                        set.add(.moe_s1);
+                        if (!use_mid_in_s2) set.add(.moe_mid);
+                        set.add(.moe_s2);
+                    } else if (std.mem.eql(u8, tok, "qsa")) {
+                        set.add(.qsa_prep);
+                        set.add(.qsa_score);
+                        set.add(.qsa_select);
+                        set.add(.qsa_parts);
+                        set.add(.qsa_merge);
+                    } else if (std.meta.stringToEnum(Role, tok)) |r| {
+                        set.add(r);
+                    } else {
+                        return error.InvalidJudgeRole;
+                    }
+                }
+                if (use_mid_in_s2 and set.has(.moe_mid)) return error.MidRoleInactiveWithFusedS2;
+                if (set.count() == 0) return error.EmptyJudgeRoles;
+                roles_override = set;
+            }
+        }
+
+        return .{
+            .mode = mode,
+            .verify_m = verify_m,
+            .pack = pack,
+            .use_gdn_1disp = use_gdn_1disp,
+            .use_mid_in_s2 = use_mid_in_s2,
+            .run_solo = solo,
+            .allow_identical = allow_ident,
+            .roles_override = roles_override,
+            .extra_rows = extra_rows,
+        };
+    }
+
+    pub fn roleActive(self: JudgeConfig, r: Role) bool {
+        if (r == .moe_mid and self.use_mid_in_s2) return false;
+        const list: []const Role = switch (self.mode) {
+            .gdn => &Role.ALL,
+            .attn => &Role.ATTN_ALL,
+            .verify => &Role.VERIFY_ALL,
+        };
+        for (list) |x| {
+            if (x == r) return true;
+        }
+        return false;
+    }
+};
+
+pub fn envFlag(name: [*:0]const u8) bool {
+    const raw = std.c.getenv(name) orelse return false;
+    const s = std.mem.span(raw);
+    return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+}
+
+pub fn envFlagEq(name: [*:0]const u8, expected: []const u8) bool {
+    const raw = std.c.getenv(name) orelse return false;
+    return std.mem.eql(u8, std.mem.span(raw), expected);
+}
+
+pub fn findBundleByFn(bundles: []const qs.KernelBundle, fn_name: []const u8) qs.KernelBundle {
+    for (bundles) |b| {
+        if (std.mem.eql(u8, b.fn_name_z, fn_name)) return b;
+    }
+    @panic("missing expected served KernelBundle");
+}
+
+pub fn bundlesEqual(a: qs.KernelBundle, b: qs.KernelBundle) bool {
+    if (!std.mem.eql(u8, a.fn_name_z, b.fn_name_z)) return false;
+    if (a.math_mode != b.math_mode) return false;
+    const sa = a.msl_source orelse return false;
+    const sb = b.msl_source orelse return false;
+    return std.mem.eql(u8, sa, sb);
+}
+
+pub fn compileBundleStaticFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    bundle: qs.KernelBundle,
+    fc: ?*const qs.FnConstants,
+) !qs.Pipeline {
+    const target = bundle.sourceFor(.metal) orelse return error.UnsupportedOperation;
+    if (fc) |f| {
+        return cache.getOrCompileStaticFc(dev, target.lang, target.src, bundle.fn_name_z, bundle.math_mode, f);
+    }
+    return cache.getOrCompileStatic(dev, target.lang, target.src, bundle.fn_name_z, bundle.math_mode);
+}
+
+pub fn f32ToBf16(x: f32) u16 {
+    const bits: u32 = @bitCast(x);
+    return @truncate((bits +% 0x7FFF +% ((bits >> 16) & 1)) >> 16);
+}
+
+pub fn fillU8Fast(dst: []u8, seed: u64) void {
+    var st = seed;
+    const dst64 = std.mem.bytesAsSlice(u64, dst[0 .. dst.len & ~@as(usize, 7)]);
+    for (dst64) |*w| {
+        st = st *% 6364136223846793005 +% 1442695040888963407;
+        w.* = st;
+    }
+    var i = dst64.len * 8;
+    while (i < dst.len) : (i += 1) {
+        st = st *% 6364136223846793005 +% 1442695040888963407;
+        dst[i] = @truncate(st >> 24);
+    }
+}
+
+pub fn fillI8Fast(dst: []i8, seed: u64) void {
+    fillU8Fast(std.mem.sliceAsBytes(dst), seed);
+}
+
+pub fn fillF32Range(dst: []f32, seed: u64, lo: f32, hi: f32) void {
+    var st = seed;
+    const span = hi - lo;
+    for (dst) |*v| {
+        st = st *% 6364136223846793005 +% 1442695040888963407;
+        const frac: f32 = @as(f32, @floatFromInt((st >> 40) & 0xFFFF)) / 65536.0;
+        v.* = lo + span * frac;
+    }
+}
+
+pub fn fillBf16Range(dst: []u16, seed: u64, scale: f32) void {
+    var st = seed;
+    for (dst) |*v| {
+        st = st *% 6364136223846793005 +% 1442695040888963407;
+        const frac: f32 = @as(f32, @floatFromInt((st >> 40) & 0xFFFF)) / 32768.0 - 1.0;
+        v.* = f32ToBf16(frac * scale);
+    }
+}
+
+pub fn fillBf16Pos(dst: []u16, seed: u64, lo: f32, hi: f32) void {
+    var st = seed;
+    const span = hi - lo;
+    for (dst) |*v| {
+        st = st *% 6364136223846793005 +% 1442695040888963407;
+        const frac: f32 = @as(f32, @floatFromInt((st >> 40) & 0xFFFF)) / 65536.0;
+        v.* = f32ToBf16(lo + span * frac);
+    }
+}
+
+pub fn bytes(t: qs.Tensor) []u8 {
+    return @as([*]u8, @ptrCast(t.hostPtr().?))[0..t.nbytes()];
+}
+
+pub fn expectFiniteNonZeroBf16(raw: []const u8) !void {
+    const words = std.mem.bytesAsSlice(u16, raw);
+    var nonzero: usize = 0;
+    for (words) |w| {
+        if ((w & 0x7F80) == 0x7F80) return error.NonFiniteOutput;
+        if ((w & 0x7FFF) != 0) nonzero += 1;
+    }
+    if (nonzero == 0) return error.AllZeroOutput;
+}

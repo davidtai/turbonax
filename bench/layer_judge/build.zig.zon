@@ -1,0 +1,22 @@
+.{
+    .name = .turbonax_layer_judge,
+    .version = "0.0.1",
+    .fingerprint = 0xf5e1734b190ca9bc,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .turbonax_base = .{ .path = "base" },
+        .turbonax_cand = .{ .path = "cand" },
+        .quicksilver = .{
+            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#0c16a2486eca8568569a67ab03798da016c388c7",
+            .hash = "quicksilver-0.1.0-v3PSMwjHOAPQlO-ROWEVEcyH7RLaOpkw-YlZGEXG-Uzr",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "codesize.zig",
+        "pack_config.zig",
+        "layer.zig",
+        "gate.zig",
+    },
+}
