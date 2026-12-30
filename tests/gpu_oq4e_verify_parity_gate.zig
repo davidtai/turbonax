@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! GPU 0-ULP `M = 2..8` vs `M = 1` Verify Parity Gate for oQ4e MTP Linear Drafting.
+//! GPU 0-ULP `M > 1` vs `M = 1` Verify Parity Gate for oQ4e MTP Linear Drafting.
 //!
-//! Proves on Metal hardware (and proves RED on the old path) for every oQ4e layer op:
+//! Proves on Metal hardware (and proves RED on the old path) for every oQ4e layer op, at the row counts of each item:
 //!   1. MoE Router BF16 GEMV (`[M, 2048] @ [256, 2048]^T`, `N=1` shared gate):
 //!      - RED on `qs.mlx_nax_gemm.bf16GemmMlxNax` (`M=2..8` diverges from stock `M=1`).
 //!      - GREEN 0-ULP on `encodeRowExactBf16Gemv` (== stock `bf16GemmNt(M=1)` for `N=256`, `M=1..16`, and `N=1`, `M=1..8`).
