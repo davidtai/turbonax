@@ -29,8 +29,8 @@
         // DAG compiler, quickgroup-catalog (#1905), single-owner `qs_nonfinite.h` / `qs_nonfinite_lint`
         // (#1749), CUDA Graph runtime + quickstream GPU VRAM streaming & O(1) LRU pool (d13075394e).
         .quicksilver = .{
-            .url = "https://github.com/quicksilver-ai/quicksilver/archive/77e0856fc35826c6e7e45a8911674aeca5ab1b5e.tar.gz",
-            .hash = "quicksilver-0.1.0-v3PSM6gUKAPXBwlSnHYHlh1aDL5vLkUy7wx92oWeMmgB",
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/62ac33500760504a3ef70743cdfb6d0a2ae57e12.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSM0EfKANxd_hJppFmGrV5HSIngqGQ4tO8ClCMgFDU",
         },
     },
 }
