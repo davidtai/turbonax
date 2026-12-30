@@ -1266,10 +1266,11 @@ const Bench = struct {
     copy_psos: ArmPsos = .{},
     cand_psos: ArmPsos = .{},
 
-    /// Monotonic command-buffer counters so every timed CB rotates to a fresh `cb_slot`
-    /// (`N_CB_SLOTS = 32` distinct input/expert sets), while `n == 1` parity checks pin `slot = 0`.
-    layer_cb_idx: usize = 0,
-    alone_cb_idx: usize = 0,
+    /// Per-arm command-buffer counters so every timed CB rotates to a fresh `cb_slot`
+    /// (`N_CB_SLOTS = 48 = 4 * mb.reps`) distinct from its preceding discard CB, while matched
+    /// A/B arms execute the exact same `cb_slot` within each timed pair (`n == 1` pins `slot = 0`).
+    layer_cb_idx: [3]usize = .{ 0, 0, 0 },
+    alone_cb_idx: [3]usize = .{ 0, 0, 0 },
 
     fn allocHcSlot(arena: *qs.Arena, pack: PackId, sl: u64) !HcSlot {
         const norm_w = try arena.allocTensor(&.{ pc.HC, pc.HIDDEN }, .bfloat16);
@@ -2267,9 +2268,10 @@ const Bench = struct {
     }
 
     fn runLayerBatch(p: *Bench, arm: ArmKind, n_layers: usize) !void {
+        const ai = @backingInt(arm);
         const cb_slot: usize = if (n_layers <= 1) 0 else blk: {
-            const s = p.layer_cb_idx % pc.N_CB_SLOTS;
-            p.layer_cb_idx +%= 1;
+            const s = p.layer_cb_idx[ai] % pc.N_CB_SLOTS;
+            p.layer_cb_idx[ai] +%= 1;
             break :blk s;
         };
         try p.runLayerSlot(arm, n_layers, cb_slot);
@@ -2280,10 +2282,11 @@ const Bench = struct {
     /// buffer reads different experts (cold DRAM + TLB, never SLC-hot).
     fn runAloneBatch(p: *Bench, arm: ArmKind, n_slots: usize) !void {
         const arm_mid_fused = if (arm == .cand) p.cand_use_mid_in_s2 else p.base_use_mid_in_s2;
+        const ai = @backingInt(arm);
         const base_slot: usize = if (n_slots <= 1) 0 else blk: {
-            const s = p.alone_cb_idx % pc.N_CB_SLOTS;
+            const s = p.alone_cb_idx[ai] % pc.N_CB_SLOTS;
             const sweeps = (n_slots + p.plan.n_layers - 1) / p.plan.n_layers;
-            p.alone_cb_idx +%= sweeps;
+            p.alone_cb_idx[ai] +%= sweeps;
             break :blk s;
         };
         const s1_runs = p.replaced.has(.moe_s1);
@@ -2541,8 +2544,8 @@ const Bench = struct {
         if (min_alone_cb_diff < 4 or min_alone_layer_diff < 4) return error.InsufficientAloneExpertDiversity;
 
         std.debug.print(
-            "[LAYER-JUDGE-DIVERSITY] mode=full pack={s} layers={d} (gdn={d} attn={d}) moe_banks={d} cb_slots={d} min_full_cb_diff={d}/8 min_alone_cb_diff={d}/8 min_alone_layer_diff={d}/8 PASS\n",
-            .{ p.cfg.pack.name(), p.plan.n_layers, p.plan.n_gdn, p.plan.n_attn, p.plan.n_layers, pc.N_CB_SLOTS, min_full_diff, min_alone_cb_diff, min_alone_layer_diff },
+            "[LAYER-JUDGE-DIVERSITY] mode=full pack={s} src={s} layers={d} (gdn={d} attn={d}) moe_banks={d} cb_slots={d} min_full_cb_diff={d}/8 min_alone_cb_diff={d}/8 min_alone_layer_diff={d}/8 PASS\n",
+            .{ p.cfg.pack.name(), @tagName(p.plan.source), p.plan.n_layers, p.plan.n_gdn, p.plan.n_attn, p.plan.n_layers, pc.N_CB_SLOTS, min_full_diff, min_alone_cb_diff, min_alone_layer_diff },
         );
     }
 
@@ -2568,9 +2571,10 @@ const Bench = struct {
     fn setup(allocator: std.mem.Allocator, io: std.Io, cfg: JudgeConfig) !Bench {
         const plan = try ServedLayerPlan.load(allocator, io, cfg.pack);
         std.debug.print(
-            "[LAYER-JUDGE-PLAN] mode=full pack={s} src={s} layers={d} (gdn={d} attn={d}) moe_banks={d} cb_slots={d} total_MiB={d} host_ram_GiB={d:.1}\n",
+            "[LAYER-JUDGE-PLAN] mode=full pack={s} judge_rev={s} src={s} layers={d} (gdn={d} attn={d}) moe_banks={d} cb_slots={d} total_MiB={d} host_ram_GiB={d:.1}\n",
             .{
                 cfg.pack.name(),
+                pc.JUDGE_SRC_REV,
                 @tagName(plan.source),
                 plan.n_layers,
                 plan.n_gdn,
@@ -2935,12 +2939,12 @@ pub fn runControl() !void {
 
     var rbuf: [192]u8 = undefined;
     std.debug.print(
-        "[LAYER-JUDGE-LAUNCHES] mode=full pack={s} matched {d} base / {d} cand served launches+grids+tgs+waits across 4-layer cycle vs qwen4#371 (c84441eb)\n",
+        "[LAYER-JUDGE-LAUNCHES] mode=full pack={s} matched {d} base / {d} cand internal-table launches+grids+tgs+waits across 4-layer cycle\n",
         .{ cfg.pack.name(), n_launches_base, n_launches_cand },
     );
     std.debug.print(
-        "[LAYER-JUDGE-CONTROL] mode=full pack={s} roles={s} disjoint MSL+PSOs (shared={d} base={d} copy={d} cand={d}), rt_jit=0\n",
-        .{ cfg.pack.name(), b.replaced.formatList(&rbuf), c0, c1 - c0, c2 - c1, c3 - c2 },
+        "[LAYER-JUDGE-CONTROL] mode=full pack={s} judge_rev={s} roles={s} disjoint MSL+PSOs (shared={d} base={d} copy={d} cand={d}), rt_jit=0\n",
+        .{ cfg.pack.name(), pc.JUDGE_SRC_REV, b.replaced.formatList(&rbuf), c0, c1 - c0, c2 - c1, c3 - c2 },
     );
 }
 
@@ -3005,6 +3009,8 @@ pub fn runPaired() !void {
     const layer_label = try std.fmt.bufPrint(&layer_buf, "full_{s}_cand_vs_base", .{cfg.pack.name()});
     const alone_label = try std.fmt.bufPrint(&alone_buf, "alone_full_{s}_cand_vs_base", .{cfg.pack.name()});
 
+    comptime std.debug.assert(pc.N_CB_SLOTS == 4 * mb.reps);
+
     const layer_cfg: mb.GateConfig = .{
         .rounds = 5,
         .min_cb_ns = 1_500_000.0,
@@ -3012,20 +3018,30 @@ pub fn runPaired() !void {
         .max_batch = b.plan.n_layers,
         .max_noise_retries = 0,
     };
+    // Fixed `initial_batch == max_batch == 2 * n_layers` avoids asymmetric `calibrateBatch` probes
+    // so both arms remain in exact `cb_slot` lockstep for every timed pair while sweeping 2x all banks.
     const alone_cfg: mb.GateConfig = .{
         .rounds = 5,
         .min_cb_ns = 1_500_000.0,
-        .initial_batch = b.plan.n_layers,
+        .initial_batch = 2 * b.plan.n_layers,
         .max_batch = 2 * b.plan.n_layers,
         .max_noise_retries = 0,
     };
 
     const jit0 = b.ctx.dev.runtimeCompileCount();
+    b.layer_cb_idx = .{ 0, 0, 0 };
     _ = try gate.time(allocator, .control, ctrl_label, &b, Bench.subLayerBase, Bench.subLayerCopy, &p_outs, layer_cfg);
+    try std.testing.expectEqual(b.layer_cb_idx[@backingInt(ArmKind.base)] % pc.N_CB_SLOTS, b.layer_cb_idx[@backingInt(ArmKind.copy)] % pc.N_CB_SLOTS);
+    b.layer_cb_idx = .{ 0, 0, 0 };
     _ = try gate.time(allocator, .pair, layer_label, &b, Bench.subLayerBase, Bench.subLayerCand, &p_outs, layer_cfg);
+    try std.testing.expectEqual(b.layer_cb_idx[@backingInt(ArmKind.base)] % pc.N_CB_SLOTS, b.layer_cb_idx[@backingInt(ArmKind.cand)] % pc.N_CB_SLOTS);
     if (cfg.run_solo) {
+        b.alone_cb_idx = .{ 0, 0, 0 };
         _ = try gate.time(allocator, .control, alone_ctrl_label, &b, Bench.subAloneBase, Bench.subAloneCopy, &.{}, alone_cfg);
+        try std.testing.expectEqual(b.alone_cb_idx[@backingInt(ArmKind.base)] % pc.N_CB_SLOTS, b.alone_cb_idx[@backingInt(ArmKind.copy)] % pc.N_CB_SLOTS);
+        b.alone_cb_idx = .{ 0, 0, 0 };
         _ = try gate.time(allocator, .pair, alone_label, &b, Bench.subAloneBase, Bench.subAloneCand, &.{}, alone_cfg);
+        try std.testing.expectEqual(b.alone_cb_idx[@backingInt(ArmKind.base)] % pc.N_CB_SLOTS, b.alone_cb_idx[@backingInt(ArmKind.cand)] % pc.N_CB_SLOTS);
     }
 
     const expected_pairs: usize = 1 + @as(usize, @intFromBool(cfg.run_solo));

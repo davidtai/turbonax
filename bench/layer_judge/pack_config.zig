@@ -49,7 +49,10 @@ pub const N_VERIFY_LAYERS: usize = 6;
 pub const N_MOE_BANKS: usize = 2;
 pub const MAX_FULL_LAYERS: usize = 40;
 pub const SERVED_FULL_ATTN_INTERVAL: u32 = 4;
-pub const N_CB_SLOTS: usize = 32;
+/// `4 * microbench.reps` (`4 * 12 = 48`): A-A noise rounds call arm A `48` times while arm B runs `0`,
+/// so modulo `48` both arms return to exact slot lockstep for every timed A-B pair.
+pub const N_CB_SLOTS: usize = 48;
+pub const JUDGE_SRC_REV: []const u8 = std.mem.trim(u8, @embedFile("JUDGE_REV"), " \t\r\n");
 pub const ALONE_REPS: usize = 4;
 pub const EXTRA_COLD_SLOTS: usize = 128;
 pub const SUPPORTED_EXTRA_ROWS = [_]u32{ 2, 4, 8, 16 };
@@ -830,8 +833,9 @@ pub const ServedLayerPlan = struct {
             const ml_s = std.mem.span(ml_z);
             if (ml_s.len > 0) {
                 const ml = try std.fmt.parseInt(usize, ml_s, 10);
-                if (ml == 0 or ml > MAX_FULL_LAYERS) return error.InvalidMaxLayers;
-                if (ml < raw_n) raw_n = ml;
+                if (ml < SERVED_FULL_ATTN_INTERVAL or ml > MAX_FULL_LAYERS) return error.InvalidMaxLayers;
+                const rounded_ml = (ml / SERVED_FULL_ATTN_INTERVAL) * SERVED_FULL_ATTN_INTERVAL;
+                if (rounded_ml < raw_n) raw_n = rounded_ml;
             }
         }
 
