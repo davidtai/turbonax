@@ -23,6 +23,7 @@
 #endif
 
 #include "quant/quant_decoder_hooks.qkh.hpp"
+#include "common/split_attn_nonfinite.qkh.hpp"
 
 static_assert(QS_QUANT_MAX_DECODE_VERIFY_M == 8u, "Rule 2: unified QSA decode/verify strictly covers M = 1..8");
 
@@ -307,16 +308,16 @@ struct QsaDecodeMergeGateCore {
             const uint j2 = lane + 64u;
             const uint j3 = lane + 96u;
 
-            const float m0 = (j0 < ns) ? pml[j0 * 2u] : -3.0e38f;
+            const float m0 = (j0 < ns) ? pml[j0 * 2u] : -INFINITY;
             const float l0 = (j0 < ns) ? pml[j0 * 2u + 1u] : 0.0f;
-            const float m1 = (j1 < ns) ? pml[j1 * 2u] : -3.0e38f;
+            const float m1 = (j1 < ns) ? pml[j1 * 2u] : -INFINITY;
             const float l1 = (j1 < ns) ? pml[j1 * 2u + 1u] : 0.0f;
-            const float m2 = (j2 < ns) ? pml[j2 * 2u] : -3.0e38f;
+            const float m2 = (j2 < ns) ? pml[j2 * 2u] : -INFINITY;
             const float l2 = (j2 < ns) ? pml[j2 * 2u + 1u] : 0.0f;
-            const float m3 = (j3 < ns) ? pml[j3 * 2u] : -3.0e38f;
+            const float m3 = (j3 < ns) ? pml[j3 * 2u] : -INFINITY;
             const float l3 = (j3 < ns) ? pml[j3 * 2u + 1u] : 0.0f;
 
-            float M = -3.0e38f;
+            float M = -INFINITY;
             if (l0 > 0.0f) M = qs_max_nan_f32(M, m0);
             if (l1 > 0.0f) M = qs_max_nan_f32(M, m1);
             if (l2 > 0.0f) M = qs_max_nan_f32(M, m2);
@@ -329,7 +330,10 @@ struct QsaDecodeMergeGateCore {
             const float w3 = (l3 > 0.0f) ? metal::exp2(m3 - M) : 0.0f;
             if (j0 < ns) wts[j0] = w0;
             if (j1 < ns) wts[j1] = w1;
-            if (j2 < ns) wts[j2] = w2;
+            // Encode an empty `NS=65` tail (`l2 == 0.0f`) as `-1.0f` in `wts[64u]` so the tail
+            // guard after the 64-iter loop tests the already-loaded `tail_w` register (`tail_w < 0.0f`)
+            // with zero extra SMEM store/load (closes F4 while keeping NS=64 bits).
+            if (j2 < ns) wts[j2] = (ns == 65u && l2 == 0.0f) ? -1.0f : w2;
             if (j3 < ns) wts[j3] = w3;
 
             float Z = 0.0f;
@@ -338,7 +342,7 @@ struct QsaDecodeMergeGateCore {
             Z += w2 * l2;
             Z += w3 * l3;
             Z = metal::simd_sum(Z);
-            if (lane == 0u) zsum[0] = (metal::fabs(Z) <= 3.402823466e+38f) ? Z : qs_qnan_f32();
+            if (lane == 0u) zsum[0] = ::qs_hooks::QsSplitAttnRule::merge_denom(Z, true);
         }
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
@@ -363,9 +367,10 @@ struct QsaDecodeMergeGateCore {
                 else a3 = metal::fma(w, pv, a3);
             }
             if (ns == 65u) {
-                // A row without a tail has weight 0 there and must keep the bits of 64 parts.
+                // A row without a tail (`l64 == 0.0f`, encoded as `wts[64] == -1.0f`) keeps exact
+                // 64-part bits; an active tail whose weight underflowed to `0.0f` still multiplies `pacc[64]` (F4).
                 const float with_tail = metal::fma(tail_w, tail_v, a0);
-                a0 = (tail_w == 0.0f) ? a0 : with_tail;
+                a0 = (tail_w < 0.0f) ? a0 : with_tail;
             }
             j = ns;
         }
@@ -376,11 +381,7 @@ struct QsaDecodeMergeGateCore {
             a3 = metal::fma(wts[j + 3u], pa[(j + 3u) * 256u], a3);
         }
         if (j < ns) {
-            const float w = wts[j];
-            // Preserve 0-ULP `NS=65` tail==0 equivalence with `NS=64` (Rule 1 row invariance).
-            if (!(j == 64u && w == 0.0f)) {
-                a0 = metal::fma(w, pa[j * 256u], a0);
-            }
+            a0 = metal::fma(wts[j], pa[j * 256u], a0);
             ++j;
         }
         if (j < ns) {
@@ -392,7 +393,7 @@ struct QsaDecodeMergeGateCore {
         }
 
         const float denom = zsum[0];
-        const float out_f32 = (denom == 0.0f) ? 0.0f : (((a0 + a1) + (a2 + a3)) / denom);
+        const float out_f32 = ::qs_hooks::QsSplitAttnRule::finish((a0 + a1) + (a2 + a3), denom);
         // Rule F1: keep exact unfused BF16 boundary rounding before gate multiply + epilogue.
         const bfloat attn_bf = bfloat(out_f32);
 

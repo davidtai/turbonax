@@ -25,6 +25,8 @@ constant bool tnx_fc_dense_align_k    [[function_constant(5)]];
 constant bool tnx_fc_dense_has_window [[function_constant(6)]];
 #endif
 
+#include "common/split_attn_nonfinite.qkh.hpp"
+
 namespace qs_hooks {
 
 template <int DK_VAL, int DV_VAL, int WM_VAL, int WN_VAL, bool IS_F16>
@@ -475,11 +477,7 @@ struct AttnDenseNaxCore {
                                 const int r = base_row + iq * kU + ii * stile_t::kFragRowsJump + sm;
                                 const int c = base_col + ik * kU + jj + sn;
                                 const short loc = ii * stile_t::kFragThrCols + jj;
-                                if (do_causal) {
-                                    fg[loc] = ScoreHook::mask_score(fg[loc], r, c, eff_window);
-                                } else if (has_window && c <= r - eff_window) {
-                                    fg[loc] = TileOps::neg_inf();
-                                }
+                                fg[loc] = ScoreHook::mask_score(fg[loc], r, c, do_causal, eff_window);
                             }
                         }
                     }
@@ -561,14 +559,35 @@ struct AttnDenseNaxCore {
 
         threadgroup_barrier(mem_flags::mem_none);
 
+        const device ElemT* Q_full_row0 = Q - d_part * (DK / WN);
+        const int k_pass_start = kb_lo * BK;
+        const int k_pass_end = (kb_hi > p.qs__op_NK_aligned && !align_K)
+            ? (p.qs__op_NK_aligned * BK + p.qs__op_kL_rem)
+            : (kb_hi * BK);
+        auto row_any_visible = [&](short r_local) __attribute__((always_inline)) -> bool {
+            const bool q_ok = align_Q || !is_last_q || (r_local < lim_rows_q);
+            if (!q_ok) return false;
+            const int q_pos = int(tid.x) * BQ + tm + int(r_local) + p.qs__op_qL_off;
+            const typename ScoreHook::VisibleRange vr =
+                ScoreHook::visible_range(q_pos, k_pass_start, k_pass_end, do_causal, eff_window);
+            return vr.lo < vr.hi;
+        };
+
         if (!last_pass) {
             Otile.store(state_out + srow0 * kSW + d_part * (DV / WN), kSW);
             if (sn == 0 && d_part == 0) {
                 _Pragma("clang loop unroll(full)")
                 for (short i = 0; i < kRowsPT; ++i) {
-                    const int64_t r = srow0 + sm + i * otile_t::kFragRowsJump;
-                    state_out[r * kSW + DV] = max_score[i];
-                    state_out[r * kSW + DV + 1] = sum_score[i];
+                    const short r_local = sm + i * otile_t::kFragRowsJump;
+                    const int64_t r = srow0 + r_local;
+                    const bool vis = row_any_visible(r_local);
+                    const device ElemT* q_row_ptr = vis ? (Q_full_row0 + int64_t(r_local) * q_ld) : Q_full_row0;
+                    const ::qs_hooks::QsSplitAttnRule::MlPair ml =
+                        ::qs_hooks::QsSplitAttnRule::canonical_ml_qrow(
+                            ::qs_hooks::QsSplitAttnRule::reduced_ml(max_score[i], sum_score[i]),
+                            vis, q_row_ptr, DK);
+                    state_out[r * kSW + DV] = ml.m;
+                    state_out[r * kSW + DV + 1] = ml.l;
                 }
             }
             return;
@@ -577,7 +596,12 @@ struct AttnDenseNaxCore {
         metal::vec<float, kRowsPT> rcp;
         _Pragma("clang loop unroll(full)")
         for (short i = 0; i < kRowsPT; ++i) {
-            rcp[i] = (sum_score[i] > 0.0f) ? (1.0f / sum_score[i]) : 0.0f;
+            const short r_local = sm + i * otile_t::kFragRowsJump;
+            const bool vis = row_any_visible(r_local);
+            const device ElemT* q_row_ptr = vis ? (Q_full_row0 + int64_t(r_local) * q_ld) : Q_full_row0;
+            rcp[i] = ::qs_hooks::QsSplitAttnRule::finish_rcp_qrow(
+                ::qs_hooks::QsSplitAttnRule::reduced_ml(max_score[i], sum_score[i]),
+                vis, q_row_ptr, DK);
         }
         Otile.template row_bin_op<MulOpT>(rcp);
 

@@ -139,7 +139,9 @@ struct Exp2SubOp {
   template <typename T>
   METAL_FUNC static constexpr T apply(T x, T y) {
     static_assert(metal::is_same_v<T, float>, "Exp2SubOp requires float tile (metal::fast::exp2)");
-    return (y <= T(-1e30f)) ? T(0) : T(metal::fast::exp2(float(x - y)));
+    // Guard on score `x`, not row max `y`: when every visible score is `NaN`, `metal::max(NaN, -FLT_MAX)`
+    // leaves `y == -FLT_MAX <= -1e30f`, so guarding on `y` would swallow `x == NaN` into `0.0f`.
+    return (x <= T(-1e30f)) ? T(0) : T(metal::fast::exp2(float(x - y)));
   }
 };
 

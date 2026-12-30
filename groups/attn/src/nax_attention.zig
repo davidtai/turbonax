@@ -578,3 +578,15 @@ test "attn/nax_attention: negative contract rejects bad DK, WN, kL<qL, qL<=8, no
         .B = 1, .H = 6, .HKV = 1, .qL = 64, .kL = 400, .scale = 0.0625, .v_strides = .{ 400 * 256, 400 * 256, 1 << 20 }, .o_strides = .{ 64 * 6 * 256, 256, 6 * 256 },
     }));
 }
+
+test "attn/nax_attention: generated MSL uses single 5-arg mask_score with no 4-arg overload" {
+    const legacy_4arg_sig = "mask_score(float score, int q_pos, int k_pos, int window)";
+    const single_5arg_call = "ScoreHook::mask_score(fg[loc], r, c, do_causal, eff_window);";
+    const legacy_branch = "else if (has_window && c <= r - eff_window)";
+    for (allServedBundles()) |b| {
+        const src = b.msl_source orelse return error.MissingMslSource;
+        try std.testing.expect(std.mem.indexOf(u8, src, single_5arg_call) != null);
+        try std.testing.expect(std.mem.indexOf(u8, src, legacy_4arg_sig) == null);
+        try std.testing.expect(std.mem.indexOf(u8, src, legacy_branch) == null);
+    }
+}

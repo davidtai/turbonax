@@ -19,6 +19,8 @@
 #include <metal_stdlib>
 #endif
 
+#include "common/split_attn_nonfinite.qkh.hpp"
+
 namespace qs_hooks {
 
 template <int kMaxWVal>
@@ -545,6 +547,7 @@ struct QsaTreeDecSoloMultiqCore {
             float l;
             float4 a0;
             float4 a1;
+            bool has_vis;
         };
 
         const int n_tok1 = n_u * RATIO;
@@ -564,11 +567,11 @@ struct QsaTreeDecSoloMultiqCore {
         static_assert(K37_PASS_W <= 5, "K37_PASS_W must stay <= 5 to keep 0 B stack");
 
         auto run_kv_pass = [&](int w_base) __attribute__((always_inline)) {
-            WAcc s0 = { -3.0e38f, 0.0f, float4(0.0f), float4(0.0f) };
-            WAcc s1 = { -3.0e38f, 0.0f, float4(0.0f), float4(0.0f) };
-            WAcc s2 = { -3.0e38f, 0.0f, float4(0.0f), float4(0.0f) };
-            WAcc s3 = { -3.0e38f, 0.0f, float4(0.0f), float4(0.0f) };
-            WAcc s4 = { -3.0e38f, 0.0f, float4(0.0f), float4(0.0f) };
+            WAcc s0 = { -INFINITY, 0.0f, float4(0.0f), float4(0.0f), false };
+            WAcc s1 = { -INFINITY, 0.0f, float4(0.0f), float4(0.0f), false };
+            WAcc s2 = { -INFINITY, 0.0f, float4(0.0f), float4(0.0f), false };
+            WAcc s3 = { -INFINITY, 0.0f, float4(0.0f), float4(0.0f), false };
+            WAcc s4 = { -INFINITY, 0.0f, float4(0.0f), float4(0.0f), false };
 
             bool ran_tile = false;
             for (int ti = 0; ti < n_tiles_tot; ++ti) {
@@ -639,6 +642,7 @@ struct QsaTreeDecSoloMultiqCore {
                 auto accum_w = [&](int w, thread WAcc& st) __attribute__((always_inline)) {
                     if (w >= qL) return;
                     if (((tile_any_w >> w) & 1u) == 0u) return;
+                    st.has_vis = true;
 
                     const long q_base_w = q_base0 + (long)w * q_st2;
                     float qf0, qf1, qf2, qf3, qf4, qf5, qf6, qf7;
@@ -675,8 +679,8 @@ struct QsaTreeDecSoloMultiqCore {
                     bm = max(bm, simd_shuffle_xor(bm, ushort(8)));
                     bm = max(bm, simd_shuffle_xor(bm, ushort(16)));
                     const float m_new = max(st.m, bm);
-                    const float factor = (st.m == -3.0e38f) ? 0.0f : exp2(st.m - m_new);
-                    const float p_wt = (m_new == -INFINITY) ? 0.0f : exp2(y - m_new);
+                    const float factor = (st.m == -INFINITY) ? 0.0f : exp2(st.m - m_new);
+                    const float p_wt = (y == -INFINITY) ? 0.0f : exp2(y - m_new);
                     float lb = p_wt + simd_shuffle_xor(p_wt, ushort(4));
                     lb += simd_shuffle_xor(lb, ushort(8));
                     lb += simd_shuffle_xor(lb, ushort(16));
@@ -715,10 +719,18 @@ struct QsaTreeDecSoloMultiqCore {
                 device float* pa = pacc + pidx * 256 + (long)lane * 8;
                 *reinterpret_cast<device float4*>(pa) = st.a0;
                 *reinterpret_cast<device float4*>(pa + 4) = st.a1;
+                const ::qs_hooks::QsSplitAttnRule::MlPair ml =
+                    ::qs_hooks::QsSplitAttnRule::canonical_ml_simd(
+                        ::qs_hooks::QsSplitAttnRule::reduced_ml(st.m, st.l),
+                        st.has_vis,
+                        [&]() __attribute__((always_inline)) {
+                            const long q_base_w = q_base0 + (long)w * q_st2;
+                            return ::qs_hooks::QsSplitAttnRule::q_nonfinite_row(
+                                qb + q_base_w + long(lane * 8u), 8);
+                        });
                 if (lane == 0u) {
-                    const bool empty = (st.l <= 0.0f);
-                    pml[pidx * 2] = empty ? -INFINITY : st.m;
-                    pml[pidx * 2 + 1] = empty ? 0.0f : st.l;
+                    pml[pidx * 2] = ml.m;
+                    pml[pidx * 2 + 1] = ml.l;
                 }
             };
             if constexpr (K37_PASS_W > 0) store_w(w_base + 0, s0);

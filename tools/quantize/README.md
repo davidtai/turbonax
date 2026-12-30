@@ -232,7 +232,7 @@ Quantizes, attaches, expands, and verifies unrotated 128-value PLE n-gram table 
 ### `quantize_hint4l.py` options
 
 - **Inputs / outputs:** `--src`, `--dst`, `--pack-name`, `--dry-run`, `--oracle`, `--verify` / `--no-verify` (default on), `--chunk-rows` (`1024`).
-- **Formats & selection:** `--expert-format {hint4l-g8,hint4l-g16b,hint4l-g16-m6,hint4l-g16-m8,hint4l-g16,hint4l-g32,hint8,raw}` (`hint4l-g16`), `--trunk-format {hint8,hint4l-g8,hint4l-g16b,hint4l-g16,hint4l-g32,raw}` (`hint8`), `--emit-as-hint8`, `--bf16-scales`, `--lut-npy`, `--mixed-hint8-layers`, `--include-vision`, `--include` (repeatable regex), `--exclude` (repeatable regex).
+- **Formats & selection:** `--expert-format {hint4l-g8,hint4l-g16b,hint4l-g16-m8,hint4l-g16,hint4l-g32,hint8,raw}` (`hint4l-g16`), `--trunk-format {hint8,hint4l-g8,hint4l-g16b,hint4l-g16,hint4l-g32,raw}` (`hint8`), `--emit-as-hint8`, `--bf16-scales`, `--lut-npy`, `--mixed-hint8-layers`, `--include-vision`, `--include` (repeatable regex), `--exclude` (repeatable regex).
 - **Rounding & Hessians:** `--rounding {gptq,yaqa}` (`gptq`), `--hessians`, `--no-hessians`, `--fast`, `--hint8-rounding {gptq,rtn}` (`gptq`), `--gptq-damp` (`0.01`), `--cd-iters` (default `None`, resolves to `2` in `convert_settings`), `--sweep-only`, `--shared-bank-hessian`, `--min-expert-tokens` (default `K`), `--expert-h-shrink`, `--rtn-without-hessian {none,mtp,any}` (`mtp`), `--sketch`, `--yaqa-row-block` (`64`), `--yaqa-damp-out`, `--sketch-truncated-ok`.
 
 ### `collect_h1.py` subcommands
@@ -295,7 +295,6 @@ which lists each tensor's format, size, SQNR and rounding, and the Hessian that 
 | `hint4l-g16-m8` | HINT4XL | `L4G16M8-H256-B256F`; needs `--lut-npy` with the `g16-m8-v1` table | 4.625 | Yes |
 | `hint4l-g8` | Not a standard format | `L4G8-H256-B256F` | 4.625 | No |
 | `hint4l-g16b` | Not a standard format | `L4G16` with a 2-bit bias per 16 weights | 4.500 | No |
-| `hint4l-g16-m6` | Not a standard format | `L4G16` with a table from `--lut-npy` | 4.500 | No |
 
 The bits per weight come from `target_bpw`. The tool checks the `--lut-npy` table of `hint4l-g16-m8` against the
 sha256 in `hint_spec.py` (`LUT_TABLE_SHA256`) and refuses any other table (`load_m8_lut`).

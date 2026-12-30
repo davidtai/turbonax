@@ -95,18 +95,23 @@ pub const HintFormatFacts = struct {
     bits: u8,
     /// Packed code bytes per 256-weight block (`32 * bits`).
     block_bytes: u16,
-    /// Micro-scale selector bytes per 256-weight block (`8` for u64 HINT4L, `16` for u8 G16 v2).
+    /// Micro-scale selector bytes per 256-weight block (`8` for u64 HINT4L, `16` for u8 G16 v2, `20` for u8 G8M5 HINT2v2).
     m_bytes_per_256: u16,
-    /// Micro-scale selector tensor element dtype (`.uint64` for HINT4L, `.uint8` for G16 v2).
+    /// Micro-scale selector tensor element dtype (`.uint64` for HINT4L, `.uint8` for G16 / G8M5 v2).
     ms_dtype: op_contract.DType,
     /// Required byte alignment for packed weights (`w` / `w_q`) in S1 / Hybrid / Coop / Unpack.
     w_align_bytes: usize,
-    /// Required byte alignment for packed weights (`w_q`) in Unified S2 (`8` for 4-bit `uint2`, `16` for the 3/5/6-bit two-plane blocks).
+    /// Required byte alignment for packed weights (`w_q`) in Unified S2 (`8` for 4-bit `uint2`, `16` for 2/3/5/6-bit).
     s2_w_align_bytes: usize,
     /// Required byte alignment for micro-scale selectors (`ms` / `w_ms`).
     ms_align_bytes: usize,
     format_name: []const u8,
     layout_name: []const u8,
+    /// 2-D trunk layout ID (row-major `[N, K/16]` `m_scales`, block-major `[K/256, N]` `scales`),
+    /// matching `tools/quantize/hint_v2.py::trunk_layout_id` (#311); `null` when not a trunk format.
+    trunk_layout_name: ?[]const u8,
+    /// Kernel identifier tag for 2D trunk pipelines (`"hint4v2"`/`"hint5v2"`/`"hint6v2"`); `null` when not a trunk format.
+    trunk_kernel_tag: ?[]const u8,
     packing_name: []const u8,
     table_name: []const u8,
     /// True once unified decode/verify (`M = 1..16`) kernels are served for this width.
@@ -114,6 +119,9 @@ pub const HintFormatFacts = struct {
     /// True once prompt routes are proven and served for this width (`error.UnservedPromptWidth`
     /// stays active for any format with `served_expert_prompt = false`).
     served_expert_prompt: bool,
+    /// True once 2D trunk decode/verify (`NaxInt8GemvCore`, Q2 LM-head, Unified `SharedDecoder`,
+    /// row-major `[N, K/16]` `m_scales`) kernels are served for this width.
+    served_trunk_decode: bool,
 };
 
 /// Single-owner HINT prompt expert weight format shared across Hybrid (`M = 17..511`),
@@ -129,6 +137,8 @@ pub const HintPromptFormat = enum(u8) {
     hint6v2_s16d16,
     /// HINT3v2 16s x 16d (3.625 bpw, `b256-plane`, `b10-d26-abs`): `w [E, N, K*3/8]`, `ms u8 [E, N, K/16]`.
     hint3v2_s16d16,
+    /// HINT2v2 G8 4s x 8d (2.750 bpw, `b256-plane`, `b3-d44-abs`): `w [E, N, K/4]`, `ms u8 [E, N, (K/256)*20]`.
+    hint2v2_g8m5,
 
     pub fn facts(self: HintPromptFormat) HintFormatFacts {
         return switch (self) {
@@ -142,10 +152,13 @@ pub const HintPromptFormat = enum(u8) {
                 .ms_align_bytes = 8,
                 .format_name = "hint4l-g16",
                 .layout_name = "L4G16-H256-B256F",
+                .trunk_layout_name = null,
+                .trunk_kernel_tag = null,
                 .packing_name = "b256-nibble",
                 .table_name = "hint4l-g16-lut256",
                 .served_expert_decode = true,
                 .served_expert_prompt = true,
+                .served_trunk_decode = false,
             },
             .hint4v2_s16d16 => .{
                 .bits = 4,
@@ -157,10 +170,13 @@ pub const HintPromptFormat = enum(u8) {
                 .ms_align_bytes = 16,
                 .format_name = "hint4v2-g16-m8",
                 .layout_name = "L4G16M8-H256-B256F-V2",
+                .trunk_layout_name = "L4G16M8-H256-B256F-RM-V2",
+                .trunk_kernel_tag = "hint4v2",
                 .packing_name = "b256-plane",
                 .table_name = "halfbits-s384-o192-ns16-nd16-b13-d18-abs",
                 .served_expert_decode = true,
                 .served_expert_prompt = true,
+                .served_trunk_decode = true,
             },
             .hint5v2_s16d16 => .{
                 .bits = 5,
@@ -172,11 +188,14 @@ pub const HintPromptFormat = enum(u8) {
                 .ms_align_bytes = 16,
                 .format_name = "hint5v2-g16-m8",
                 .layout_name = "L5G16M8-H256-B256F-V2",
+                .trunk_layout_name = "L5G16M8-H256-B256F-RM-V2",
+                .trunk_kernel_tag = "hint5v2",
                 .packing_name = "b256-plane",
                 .table_name = "halfbits-w5-s212-o80-ns16-nd16-b17-d12-abs",
                 .served_expert_decode = true,
                 // Starting prompt borders copy HINT4v2 (not measured yet); short crossover gate locks per-width borders.
                 .served_expert_prompt = true,
+                .served_trunk_decode = true,
             },
             .hint6v2_s16d16 => .{
                 .bits = 6,
@@ -188,11 +207,14 @@ pub const HintPromptFormat = enum(u8) {
                 .ms_align_bytes = 16,
                 .format_name = "hint6v2-g16-m8",
                 .layout_name = "L6G16M8-H256-B256F-V2",
+                .trunk_layout_name = "L6G16M8-H256-B256F-RM-V2",
+                .trunk_kernel_tag = "hint6v2",
                 .packing_name = "b256-plane",
                 .table_name = "halfbits-w6-s104-o40-ns16-nd16-b18-d08-abs",
                 .served_expert_decode = true,
                 // Starting prompt borders copy HINT4v2 (not measured yet); short crossover gate locks per-width borders.
                 .served_expert_prompt = true,
+                .served_trunk_decode = true,
             },
             .hint3v2_s16d16 => .{
                 .bits = 3,
@@ -204,11 +226,33 @@ pub const HintPromptFormat = enum(u8) {
                 .ms_align_bytes = 16,
                 .format_name = "hint3v2-g16-m8",
                 .layout_name = "L3G16M8-H256-B256F-V2",
+                .trunk_layout_name = null,
+                .trunk_kernel_tag = null,
                 .packing_name = "b256-plane",
                 .table_name = "halfbits-w3-s672-o320-ns16-nd16-b10-d26-abs",
                 .served_expert_decode = true,
                 // Starting prompt borders copy HINT4v2 (not measured yet); short crossover gate locks per-width borders.
                 .served_expert_prompt = true,
+                .served_trunk_decode = false,
+            },
+            .hint2v2_g8m5 => .{
+                .bits = 2,
+                .block_bytes = 64,
+                .m_bytes_per_256 = 20,
+                .ms_dtype = .uint8,
+                .w_align_bytes = 16,
+                .s2_w_align_bytes = 16,
+                .ms_align_bytes = 4,
+                .format_name = "hint2v2-g8-m5",
+                .layout_name = "L2G8M5-H256-B256F-V2",
+                .trunk_layout_name = null,
+                .trunk_kernel_tag = null,
+                .packing_name = "b256-plane",
+                .table_name = "halfbits-w2-s1792-o1536-ns4-nd8-b3-d44-abs",
+                .served_expert_decode = true,
+                // Starting prompt borders copy HINT4v2 (borders not measured yet); short crossover gate locks per-width borders.
+                .served_expert_prompt = true,
+                .served_trunk_decode = false,
             },
         };
     }
@@ -274,12 +318,18 @@ pub fn requireServedPromptFormat(fmt: HintPromptFormat) op_contract.Error!void {
     return requireServedPromptFacts(fmt.facts());
 }
 
+/// Single-owner fail-closed guard for 2D trunk decode/verify contracts & encoders (`NaxInt8GemvCore`,
+/// Q2 LM-head, Unified `SharedDecoder`): refuses any format without served trunk decode kernels.
+pub fn requireServedTrunkDecodeFormat(fmt: HintPromptFormat) op_contract.Error!void {
+    if (!fmt.facts().served_trunk_decode) return error.InvalidDType;
+}
+
 pub fn hintFormatFacts(fmt: HintPromptFormat) HintFormatFacts {
     return fmt.facts();
 }
 
 /// Single-owner prompt regime picker across Hybrid, Inline Coop B256, and Unpack+Direct.
-/// HINT5v2 and HINT6v2 currently use HINT4v2's borders as starting values (not measured yet).
+/// HINT2v2, HINT5v2, and HINT6v2 currently use HINT4v2's borders as starting values (borders not measured yet).
 /// Returns `error.UnservedPromptWidth` for formats without a proven prompt route
 /// (`!facts.served_expert_prompt`), and `error.InvalidShape` for `m_rows < 17` (`1..16` belongs
 /// to `moe_unified`) or `m_rows > graphs.COOP_B256_MAX_M` (`63488`, the exact Direct B256 tile cap).
@@ -308,7 +358,7 @@ pub fn selectHintPromptPath(fmt: HintPromptFormat, stage: HintPromptStage, m_row
 }
 
 /// Single-owner validator for `ms` / `ms_gu` / `ms_dn` dtype, shape, and byte alignment
-/// across all HINT prompt formats (`hint4l`, `hint{3,4,5,6}v2_s16d16`).
+/// across all HINT prompt formats (`hint4l`, `hint2v2_g8m5`, `hint{3,4,5,6}v2_s16d16`).
 pub fn validateHint4Ms(
     msf: op_contract.ArgFacts,
     e_cnt: u32,
@@ -338,6 +388,12 @@ pub const COLD_S1_S16D16_BUNDLE: qs.KernelBundle = .{
     .fn_name_z = fusion_gen.nax_int8_hint4v2_s16d16_moe_s1_sorted_out_cold_bf16_metal_fn,
     .msl_source = fusion_gen.nax_int8_hint4v2_s16d16_moe_s1_sorted_out_cold_bf16_metal_msl,
     .math_mode = fusion_gen.nax_int8_hint4v2_s16d16_moe_s1_sorted_out_cold_bf16_metal_math_mode,
+};
+
+pub const COLD_S1_HINT2_G8M5_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint2v2_g8m5_moe_s1_sorted_out_cold_bf16_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint2v2_g8m5_moe_s1_sorted_out_cold_bf16_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint2v2_g8m5_moe_s1_sorted_out_cold_bf16_metal_math_mode,
 };
 
 pub const COLD_S1_HINT5_S16D16_BUNDLE: qs.KernelBundle = .{
@@ -370,6 +426,12 @@ pub const HOT_S1_S16D16_BUNDLE: qs.KernelBundle = .{
     .math_mode = fusion_gen.nax_int8_hint4v2_s16d16_moe_hot_s1_ws_bf16_metal_math_mode,
 };
 
+pub const HOT_S1_HINT2_G8M5_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint2v2_g8m5_moe_hot_s1_ws_bf16_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint2v2_g8m5_moe_hot_s1_ws_bf16_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint2v2_g8m5_moe_hot_s1_ws_bf16_metal_math_mode,
+};
+
 pub const HOT_S1_HINT5_S16D16_BUNDLE: qs.KernelBundle = .{
     .fn_name_z = fusion_gen.nax_int8_hint5v2_s16d16_moe_hot_s1_ws_bf16_metal_fn,
     .msl_source = fusion_gen.nax_int8_hint5v2_s16d16_moe_hot_s1_ws_bf16_metal_msl,
@@ -398,6 +460,12 @@ pub const COLD_S2_S16D16_BUNDLE: qs.KernelBundle = .{
     .fn_name_z = fusion_gen.nax_int8_hint4v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16_metal_fn,
     .msl_source = fusion_gen.nax_int8_hint4v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16_metal_msl,
     .math_mode = fusion_gen.nax_int8_hint4v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16_metal_math_mode,
+};
+
+pub const COLD_S2_HINT2_G8M5_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint2v2_g8m5_moe_s2_reuse2_sorted_io_cold_bf16_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint2v2_g8m5_moe_s2_reuse2_sorted_io_cold_bf16_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint2v2_g8m5_moe_s2_reuse2_sorted_io_cold_bf16_metal_math_mode,
 };
 
 pub const COLD_S2_HINT5_S16D16_BUNDLE: qs.KernelBundle = .{
@@ -430,6 +498,12 @@ pub const HOT_S2_S16D16_BUNDLE: qs.KernelBundle = .{
     .math_mode = fusion_gen.nax_int8_hint4v2_s16d16_moe_hot_s2_ws_bf16_metal_math_mode,
 };
 
+pub const HOT_S2_HINT2_G8M5_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint2v2_g8m5_moe_hot_s2_ws_bf16_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint2v2_g8m5_moe_hot_s2_ws_bf16_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint2v2_g8m5_moe_hot_s2_ws_bf16_metal_math_mode,
+};
+
 pub const HOT_S2_HINT5_S16D16_BUNDLE: qs.KernelBundle = .{
     .fn_name_z = fusion_gen.nax_int8_hint5v2_s16d16_moe_hot_s2_ws_bf16_metal_fn,
     .msl_source = fusion_gen.nax_int8_hint5v2_s16d16_moe_hot_s2_ws_bf16_metal_msl,
@@ -451,6 +525,7 @@ pub const HOT_S2_HINT3_S16D16_BUNDLE: qs.KernelBundle = .{
 pub fn coldS1Bundle(fmt: HintPromptFormat) qs.KernelBundle {
     return switch (fmt) {
         .hint4l => COLD_S1_BUNDLE,
+        .hint2v2_g8m5 => COLD_S1_HINT2_G8M5_BUNDLE,
         .hint4v2_s16d16 => COLD_S1_S16D16_BUNDLE,
         .hint5v2_s16d16 => COLD_S1_HINT5_S16D16_BUNDLE,
         .hint6v2_s16d16 => COLD_S1_HINT6_S16D16_BUNDLE,
@@ -461,6 +536,7 @@ pub fn coldS1Bundle(fmt: HintPromptFormat) qs.KernelBundle {
 pub fn hotS1Bundle(fmt: HintPromptFormat) qs.KernelBundle {
     return switch (fmt) {
         .hint4l => HOT_S1_BUNDLE,
+        .hint2v2_g8m5 => HOT_S1_HINT2_G8M5_BUNDLE,
         .hint4v2_s16d16 => HOT_S1_S16D16_BUNDLE,
         .hint5v2_s16d16 => HOT_S1_HINT5_S16D16_BUNDLE,
         .hint6v2_s16d16 => HOT_S1_HINT6_S16D16_BUNDLE,
@@ -471,6 +547,7 @@ pub fn hotS1Bundle(fmt: HintPromptFormat) qs.KernelBundle {
 pub fn coldS2Bundle(fmt: HintPromptFormat) qs.KernelBundle {
     return switch (fmt) {
         .hint4l => COLD_S2_BUNDLE,
+        .hint2v2_g8m5 => COLD_S2_HINT2_G8M5_BUNDLE,
         .hint4v2_s16d16 => COLD_S2_S16D16_BUNDLE,
         .hint5v2_s16d16 => COLD_S2_HINT5_S16D16_BUNDLE,
         .hint6v2_s16d16 => COLD_S2_HINT6_S16D16_BUNDLE,
@@ -481,11 +558,24 @@ pub fn coldS2Bundle(fmt: HintPromptFormat) qs.KernelBundle {
 pub fn hotS2Bundle(fmt: HintPromptFormat) qs.KernelBundle {
     return switch (fmt) {
         .hint4l => HOT_S2_BUNDLE,
+        .hint2v2_g8m5 => HOT_S2_HINT2_G8M5_BUNDLE,
         .hint4v2_s16d16 => HOT_S2_S16D16_BUNDLE,
         .hint5v2_s16d16 => HOT_S2_HINT5_S16D16_BUNDLE,
         .hint6v2_s16d16 => HOT_S2_HINT6_S16D16_BUNDLE,
         .hint3v2_s16d16 => HOT_S2_HINT3_S16D16_BUNDLE,
     };
+}
+
+/// The kernel names of one hybrid stage for every format, taken from the switch that picks the
+/// bundle, so a contract cannot miss the kernel of a format that the switch knows.
+fn stageKernelNames(comptime bundleOf: fn (HintPromptFormat) qs.KernelBundle) []const [:0]const u8 {
+    const names = comptime blk: {
+        const fmts = std.enums.values(HintPromptFormat);
+        var out: [fmts.len][:0]const u8 = undefined;
+        for (fmts, &out) |fmt, *name| name.* = bundleOf(fmt).fn_name_z;
+        break :blk out;
+    };
+    return &names;
 }
 
 /// All 4 hybrid prompt bundles (`ColdS1`, `HotS1`, `ColdS2`, `HotS2`) for one format.
@@ -689,13 +779,7 @@ pub const HINT4L_COLD_S1_CONTRACT: op_contract.OpContract(Hint4lColdS1Arg, dispa
         .hot_meta = roArg(op_contract.Rank.exact(1), DT_U32),
         .y = woArg(op_contract.Rank.exact(2), DT_BF16),
     }),
-    .kernels = .init(.{ .metal = &.{
-        COLD_S1_BUNDLE.fn_name_z,
-        COLD_S1_S16D16_BUNDLE.fn_name_z,
-        COLD_S1_HINT5_S16D16_BUNDLE.fn_name_z,
-        COLD_S1_HINT6_S16D16_BUNDLE.fn_name_z,
-        COLD_S1_HINT3_S16D16_BUNDLE.fn_name_z,
-    } }),
+    .kernels = .init(.{ .metal = stageKernelNames(coldS1Bundle) }),
     .dims = validateHint4lColdS1Dims,
 };
 
@@ -727,6 +811,7 @@ pub fn encodeHint4lMoeColdS1WithPso(
     comptime {
         const names = &.{ "x_rot", "w", "ms", "ws", "active_exp", "exp_off", "num_active", "sorted_pair", "hot_meta", "y" };
         assertHybridSlotsMatch(root, graphs.graph_nax_int8_hint4v2_s16d16_moe_s1_sorted_out_cold_bf16.single, names);
+        assertHybridSlotsMatch(root, graphs.graph_nax_int8_hint2v2_g8m5_moe_s1_sorted_out_cold_bf16.single, names);
         assertHybridSlotsMatch(root, graphs.graph_nax_int8_hint5v2_s16d16_moe_s1_sorted_out_cold_bf16.single, names);
         assertHybridSlotsMatch(root, graphs.graph_nax_int8_hint6v2_s16d16_moe_s1_sorted_out_cold_bf16.single, names);
         assertHybridSlotsMatch(root, graphs.graph_nax_int8_hint3v2_s16d16_moe_s1_sorted_out_cold_bf16.single, names);
@@ -874,13 +959,7 @@ pub const HINT4L_HOT_S1_CONTRACT: op_contract.OpContract(Hint4lHotS1Arg, dispatc
         .sorted_pair = roArg(op_contract.Rank.exact(1), DT_U32),
         .y = woArg(op_contract.Rank.exact(2), DT_BF16),
     }),
-    .kernels = .init(.{ .metal = &.{
-        HOT_S1_BUNDLE.fn_name_z,
-        HOT_S1_S16D16_BUNDLE.fn_name_z,
-        HOT_S1_HINT5_S16D16_BUNDLE.fn_name_z,
-        HOT_S1_HINT6_S16D16_BUNDLE.fn_name_z,
-        HOT_S1_HINT3_S16D16_BUNDLE.fn_name_z,
-    } }),
+    .kernels = .init(.{ .metal = stageKernelNames(hotS1Bundle) }),
     .dims = validateHint4lHotS1Dims,
 };
 
@@ -910,6 +989,7 @@ pub fn encodeHint4lMoeHotS1WithPso(
     comptime {
         const names = &.{ "x_rot", "w", "ms", "ws", "hot_tiles", "hot_meta", "sorted_pair", "y" };
         assertHybridSlotsMatch(root, graphs.graph_nax_int8_hint4v2_s16d16_moe_hot_s1_ws_bf16.single, names);
+        assertHybridSlotsMatch(root, graphs.graph_nax_int8_hint2v2_g8m5_moe_hot_s1_ws_bf16.single, names);
         assertHybridSlotsMatch(root, graphs.graph_nax_int8_hint5v2_s16d16_moe_hot_s1_ws_bf16.single, names);
         assertHybridSlotsMatch(root, graphs.graph_nax_int8_hint6v2_s16d16_moe_hot_s1_ws_bf16.single, names);
         assertHybridSlotsMatch(root, graphs.graph_nax_int8_hint3v2_s16d16_moe_hot_s1_ws_bf16.single, names);
@@ -1070,13 +1150,7 @@ pub const HINT4L_COLD_S2_CONTRACT: op_contract.OpContract(Hint4lColdS2Arg, dispa
         .hot_meta = roArg(op_contract.Rank.exact(1), DT_U32),
         .y = woArg(op_contract.Rank.exact(2), DT_BF16),
     }),
-    .kernels = .init(.{ .metal = &.{
-        COLD_S2_BUNDLE.fn_name_z,
-        COLD_S2_S16D16_BUNDLE.fn_name_z,
-        COLD_S2_HINT5_S16D16_BUNDLE.fn_name_z,
-        COLD_S2_HINT6_S16D16_BUNDLE.fn_name_z,
-        COLD_S2_HINT3_S16D16_BUNDLE.fn_name_z,
-    } }),
+    .kernels = .init(.{ .metal = stageKernelNames(coldS2Bundle) }),
     .dims = validateHint4lColdS2Dims,
 };
 
@@ -1109,6 +1183,7 @@ pub fn encodeHint4lMoeColdS2WithPso(
     comptime {
         const names = &.{ "x_rot", "w", "ms", "ws", "active_exp", "exp_off", "num_active", "sorted_pair", "scores", "hot_meta", "y" };
         assertHybridSlotsMatch(root, graphs.graph_nax_int8_hint4v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16.single, names);
+        assertHybridSlotsMatch(root, graphs.graph_nax_int8_hint2v2_g8m5_moe_s2_reuse2_sorted_io_cold_bf16.single, names);
         assertHybridSlotsMatch(root, graphs.graph_nax_int8_hint5v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16.single, names);
         assertHybridSlotsMatch(root, graphs.graph_nax_int8_hint6v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16.single, names);
         assertHybridSlotsMatch(root, graphs.graph_nax_int8_hint3v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16.single, names);
@@ -1263,13 +1338,7 @@ pub const HINT4L_HOT_S2_CONTRACT: op_contract.OpContract(Hint4lHotS2Arg, dispatc
         .scores = roArg(op_contract.Rank.range(1, 2), DT_BF16),
         .y = woArg(op_contract.Rank.exact(2), DT_BF16),
     }),
-    .kernels = .init(.{ .metal = &.{
-        HOT_S2_BUNDLE.fn_name_z,
-        HOT_S2_S16D16_BUNDLE.fn_name_z,
-        HOT_S2_HINT5_S16D16_BUNDLE.fn_name_z,
-        HOT_S2_HINT6_S16D16_BUNDLE.fn_name_z,
-        HOT_S2_HINT3_S16D16_BUNDLE.fn_name_z,
-    } }),
+    .kernels = .init(.{ .metal = stageKernelNames(hotS2Bundle) }),
     .dims = validateHint4lHotS2Dims,
 };
 
@@ -1300,6 +1369,7 @@ pub fn encodeHint4lMoeHotS2WithPso(
     comptime {
         const names = &.{ "act_rot", "w", "ms", "ws", "hot_tiles", "hot_meta", "sorted_pair", "scores", "y" };
         assertHybridSlotsMatch(root, graphs.graph_nax_int8_hint4v2_s16d16_moe_hot_s2_ws_bf16.single, names);
+        assertHybridSlotsMatch(root, graphs.graph_nax_int8_hint2v2_g8m5_moe_hot_s2_ws_bf16.single, names);
         assertHybridSlotsMatch(root, graphs.graph_nax_int8_hint5v2_s16d16_moe_hot_s2_ws_bf16.single, names);
         assertHybridSlotsMatch(root, graphs.graph_nax_int8_hint6v2_s16d16_moe_hot_s2_ws_bf16.single, names);
         assertHybridSlotsMatch(root, graphs.graph_nax_int8_hint3v2_s16d16_moe_hot_s2_ws_bf16.single, names);
@@ -1348,6 +1418,28 @@ fn fakeFacts(shape: []const i32, dtype: op_contract.DType, buf_id: usize, byte_o
     var f = dispatch.makeFakeFacts(dims_buf[0..shape.len], dtype, buf_id);
     f.byte_offset = byte_offset;
     return f;
+}
+
+test "nax_int8/hint4l_moe_hybrid: each contract accepts the kernel its bundle switch picks, for every format" {
+    const lists = [4][]const [:0]const u8{
+        HINT4L_COLD_S1_CONTRACT.kernels.get(.metal),
+        HINT4L_HOT_S1_CONTRACT.kernels.get(.metal),
+        HINT4L_COLD_S2_CONTRACT.kernels.get(.metal),
+        HINT4L_HOT_S2_CONTRACT.kernels.get(.metal),
+    };
+    var missing: usize = 0;
+    for (std.enums.values(HintPromptFormat)) |fmt| {
+        for (hybridPromptBundles(fmt), lists) |bundle, list| {
+            const listed = for (list) |name| {
+                if (std.mem.eql(u8, name, bundle.fn_name_z)) break true;
+            } else false;
+            if (!listed) {
+                std.debug.print("not in its contract: {s}\n", .{bundle.fn_name_z});
+                missing += 1;
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), missing);
 }
 
 test "nax_int8/hint4l_moe_hybrid: Cold/Hot S1 & S2 contracts, boundaries, alignment, and aliasing" {
@@ -1505,30 +1597,40 @@ test "nax_int8/hint4l_moe_hybrid: Cold/Hot S1 & S2 contracts, boundaries, alignm
         bad_ms_hs2.set(.ms, fakeFacts(&.{ 256, S2_N, S2_K / 16 }, .uint8, 3, 8));
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &bad_ms_hs2, .hint4v2_s16d16));
 
-        // Served HINT3v2, HINT5v2 & HINT6v2 prompt widths accept exact `K*B/8` width and refuse wrong width,
-        // 8 B misaligned `w`/`ms`, and 2 B misaligned `ws` across all 4 Hybrid contracts.
-        for ([_]HintPromptFormat{ .hint5v2_s16d16, .hint6v2_s16d16, .hint3v2_s16d16 }) |fmt| {
+        // Served HINT2v2, HINT3v2, HINT5v2 & HINT6v2 prompt widths accept exact `K*B/8` width and refuse
+        // wrong width, misaligned `w`/`ms` (including HINT2's 4 B `ms` accept / 2 B `ms` refuse), and 2 B
+        // misaligned `ws` across all 4 live Hybrid contracts.
+        for ([_]HintPromptFormat{ .hint2v2_g8m5, .hint3v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
             try requireServedPromptFormatDispatch(fmt);
             const w1_b: i32 = @intCast(fmt.weightBytesPerRow(S1_K));
             const w2_b: i32 = @intCast(fmt.weightBytesPerRow(S2_K));
+            const m1_b: i32 = @intCast(fmt.msLastDim(S1_K));
+            const m2_b: i32 = @intCast(fmt.msLastDim(S2_K));
+            const bad_ms_al: usize = fmt.facts().ms_align_bytes / 2;
 
             var cs1_ok = f_s16_cs1;
             cs1_ok.set(.w, fakeFacts(&.{ 256, S1_N, w1_b }, .uint8, 2, 0));
+            cs1_ok.set(.ms, fakeFacts(&.{ 256, S1_N, m1_b }, .uint8, 3, 0));
             _ = try op_contract.validate(&HINT4L_COLD_S1_CONTRACT, .metal, &cs1_ok, fmt);
             try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_COLD_S1_CONTRACT, .metal, &f_s16_cs1, fmt));
             var cs1_w8 = cs1_ok;
             cs1_w8.set(.w, fakeFacts(&.{ 256, S1_N, w1_b }, .uint8, 2, 8));
             try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_COLD_S1_CONTRACT, .metal, &cs1_w8, fmt));
-            var cs1_m8 = cs1_ok;
-            cs1_m8.set(.ms, fakeFacts(&.{ 256, S1_N, S1_K / 16 }, .uint8, 3, 8));
-            try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_COLD_S1_CONTRACT, .metal, &cs1_m8, fmt));
+            var cs1_m_bad = cs1_ok;
+            cs1_m_bad.set(.ms, fakeFacts(&.{ 256, S1_N, m1_b }, .uint8, 3, bad_ms_al));
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_COLD_S1_CONTRACT, .metal, &cs1_m_bad, fmt));
             var cs1_ws2 = cs1_ok;
             cs1_ws2.set(.ws, fakeFacts(&.{ 256, S1_N, S1_NB }, .float32, 4, 2));
             try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_COLD_S1_CONTRACT, .metal, &cs1_ws2, fmt));
+            if (fmt == .hint2v2_g8m5) {
+                var cs1_m4 = cs1_ok;
+                cs1_m4.set(.ms, fakeFacts(&.{ 256, S1_N, m1_b }, .uint8, 3, 4));
+                _ = try op_contract.validate(&HINT4L_COLD_S1_CONTRACT, .metal, &cs1_m4, fmt);
+            }
 
             var hs1_ok = f_s16_misalign;
             hs1_ok.set(.w, fakeFacts(&.{ 256, S1_N, w1_b }, .uint8, 2, 0));
-            hs1_ok.set(.ms, fakeFacts(&.{ 256, S1_N, S1_K / 16 }, .uint8, 3, 0));
+            hs1_ok.set(.ms, fakeFacts(&.{ 256, S1_N, m1_b }, .uint8, 3, 0));
             _ = try op_contract.validate(&HINT4L_HOT_S1_CONTRACT, .metal, &hs1_ok, fmt);
             var hs1_w4 = hs1_ok;
             hs1_w4.set(.w, fakeFacts(&.{ 256, S1_N, S1_K / 2 }, .uint8, 2, 0));
@@ -1536,40 +1638,57 @@ test "nax_int8/hint4l_moe_hybrid: Cold/Hot S1 & S2 contracts, boundaries, alignm
             var hs1_w8 = hs1_ok;
             hs1_w8.set(.w, fakeFacts(&.{ 256, S1_N, w1_b }, .uint8, 2, 8));
             try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S1_CONTRACT, .metal, &hs1_w8, fmt));
-            var hs1_m8 = hs1_ok;
-            hs1_m8.set(.ms, fakeFacts(&.{ 256, S1_N, S1_K / 16 }, .uint8, 3, 8));
-            try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S1_CONTRACT, .metal, &hs1_m8, fmt));
+            var hs1_m_bad = hs1_ok;
+            hs1_m_bad.set(.ms, fakeFacts(&.{ 256, S1_N, m1_b }, .uint8, 3, bad_ms_al));
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S1_CONTRACT, .metal, &hs1_m_bad, fmt));
             var hs1_ws2 = hs1_ok;
             hs1_ws2.set(.ws, fakeFacts(&.{ 256, S1_N, S1_NB }, .float32, 4, 2));
             try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S1_CONTRACT, .metal, &hs1_ws2, fmt));
+            if (fmt == .hint2v2_g8m5) {
+                var hs1_m4 = hs1_ok;
+                hs1_m4.set(.ms, fakeFacts(&.{ 256, S1_N, m1_b }, .uint8, 3, 4));
+                _ = try op_contract.validate(&HINT4L_HOT_S1_CONTRACT, .metal, &hs1_m4, fmt);
+            }
 
             var cs2_ok = f_s16_cs2;
             cs2_ok.set(.w, fakeFacts(&.{ 256, S2_N, w2_b }, .uint8, 2, 0));
+            cs2_ok.set(.ms, fakeFacts(&.{ 256, S2_N, m2_b }, .uint8, 3, 0));
             _ = try op_contract.validate(&HINT4L_COLD_S2_CONTRACT, .metal, &cs2_ok, fmt);
             try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_COLD_S2_CONTRACT, .metal, &f_s16_cs2, fmt));
             var cs2_w8 = cs2_ok;
             cs2_w8.set(.w, fakeFacts(&.{ 256, S2_N, w2_b }, .uint8, 2, 8));
             try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_COLD_S2_CONTRACT, .metal, &cs2_w8, fmt));
-            var cs2_m8 = cs2_ok;
-            cs2_m8.set(.ms, fakeFacts(&.{ 256, S2_N, S2_K / 16 }, .uint8, 3, 8));
-            try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_COLD_S2_CONTRACT, .metal, &cs2_m8, fmt));
+            var cs2_m_bad = cs2_ok;
+            cs2_m_bad.set(.ms, fakeFacts(&.{ 256, S2_N, m2_b }, .uint8, 3, bad_ms_al));
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_COLD_S2_CONTRACT, .metal, &cs2_m_bad, fmt));
             var cs2_ws2 = cs2_ok;
             cs2_ws2.set(.ws, fakeFacts(&.{ 256, S2_N, S2_NB }, .float32, 4, 2));
             try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_COLD_S2_CONTRACT, .metal, &cs2_ws2, fmt));
+            if (fmt == .hint2v2_g8m5) {
+                var cs2_m4 = cs2_ok;
+                cs2_m4.set(.ms, fakeFacts(&.{ 256, S2_N, m2_b }, .uint8, 3, 4));
+                _ = try op_contract.validate(&HINT4L_COLD_S2_CONTRACT, .metal, &cs2_m4, fmt);
+            }
 
             var hs2_ok = f_s16_hs2;
             hs2_ok.set(.w, fakeFacts(&.{ 256, S2_N, w2_b }, .uint8, 2, 0));
+            hs2_ok.set(.ms, fakeFacts(&.{ 256, S2_N, m2_b }, .uint8, 3, 0));
             _ = try op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &hs2_ok, fmt);
             try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &f_s16_hs2, fmt));
             var hs2_w8 = hs2_ok;
             hs2_w8.set(.w, fakeFacts(&.{ 256, S2_N, w2_b }, .uint8, 2, 8));
             try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &hs2_w8, fmt));
-            var hs2_m8 = hs2_ok;
-            hs2_m8.set(.ms, fakeFacts(&.{ 256, S2_N, S2_K / 16 }, .uint8, 3, 8));
-            try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &hs2_m8, fmt));
+            var hs2_m_bad = hs2_ok;
+            hs2_m_bad.set(.ms, fakeFacts(&.{ 256, S2_N, m2_b }, .uint8, 3, bad_ms_al));
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &hs2_m_bad, fmt));
             var hs2_ws2 = hs2_ok;
             hs2_ws2.set(.ws, fakeFacts(&.{ 256, S2_N, S2_NB }, .float32, 4, 2));
             try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &hs2_ws2, fmt));
+            if (fmt == .hint2v2_g8m5) {
+                var hs2_m4 = hs2_ok;
+                hs2_m4.set(.ms, fakeFacts(&.{ 256, S2_N, m2_b }, .uint8, 3, 4));
+                _ = try op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &hs2_m4, fmt);
+            }
         }
 
         // Negative: 2-byte misaligned `ws` (float* requires 4B alignment) rejected across all 4 Hybrid contracts
@@ -1792,7 +1911,7 @@ test "nax_int8/hint4l_moe_hybrid: Cold/Hot S1 & S2 contracts, boundaries, alignm
 }
 
 test "nax_int8/hint4l_moe_hybrid: selectHintPromptPath covers every border fail-closed" {
-    for ([_]HintPromptFormat{ .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16, .hint3v2_s16d16 }) |fmt| {
+    for ([_]HintPromptFormat{ .hint4l, .hint2v2_g8m5, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
         // Out-of-domain borders fail closed (below 17 or above Direct B256 tile cap 63488).
         for ([_]HintPromptStage{ .stage1, .stage2 }) |st| {
             try std.testing.expectError(error.InvalidShape, selectHintPromptPath(fmt, st, 0));
@@ -1829,13 +1948,15 @@ test "nax_int8/hint4l_moe_hybrid: selectHintPromptPath covers every border fail-
 
     // Formats without a proven prompt route (`served_expert_prompt = false`) still fail closed
     // with the named refusal `error.UnservedPromptWidth` (and `InvalidDType` on the contract backstop).
-    var unserved = HintPromptFormat.hint5v2_s16d16.facts();
-    unserved.served_expert_prompt = false;
-    try std.testing.expectError(error.UnservedPromptWidth, requireServedPromptFactsDispatch(unserved));
-    try std.testing.expectError(error.InvalidDType, requireServedPromptFacts(unserved));
-    for ([_]HintPromptStage{ .stage1, .stage2 }) |st| {
-        for ([_]u32{ 17, 511, 512, 2048, 5120, 7168, 18432 }) |m| {
-            try std.testing.expectError(error.UnservedPromptWidth, selectHintPromptPathForFacts(unserved, st, m));
+    for ([_]HintPromptFormat{ .hint2v2_g8m5, .hint3v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
+        var unserved = fmt.facts();
+        unserved.served_expert_prompt = false;
+        try std.testing.expectError(error.UnservedPromptWidth, requireServedPromptFactsDispatch(unserved));
+        try std.testing.expectError(error.InvalidDType, requireServedPromptFacts(unserved));
+        for ([_]HintPromptStage{ .stage1, .stage2 }) |st| {
+            for ([_]u32{ 17, 511, 512, 2048, 5120, 7168, 18432 }) |m| {
+                try std.testing.expectError(error.UnservedPromptWidth, selectHintPromptPathForFacts(unserved, st, m));
+            }
         }
     }
 }
