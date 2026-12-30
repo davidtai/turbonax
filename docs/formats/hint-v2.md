@@ -3,9 +3,10 @@
 [Documentation](../README.md) · [HINT8](hint8.md) · [HINT4](hint4.md) · [HINT4 v2](hint4-v2.md) · [Quantizer](../../tools/quantize/README.md)
 
 Status: `HINT4 v2` is locked, and [its own page](hint4-v2.md) holds its specification and measurements. `HINT2 v2`,
-`HINT3 v2`, `HINT5 v2` and `HINT6 v2` are candidates ([#292](https://github.com/davidtai/turbonax/issues/292)): the
-quantizer writes all five widths, Gate 1 3-corpus KLD is complete for all six published `Qwen4-35B-A3B` packs below,
-and Metal 4 serving kernels are in progress (`#284`, `#312`, `#317`).
+`HINT3 v2`, `HINT5 v2` and `HINT6 v2` ([#292](https://github.com/davidtai/turbonax/issues/292)) have their formula
+constants and layouts fixed by the six published `Qwen4-35B-A3B` packs below (changing them would break those packs);
+Gate 1 3-corpus KLD is complete for all six packs, and Metal 4 serving kernels are in progress (`#284`, `#312`, `#317`,
+`#320`).
 
 ## Summary
 
@@ -328,26 +329,33 @@ PLE n-gram table):
 Shared SSD-streamed PLE n-gram table for all six packs:
 [`OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4`](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4) (`11.33 GiB` on disk).
 
-### 2. Expected Synthetic KLD vs. Measured KLD
+### 2. Synthetic MSE Linear Fit & Out-of-Sample Extrapolation vs. Measured KLD
 
 Mapping each width's RTN synthetic `H256` Gaussian MSE ($\varepsilon^2_b = 10^{-\text{SQNR}_b / 10}$ from the shootout
-above) onto a 3-parameter sensitivity model calibrated on the 4–6 bit packs
-($\widehat{\text{KLD}} = \text{floor}_{\text{PLE}} + a_{\text{exp}}\varepsilon^2_{\text{exp}} + a_{\text{trunk}}\varepsilon^2_{\text{trunk}}$):
+above) onto a per-corpus 3-parameter linear model
+($\widehat{\text{KLD}} = \text{floor}_{\text{PLE}} + a_{\text{exp}}\varepsilon^2_{\text{exp}} + a_{\text{trunk}}\varepsilon^2_{\text{trunk}}$,
+fitted separately on each corpus using the four 4–6 bit packs: `HINT8-E6-P4`, `HINT8-E5-P4`, `HINT8-E4-P4`, and
+`HINT6-E4-P4`):
 
-| Pack | `sel-rp` Exp. / Meas. (`Δ`) | `sel-code` Exp. / Meas. (`Δ`) | `wikitext-2` Exp. / Meas. (`Δ`) | Takeaway |
-|---|---:|---:|---:|---|
-| `HINT8-E6-P4` | `0.0199` / `0.0197` (`-0.9%`) | `0.0261` / `0.0260` (`-0.4%`) | `0.0256` / `0.0256` (`+0.0%`) | Near PLE/HINT8 floor (`~0.019–0.025`) |
-| `HINT8-E5-P4` | `0.0217` / `0.0219` (`+1.0%`) | `0.0289` / `0.0290` (`+0.4%`) | `0.0274` / `0.0274` (`-0.0%`) | Matches synthetic MSE within `1.0%` |
-| `HINT6-E5-P4` *(queued)* | `0.0223` / *pending* | `0.0298` / *pending* | `0.0282` / *pending* | Predicted `+0.0006–0.0008` over `HINT8-E5-P4` |
-| `HINT8-E4-P4` | `0.0291` / `0.0291` (`-0.1%`) | `0.0407` / `0.0406` (`-0.1%`) | `0.0351` / `0.0351` (`+0.0%`) | `-33%..-37%` lower KLD than `oQ4e` |
-| `HINT6-E4-P4` | `0.0298` / `0.0298` (`-0.0%`) | `0.0415` / `0.0415` (`-0.0%`) | `0.0359` / `0.0359` (`-0.0%`) | Trunk `8->6b` adds only `+0.0006–0.0009` KLD |
-| `HINT5-E3-P4` | `0.0655` / `0.0594` (**`-9.4%`**) | `0.0976` / `0.0875` (**`-10.4%`**) | `0.0731` / `0.0684` (**`-6.4%`**) | GPTQ + LDLQ + CD beats RTN synthetic by `6–10%` |
-| `HINT4-E2-P4` | `0.1797` / `0.1403` (**`-21.9%`**) | `0.2764` / `0.1881` (**`-32.0%`**) | `0.1928` / `0.1616` (**`-16.2%`**) | GPTQ + LDLQ + CD beats RTN synthetic by `16–32%` |
+| Pack | Split | `sel-rp` Model / Meas. (`Δ`) | `sel-code` Model / Meas. (`Δ`) | `wikitext-2` Model / Meas. (`Δ`) | Notes |
+|---|---|---:|---:|---:|---|
+| `HINT8-E6-P4` | In-sample fit | `0.0199` / `0.0197` (`-0.9%`) | `0.0261` / `0.0260` (`-0.4%`) | `0.0256` / `0.0256` (`+0.0%`) | Near PLE/`HINT8` floor (`~0.019–0.025`) |
+| `HINT8-E5-P4` | In-sample fit | `0.0217` / `0.0219` (`+1.0%`) | `0.0289` / `0.0290` (`+0.4%`) | `0.0274` / `0.0274` (`-0.0%`) | In-sample residual on 4-point fit |
+| `HINT8-E4-P4` | In-sample fit | `0.0291` / `0.0291` (`-0.1%`) | `0.0407` / `0.0406` (`-0.1%`) | `0.0351` / `0.0351` (`+0.0%`) | `-33%..-37%` lower KLD than `oQ4e` |
+| `HINT6-E4-P4` | In-sample fit | `0.0298` / `0.0298` (`-0.0%`) | `0.0415` / `0.0415` (`-0.0%`) | `0.0359` / `0.0359` (`-0.0%`) | Trunk `8->6b` adds `+0.0006–0.0009` KLD |
+| `HINT5-E3-P4` | Out-of-sample | `0.0655` / `0.0594` (`-9.4%`) | `0.0976` / `0.0875` (`-10.4%`) | `0.0731` / `0.0684` (`-6.4%`) | Measured KLD is `6–10%` below linear RTN-MSE extrapolation |
+| `HINT4-E2-P4` | Out-of-sample | `0.1797` / `0.1403` (`-21.9%`) | `0.2764` / `0.1881` (`-32.0%`) | `0.1928` / `0.1616` (`-16.2%`) | Measured KLD is `16–32%` below linear RTN-MSE extrapolation |
+
+*Note: The 4–6 bit residuals reflect the 3-parameter per-corpus in-sample fit on 4 points (`1` degree of freedom per
+corpus). Only `HINT5-E3-P4` and `HINT4-E2-P4` are out-of-sample extrapolations; no full-model RTN control pack was run
+to separate GPTQ/LDLQ/CD gain from linear-model extrapolation error.*
 
 ### 3. Apple Silicon Memory Fit (Estimated, `Qwen4-35B-A3B`)
 
 Calculated from checkpoint sizes and the Quicksilver `qwen4` memory plan (single concurrent request, including KV/GDN
-state, prompt-reuse state, and DFlash2 drafter; **"table on SSD"** streams only the `11.33 GiB` PLE table on demand):
+state, prompt-reuse state, and DFlash2 drafter) — these estimates have **not** been measured on every machine size.
+**"table on SSD"** streams only the `11.33 GiB` PLE table on demand; all routed experts and trunk weights stay in
+memory. **No released engine runs these packs yet** — serving support is in progress for an upcoming `qwen4` release.
 
 | Pack | Pack Size *(excl. PLE)* | 16 GB | 24 GB | 32 GB | 36 GB | 48 GB | 64 GB+ |
 |---|---:|---|---|---|---|---|---|
