@@ -68,6 +68,8 @@ struct RowExactQmvTraits {
     QS_STATIC_CONSTEXPR bool is_group4 = kIsGroup4;
     QS_STATIC_CONSTEXPR bool kVecBody = kVecBodyVal;
     QS_STATIC_CONSTEXPR bool kMsvRps4 = kMsvRps4Val;
+    // One input row in registers at a time (`run_tile_wide_rows`) instead of all rows.
+    QS_STATIC_CONSTEXPR bool kStreamRows = kRowsVal >= 4 && kRpsVal == 2;
 
     QS_STATIC_CONSTEXPR qs_u32 kRpsShift = (kRpsVal == 1) ? 0u : ((kRpsVal == 2) ? 1u : 2u);
     QS_STATIC_CONSTEXPR qs_u32 kTileNShift = kRpsShift + 1u;
@@ -283,6 +285,7 @@ QS_DEF_ROW_EXACT_SINGLE_LOADER(RowExactQ6G64R1Rps4Loader, 6, 1, 4, false)
 QS_DEF_ROW_EXACT_SINGLE_LOADER(RowExactQ6G64R2Rps4Loader, 6, 2, 4, false)
 QS_DEF_ROW_EXACT_SINGLE_LOADER(RowExactQ6G64R3Rps4Loader, 6, 3, 4, true)
 QS_DEF_ROW_EXACT_SINGLE_LOADER(RowExactQ6G64R4Rps4Loader, 6, 4, 4, true)
+QS_DEF_ROW_EXACT_SINGLE_LOADER(RowExactQ6G64R4Rps2Loader, 6, 4, 2, true)
 QS_DEF_ROW_EXACT_SINGLE_LOADER(RowExactQ6G64R5Rps2Loader, 6, 5, 2, true)
 QS_DEF_ROW_EXACT_SINGLE_LOADER(RowExactQ6G64R6Rps2Loader, 6, 6, 2, true)
 QS_DEF_ROW_EXACT_SINGLE_LOADER(RowExactQ6G64R7Rps2Loader, 6, 7, 2, true)
@@ -316,6 +319,7 @@ struct RowExactGroup4Q8G64R1Rps4Loader {
 QS_DEF_ROW_EXACT_GROUP4_LOADER(RowExactGroup4Q8G64R2Rps4Loader, 8, 2, 4, false)
 QS_DEF_ROW_EXACT_GROUP4_LOADER(RowExactGroup4Q8G64R4Rps4M4Loader, 8, 4, 4, false)
 QS_DEF_ROW_EXACT_GROUP4_LOADER(RowExactGroup4Q8G64R4Rps4Loader, 8, 4, 4, true)
+QS_DEF_ROW_EXACT_GROUP4_LOADER(RowExactGroup4Q8G64R4Rps2Loader, 8, 4, 2, true)
 QS_DEF_ROW_EXACT_GROUP4_LOADER(RowExactGroup4Q8G64R5Rps2Loader, 8, 5, 2, true)
 QS_DEF_ROW_EXACT_GROUP4_LOADER(RowExactGroup4Q8G64R6Rps2Loader, 8, 6, 2, true)
 QS_DEF_ROW_EXACT_GROUP4_LOADER(RowExactGroup4Q8G64R7Rps2Loader, 8, 7, 2, true)
@@ -876,7 +880,7 @@ struct RowExactAffineQmvCore {
         a1 += sv1 * Traits::wdot6(wq1, xr) + sum * bv1;
     }
 
-    // Streaming-row schedule for `ROWS in 5..8, RPS == 2`: decodes the 2 output columns ONCE
+    // Streaming-row schedule for `ROWS in 4..8, RPS == 2`: decodes the 2 output columns ONCE
     // per K-block and streams 1 activation row `xr` at a time so live `x` stays at 9 floats
     // (instead of `9 * ROWS` = 72 floats), keeping register count low with 0 stack allocas
     // and 0-ULP bit-exact parity vs `M = 1`.
@@ -897,7 +901,7 @@ struct RowExactAffineQmvCore {
     ) {
         constexpr int kRows = Traits::kRows;
         constexpr int kRps = Traits::kRps;
-        static_assert(kRows >= 5 && kRows <= 8 && kRps == 2, "run_tile_wide_rows serves ROWS in 5..8, RPS == 2");
+        static_assert(kRows >= 4 && kRows <= 8 && kRps == 2, "run_tile_wide_rows serves ROWS in 4..8, RPS == 2");
         constexpr int kGs = Traits::kGs;
         constexpr int kPackFactor = Traits::kPackFactor;
         constexpr int kBytesPerPack = Traits::kBytesPerPack;
@@ -928,7 +932,7 @@ struct RowExactAffineQmvCore {
         const uint ro1 = (1u < rem_rows) ? k_dim : 0u;
         const uint ro2 = (2u < rem_rows) ? (2u * k_dim) : 0u;
         const uint ro3 = (3u < rem_rows) ? (3u * k_dim) : 0u;
-        const uint ro4 = (4u < rem_rows) ? (4u * k_dim) : 0u;
+        const uint ro4 = (kRows > 4 && 4u < rem_rows) ? (4u * k_dim) : 0u;
         const uint ro5 = (kRows > 5 && 5u < rem_rows) ? (5u * k_dim) : 0u;
         const uint ro6 = (kRows > 6 && 6u < rem_rows) ? (6u * k_dim) : 0u;
         const uint ro7 = (kRows > 7 && 7u < rem_rows) ? (7u * k_dim) : 0u;
@@ -966,7 +970,7 @@ struct RowExactAffineQmvCore {
                 step_row_2col_q6<Traits>(xp0 + ro1, wq0, sv0, bv0, wq1, sv1, bv1, r10, r11);
                 step_row_2col_q6<Traits>(xp0 + ro2, wq0, sv0, bv0, wq1, sv1, bv1, r20, r21);
                 step_row_2col_q6<Traits>(xp0 + ro3, wq0, sv0, bv0, wq1, sv1, bv1, r30, r31);
-                step_row_2col_q6<Traits>(xp0 + ro4, wq0, sv0, bv0, wq1, sv1, bv1, r40, r41);
+                if constexpr (kRows > 4) step_row_2col_q6<Traits>(xp0 + ro4, wq0, sv0, bv0, wq1, sv1, bv1, r40, r41);
                 if constexpr (kRows > 5) step_row_2col_q6<Traits>(xp0 + ro5, wq0, sv0, bv0, wq1, sv1, bv1, r50, r51);
                 if constexpr (kRows > 6) step_row_2col_q6<Traits>(xp0 + ro6, wq0, sv0, bv0, wq1, sv1, bv1, r60, r61);
                 if constexpr (kRows > 7) step_row_2col_q6<Traits>(xp0 + ro7, wq0, sv0, bv0, wq1, sv1, bv1, r70, r71);
@@ -977,7 +981,7 @@ struct RowExactAffineQmvCore {
                 step_row_2col_q8<Traits>(xp0 + ro1, wq0, sv0, bv0, wq1, sv1, bv1, r10, r11);
                 step_row_2col_q8<Traits>(xp0 + ro2, wq0, sv0, bv0, wq1, sv1, bv1, r20, r21);
                 step_row_2col_q8<Traits>(xp0 + ro3, wq0, sv0, bv0, wq1, sv1, bv1, r30, r31);
-                step_row_2col_q8<Traits>(xp0 + ro4, wq0, sv0, bv0, wq1, sv1, bv1, r40, r41);
+                if constexpr (kRows > 4) step_row_2col_q8<Traits>(xp0 + ro4, wq0, sv0, bv0, wq1, sv1, bv1, r40, r41);
                 if constexpr (kRows > 5) step_row_2col_q8<Traits>(xp0 + ro5, wq0, sv0, bv0, wq1, sv1, bv1, r50, r51);
                 if constexpr (kRows > 6) step_row_2col_q8<Traits>(xp0 + ro6, wq0, sv0, bv0, wq1, sv1, bv1, r60, r61);
                 if constexpr (kRows > 7) step_row_2col_q8<Traits>(xp0 + ro7, wq0, sv0, bv0, wq1, sv1, bv1, r70, r71);
@@ -995,11 +999,11 @@ struct RowExactAffineQmvCore {
         const float v21 = metal::simd_sum(r21);
         const float v30 = metal::simd_sum(r30);
         const float v31 = metal::simd_sum(r31);
-        const float v40 = metal::simd_sum(r40);
-        const float v41 = metal::simd_sum(r41);
+        float v40 = 0.0f, v41 = 0.0f;
         float v50 = 0.0f, v51 = 0.0f;
         float v60 = 0.0f, v61 = 0.0f;
         float v70 = 0.0f, v71 = 0.0f;
+        if constexpr (kRows > 4) { v40 = metal::simd_sum(r40); v41 = metal::simd_sum(r41); }
         if constexpr (kRows > 5) { v50 = metal::simd_sum(r50); v51 = metal::simd_sum(r51); }
         if constexpr (kRows > 6) { v60 = metal::simd_sum(r60); v61 = metal::simd_sum(r61); }
         if constexpr (kRows > 7) { v70 = metal::simd_sum(r70); v71 = metal::simd_sum(r71); }
@@ -1013,7 +1017,7 @@ struct RowExactAffineQmvCore {
                 if (1u < rem_rows) { y_row += n_stride; StoreT::store2(y_row, v10, v11); }
                 if (2u < rem_rows) { y_row += n_stride; StoreT::store2(y_row, v20, v21); }
                 if (3u < rem_rows) { y_row += n_stride; StoreT::store2(y_row, v30, v31); }
-                if (4u < rem_rows) { y_row += n_stride; StoreT::store2(y_row, v40, v41); }
+                if constexpr (kRows > 4) if (4u < rem_rows) { y_row += n_stride; StoreT::store2(y_row, v40, v41); }
                 if constexpr (kRows > 5) if (5u < rem_rows) { y_row += n_stride; StoreT::store2(y_row, v50, v51); }
                 if constexpr (kRows > 6) if (6u < rem_rows) { y_row += n_stride; StoreT::store2(y_row, v60, v61); }
                 if constexpr (kRows > 7) if (7u < rem_rows) { y_row += n_stride; StoreT::store2(y_row, v70, v71); }
@@ -1022,7 +1026,7 @@ struct RowExactAffineQmvCore {
                 if (1u < rem_rows) { y_row += n_stride; store_row_tail<StoreT, 2>(y_row, out_row, n_out, v10, v11, 0.0f, 0.0f); }
                 if (2u < rem_rows) { y_row += n_stride; store_row_tail<StoreT, 2>(y_row, out_row, n_out, v20, v21, 0.0f, 0.0f); }
                 if (3u < rem_rows) { y_row += n_stride; store_row_tail<StoreT, 2>(y_row, out_row, n_out, v30, v31, 0.0f, 0.0f); }
-                if (4u < rem_rows) { y_row += n_stride; store_row_tail<StoreT, 2>(y_row, out_row, n_out, v40, v41, 0.0f, 0.0f); }
+                if constexpr (kRows > 4) if (4u < rem_rows) { y_row += n_stride; store_row_tail<StoreT, 2>(y_row, out_row, n_out, v40, v41, 0.0f, 0.0f); }
                 if constexpr (kRows > 5) if (5u < rem_rows) { y_row += n_stride; store_row_tail<StoreT, 2>(y_row, out_row, n_out, v50, v51, 0.0f, 0.0f); }
                 if constexpr (kRows > 6) if (6u < rem_rows) { y_row += n_stride; store_row_tail<StoreT, 2>(y_row, out_row, n_out, v60, v61, 0.0f, 0.0f); }
                 if constexpr (kRows > 7) if (7u < rem_rows) { y_row += n_stride; store_row_tail<StoreT, 2>(y_row, out_row, n_out, v70, v71, 0.0f, 0.0f); }
@@ -1303,7 +1307,7 @@ struct RowExactAffineQmvCore {
             const device bfloat* x = reinterpret_cast<const device bfloat*>(b.qs__op_x_in);
 
             if constexpr (!Traits::is_group4) {
-                if constexpr (Traits::kRows > 4) {
+                if constexpr (Traits::kStreamRows) {
                     run_tile_wide_rows<Traits, StoreT>(
                         x,
                         reinterpret_cast<const device uint32_t*>(b.qs__op_w_q),
@@ -1368,7 +1372,7 @@ struct RowExactAffineQmvCore {
                     n_sel = n3;
                     ltile = tile - t012;
                 }
-                if constexpr (Traits::kRows > 4) {
+                if constexpr (Traits::kStreamRows) {
                     run_tile_wide_rows<Traits, StoreT>(
                         x, wp, sp, bp, yp,
                         m_dim, n_sel, k_dim, ltile, row0, sg, lane
