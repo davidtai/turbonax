@@ -54,7 +54,7 @@ flowchart LR
 
 ## Dispatch
 
-- Dispatcher (`groups/nax_int8/src/moe_unified.zig`): `encodeMoeUnifiedDecodeS1` (`MOE_UNIFIED_S1_CONTRACT`), `encodeMoeUnifiedDecodeS1FusedRouter`, `encodeMoeUnifiedDecodeS2` (`MOE_UNIFIED_S2_CONTRACT`), `encodeMoeUnifiedVerify`, `prewarmMoeUnifiedPack`, `prewarmMoeUnifiedAll` (`MOE_UNIFIED_PREWARM_LIST` = 106 entries).
+- Dispatcher (`groups/nax_int8/src/moe_unified.zig`): `encodeMoeUnifiedDecodeS1` (`MOE_UNIFIED_S1_CONTRACT`), `encodeMoeUnifiedDecodeS1FusedRouter`, `encodeMoeUnifiedDecodeS2` (`MOE_UNIFIED_S2_CONTRACT`), `encodeMoeUnifiedVerify`, `prewarmMoeUnifiedPack`, `prewarmMoeUnifiedAll` (`MOE_UNIFIED_PREWARM_LIST`).
 - S1 HINT8/4L (`M = 1..16`): grid `(M, ceilDiv(max(inter, ns), n_tile), 9)` (`n_tile = 8` HINT8, `2` HINT4L), TG `(32, 2, 1)`. S1 oQ4e (`M = 1`): grid `(ceilDiv(max(inter, ns), 4) + 1, 9, 1)`, TG `(32, 2, 1)`.
 - MidFwht256: grid `(ceilDiv(max(inter, ns), 256), M * 9, 1)`, TG `(32, 1, 1)`.
 - S2: HINT8 grid `(M, ceilDiv(H, 8), 1)`, TG `(32, 2, 1)`, SMEM `64 B`; HINT4L grid `(M, ceilDiv(H, 8), 1)`, TG `(32, 8, 1)`, SMEM `1088 B`; oQ4e grid `(ceilDiv(H, 2), 1, 1)`, TG `(32, 10, 1)` (8 routed + 2-warp K-split shared), SMEM `800 B`.
