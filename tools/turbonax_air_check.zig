@@ -5825,7 +5825,7 @@ fn runBase8bdc9f06AirProofs(
 // ---------------------------------------------------------------------------
 // Every pre-existing pipeline across the cores extended for 2D HINT4/5/6v2 trunk decode
 // (`NaxInt8GemvCore` x23: `nax_int8_gemv_i8_b256f_m1_bf16` left when its block pair became a loop,
-// its bits are checked by `gpu-generic-gemv-parity`; `Hint8ToQ2G64Core` x1, `Q2Top32RerankBlkCore` x4,
+// `gpu-gdn-unified-parity` checks its bits against the CPU; `Hint8ToQ2G64Core` x1, `Q2Top32RerankBlkCore` x4,
 // `MoeUnifiedDecodeS1/S2` HINT5/6 x6, and F5b Q2 LM-head pass-1 + rerank x10) must compile to
 // byte-for-byte identical normalized LLVM AIR against its pinned base-9b7f0490 generated `.metal`
 // reference (`tools/air_refs/base_9b7f0490_*.metal.inc`, sharing `base_8bdc9f06_prefix_0.metal.inc`)
