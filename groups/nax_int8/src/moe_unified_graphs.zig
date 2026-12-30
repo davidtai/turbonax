@@ -914,7 +914,7 @@ pub const graph_decode_s1_hint3v2_s16d16 = makeUnifiedS1Graph(
     .fwht256_rot_bf16,
     SMEM_DECODE_S1_HINT4V2,
 );
-pub const graph_decode_s1_oq4e =makeUnifiedS1Graph(
+pub const graph_decode_s1_oq4e = makeUnifiedS1Graph(
     "nax_int8_moe_unified_decode_s1_oq4e_bf16",
     "MoeAffineQ4G64Decoder",
     &OPS_ROUTED_OQ4E,
@@ -984,7 +984,7 @@ pub const graph_decode_s1_router_hint3v2_s16d16 = makeUnifiedS1FusedRouterGraph(
     .fwht256_rot_bf16,
     SMEM_DECODE_S1_HINT4V2,
 );
-pub const graph_decode_s1_router_oq4e =makeUnifiedS1FusedRouterGraph(
+pub const graph_decode_s1_router_oq4e = makeUnifiedS1FusedRouterGraph(
     "nax_int8_moe_unified_decode_s1_router_oq4e_bf16",
     "MoeAffineQ4G64Decoder",
     &OPS_ROUTED_OQ4E,
@@ -1045,7 +1045,7 @@ pub const graph_decode_s2_hint3v2_s16d16 = makeUnifiedS2Graph(
     &OPS_SHARED_S2_I8,
     SMEM_DECODE_S2_HINT4V2,
 );
-pub const graph_decode_s2_oq4e =makeUnifiedS2Graph(
+pub const graph_decode_s2_oq4e = makeUnifiedS2Graph(
     "nax_int8_moe_unified_decode_s2_oq4e_bf16",
     "MoeAffineQ4G64Decoder",
     &OPS_ROUTED_OQ4E,
