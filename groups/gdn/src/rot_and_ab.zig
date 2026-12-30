@@ -496,10 +496,24 @@ fn encodeGdnInInlineRotM1Impl(
         .a_out = spec.a_out.facts(),
         .b_out = spec.b_out.facts(),
     });
-    // Fail closed atomically before the first launch if the AB half was not prewarmed.
+    // Fail closed atomically before the first launch if either half was not prewarmed.
     if (comptime require_fc) {
         _ = try requirePreparedAbOnlyParity(dev, cache);
+        _ = try nax_int8.dispatch.requirePreparedGemvInlineRotM1Fc(
+            dev,
+            cache,
+            @intCast(spec.w_q.shape[0]),
+            @intCast(spec.w_q.shape[1]),
+        );
     }
+    // Launch 4-TG `ab_only` FIRST and `qkvz` SECOND (0 barrier between them) so `ab_only` runs
+    // inside wave 1 alongside `qkvz` instead of hanging off the wave-10 tail of `qkvz`.
+    const ab_res = try encodeAbOnlyParityImpl(require_fc, dev, cache, enc, .{
+        .x = spec.x,
+        .w_ab = spec.w_ab,
+        .a_out = spec.a_out,
+        .b_out = spec.b_out,
+    });
     const gemv_spec: nax_int8.dispatch.GemvSpec = .{
         .x_in = spec.x,
         .w_q = spec.w_q,
@@ -510,12 +524,6 @@ fn encodeGdnInInlineRotM1Impl(
         try nax_int8.dispatch.encodeGemvInlineRotM1Fc(dev, cache, enc, gemv_spec)
     else
         try nax_int8.dispatch.encodeGemvInlineRotM1(dev, cache, enc, gemv_spec);
-    const ab_res = try encodeAbOnlyParityImpl(require_fc, dev, cache, enc, .{
-        .x = spec.x,
-        .w_ab = spec.w_ab,
-        .a_out = spec.a_out,
-        .b_out = spec.b_out,
-    });
     return .{ .qkvz = qkvz_res, .ab = ab_res };
 }
 
