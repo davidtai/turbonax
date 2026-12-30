@@ -931,7 +931,7 @@ pub const graph_decode_s1_hint2v2_g8m5 = makeUnifiedS1Graph(
 );
 pub const graph_decode_s1_hint4v2_s16d16 = makeUnifiedS1Graph(
     "nax_int8_moe_unified_decode_s1_hint4v2_s16d16_bf16",
-    "MoeHint4v2S16D16Decoder",
+    "MoeHint4v2S16D16S1PrefetchDecoder",
     &OPS_ROUTED_HINT4V2_M8,
     "MoeHint4lSharedI8Decoder",
     &OPS_SHARED_S1_I8,
@@ -1007,7 +1007,7 @@ pub const graph_decode_s1_router_hint2v2_g8m5 = makeUnifiedS1FusedRouterGraph(
 );
 pub const graph_decode_s1_router_hint4v2_s16d16 = makeUnifiedS1FusedRouterGraph(
     "nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_bf16",
-    "MoeHint4v2S16D16Decoder",
+    "MoeHint4v2S16D16S1PrefetchDecoder",
     &OPS_ROUTED_HINT4V2_M8,
     "MoeHint4lSharedI8Decoder",
     &OPS_SHARED_S1_I8,
