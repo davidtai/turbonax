@@ -776,7 +776,8 @@ pub const MoeUnifiedS1Spec = struct {
     /// (and non-aliasing `act_out`); ignored for oQ4e (which writes `act_out` directly in 1 dispatch).
     sw_scratch_f32: ?qs.Tensor = null,
     /// Output activations: flat `[M * (8 * INTER + NS)]` or `[M * 9, INTER]` bf16 (when `NS == INTER`).
-    act_out: qs.Tensor,
+    /// Optional only when `need_act_out == false` on Form-2 fused `Mid`-in-`S2` verify.
+    act_out: ?qs.Tensor = null,
 };
 
 const MoeUnifiedS1Arg = enum {
@@ -944,7 +945,9 @@ fn validateMoeUnifiedS1Dims(
     const xf = facts.get(.x_in) orelse return error.InvalidShape;
     const indf = facts.get(.inds) orelse return error.InvalidShape;
     const wf = facts.get(.w_q) orelse return error.InvalidShape;
-    const af = facts.get(.act_out) orelse return error.InvalidShape;
+    const require_act_out = (cfg.pack == .oq4e or cfg.need_act_out);
+    const af_opt = facts.get(.act_out);
+    if (require_act_out and af_opt == null) return error.InvalidShape;
 
     const m_rows = try op_contract.checkedPosDimU32(xf.shape[0]);
     switch (cfg.mode) {
@@ -952,7 +955,7 @@ fn validateMoeUnifiedS1Dims(
         .form2_m1_16 => if (m_rows == 0 or m_rows > VERIFY_DISPATCH_MAX_M) return error.InvalidShape,
     }
     if (try op_contract.checkedPosDimU32(xf.shape[1]) != cfg.k_dim) return error.InvalidShape;
-    if (!op_contract.isByteOffsetAligned(xf, 16) or !op_contract.isByteOffsetAligned(af, 16) or !op_contract.isByteOffsetAligned(indf, 4))
+    if (!op_contract.isByteOffsetAligned(xf, 16) or !op_contract.isByteOffsetAligned(indf, 4))
         return error.InvalidShape;
 
     const n_pairs = m_rows * TOPK;
@@ -962,15 +965,18 @@ fn validateMoeUnifiedS1Dims(
     var elems = std.EnumArray(MoeUnifiedS1Arg, u64).initFill(0);
     elems.set(.x_in, try op_contract.checkedMulU64(m_rows, cfg.k_dim));
     elems.set(.inds, n_pairs);
-    elems.set(.act_out, act_need);
 
-    if (af.ndim == 1) {
-        if (@as(u64, try op_contract.checkedPosDimU32(af.shape[0])) < act_need) return error.InvalidShape;
-    } else if (af.ndim == 2) {
-        const ar = try op_contract.checkedPosDimU32(af.shape[0]);
-        const ac = try op_contract.checkedPosDimU32(af.shape[1]);
-        if (try op_contract.checkedMulU64(ar, ac) < act_need) return error.InvalidShape;
-    } else return error.InvalidShape;
+    if (af_opt) |af| {
+        if (!op_contract.isByteOffsetAligned(af, 16)) return error.InvalidShape;
+        if (af.ndim == 1) {
+            if (@as(u64, try op_contract.checkedPosDimU32(af.shape[0])) < act_need) return error.InvalidShape;
+        } else if (af.ndim == 2) {
+            const ar = try op_contract.checkedPosDimU32(af.shape[0]);
+            const ac = try op_contract.checkedPosDimU32(af.shape[1]);
+            if (try op_contract.checkedMulU64(ar, ac) < act_need) return error.InvalidShape;
+        } else return error.InvalidShape;
+        elems.set(.act_out, act_need);
+    }
 
     if (cfg.pack != .oq4e) {
         const swf = facts.get(.sw_scratch_f32) orelse return error.InvalidShape;
@@ -1134,7 +1140,7 @@ const MOE_UNIFIED_S1_CONTRACT: op_contract.OpContract(MoeUnifiedS1Arg, Route, Mo
         .g_w_bf16 = roArg(op_contract.Rank.range(1, 2), BF16_ONLY, false),
         .gate_out = woArg(op_contract.Rank.exact(1), BF16_ONLY, false),
         .sw_scratch_f32 = woArg(op_contract.Rank.range(1, 2), F32_ONLY, false),
-        .act_out = woArg(op_contract.Rank.range(1, 2), BF16_ONLY, true),
+        .act_out = woArg(op_contract.Rank.range(1, 2), BF16_ONLY, false),
     }),
     .kernels = .init(.{ .metal = &S1_KERNELS }),
     .dims = validateMoeUnifiedS1Dims,
@@ -1164,7 +1170,7 @@ fn buildS1Facts(spec: MoeUnifiedS1Spec) op_contract.Facts(MoeUnifiedS1Arg) {
         .g_w_bf16 = if (spec.g_w_bf16) |t| t.facts() else null,
         .gate_out = if (spec.gate_out) |t| t.facts() else null,
         .sw_scratch_f32 = if (spec.sw_scratch_f32) |t| t.facts() else null,
-        .act_out = spec.act_out.facts(),
+        .act_out = if (spec.act_out) |t| t.facts() else null,
     });
 }
 
@@ -1368,7 +1374,7 @@ fn launchS1WithPso(
             try enc.setTensorReadOnly(spec.g_w_q.?, comptime bufSlot(root, "g_w_q"));
             try enc.setTensorReadOnly(spec.g_w_scales.?, comptime bufSlot(root, "g_w_scales"));
             try enc.setTensorReadOnly(spec.g_w_biases.?, comptime bufSlot(root, "g_w_biases"));
-            try enc.setTensor(spec.act_out, comptime bufSlot(root, "act_out"));
+            try enc.setTensor(spec.act_out.?, comptime bufSlot(root, "act_out"));
             try enc.setTensor(spec.gate_out.?, comptime bufSlot(root, "gate_out"));
         },
     }
@@ -1417,7 +1423,7 @@ pub fn encodeMoeUnifiedDecodeS1(dev: qs.Device, cache: *qs.PipelineCache, enc: *
             .inter = v.dims.inter,
             .ns = v.dims.ns,
             .sw_in = spec.sw_scratch_f32.?,
-            .act_out = spec.act_out,
+            .act_out = spec.act_out.?,
         };
         const mid_facts: op_contract.Facts(MoeUnifiedMidFwhtArg) = .init(.{
             .sw_in = mid_spec.sw_in.facts(),
@@ -2679,8 +2685,9 @@ pub const MoeUnifiedVerifySpec = struct {
     sd_w_biases: ?qs.Tensor = null,
     /// HINT8 / HINT4L only: SLC-resident f32 intermediate SwiGLU scratch sized for `M * (8 * INTER + NS)` f32 (16B aligned).
     sw_scratch_f32: ?qs.Tensor = null,
-    /// Intermediate S1->S2 activation scratch sized for `verifyActScratchElems(pack, M, INTER, NS)` bf16 (16B aligned).
-    act_scratch: qs.Tensor,
+    /// Intermediate S1->S2 activation scratch sized for `verifyActScratchElemsForPack(pack, shared_format, M, INTER, NS)` bf16
+    /// (16B aligned). Optional (`null` accepted) when `useFusedMidS2` selects the fused `Mid`-in-`S2` path (`verifyActScratchElemsForPack == 0`).
+    act_scratch: ?qs.Tensor = null,
     /// Output `[>= M, H]` bf16.
     out: qs.Tensor,
 };
@@ -2879,7 +2886,7 @@ fn encodeHintForm2Verify(
             .ms_sgu = spec.ms_sgu,
             .ws_sgu = spec.ws_sgu,
             .sw_scratch_f32 = sw_in,
-            .act_out = spec.act_scratch,
+            .act_out = null,
         };
         const s1_facts = buildS1Facts(s1_spec);
         const s1_v = try op_contract.validate(&MOE_UNIFIED_S1_CONTRACT, .metal, &s1_facts, .{
@@ -2890,6 +2897,7 @@ fn encodeHintForm2Verify(
             .inter = spec.inter,
             .ns = spec.ns,
             .e_dim = spec.e_dim,
+            .need_act_out = false,
         });
         const s1_fc = try buildS1FnConstants(.{
             .pack = spec.pack,
@@ -2908,12 +2916,13 @@ fn encodeHintForm2Verify(
         return launchS2MidFusedWithPso(enc, s2_v.ticket(), s2_pso, &s2_fc, sw_in, inds_m, scores_m, gate_m, spec.w_dn_q, w_dn_ms, w_dn_s, w_sdn, ws_sdn, out_m, s2_v.dims);
     }
 
+    const act_scratch = spec.act_scratch orelse return error.InvalidShape;
     const mid_spec: MoeUnifiedMidFwhtSpec = .{
         .m_rows = spec.m_rows,
         .inter = spec.inter,
         .ns = spec.ns,
         .sw_in = spec.sw_scratch_f32 orelse return error.InvalidShape,
-        .act_out = spec.act_scratch,
+        .act_out = act_scratch,
     };
     const mid_facts: op_contract.Facts(MoeUnifiedMidFwhtArg) = .init(.{
         .sw_in = mid_spec.sw_in.facts(),
@@ -2932,7 +2941,7 @@ fn encodeHintForm2Verify(
         .inter = spec.inter,
         .ns = spec.ns,
         .e_dim = spec.e_dim,
-        .act_in = spec.act_scratch,
+        .act_in = act_scratch,
         .inds = inds_m,
         .scores = scores_m,
         .gate = gate_m,
@@ -2987,7 +2996,7 @@ fn encodeHintForm2Verify(
             .ms_sgu = spec.ms_sgu,
             .ws_sgu = spec.ws_sgu,
             .sw_scratch_f32 = spec.sw_scratch_f32,
-            .act_out = spec.act_scratch,
+            .act_out = act_scratch,
         };
         const s1_facts = buildS1RouterFacts(s1_spec);
         const s1_v = try op_contract.validate(&MOE_UNIFIED_S1_ROUTER_CONTRACT, .metal, &s1_facts, .{
@@ -3036,7 +3045,7 @@ fn encodeHintForm2Verify(
         .ms_sgu = spec.ms_sgu,
         .ws_sgu = spec.ws_sgu,
         .sw_scratch_f32 = spec.sw_scratch_f32,
-        .act_out = spec.act_scratch,
+        .act_out = act_scratch,
     };
     const s1_facts = buildS1Facts(s1_spec);
     const s1_v = try op_contract.validate(&MOE_UNIFIED_S1_CONTRACT, .metal, &s1_facts, .{
@@ -3100,7 +3109,8 @@ fn encodeOq4eForm1Verify(
     if (try op_contract.checkedPosDimU32(x_m.shape[1]) != spec.k_dim) return error.InvalidShape;
     if (try op_contract.checkedPosDimU32(out_m.shape[1]) != spec.h_dim) return error.InvalidShape;
     const stride = bf16_md.scratchStride(TOPK, spec.inter, spec.ns, true);
-    const moe_h = try viewContiguous2d(spec.act_scratch, spec.m_rows, stride, .bfloat16);
+    const act_scratch = spec.act_scratch orelse return error.InvalidShape;
+    const moe_h = try viewContiguous2d(act_scratch, spec.m_rows, stride, .bfloat16);
 
     const w_gu_scales = spec.w_gu_scales orelse return error.InvalidShape;
     const w_gu_biases = spec.w_gu_biases orelse return error.InvalidShape;
