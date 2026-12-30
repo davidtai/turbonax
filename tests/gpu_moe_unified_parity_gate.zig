@@ -2460,7 +2460,79 @@ test "moe unified parity: 0/4/8-shared, overflow, OOR+Inf/NaN (N5), and guard ca
     }
 }
 
-test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HINT4L, oQ4e (N8)" {
+fn wholeStepTestArenaBytes(packs: []const moe_u.Pack, e_dim: usize, inter: usize, h_dim: usize, k_dim: usize) usize {
+    var total: usize = 64 * 1024 * 1024;
+    for (packs) |pk| {
+        const gu_row: usize = if (moe_u.packHintFormat(pk)) |fmt|
+            fmt.weightBytesPerRow(@intCast(k_dim))
+        else switch (pk) {
+            .hint8 => k_dim,
+            .oq4e => k_dim / 2,
+            else => unreachable,
+        };
+        const dn_row: usize = if (moe_u.packHintFormat(pk)) |fmt|
+            fmt.weightBytesPerRow(@intCast(inter))
+        else switch (pk) {
+            .hint8 => inter,
+            .oq4e => inter / 2,
+            else => unreachable,
+        };
+        const meta: usize = e_dim * (2 * inter * (k_dim / 256) + h_dim * (inter / 256)) * 32;
+        total += e_dim * (2 * inter * gu_row + h_dim * dn_row) + meta;
+    }
+    return std.mem.alignForward(usize, total, 16 * 1024 * 1024);
+}
+
+fn fillCancelingSumHintPlane(comptime bits: u32, w_gu: []u8, w_dn: []u8, seed: u64) void {
+    const blk_bytes: usize = 128 + (bits - 4) * 32;
+    const hi_bytes: usize = blk_bytes - 128;
+    const hi_q: usize = hi_bytes / 4;
+    const hi_half: usize = hi_bytes / 2;
+    var st: u64 = seed;
+    for (0..E_TEST) |e| {
+        for (0..2) |half| {
+            for (0..256) |n| {
+                const idx0 = e * 2 * INTER + half * INTER + n;
+                const idx1 = e * 2 * INTER + half * INTER + 256 + n;
+                const row0 = idx0 * (NB_K * blk_bytes);
+                const row1 = idx1 * (NB_K * blk_bytes);
+                for (0..NB_K) |b| {
+                    const blk0 = row0 + b * blk_bytes;
+                    const blk1 = row1 + b * blk_bytes;
+                    for (0..32) |j| {
+                        const v: u8 = @truncate(splitmix64(&st));
+                        inline for (0..4) |q| {
+                            w_gu[blk0 + q * 32 + j] = v;
+                            w_gu[blk1 + q * 32 + j] = v;
+                        }
+                    }
+                    for (0..hi_q) |j| {
+                        const v: u8 = @truncate(splitmix64(&st));
+                        inline for (0..4) |q| {
+                            w_gu[blk0 + 128 + q * hi_q + j] = v;
+                            w_gu[blk1 + 128 + q * hi_q + j] = v;
+                        }
+                    }
+                }
+            }
+        }
+        for (0..H_DIM) |r| {
+            const row_base = (e * H_DIM + r) * (NB_I * blk_bytes);
+            for (0..128) |j| {
+                const v: u8 = @truncate(splitmix64(&st));
+                w_dn[row_base + j] = v;
+                w_dn[row_base + blk_bytes + j] = if (j < 64) v else @truncate(splitmix64(&st));
+            }
+            for (0..hi_bytes) |j| {
+                const v: u8 = @truncate(splitmix64(&st));
+                w_dn[row_base + 128 + j] = v;
+                w_dn[row_base + blk_bytes + 128 + j] = if (j < hi_half) v else @truncate(splitmix64(&st));
+            }
+        }
+    }
+}
+
+test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HINT4L, HINT4v2, HINT5v2, HINT6v2, oQ4e (N8)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (!isNaxMetal(&ctx)) return error.SkipZigTest;
@@ -2469,8 +2541,9 @@ test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HI
     const NS_T: usize = 256;
     const NB_S_T: usize = NS_T / 256;
     const M_MAX_T: usize = 12;
+    const packs = [_]moe_u.Pack{ .hint8, .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16, .oq4e };
 
-    var arena = try ctx.createArena(256 * 1024 * 1024);
+    var arena = try ctx.createArena(wholeStepTestArenaBytes(&packs, E_TEST, INTER_T, H_DIM, K_DIM));
     defer arena.deinit();
 
     const x_all = try arena.allocTensor(&.{ M_MAX_T, K_DIM }, .bfloat16);
@@ -2478,15 +2551,15 @@ test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HI
     const scores_all = try arena.allocTensor(&.{M_MAX_T * TOPK}, .bfloat16);
     const gate_all = try arena.allocTensor(&.{M_MAX_T}, .bfloat16);
 
-    const h4_w_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER_T, K_DIM / 2 }, .uint8);
-    const h5_w_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER_T, NB_K * 160 }, .uint8);
-    const h6_w_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER_T, NB_K * 192 }, .uint8);
+    const h4_w_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER_T, @intCast(nax_int8.HintPromptFormat.hint4v2_s16d16.weightBytesPerRow(K_DIM)) }, .uint8);
+    const h5_w_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER_T, @intCast(nax_int8.HintPromptFormat.hint5v2_s16d16.weightBytesPerRow(K_DIM)) }, .uint8);
+    const h6_w_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER_T, @intCast(nax_int8.HintPromptFormat.hint6v2_s16d16.weightBytesPerRow(K_DIM)) }, .uint8);
     const h4_ms_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER_T, NB_K }, .uint64);
     const h4_m8_ms_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER_T, K_DIM / 16 }, .uint8);
     const h4_ws_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER_T, NB_K }, .float32);
-    const h4_w_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, INTER_T / 2 }, .uint8);
-    const h5_w_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, NB_I * 160 }, .uint8);
-    const h6_w_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, NB_I * 192 }, .uint8);
+    const h4_w_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, @intCast(nax_int8.HintPromptFormat.hint4v2_s16d16.weightBytesPerRow(INTER_T)) }, .uint8);
+    const h5_w_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, @intCast(nax_int8.HintPromptFormat.hint5v2_s16d16.weightBytesPerRow(INTER_T)) }, .uint8);
+    const h6_w_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, @intCast(nax_int8.HintPromptFormat.hint6v2_s16d16.weightBytesPerRow(INTER_T)) }, .uint8);
     const h4_ms_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, NB_I }, .uint64);
     const h4_m8_ms_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, INTER_T / 16 }, .uint8);
     const h4_ws_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, NB_I }, .float32);
@@ -2582,7 +2655,7 @@ test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HI
     const cpu_out = try std.testing.allocator.alloc(f64, H_DIM);
     defer std.testing.allocator.free(cpu_out);
 
-    for ([_]moe_u.Pack{ .hint8, .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16, .oq4e }) |pk| {
+    for (packs) |pk| {
         var h4_ns_stream: n4.Stream = .{};
         for (0..M_MAX_T) |r| {
             dec.poison(CANARY_U16);
@@ -3186,12 +3259,13 @@ fn fillCancelingSumHint4M8Ms(h4_m8_ms_gu: []u8, h4_m8_ms_dn: []u8) void {
     }
 }
 
-test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, oQ4e (M=1, 2..8, 9, 16) (B4)" {
+test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, HINT4v2, HINT5v2, HINT6v2, oQ4e (M=1, 2..8, 9, 16) (B4)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (!isNaxMetal(&ctx)) return error.SkipZigTest;
 
-    var arena = try ctx.createArena(256 * 1024 * 1024);
+    const packs = [_]moe_u.Pack{ .hint8, .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16, .oq4e };
+    var arena = try ctx.createArena(wholeStepTestArenaBytes(&packs, E_TEST, INTER, H_DIM, K_DIM));
     defer arena.deinit();
 
     const x_all = try arena.allocTensor(&.{ MAX_VERIFY_M, K_DIM }, .bfloat16);
@@ -3199,15 +3273,15 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, oQ4e (M=1, 
     const scores_all = try arena.allocTensor(&.{MAX_VERIFY_M * TOPK}, .bfloat16);
     const gate_all = try arena.allocTensor(&.{MAX_VERIFY_M}, .bfloat16);
 
-    const h4_w_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER, K_DIM / 2 }, .uint8);
-    const h5_w_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER, NB_K * 160 }, .uint8);
-    const h6_w_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER, NB_K * 192 }, .uint8);
+    const h4_w_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER, @intCast(nax_int8.HintPromptFormat.hint4v2_s16d16.weightBytesPerRow(K_DIM)) }, .uint8);
+    const h5_w_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER, @intCast(nax_int8.HintPromptFormat.hint5v2_s16d16.weightBytesPerRow(K_DIM)) }, .uint8);
+    const h6_w_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER, @intCast(nax_int8.HintPromptFormat.hint6v2_s16d16.weightBytesPerRow(K_DIM)) }, .uint8);
     const h4_ms_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER, NB_K }, .uint64);
     const h4_m8_ms_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER, K_DIM / 16 }, .uint8);
     const h4_ws_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER, NB_K }, .float32);
-    const h4_w_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, INTER / 2 }, .uint8);
-    const h5_w_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, NB_I * 160 }, .uint8);
-    const h6_w_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, NB_I * 192 }, .uint8);
+    const h4_w_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, @intCast(nax_int8.HintPromptFormat.hint4v2_s16d16.weightBytesPerRow(INTER)) }, .uint8);
+    const h5_w_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, @intCast(nax_int8.HintPromptFormat.hint5v2_s16d16.weightBytesPerRow(INTER)) }, .uint8);
+    const h6_w_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, @intCast(nax_int8.HintPromptFormat.hint6v2_s16d16.weightBytesPerRow(INTER)) }, .uint8);
     const h4_ms_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, NB_I }, .uint64);
     const h4_m8_ms_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, INTER / 16 }, .uint8);
     const h4_ws_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, NB_I }, .float32);
@@ -3279,10 +3353,8 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, oQ4e (M=1, 
         oq_g_b.hostSlice(u16).?,
     );
     fillCancelingSumHint4M8Ms(h4_m8_ms_gu.hostSlice(u8).?, h4_m8_ms_dn.hostSlice(u8).?);
-    fillU8(h5_w_gu.hostSlice(u8).?, 0xB451);
-    fillU8(h6_w_gu.hostSlice(u8).?, 0xB461);
-    fillU8(h5_w_dn.hostSlice(u8).?, 0xB452);
-    fillU8(h6_w_dn.hostSlice(u8).?, 0xB462);
+    fillCancelingSumHintPlane(5, h5_w_gu.hostSlice(u8).?, h5_w_dn.hostSlice(u8).?, 0xB451);
+    fillCancelingSumHintPlane(6, h6_w_gu.hostSlice(u8).?, h6_w_dn.hostSlice(u8).?, 0xB461);
 
     const x_one = try arena.allocTensor(&.{ 1, K_DIM }, .bfloat16);
     const inds_one = try arena.allocTensor(&.{TOPK}, .uint32);
@@ -3306,7 +3378,7 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, oQ4e (M=1, 
     const ref_out = try std.testing.allocator.alloc(u16, MAX_VERIFY_M * H_DIM);
     defer std.testing.allocator.free(ref_out);
 
-    for ([_]moe_u.Pack{ .hint8, .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16, .oq4e }) |pk| {
+    for (packs) |pk| {
         var cancel_stream: n4.Stream = .{};
         for (0..MAX_VERIFY_M) |r| {
             @memcpy(x_one.hostSlice(u16).?, x_all.hostSlice(u16).?[r * K_DIM ..][0..K_DIM]);

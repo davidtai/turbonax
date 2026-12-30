@@ -91,6 +91,29 @@ fn woArg(comptime rank: op_contract.Rank, comptime dtypes: op_contract.DTypeSet)
     };
 }
 
+fn checkRowMajorShape(f: op_contract.ArgFacts, total_rows: u64, last_dim: u64) op_contract.Error!void {
+    switch (f.ndim) {
+        1 => {
+            const d0 = try op_contract.checkedPosDimU32(f.shape[0]);
+            const need = try op_contract.checkedMulU64(total_rows, last_dim);
+            if (@as(u64, d0) != need) return error.InvalidShape;
+        },
+        2 => {
+            const d0 = try op_contract.checkedPosDimU32(f.shape[0]);
+            const d1 = try op_contract.checkedPosDimU32(f.shape[1]);
+            if (@as(u64, d0) != total_rows or @as(u64, d1) != last_dim) return error.InvalidShape;
+        },
+        3 => {
+            const d0 = try op_contract.checkedPosDimU32(f.shape[0]);
+            const d1 = try op_contract.checkedPosDimU32(f.shape[1]);
+            const d2 = try op_contract.checkedPosDimU32(f.shape[2]);
+            const prod = try op_contract.checkedMulU64(@as(u64, d0), @as(u64, d1));
+            if (prod != total_rows or @as(u64, d2) != last_dim) return error.InvalidShape;
+        },
+        else => return error.InvalidShape,
+    }
+}
+
 fn validateHint4v2UnpackDimsImpl(
     facts: *const op_contract.Facts(Hint4v2UnpackArg),
     meta: Hint4v2UnpackMeta,
@@ -113,8 +136,13 @@ fn validateHint4v2UnpackDimsImpl(
 
     const rows: u64 = meta.total_rows;
     const k: u64 = meta.k_dim;
-    const w_need = try op_contract.checkedMulU64(rows, meta.format.weightBytesPerRow(meta.k_dim));
-    const m_need = try op_contract.checkedMulU64(rows, meta.format.msLastDim(meta.k_dim));
+    const w_last: u64 = meta.format.weightBytesPerRow(meta.k_dim);
+    const ms_last: u64 = meta.format.msLastDim(meta.k_dim);
+    try checkRowMajorShape(wf, rows, w_last);
+    try checkRowMajorShape(mf, rows, ms_last);
+    try checkRowMajorShape(qf, rows, k);
+    const w_need = try op_contract.checkedMulU64(rows, w_last);
+    const m_need = try op_contract.checkedMulU64(rows, ms_last);
     const q_need = try op_contract.checkedMulU64(rows, k);
     const total_chunks16 = try op_contract.checkedMulU64(rows, k / 16);
     const total_blocks = std.math.cast(u32, (total_chunks16 + UNPACK_CHUNKS16_PER_TG - 1) / UNPACK_CHUNKS16_PER_TG) orelse
@@ -327,6 +355,14 @@ test "hint4v2_unpack: s16d16 contract accepts valid shapes and refuses mismatche
     var bad_alias = f_s16;
     bad_alias.set(.q_out, fakeFacts(&.{ 256, 1024, k }, .int8, 1, 0));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &bad_alias, .{ .format = .hint4v2_s16d16, .total_rows = rows, .k_dim = k }));
+
+    // Same element count, wrong row-major layout (e.g., transposed [K/16, rows] vs [rows, K/16]) must be refused.
+    const f_2d_bad_m = op_contract.Facts(Hint4v2UnpackArg).init(.{
+        .w_pack = fakeFacts(&.{ 2048, k / 2 }, .uint8, 1, 0),
+        .m_scales = fakeFacts(&.{ k / 16, 2048 }, .uint8, 2, 0),
+        .q_out = fakeFacts(&.{ 2048, k }, .int8, 3, 0),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f_2d_bad_m, .{ .format = .hint4v2_s16d16, .total_rows = 2048, .k_dim = k }));
 
     // Unserved prompt widths (HINT5v2 & HINT6v2 prior to M5 Ultra border sweep) fail closed on
     // public dispatch (`UnservedPromptWidth`) and `op_contract` backstop (`InvalidDType`), while
