@@ -3311,7 +3311,8 @@ pub fn requireFilterMatch(b: *std.Build, filter: []const u8) void {
             const report = reports.getOrPut(run) catch @panic("OOM");
             if (!report.found_existing) {
                 run.addArg(b.fmt("--filter={s}", .{filter}));
-                report.value_ptr.* = run.addPrefixedOutputFileArg("--filter-report=", "passed.txt");
+                // The name differs because Zig gives runs with side effects and equal arguments the same output folder.
+                report.value_ptr.* = run.addPrefixedOutputFileArg("--filter-report=", b.fmt("passed-{d}.txt", .{reports.count()}));
             }
             if (check == null) {
                 const script =

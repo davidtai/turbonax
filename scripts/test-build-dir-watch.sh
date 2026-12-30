@@ -207,5 +207,27 @@ filtered F3 fail "zig build v2-test: no test has the text" v2-test .test_0
 filtered F4 pass "no test to run with this text in its name" test "sign_lut matches splitmixSignBit"
 printf '\ntest "filter probe" {\n    return error.SkipZigTest;\n}\n' >> "$WORK/groups/common/sign_lut.zig"
 filtered F5 fail "0/1 tests passed (1 failed)" test "filter probe"
+# Two runs with side effects in one step: the second has no match and must not overwrite the number of the first.
+printf 'test "report probe a" {}\n' > "$WORK/report_probe_a.zig"
+printf 'test "report probe b" {}\n' > "$WORK/report_probe_b.zig"
+cat > "$TMP_REAL/report_probe_step.zig" <<'EOF'
+    const report_probe = b.step("report-probe", "Two runs with side effects, one after the other");
+    var before: ?*std.Build.Step.Run = null;
+    for ([_][]const u8{ "report_probe_a", "report_probe_b" }) |name| {
+        const run = b.addRunArtifact(addStrictTest(b, .{
+            .name = name,
+            .root_module = b.createModule(.{ .root_source_file = b.path(b.fmt("{s}.zig", .{name})), .target = b.graph.host }),
+        }));
+        run.has_side_effects = true;
+        if (before) |first| run.step.dependOn(&first.step);
+        before = run;
+        report_probe.dependOn(&run.step);
+    }
+EOF
+awk -v probe="$TMP_REAL/report_probe_step.zig" \
+  '/ requireFilterMatch\(b, filter\);$/ { while ((getline line < probe) > 0) print line } { print }' \
+  build.zig > "$TMP_REAL/build.zig"
+cp "$TMP_REAL/build.zig" build.zig
+filtered F6 pass "1/1 tests passed" report-probe "report probe a"
 echo "PASS F: a filter without a named test that passes fails the step, in one program or in all"
 echo "turbonax test-build-dir-watch: ALL CHECKS PASSED"
