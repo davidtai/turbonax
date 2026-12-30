@@ -1458,6 +1458,52 @@ fn expectHint4PackParity(pack: moe_u.Pack) !void {
         @memcpy(ref_routed_act[r * TOPK * INTER ..][0 .. TOPK * INTER], act_s[0 .. TOPK * INTER]);
         @memcpy(ref_shared_act[r * NS_DIM ..][0..NS_DIM], act_s[TOPK * INTER ..][0..NS_DIM]);
         @memcpy(ref_out[r * H_DIM ..][0..H_DIM], dec.out.payload());
+
+        if (isHint4M8(pack) and r < 2) {
+            var row: HintV2M1Row = .{
+                .pack = pack,
+                .inter = INTER,
+                .ns = NS_DIM,
+                .x = x_one.hostSlice(u16).?,
+                .inds = inds_one.hostSlice(u32).?,
+                .scores = scores_one.hostSlice(u16).?,
+                .gate = gate_all.hostSlice(u16).?[r],
+                .w_gu = w_gu.hostSlice(u8).?,
+                .ms_gu = ms_gu.hostSlice(u8).?,
+                .ws_gu = ws_gu.hostSlice(f32).?,
+                .w_sgu = w_sgu.hostSlice(i8).?,
+                .ws_sgu = ws_sgu.hostSlice(f32).?,
+                .w_dn = w_dn.hostSlice(u8).?,
+                .ms_dn = ms_dn.hostSlice(u8).?,
+                .ws_dn = ws_dn.hostSlice(f32).?,
+                .w_sdn = w_sdn.hostSlice(i8).?,
+                .ws_sdn = ws_sdn.hostSlice(f32).?,
+                .sw = dec.sw_view.hostSlice(f32).?,
+                .act = act_s,
+                .out = dec.out.payload(),
+            };
+            try expectHintV2M1Exact(row, "decode");
+            if (r == 0) {
+                // Each step must see one wrong value.
+                const bad_sw = try std.testing.allocator.dupe(f32, row.sw);
+                defer std.testing.allocator.free(bad_sw);
+                bad_sw[std.sort.argMax(f32, bad_sw[0 .. TOPK * INTER], {}, std.sort.asc(f32)).?] *= 1.0 + 1.0 / 256.0;
+                row.sw = bad_sw;
+                try std.testing.expectError(error.HintV2SwigluMismatch, expectHintV2M1Exact(row, "planted SwiGLU error"));
+                row.sw = dec.sw_view.hostSlice(f32).?;
+                const bad_act = try std.testing.allocator.dupe(u16, act_s);
+                defer std.testing.allocator.free(bad_act);
+                bad_act[7] ^= 1;
+                row.act = bad_act;
+                try std.testing.expectError(error.HintV2RotationMismatch, expectHintV2M1Exact(row, "planted rotation error"));
+                row.act = act_s;
+                const bad_out = try std.testing.allocator.dupe(u16, dec.out.payload());
+                defer std.testing.allocator.free(bad_out);
+                bad_out[7] ^= 1;
+                row.out = bad_out;
+                try std.testing.expectError(error.HintV2Stage2Mismatch, expectHintV2M1Exact(row, "planted output error"));
+            }
+        }
     }
     if (pack == .hint4l) { // the recorded hashes of the served HINT4L outputs
         try n4.expectSliceKey(u16, "moe_h4_main_routed_act", ref_routed_act);
@@ -1507,49 +1553,24 @@ fn expectHint4PackParity(pack: moe_u.Pack) !void {
                 cpu_shared,
                 cpu_out,
             );
-            try verifyBf16AgainstF64Oracle(
-                ref_routed_act[r * TOPK * INTER ..][0 .. TOPK * INTER],
-                cpu_routed,
-                1,
-                1e-3,
-                1e-4,
-                "hint4l_m1_cpu_s1_routed",
-            );
-            try verifyBf16AgainstF64Oracle(
-                ref_shared_act[r * NS_DIM ..][0..NS_DIM],
-                cpu_shared,
-                1,
-                1e-3,
-                1e-4,
-                "hint4l_m1_cpu_s1_shared",
-            );
-            if (isHint4M8(pack)) {
-                // Feed GPU's exact S1 output bits into exact-order f32 S2 reference (0 ULP),
-                // avoiding S1 1-ULP amplification in nearly cancelling S2 sums.
-                var differ: usize = 0;
-                for (ref_out[r * H_DIM ..][0..H_DIM], 0..) |got, col| {
-                    const want = cpuHint4v2S2ExactOrderBf16(
-                        pack,
-                        INTER,
-                        NS_DIM,
-                        ref_routed_act[r * TOPK * INTER ..][0 .. TOPK * INTER],
-                        ref_shared_act[r * NS_DIM ..][0..NS_DIM],
-                        inds_all.hostSlice(u32).?[r * TOPK ..][0..TOPK],
-                        scores_all.hostSlice(u16).?[r * TOPK ..][0..TOPK],
-                        gate_all.hostSlice(u16).?[r],
-                        w_dn.hostSlice(u8).?,
-                        ms_dn.hostSlice(u8).?,
-                        ws_dn.hostSlice(f32).?,
-                        w_sdn.hostSlice(i8).?,
-                        ws_sdn.hostSlice(f32).?,
-                        col,
-                        .kernel,
-                    );
-                    differ += @intFromBool(got != want);
-                }
-                if (differ > 0) std.debug.print("  [S2 EXACT {t}] row {d}: {d} of {d} values differ\n", .{ pack, r, differ, H_DIM });
-                try std.testing.expectEqual(@as(usize, 0), differ);
-            } else {
+            // The HINTv2 formats are checked step by step in the loop above (`expectHintV2M1Exact`).
+            if (!isHint4M8(pack)) {
+                try verifyBf16AgainstF64Oracle(
+                    ref_routed_act[r * TOPK * INTER ..][0 .. TOPK * INTER],
+                    cpu_routed,
+                    1,
+                    1e-3,
+                    1e-4,
+                    "hint4l_m1_cpu_s1_routed",
+                );
+                try verifyBf16AgainstF64Oracle(
+                    ref_shared_act[r * NS_DIM ..][0..NS_DIM],
+                    cpu_shared,
+                    1,
+                    1e-3,
+                    1e-4,
+                    "hint4l_m1_cpu_s1_shared",
+                );
                 try verifyBf16AgainstF64Oracle(
                     ref_out[r * H_DIM ..][0..H_DIM],
                     cpu_out,
@@ -2877,88 +2898,28 @@ test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HI
                 else => unreachable,
             };
             for ([_]usize{ 0, 1 }) |r| {
-                const sw_row = ref_sw_r01[r * (TOPK * INTER_T + NS_T) ..][0 .. TOPK * INTER_T + NS_T];
-                const sw_routed = sw_row[0 .. TOPK * INTER_T];
-                const sw_shared = sw_row[TOPK * INTER_T ..][0..NS_T];
-                const act_row = ref_act_r01[r * (TOPK * INTER_T + NS_T) ..][0 .. TOPK * INTER_T + NS_T];
-                const act_routed = act_row[0 .. TOPK * INTER_T];
-                const act_shared = act_row[TOPK * INTER_T ..][0..NS_T];
-                const x_row = x_all.hostSlice(u16).?[r * K_DIM ..][0..K_DIM];
-                const inds_row = inds_all.hostSlice(u32).?[r * TOPK ..][0..TOPK];
-                const scores_row = scores_all.hostSlice(u16).?[r * TOPK ..][0..TOPK];
-
-                // Step 1a: S1 SwiGLU f32 in exact kernel dot/reduction order (routed + shared).
-                for (0..TOPK) |t| {
-                    const ex: usize = inds_row[t];
-                    for (0..INTER_T) |col| {
-                        const got_v = sw_routed[t * INTER_T + col];
-                        const want_v: f32 = if (ex >= E_TEST) 0.0 else cpuHint4v2S1SwigluExactOrderF32(
-                            pk,
-                            x_row,
-                            w_gu_ref,
-                            h4_m8_ms_gu.hostSlice(u8).?,
-                            h4_ws_gu.hostSlice(f32).?,
-                            ex,
-                            col,
-                            INTER_T,
-                            K_DIM,
-                        );
-                        if (!std.math.isFinite(got_v) or @abs(got_v - want_v) > @max(@as(f32, 1e-4), @abs(want_v) * 1e-5)) {
-                            std.debug.print("  [S1 EXACT {t}] ns_ne_inter routed row={d} t={d} col={d} got={d} want={d}\n", .{ pk, r, t, col, got_v, want_v });
-                            return error.CpuOracleMismatch;
-                        }
-                    }
-                }
-                for (0..NS_T) |col| {
-                    const got_v = sw_shared[col];
-                    const want_v = cpuHint4SharedS1SwigluExactOrderF32(x_row, w_sgu.hostSlice(i8).?, ws_sgu.hostSlice(f32).?, col, NS_T, K_DIM);
-                    if (!std.math.isFinite(got_v) or @abs(got_v - want_v) > @max(@as(f32, 1e-4), @abs(want_v) * 1e-5)) {
-                        std.debug.print("  [S1 EXACT {t}] ns_ne_inter shared row={d} col={d} got={d} want={d}\n", .{ pk, r, col, got_v, want_v });
-                        return error.CpuOracleMismatch;
-                    }
-                }
-
-                // Step 1b: Mid FWHT-256 bf16 from GPU's exact S1 f32 bits -> 0 differing values allowed.
-                var want_act_r: [TOPK * INTER_T]u16 = undefined;
-                for (0..TOPK) |t| {
-                    cpuFwht256RowExactBf16(sw_routed[t * INTER_T ..][0..INTER_T], want_act_r[t * INTER_T ..][0..INTER_T]);
-                }
-                var want_act_s: [NS_T]u16 = undefined;
-                cpuFwht256RowExactBf16(sw_shared, &want_act_s);
-                var rot_r_diff: usize = 0;
-                for (want_act_r, act_routed) |w, g| rot_r_diff += @intFromBool(w != g);
-                var rot_s_diff: usize = 0;
-                for (want_act_s, act_shared) |w, g| rot_s_diff += @intFromBool(w != g);
-                if (rot_r_diff > 0 or rot_s_diff > 0) {
-                    std.debug.print("  [MID EXACT {t}] ns_ne_inter row={d}: routed_diff={d} shared_diff={d}\n", .{ pk, r, rot_r_diff, rot_s_diff });
-                    try std.testing.expectEqual(@as(usize, 0), rot_r_diff);
-                    try std.testing.expectEqual(@as(usize, 0), rot_s_diff);
-                }
-
-                // Step 2: S2 bf16 from GPU's exact Mid bf16 bits -> 0 differing values allowed.
-                var s2_diff: usize = 0;
-                for (0..H_DIM) |col| {
-                    const want_bf = cpuHint4v2S2ExactOrderBf16(
-                        pk,
-                        INTER_T,
-                        NS_T,
-                        act_routed,
-                        act_shared,
-                        inds_row,
-                        scores_row,
-                        gate_all.hostSlice(u16).?[r],
-                        w_dn_ref,
-                        h4_m8_ms_dn.hostSlice(u8).?,
-                        h4_ws_dn.hostSlice(f32).?,
-                        w_sdn.hostSlice(i8).?,
-                        ws_sdn.hostSlice(f32).?,
-                        col,
-                        .kernel,
-                    );
-                    s2_diff += @intFromBool(want_bf != ref_out[r * H_DIM + col]);
-                }
-                if (s2_diff > 0) std.debug.print("  [S2 EXACT {t}] ns_ne_inter row={d}: {d} of {d} values differ\n", .{ pk, r, s2_diff, H_DIM });
-                try std.testing.expectEqual(@as(usize, 0), s2_diff);
+                try expectHintV2M1Exact(.{
+                    .pack = pk,
+                    .inter = INTER_T,
+                    .ns = NS_T,
+                    .x = x_all.hostSlice(u16).?[r * K_DIM ..][0..K_DIM],
+                    .inds = inds_all.hostSlice(u32).?[r * TOPK ..][0..TOPK],
+                    .scores = scores_all.hostSlice(u16).?[r * TOPK ..][0..TOPK],
+                    .gate = gate_all.hostSlice(u16).?[r],
+                    .w_gu = w_gu_ref,
+                    .ms_gu = h4_m8_ms_gu.hostSlice(u8).?,
+                    .ws_gu = h4_ws_gu.hostSlice(f32).?,
+                    .w_sgu = w_sgu.hostSlice(i8).?,
+                    .ws_sgu = ws_sgu.hostSlice(f32).?,
+                    .w_dn = w_dn_ref,
+                    .ms_dn = h4_m8_ms_dn.hostSlice(u8).?,
+                    .ws_dn = h4_ws_dn.hostSlice(f32).?,
+                    .w_sdn = w_sdn.hostSlice(i8).?,
+                    .ws_sdn = ws_sdn.hostSlice(f32).?,
+                    .sw = ref_sw_r01[r * (TOPK * INTER_T + NS_T) ..][0 .. TOPK * INTER_T + NS_T],
+                    .act = ref_act_r01[r * (TOPK * INTER_T + NS_T) ..][0 .. TOPK * INTER_T + NS_T],
+                    .out = ref_out[r * H_DIM ..][0..H_DIM],
+                }, "ns_ne_inter");
             }
         }
 
@@ -3390,7 +3351,34 @@ fn fillCancelingSumHint4M8Ms(h4_m8_ms_gu: []u8, h4_m8_ms_dn: []u8) void {
     }
 }
 
-test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, HINT4v2, HINT5v2, HINT6v2, oQ4e (M=1, 2..8, 9, 16) (B4)" {
+/// The cancelling weights of `fillCancelingSumData`, written code by code for any packing: stage 1 repeats 64 codes
+/// over each block and over the twin rows, stage 2 gives columns 0..127 of both blocks the same codes (their scales
+/// are +sc and -sc).
+fn fillCancelingSumCodes(pack: moe_u.Pack, w_gu: []u8, w_dn: []u8, seed: u64) void {
+    var st: u64 = seed;
+    fillU8(w_gu, seed);
+    fillU8(w_dn, seed ^ 1);
+    const gu_rb = packWeightBytesPerRow(pack, K_DIM);
+    for (0..E_TEST * 2) |half| {
+        for (0..256) |n| {
+            const row = half * INTER + n;
+            for (0..NB_K) |b| {
+                for (0..64) |j| {
+                    const code: u8 = @intCast(splitmix64(&st) % packNumCodes(pack));
+                    for (0..4) |q| writePackedCode(pack, w_gu[row * gu_rb ..][0..gu_rb], b * 256 + q * 64 + j, code);
+                }
+            }
+            @memcpy(w_gu[(row + 256) * gu_rb ..][0..gu_rb], w_gu[row * gu_rb ..][0..gu_rb]);
+        }
+    }
+    const dn_rb = packWeightBytesPerRow(pack, INTER);
+    for (0..E_TEST * H_DIM) |row| {
+        const w_row = w_dn[row * dn_rb ..][0..dn_rb];
+        for (0..128) |k| writePackedCode(pack, w_row, 256 + k, readPackedCode(pack, w_row, k));
+    }
+}
+
+test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, HINT3v2, HINT4v2, HINT5v2, HINT6v2, oQ4e(M=1, 2..8, 9, 16) (B4)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (!isNaxMetal(&ctx)) return error.SkipZigTest;
@@ -3486,10 +3474,9 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, HINT4v2, HI
         oq_g_b.hostSlice(u16).?,
     );
     fillCancelingSumHint4M8Ms(h4_m8_ms_gu.hostSlice(u8).?, h4_m8_ms_dn.hostSlice(u8).?);
-    fillCancelingSumHintPlane(5,h5_w_gu.hostSlice(u8).?, h5_w_dn.hostSlice(u8).?, 0xB451);
+    fillCancelingSumHintPlane(5, h5_w_gu.hostSlice(u8).?, h5_w_dn.hostSlice(u8).?, 0xB451);
     fillCancelingSumHintPlane(6, h6_w_gu.hostSlice(u8).?, h6_w_dn.hostSlice(u8).?, 0xB461);
-    fillU8(h3_w_gu.hostSlice(u8).?, 0xB431);
-    fillU8(h3_w_dn.hostSlice(u8).?, 0xB432);
+    fillCancelingSumCodes(.hint3v2_s16d16, h3_w_gu.hostSlice(u8).?, h3_w_dn.hostSlice(u8).?, 0xB431);
 
     const x_one = try arena.allocTensor(&.{ 1, K_DIM }, .bfloat16);
     const inds_one = try arena.allocTensor(&.{TOPK}, .uint32);
@@ -6380,6 +6367,72 @@ fn cpuHint4v2S2ExactOrderBf16(
     const sg_w: f32 = 1.0 / (1.0 + @exp(-qs.bf16ToF32(gate_bf16)));
     const sh_bf: f32 = qs.bf16ToF32(qs.f32ToBf16(sh_lane[0]));
     return qs.f32ToBf16(@mulAdd(f32, sh_bf, sg_w, lane_acc[0]));
+}
+
+/// One M=1 row of a HINTv2 format with its INT8 shared expert: inputs and GPU results.
+const HintV2M1Row = struct {
+    pack: moe_u.Pack,
+    inter: usize,
+    ns: usize,
+    x: []const u16,
+    inds: []const u32,
+    scores: []const u16,
+    gate: u16,
+    w_gu: []const u8,
+    ms_gu: []const u8,
+    ws_gu: []const f32,
+    w_sgu: []const i8,
+    ws_sgu: []const f32,
+    w_dn: []const u8,
+    ms_dn: []const u8,
+    ws_dn: []const f32,
+    w_sdn: []const i8,
+    ws_sdn: []const f32,
+    /// SwiGLU, its rotation (both routed `[TOPK, inter]`, then shared `[ns]`) and the output.
+    sw: []const f32,
+    act: []const u16,
+    out: []const u16,
+};
+
+/// Checks every step of the row against the CPU in the kernel's own f32 order, each step fed with the GPU's bits of the
+/// step before: an f64 reference that runs through all steps turns 1 ULP of one step into several in a sum that nearly
+/// cancels. SwiGLU may differ by a few f32 ULP, because `metal::exp` is not the host's; the rotation and stage 2 must
+/// match bit for bit.
+fn expectHintV2M1Exact(row: HintV2M1Row, label: []const u8) !void {
+    const routed = TOPK * row.inter;
+    for (row.sw[0 .. routed + row.ns], 0..) |got, i| {
+        const want: f32 = if (i >= routed)
+            cpuHint4SharedS1SwigluExactOrderF32(row.x, row.w_sgu, row.ws_sgu, i - routed, row.ns, K_DIM)
+        else if (row.inds[i / row.inter] >= E_TEST)
+            0.0
+        else
+            cpuHint4v2S1SwigluExactOrderF32(row.pack, row.x, row.w_gu, row.ms_gu, row.ws_gu, row.inds[i / row.inter], i % row.inter, row.inter, K_DIM);
+        // 1e-6 is 8 to 16 f32 ULP; one bf16 step of gate or up is at least 3.9e-3. The GPU flushes subnormals to 0.
+        if (!(@abs(got - want) <= @max(std.math.floatMin(f32), @abs(want) * 1e-6))) {
+            std.debug.print("  [S1 SWIGLU {t} {s}] {s} idx={d}: got {e}, want {e}\n", .{ row.pack, label, if (i < routed) "routed" else "shared", i, got, want });
+            return error.HintV2SwigluMismatch;
+        }
+    }
+
+    const want_act = try std.testing.allocator.alloc(u16, routed + row.ns);
+    defer std.testing.allocator.free(want_act);
+    for (0..TOPK) |t| cpuFwht256RowExactBf16(row.sw[t * row.inter ..][0..row.inter], want_act[t * row.inter ..][0..row.inter]);
+    cpuFwht256RowExactBf16(row.sw[routed..][0..row.ns], want_act[routed..][0..row.ns]);
+    var differ: usize = 0;
+    for (want_act, row.act[0 .. routed + row.ns]) |want, got| differ += @intFromBool(want != got);
+    if (differ > 0) {
+        std.debug.print("  [MID EXACT {t} {s}] {d} of {d} values differ\n", .{ row.pack, label, differ, want_act.len });
+        return error.HintV2RotationMismatch;
+    }
+
+    for (row.out[0..H_DIM], 0..) |got, col| {
+        const want = cpuHint4v2S2ExactOrderBf16(row.pack, row.inter, row.ns, row.act[0..routed], row.act[routed..][0..row.ns], row.inds, row.scores, row.gate, row.w_dn, row.ms_dn, row.ws_dn, row.w_sdn, row.ws_sdn, col, .kernel);
+        differ += @intFromBool(got != want);
+    }
+    if (differ > 0) {
+        std.debug.print("  [S2 EXACT {t} {s}] {d} of {d} values differ\n", .{ row.pack, label, differ, H_DIM });
+        return error.HintV2Stage2Mismatch;
+    }
 }
 
 fn findServedUnifiedBundle(fn_name: []const u8) !qs.KernelBundle {
