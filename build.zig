@@ -3138,6 +3138,30 @@ pub fn build(b: *std.Build) void {
     run_qkv_df2_ring_parity.has_side_effects = true;
     gpu_qkv_df2_ring_parity_step.dependOn(&run_qkv_df2_ring_parity.step);
 
+    // DFlash2 Q and K after norm and rotation against MLX 0.33.0's kernels
+    const df2_rope_reference_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_df2_rope_reference.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_catalog", .module = catalog_mod },
+            .{ .name = "turbonax_dflash2", .module = dflash2_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+        },
+    });
+    const df2_rope_reference_test = addStrictTest(b, .{
+        .name = "turbonax-df2-rope-reference",
+        .root_module = df2_rope_reference_mod,
+        .filters = &.{"gpu-df2-rope-reference:"},
+    });
+    const gpu_df2_rope_reference_compile_step = b.step("gpu-df2-rope-reference-compile", "Compile the DFlash2 rotation reference test without running");
+    gpu_df2_rope_reference_compile_step.dependOn(&b.addInstallArtifact(df2_rope_reference_test, .{}).step);
+    const gpu_df2_rope_reference_parity_step = b.step("gpu-df2-rope-reference-parity", "Compare DFlash2 Q and K after norm and rotation with MLX 0.33.0's kernels");
+    const run_df2_rope_reference = b.addRunArtifact(df2_rope_reference_test);
+    run_df2_rope_reference.has_side_effects = true;
+    gpu_df2_rope_reference_parity_step.dependOn(&run_df2_rope_reference.step);
+
     // Unified #128 Standard `-Dmicrobench` 8-Row Winners Speed Gate + Combined Parity/Compile Steps
     const speed_128_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_128_speed_gate.zig"),
