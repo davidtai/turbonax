@@ -36,6 +36,7 @@ fn firstRows(t: qs.Tensor, count: usize) qs.Tensor {
 fn firstAxis1(t: qs.Tensor, count: usize) qs.Tensor {
     var v = t;
     v.shape[1] = @intCast(count);
+    v.strides[0] = @as(i64, @intCast(count)) * v.strides[1];
     return v;
 }
 
@@ -50,7 +51,7 @@ fn replaceOnceAlloc(alloc: std.mem.Allocator, src: []const u8, needle: []const u
 fn replaceAllAlloc(alloc: std.mem.Allocator, src: []const u8, needle: []const u8, replacement: []const u8) ![]u8 {
     const count = std.mem.count(u8, src, needle);
     if (count == 0) return error.NeedleMissing;
-    const out = try alloc.alloc(u8, src.len + count * replacement.len - count * needle.len);
+    const out = try alloc.alloc(u8, src.len - count * needle.len + count * replacement.len);
     _ = std.mem.replace(u8, src, needle, replacement, out);
     return out;
 }
@@ -77,9 +78,9 @@ fn injectStockInvMsl(
     const m1 = try replaceAllAlloc(alloc, orig_msl, orig_fn, new_fn);
     defer alloc.free(m1);
 
-    const bind_needle = try std.fmt.allocPrint(alloc, " qs__op_{s};\n}};", .{last_buf_name});
+    const bind_needle = try std.fmt.allocPrint(alloc, " qs__op_{s};\n}};\n\nstruct Coord {{", .{last_buf_name});
     defer alloc.free(bind_needle);
-    const bind_repl = try std.fmt.allocPrint(alloc, " qs__op_{s};\n    const device float* qs__op_stock_inv;\n}};", .{last_buf_name});
+    const bind_repl = try std.fmt.allocPrint(alloc, " qs__op_{s};\n    QS_GLOBAL_CONST_PTR(float) qs__op_stock_inv;\n}};\n\nstruct Coord {{", .{last_buf_name});
     defer alloc.free(bind_repl);
     const m2 = try replaceOnceAlloc(alloc, m1, bind_needle, bind_repl);
     defer alloc.free(m2);
@@ -116,7 +117,7 @@ fn expectSha256(label: []const u8, m: usize, got: []const u16, want_sha: *const 
         const want_hex = std.fmt.bytesToHex(want_sha.*, .lower);
         std.debug.print(
             "[stock-rounding] FAIL {s} (M={d}): sha256 mismatch (got {s}, want {s})\n",
-            .{ label, m, got_hex, want_hex },
+            .{ label, m, &got_hex, &want_hex },
         );
         return error.StockRoundingMismatch;
     }
@@ -303,7 +304,7 @@ test "gpu-oq4e-stock-rounding: 65,536-entry GPU sigmoid table (Step E)" {
 
 test "gpu-oq4e-stock-rounding: PLE gate and 3 norms (Step B, rows 1..512)" {
     const alloc = std.testing.allocator;
-    var ctx = try qs.Context.init(alloc, .{});
+    var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal) return;
 
@@ -377,7 +378,7 @@ test "gpu-oq4e-stock-rounding: PLE gate and 3 norms (Step B, rows 1..512)" {
 // ── 4. Step C: Q and K norm + RoPE (pos 65, 18431, near 2^20) ────────────────
 
 test "gpu-oq4e-stock-rounding: Q and K norm + RoPE (Step C, rows 1..512, pos 65 / 18431 / 2^20)" {
-    var ctx = try qs.Context.init(std.testing.allocator, .{});
+    var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal) return;
 
@@ -470,7 +471,7 @@ test "gpu-oq4e-stock-rounding: Q and K norm + RoPE (Step C, rows 1..512, pos 65 
 const IdxQInvArg = enum { qk, q_norm, pos, out, stock_inv };
 const IDXQ_INV_FN: [:0]const u8 = "qs_stockinv__qsa_prep_idx_q_bf16";
 const IDXQ_ROOT = qsa.graphs.graph_qsa_prep_idx_q_bf16.single;
-const IDXQ_PARAMS_SLOT: u32 = comptime qsa.prep.paramsSlot(IDXQ_ROOT);
+const IDXQ_PARAMS_SLOT: u32 = qsa.prep.paramsSlot(IDXQ_ROOT);
 const IDXQ_INV_SLOT: u32 = IDXQ_PARAMS_SLOT + 1;
 
 fn idxQInvElems(_: *const qs.op_contract.Facts(IdxQInvArg), m: u32) qs.op_contract.Error!std.EnumArray(IdxQInvArg, u64) {
@@ -484,17 +485,17 @@ fn idxQInvElems(_: *const qs.op_contract.Facts(IdxQInvArg), m: u32) qs.op_contra
 }
 
 const IdxQInvLaunch = harness.RefLauncher(IdxQInvArg, u32, &.{IDXQ_INV_FN}, .init(.{
-    .qk = .{ .slot = comptime qsa.prep.bufSlot(IDXQ_ROOT, "qk"), .ro = true, .rank = 3, .dtype = .bfloat16, .metal_type = "bfloat" },
-    .q_norm = .{ .slot = comptime qsa.prep.bufSlot(IDXQ_ROOT, "q_norm"), .ro = true, .rank = 1, .dtype = .bfloat16, .metal_type = "bfloat" },
-    .pos = .{ .slot = comptime qsa.prep.bufSlot(IDXQ_ROOT, "pos"), .ro = true, .rank = 1, .dtype = .int32, .metal_type = "int" },
-    .out = .{ .slot = comptime qsa.prep.bufSlot(IDXQ_ROOT, "out"), .ro = false, .rank = 4, .dtype = .bfloat16, .metal_type = "bfloat" },
+    .qk = .{ .slot = qsa.prep.bufSlot(IDXQ_ROOT, "qk"), .ro = true, .rank = 3, .dtype = .bfloat16, .metal_type = "bfloat" },
+    .q_norm = .{ .slot = qsa.prep.bufSlot(IDXQ_ROOT, "q_norm"), .ro = true, .rank = 1, .dtype = .bfloat16, .metal_type = "bfloat" },
+    .pos = .{ .slot = qsa.prep.bufSlot(IDXQ_ROOT, "pos"), .ro = true, .rank = 1, .dtype = .int32, .metal_type = "int" },
+    .out = .{ .slot = qsa.prep.bufSlot(IDXQ_ROOT, "out"), .ro = false, .rank = 4, .dtype = .bfloat16, .metal_type = "bfloat" },
     .stock_inv = .{ .slot = IDXQ_INV_SLOT, .ro = true, .rank = 2, .dtype = .float32, .metal_type = "float" },
 }), idxQInvElems);
 
 const IdxKInvArg = enum { raw_tail, k_raw, norm_w, k_pool, stock_inv };
 const IDXK_INV_FN: [:0]const u8 = "qs_stockinv__qsa_pool_k_prep_with_tail_bf16";
 const IDXK_ROOT = qsa.unified_graphs.graph_qsa_pool_k_prep_with_tail_bf16.single;
-const IDXK_PARAMS_SLOT: u32 = comptime qsa.prep.paramsSlot(IDXK_ROOT);
+const IDXK_PARAMS_SLOT: u32 = qsa.prep.paramsSlot(IDXK_ROOT);
 const IDXK_INV_SLOT: u32 = IDXK_PARAMS_SLOT + 1;
 
 const IdxKInvLaunchMeta = struct { k_commit: u32, n_blocks: u32 };
@@ -509,16 +510,52 @@ fn idxKInvElems(_: *const qs.op_contract.Facts(IdxKInvArg), meta: IdxKInvLaunchM
 }
 
 const IdxKInvLaunch = harness.RefLauncher(IdxKInvArg, IdxKInvLaunchMeta, &.{IDXK_INV_FN}, .init(.{
-    .raw_tail = .{ .slot = comptime qsa.prep.bufSlot(IDXK_ROOT, "raw_tail"), .ro = false, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
-    .k_raw = .{ .slot = comptime qsa.prep.bufSlot(IDXK_ROOT, "k_raw"), .ro = true, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
-    .norm_w = .{ .slot = comptime qsa.prep.bufSlot(IDXK_ROOT, "norm_w"), .ro = true, .rank = 1, .dtype = .bfloat16, .metal_type = "bfloat" },
-    .k_pool = .{ .slot = comptime qsa.prep.bufSlot(IDXK_ROOT, "k_pool"), .ro = false, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
+    .raw_tail = .{ .slot = qsa.prep.bufSlot(IDXK_ROOT, "raw_tail"), .ro = false, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
+    .k_raw = .{ .slot = qsa.prep.bufSlot(IDXK_ROOT, "k_raw"), .ro = true, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
+    .norm_w = .{ .slot = qsa.prep.bufSlot(IDXK_ROOT, "norm_w"), .ro = true, .rank = 1, .dtype = .bfloat16, .metal_type = "bfloat" },
+    .k_pool = .{ .slot = qsa.prep.bufSlot(IDXK_ROOT, "k_pool"), .ro = false, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
     .stock_inv = .{ .slot = IDXK_INV_SLOT, .ro = true, .rank = 1, .dtype = .float32, .metal_type = "float" },
 }), idxKInvElems);
 
+const ScoreExtraInvArg = enum { q, pool, tail, kraw, knorm, gids, vflags, out, stock_inv };
+const SCORE_EXTRA_INV_FN: [:0]const u8 = "qs_stockinv__qsa_score_decode_extra_bf16";
+const SE_ROOT = qsa.graphs.graph_qsa_score_decode_extra_bf16.single;
+const SE_PARAMS_SLOT: u32 = qsa.prep.paramsSlot(SE_ROOT);
+const SE_INV_SLOT: u32 = SE_PARAMS_SLOT + 1;
+const SE_N_Q: u32 = 8;
+const SE_NB_HIST: u32 = 4;
+const SE_N_EXTRA: u32 = 4;
+const SE_NB_TOT: u32 = SE_NB_HIST + SE_N_EXTRA;
+
+fn scoreExtraInvElems(_: *const qs.op_contract.Facts(ScoreExtraInvArg), _: void) qs.op_contract.Error!std.EnumArray(ScoreExtraInvArg, u64) {
+    return .init(.{
+        .q = SE_N_Q * fx.IDX_NH * fx.IDX_HD,
+        .pool = SE_NB_HIST * fx.IDX_HD,
+        .tail = fx.IDX_RATIO * fx.IDX_HD,
+        .kraw = (SE_N_EXTRA * fx.IDX_RATIO) * fx.IDX_HD,
+        .knorm = fx.IDX_HD,
+        .gids = SE_N_EXTRA * SE_N_Q * fx.IDX_RATIO,
+        .vflags = SE_N_EXTRA * SE_N_Q,
+        .out = SE_N_Q * SE_NB_TOT,
+        .stock_inv = SE_N_EXTRA,
+    });
+}
+
+const ScoreExtraInvLaunch = harness.RefLauncher(ScoreExtraInvArg, void, &.{SCORE_EXTRA_INV_FN}, .init(.{
+    .q = .{ .slot = qsa.prep.bufSlot(SE_ROOT, "q"), .ro = true, .rank = 4, .dtype = .bfloat16, .metal_type = "bfloat" },
+    .pool = .{ .slot = qsa.prep.bufSlot(SE_ROOT, "pool"), .ro = true, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
+    .tail = .{ .slot = qsa.prep.bufSlot(SE_ROOT, "tail"), .ro = true, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
+    .kraw = .{ .slot = qsa.prep.bufSlot(SE_ROOT, "kraw"), .ro = true, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
+    .knorm = .{ .slot = qsa.prep.bufSlot(SE_ROOT, "knorm"), .ro = true, .rank = 1, .dtype = .bfloat16, .metal_type = "bfloat" },
+    .gids = .{ .slot = qsa.prep.bufSlot(SE_ROOT, "gids"), .ro = true, .rank = 1, .dtype = .int32, .metal_type = "int" },
+    .vflags = .{ .slot = qsa.prep.bufSlot(SE_ROOT, "vflags"), .ro = true, .rank = 1, .dtype = .int32, .metal_type = "int" },
+    .out = .{ .slot = qsa.prep.bufSlot(SE_ROOT, "out"), .ro = false, .rank = 2, .dtype = .float32, .metal_type = "float" },
+    .stock_inv = .{ .slot = SE_INV_SLOT, .ro = true, .rank = 1, .dtype = .float32, .metal_type = "float" },
+}), scoreExtraInvElems);
+
 test "gpu-oq4e-stock-rounding: Index Q and Index K norm (Step D, rows 1..512, stock inv 0-ULP)" {
     const alloc = std.testing.allocator;
-    var ctx = try qs.Context.init(alloc, .{});
+    var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal) return;
 
@@ -669,7 +706,7 @@ test "gpu-oq4e-stock-rounding: Index Q and Index K norm (Step D, rows 1..512, st
             // Report unmodified production kernel own-`inv` diff count vs stock-`inv` output & verify row-invariance.
             const own_inv_diffs = fx.differing(prod_sl, inv_sl);
             std.debug.print(
-                "[stock-rounding] idx_q own_inv M={d}: {d}/{d} ({d:.4e}) diffs vs stock_inv\n",
+                "[stock-rounding] idx_q own_inv M={d}: {d}/{d} ({e:.4}) diffs vs stock_inv\n",
                 .{ m, own_inv_diffs, inv_sl.len, @as(f64, @floatFromInt(own_inv_diffs)) / @as(f64, @floatFromInt(inv_sl.len)) },
             );
             if (m == 1) {
@@ -823,7 +860,7 @@ test "gpu-oq4e-stock-rounding: Index Q and Index K norm (Step D, rows 1..512, st
 
             const own_diffs = fx.differing(got_prod, got_inv);
             std.debug.print(
-                "[stock-rounding] idx_k_tail own_inv M={d} (nb={d}): {d}/{d} ({d:.4e}) diffs\n",
+                "[stock-rounding] idx_k_tail own_inv M={d} (nb={d}): {d}/{d} ({e:.4}) diffs\n",
                 .{ m, nb, own_diffs, got_inv.len, @as(f64, @floatFromInt(own_diffs)) / @as(f64, @floatFromInt(got_inv.len)) },
             );
             if (m == 1) {
@@ -888,7 +925,7 @@ test "gpu-oq4e-stock-rounding: Index Q and Index K norm (Step D, rows 1..512, st
             try expectSha256("idx_k.blks.stock_inv", nb_s, got_inv, fx.indexer.ikBlksNormedSha256(row_idx));
             const own_diffs = fx.differing(got_prod, got_inv);
             std.debug.print(
-                "[stock-rounding] idx_k_blks own_inv nb={d}: {d}/{d} ({d:.4e}) diffs\n",
+                "[stock-rounding] idx_k_blks own_inv nb={d}: {d}/{d} ({e:.4}) diffs\n",
                 .{ nb_s, own_diffs, got_inv.len, @as(f64, @floatFromInt(own_diffs)) / @as(f64, @floatFromInt(got_inv.len)) },
             );
             if (nb_s == 1) {
@@ -901,43 +938,6 @@ test "gpu-oq4e-stock-rounding: Index Q and Index K norm (Step D, rows 1..512, st
 
     // ── Index K extra blocks (`QsaScoreDecodeExtra`, Point 3) ────────────────
     {
-        const ScoreExtraInvArg = enum { q, pool, tail, kraw, knorm, gids, vflags, out, stock_inv };
-        const SCORE_EXTRA_INV_FN: [:0]const u8 = "qs_stockinv__qsa_score_decode_extra_bf16";
-        const SE_ROOT = qsa.graphs.graph_qsa_score_decode_extra_bf16.single;
-        const SE_PARAMS_SLOT: u32 = comptime qsa.prep.paramsSlot(SE_ROOT);
-        const SE_INV_SLOT: u32 = SE_PARAMS_SLOT + 1;
-        const SE_N_Q: u32 = 8;
-        const SE_NB_HIST: u32 = 4;
-        const SE_N_EXTRA: u32 = 4;
-        const SE_NB_TOT: u32 = SE_NB_HIST + SE_N_EXTRA;
-
-        const SeElems = struct {
-            fn f(_: *const qs.op_contract.Facts(ScoreExtraInvArg), _: void) qs.op_contract.Error!std.EnumArray(ScoreExtraInvArg, u64) {
-                return .init(.{
-                    .q = SE_N_Q * fx.IDX_NH * fx.IDX_HD,
-                    .pool = SE_NB_HIST * fx.IDX_HD,
-                    .tail = fx.IDX_RATIO * fx.IDX_HD,
-                    .kraw = (SE_N_EXTRA * fx.IDX_RATIO) * fx.IDX_HD,
-                    .knorm = fx.IDX_HD,
-                    .gids = SE_N_EXTRA * SE_N_Q * fx.IDX_RATIO,
-                    .vflags = SE_N_EXTRA * SE_N_Q,
-                    .out = SE_N_Q * SE_NB_TOT,
-                    .stock_inv = SE_N_EXTRA,
-                });
-            }
-        };
-        const ScoreExtraInvLaunch = harness.RefLauncher(ScoreExtraInvArg, void, &.{SCORE_EXTRA_INV_FN}, .init(.{
-            .q = .{ .slot = comptime qsa.prep.bufSlot(SE_ROOT, "q"), .ro = true, .rank = 4, .dtype = .bfloat16, .metal_type = "bfloat" },
-            .pool = .{ .slot = comptime qsa.prep.bufSlot(SE_ROOT, "pool"), .ro = true, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
-            .tail = .{ .slot = comptime qsa.prep.bufSlot(SE_ROOT, "tail"), .ro = true, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
-            .kraw = .{ .slot = comptime qsa.prep.bufSlot(SE_ROOT, "kraw"), .ro = true, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
-            .knorm = .{ .slot = comptime qsa.prep.bufSlot(SE_ROOT, "knorm"), .ro = true, .rank = 1, .dtype = .bfloat16, .metal_type = "bfloat" },
-            .gids = .{ .slot = comptime qsa.prep.bufSlot(SE_ROOT, "gids"), .ro = true, .rank = 1, .dtype = .int32, .metal_type = "int" },
-            .vflags = .{ .slot = comptime qsa.prep.bufSlot(SE_ROOT, "vflags"), .ro = true, .rank = 1, .dtype = .int32, .metal_type = "int" },
-            .out = .{ .slot = comptime qsa.prep.bufSlot(SE_ROOT, "out"), .ro = false, .rank = 2, .dtype = .float32, .metal_type = "float" },
-            .stock_inv = .{ .slot = SE_INV_SLOT, .ro = true, .rank = 1, .dtype = .float32, .metal_type = "float" },
-        }), SeElems.f);
-
         const q_t = try arena.allocTensor(&.{ 1, fx.IDX_NH, SE_N_Q, fx.IDX_HD }, .bfloat16);
         const pool_all = try arena.allocTensor(&.{ SE_NB_TOT, fx.IDX_HD }, .bfloat16);
         const tail_t = try arena.allocTensor(&.{ fx.IDX_RATIO, fx.IDX_HD }, .bfloat16);
@@ -1097,7 +1097,7 @@ test "gpu-oq4e-stock-rounding: Index Q and Index K norm (Step D, rows 1..512, st
 const HcNwInvArg = enum { h_in, norm_w, xn, stock_inv };
 const HC_NW_INV_FN: [:0]const u8 = "qs_stockinv__hc_affine_q8g64_prefill_norm_noinj";
 const HC_NW_ROOT = hc.graphs.graph_hc_affine_q8g64_prefill_norm_noinj.single;
-const HC_NW_PARAMS_SLOT: u32 = comptime hc.common.paramsSlot(HC_NW_ROOT);
+const HC_NW_PARAMS_SLOT: u32 = hc.common.paramsSlot(HC_NW_ROOT);
 const HC_NW_INV_SLOT: u32 = HC_NW_PARAMS_SLOT + 1;
 
 fn hcNwInvElems(_: *const qs.op_contract.Facts(HcNwInvArg), m: u32) qs.op_contract.Error!std.EnumArray(HcNwInvArg, u64) {
@@ -1110,16 +1110,16 @@ fn hcNwInvElems(_: *const qs.op_contract.Facts(HcNwInvArg), m: u32) qs.op_contra
 }
 
 const HcNwInvLaunch = harness.RefLauncher(HcNwInvArg, u32, &.{HC_NW_INV_FN}, .init(.{
-    .h_in = .{ .slot = comptime hc.common.bufSlot(HC_NW_ROOT, "h_in"), .ro = true, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
-    .norm_w = .{ .slot = comptime hc.common.bufSlot(HC_NW_ROOT, "norm_w"), .ro = true, .rank = 1, .dtype = .bfloat16, .metal_type = "bfloat" },
-    .xn = .{ .slot = comptime hc.common.bufSlot(HC_NW_ROOT, "xn"), .ro = false, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
+    .h_in = .{ .slot = hc.common.bufSlot(HC_NW_ROOT, "h_in"), .ro = true, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
+    .norm_w = .{ .slot = hc.common.bufSlot(HC_NW_ROOT, "norm_w"), .ro = true, .rank = 1, .dtype = .bfloat16, .metal_type = "bfloat" },
+    .xn = .{ .slot = hc.common.bufSlot(HC_NW_ROOT, "xn"), .ro = false, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
     .stock_inv = .{ .slot = HC_NW_INV_SLOT, .ro = true, .rank = 2, .dtype = .float32, .metal_type = "float" },
 }), hcNwInvElems);
 
 const HcWInvArg = enum { h_in, norm_w, prev_out, prev_inj, xn, h_next, stock_inv };
 const HC_W_INV_FN: [:0]const u8 = "qs_stockinv__hc_affine_q8g64_prefill_norm_write_noinj";
 const HC_W_ROOT = hc.graphs.graph_hc_affine_q8g64_prefill_norm_write_noinj.single;
-const HC_W_PARAMS_SLOT: u32 = comptime hc.common.paramsSlot(HC_W_ROOT);
+const HC_W_PARAMS_SLOT: u32 = hc.common.paramsSlot(HC_W_ROOT);
 const HC_W_INV_SLOT: u32 = HC_W_PARAMS_SLOT + 1;
 
 fn hcWInvElems(_: *const qs.op_contract.Facts(HcWInvArg), m: u32) qs.op_contract.Error!std.EnumArray(HcWInvArg, u64) {
@@ -1135,18 +1135,18 @@ fn hcWInvElems(_: *const qs.op_contract.Facts(HcWInvArg), m: u32) qs.op_contract
 }
 
 const HcWInvLaunch = harness.RefLauncher(HcWInvArg, u32, &.{HC_W_INV_FN}, .init(.{
-    .h_in = .{ .slot = comptime hc.common.bufSlot(HC_W_ROOT, "h_in"), .ro = true, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
-    .norm_w = .{ .slot = comptime hc.common.bufSlot(HC_W_ROOT, "norm_w"), .ro = true, .rank = 1, .dtype = .bfloat16, .metal_type = "bfloat" },
-    .prev_out = .{ .slot = comptime hc.common.bufSlot(HC_W_ROOT, "prev_out"), .ro = true, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
-    .prev_inj = .{ .slot = comptime hc.common.bufSlot(HC_W_ROOT, "prev_inj"), .ro = true, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
-    .xn = .{ .slot = comptime hc.common.bufSlot(HC_W_ROOT, "xn"), .ro = false, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
-    .h_next = .{ .slot = comptime hc.common.bufSlot(HC_W_ROOT, "h_next"), .ro = false, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
+    .h_in = .{ .slot = hc.common.bufSlot(HC_W_ROOT, "h_in"), .ro = true, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
+    .norm_w = .{ .slot = hc.common.bufSlot(HC_W_ROOT, "norm_w"), .ro = true, .rank = 1, .dtype = .bfloat16, .metal_type = "bfloat" },
+    .prev_out = .{ .slot = hc.common.bufSlot(HC_W_ROOT, "prev_out"), .ro = true, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
+    .prev_inj = .{ .slot = hc.common.bufSlot(HC_W_ROOT, "prev_inj"), .ro = true, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
+    .xn = .{ .slot = hc.common.bufSlot(HC_W_ROOT, "xn"), .ro = false, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
+    .h_next = .{ .slot = hc.common.bufSlot(HC_W_ROOT, "h_next"), .ro = false, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
     .stock_inv = .{ .slot = HC_W_INV_SLOT, .ro = true, .rank = 2, .dtype = .float32, .metal_type = "float" },
 }), hcWInvElems);
 
 test "gpu-oq4e-stock-rounding: HC prefill norm (Step E, rows 1..512, stock inv 0-ULP)" {
     const alloc = std.testing.allocator;
-    var ctx = try qs.Context.init(alloc, .{});
+    var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal) return;
 
@@ -1257,7 +1257,7 @@ test "gpu-oq4e-stock-rounding: HC prefill norm (Step E, rows 1..512, stock inv 0
 
             const own_diffs = fx.differing(prod_sl, inv_sl);
             std.debug.print(
-                "[stock-rounding] hc_nw own_inv(512x4) vs hc_fused(256x8) M={d}: {d}/{d} ({d:.4e}) diffs\n",
+                "[stock-rounding] hc_nw own_inv(512x4) vs hc_fused(256x8) M={d}: {d}/{d} ({e:.4}) diffs\n",
                 .{ m, own_diffs, inv_sl.len, @as(f64, @floatFromInt(own_diffs)) / @as(f64, @floatFromInt(inv_sl.len)) },
             );
             if (m == 1) {
@@ -1338,7 +1338,7 @@ test "gpu-oq4e-stock-rounding: HC prefill norm (Step E, rows 1..512, stock inv 0
 
             const own_w_diffs = fx.differing(prod_w_sl, inv_w_sl);
             std.debug.print(
-                "[stock-rounding] hc_w own_inv(512x4) vs hc_fused(256x8) M={d}: {d}/{d} ({d:.4e}) diffs\n",
+                "[stock-rounding] hc_w own_inv(512x4) vs hc_fused(256x8) M={d}: {d}/{d} ({e:.4}) diffs\n",
                 .{ m, own_w_diffs, inv_w_sl.len, @as(f64, @floatFromInt(own_w_diffs)) / @as(f64, @floatFromInt(inv_w_sl.len)) },
             );
             if (m == 1) {
@@ -1353,7 +1353,7 @@ test "gpu-oq4e-stock-rounding: HC prefill norm (Step E, rows 1..512, stock inv 0
 // ── 7. Step F: GDN output gate BF16 ──────────────────────────────────────────
 
 test "gpu-oq4e-stock-rounding: GDN output gate BF16 (Step F, rows 1..512)" {
-    var ctx = try qs.Context.init(std.testing.allocator, .{});
+    var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal) return;
 

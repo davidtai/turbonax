@@ -3227,6 +3227,7 @@ pub fn build(b: *std.Build) void {
         qsa_decode_batched_mod,
         qsa_decode_tree_mod,
         oq4e_gdn_attn_lm_mod,
+        oq4e_stock_rounding_mod,
         oq4e_verify_parity_mod,
         pkg_d_gate_mod,
         f5a_gate_mod,
