@@ -533,7 +533,22 @@ test "gpu-f5b-parity: 3. Compiled GPU mutants (4/4 killed) + fail-closed FnConst
         try fc.putUint32(221, 0);
         try fc.putUint32(223, 4);
         try fc.putUint32(226, 0);
-        const mpso = try compileMutated(alloc, ctx.dev, &mut_cache, pd.LMH_S17_BUNDLES[0], &fc, "acc = fma(d, ws_cur, acc);", "acc = fma(-d, ws_cur, acc);");
+        const mpso = try compileMutated(
+            alloc,
+            ctx.dev,
+            &mut_cache,
+            pd.LMH_S17_BUNDLES[0],
+            &fc,
+            \\                        acc = fma(d, ws_cur, acc);
+            \\                    }
+            \\                }
+            \\#pragma clang loop unroll(full)
+        ,
+            \\                        acc = fma(-d, ws_cur, acc);
+            \\                    }
+            \\                }
+            \\#pragma clang loop unroll(full)
+        );
         try runOne(&ctx, struct {
             fn f(enc: *qs.Encoder, pso: qs.Pipeline, s: pd.LmhS17Spec, a: qs.Tensor, b: qs.Tensor, c: qs.Tensor, d: qs.Tensor, e: qs.Tensor, ids: qs.Tensor) !void {
                 _ = try pd.encodeLmhS17WithPso(enc, pso, s, a, b, c, d, e, ids);

@@ -2417,8 +2417,18 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                             .patch = .{
                                 .name = if (cs.lse) "rerank_lse_neg" else "rerank_k16_neg",
                                 .site_class = .sign_or_scale,
-                                .needle = "acc = fma(d, ws_cur, acc);",
-                                .replacement = "acc = fma(-d, ws_cur, acc);",
+                                .needle =
+                                \\                        acc = fma(d, ws_cur, acc);
+                                \\                    }
+                                \\                }
+                                \\#pragma clang loop unroll(full)
+                                ,
+                                .replacement =
+                                \\                        acc = fma(-d, ws_cur, acc);
+                                \\                    }
+                                \\                }
+                                \\#pragma clang loop unroll(full)
+                                ,
                             },
                             .killed_outputs = &.{.{ .output_idx = if (cs.lse) @as(usize, 1) else @as(usize, 0), .min_kills = 1 }},
                         }},
