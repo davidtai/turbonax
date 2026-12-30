@@ -423,11 +423,7 @@ struct AttnDenseNax256Q8Core {
                                 const int r = base_row + iq * kU + ii * stile_t::kFragRowsJump + sm;
                                 const int c = base_col + ik * kU + jj + sn;
                                 const short loc = ii * stile_t::kFragThrCols + jj;
-                                if (do_causal) {
-                                    fg[loc] = ScoreHook::mask_score(fg[loc], r, c, eff_window);
-                                } else if (has_window && c <= r - eff_window) {
-                                    fg[loc] = TileOps::neg_inf();
-                                }
+                                fg[loc] = ScoreHook::mask_score(fg[loc], r, c, do_causal, eff_window);
                             }
                         }
                     }
