@@ -988,7 +988,8 @@ test "hint trunk decode parity: MoeUnified SharedDecoder 0-ULP on served (H4, H6
                     .max_m = 4,
                     .shared_format = pr.shared,
                 });
-                try std.testing.expectEqual(@as(u32, 13), cnt);
+                // 1 Mid + 3 stages x 4 rows + the M=1 S2 with Mid inside.
+                try std.testing.expectEqual(@as(u32, 14), cnt);
             }
             const compiles_after_prewarm = ctx.pipelines.map.count();
 
@@ -1177,6 +1178,73 @@ test "hint trunk decode parity: MoeUnified SharedDecoder 0-ULP on served (H4, H6
                 try expectU32Equal(ig1.hostSlice(u32).?[0..8], ir1.hostSlice(u32).?[0..8]);
                 try expectU16BitsEqual(sg1.hostSlice(u16).?[0..8], sr1.hostSlice(u16).?[0..8]);
                 try expectU16BitsEqual(og1.hostSlice(u16).?[0..h_dim], or1.hostSlice(u16).?[0..h_dim]);
+
+                // Served M = 1 path of the pairs: router S1 without Mid -> S2 with Mid inside.
+                try std.testing.expectEqual(ns == 512, moe_u.useFusedMidS2(pr.pack, pr.shared, 1, inter, ns));
+                if (ns == 512) {
+                    @memset(inds_got.hostSlice(u32).?, 0xA5A5_A5A5);
+                    @memset(scores_got.hostSlice(u16).?, 0xA5A5);
+                    @memset(sw_got.hostSlice(f32).?, 7.0);
+                    @memset(out_got.hostSlice(u16).?, 0x5A5A);
+                    const rt_before = ctx.dev.runtimeCompileCount();
+                    var cb_f = try ctx.beginCommandBuffer(false);
+                    var enc_f = try cb_f.beginCompute();
+                    _ = try moe_u.encodeMoeUnifiedDecodeS1FusedRouterNoMid(ctx.dev, &ctx.pipelines, &enc_f, .{
+                        .pack = pr.pack,
+                        .shared_format = pr.shared,
+                        .k_dim = k_dim,
+                        .inter = inter,
+                        .ns = ns,
+                        .e_dim = e_dim,
+                        .x_in = x1,
+                        .r_logits = rl1,
+                        .inds = ig1,
+                        .scores = sg1,
+                        .w_q = w_gu_q,
+                        .w_ms = w_gu_ms,
+                        .w_s = w_gu_s,
+                        .w_sgu = w_sgu_h,
+                        .ms_sgu = ms_sgu,
+                        .ws_sgu = ws_sgu,
+                        .sw_scratch_f32 = sw_got,
+                        .act_out = null,
+                    });
+                    enc_f.memoryBarrierBuffers();
+                    var mid_spec: moe_u.MoeUnifiedS2MidFusedSpec = .{
+                        .pack = pr.pack,
+                        .shared_format = pr.shared,
+                        .h_dim = h_dim,
+                        .inter = inter,
+                        .ns = ns,
+                        .e_dim = e_dim,
+                        .sw_in = sw_got,
+                        .inds = ig1,
+                        .scores = sg1,
+                        .gate = g1,
+                        .w_q = w_dn_q,
+                        .w_ms = w_dn_ms,
+                        .w_s = w_dn_s,
+                        .w_sdn = w_sdn_h,
+                        .ms_sdn = ms_sdn,
+                        .ws_sdn = ws_sdn,
+                        .out = og1,
+                    };
+                    _ = try moe_u.encodeMoeUnifiedDecodeS2MidFused(ctx.dev, &ctx.pipelines, &enc_f, mid_spec);
+
+                    // The pair needs its selectors and packed codes; INT8 shared weights are refused.
+                    mid_spec.ms_sdn = null;
+                    try std.testing.expectError(error.InvalidShape, moe_u.encodeMoeUnifiedDecodeS2MidFused(ctx.dev, &ctx.pipelines, &enc_f, mid_spec));
+                    mid_spec.ms_sdn = ms_sdn;
+                    mid_spec.w_sdn = w_sdn_i8;
+                    try std.testing.expectError(error.InvalidDType, moe_u.encodeMoeUnifiedDecodeS2MidFused(ctx.dev, &ctx.pipelines, &enc_f, mid_spec));
+                    enc_f.end();
+                    _ = try cb_f.commitAndWait();
+
+                    try std.testing.expectEqual(rt_before, ctx.dev.runtimeCompileCount());
+                    try expectU32Equal(ig1.hostSlice(u32).?[0..8], ir1.hostSlice(u32).?[0..8]);
+                    try expectU16BitsEqual(sg1.hostSlice(u16).?[0..8], sr1.hostSlice(u16).?[0..8]);
+                    try expectU16BitsEqual(og1.hostSlice(u16).?[0..h_dim], or1.hostSlice(u16).?[0..h_dim]);
+                }
             }
 
             // B. Verify `M in {2, 4, 8, 16}` (both plain & fused-router)
@@ -1355,10 +1423,10 @@ test "hint trunk decode parity: MoeUnified SharedDecoder 0-ULP on served (H4, H6
 
                 // Live mutant on the pair's shared decoder (`HintV2Params` kScale of the shared width perturbed
                 // -> MUST differ in S2 output!). The experts have another width, so only the shared part changes.
-                const mutant: struct { fn_name: []const u8, k_scale: []const u8 } = switch (pr.shared) {
-                    .hint6v2_s16d16 => .{ .fn_name = "nax_int8_moe_unified_decode_s2_hint4v2_s16d16_sh_hint6v2_bf16", .k_scale = "0x1.7f7e50p+13f" },
-                    .hint5v2_s16d16 => .{ .fn_name = "nax_int8_moe_unified_decode_s2_hint3v2_s16d16_sh_hint5v2_bf16", .k_scale = "0x1.7e9caap+13f" },
-                    .hint4v2_s16d16 => .{ .fn_name = "nax_int8_moe_unified_decode_s2_hint2v2_g8m5_sh_hint4v2_bf16", .k_scale = "0x1.0f06b0p+14f" },
+                const mutant: struct { fn_name: []const u8, mid_fn_name: []const u8, k_scale: []const u8 } = switch (pr.shared) {
+                    .hint6v2_s16d16 => .{ .fn_name = "nax_int8_moe_unified_decode_s2_hint4v2_s16d16_sh_hint6v2_bf16", .mid_fn_name = "nax_int8_moe_unified_decode_s2_mid_hint4v2_s16d16_sh_hint6v2_bf16", .k_scale = "0x1.7f7e50p+13f" },
+                    .hint5v2_s16d16 => .{ .fn_name = "nax_int8_moe_unified_decode_s2_hint3v2_s16d16_sh_hint5v2_bf16", .mid_fn_name = "nax_int8_moe_unified_decode_s2_mid_hint3v2_s16d16_sh_hint5v2_bf16", .k_scale = "0x1.7e9caap+13f" },
+                    .hint4v2_s16d16 => .{ .fn_name = "nax_int8_moe_unified_decode_s2_hint2v2_g8m5_sh_hint4v2_bf16", .mid_fn_name = "nax_int8_moe_unified_decode_s2_mid_hint2v2_g8m5_sh_hint4v2_bf16", .k_scale = "0x1.0f06b0p+14f" },
                     else => return error.TestUnexpectedResult,
                 };
                 var needle_buf: [96]u8 = undefined;
@@ -1366,8 +1434,10 @@ test "hint trunk decode parity: MoeUnified SharedDecoder 0-ULP on served (H4, H6
                 var mut_cache = qs.PipelineCache.init(allocator);
                 defer mut_cache.deinit();
                 var b_s2: ?qs.KernelBundle = null;
+                var b_s2_mid: ?qs.KernelBundle = null;
                 for (moe_u.allServedBundles()) |b| {
                     if (std.mem.endsWith(u8, b.fn_name_z, mutant.fn_name)) b_s2 = b;
+                    if (std.mem.endsWith(u8, b.fn_name_z, mutant.mid_fn_name)) b_s2_mid = b;
                 }
                 _ = try moe_u.prewarmMoeUnifiedPack(ctx.dev, &mut_cache, pr.pack, .{
                     .k_dim = k_dim,
@@ -1386,6 +1456,58 @@ test "hint trunk decode parity: MoeUnified SharedDecoder 0-ULP on served (H4, H6
                     try std.fmt.bufPrint(&needle_buf, "constexpr float kScale = {s};", .{mutant.k_scale}),
                     try std.fmt.bufPrint(&replacement_buf, "constexpr float kScale = {s} * 1.15f;", .{mutant.k_scale}),
                 );
+
+                // S2 with Mid inside on the same canceling sums: the served kernel equals the reference in `or1`,
+                // the kernel with the wrong shared scale does not.
+                try mutateCachedPsoInPlace(
+                    allocator,
+                    ctx.dev,
+                    &mut_cache,
+                    b_s2_mid.?,
+                    try std.fmt.bufPrint(&needle_buf, "constexpr float kScale = {s};", .{mutant.k_scale}),
+                    try std.fmt.bufPrint(&replacement_buf, "constexpr float kScale = {s} * 1.15f;", .{mutant.k_scale}),
+                );
+                for ([_]*qs.PipelineCache{ &ctx.pipelines, &mut_cache }, [_]bool{ false, true }) |cache, is_mutant| {
+                    // The mutant changes only the shared part: give it dense activations, and compare it with
+                    // the served kernel on the same input.
+                    if (is_mutant) for (sw_got.hostSlice(f32).?, 0..) |*v, k| {
+                        v.* = if (k % 3 == 0) 0.75 else -0.5;
+                    };
+                    var cb_f = try ctx.beginCommandBuffer(false);
+                    var enc_f = try cb_f.beginCompute();
+                    var mid_spec: moe_u.MoeUnifiedS2MidFusedSpec = .{
+                        .pack = pr.pack,
+                        .shared_format = pr.shared,
+                        .h_dim = h_dim,
+                        .inter = inter,
+                        .ns = ns,
+                        .e_dim = e_dim,
+                        .sw_in = sw_got,
+                        .inds = inds1,
+                        .scores = sc1,
+                        .gate = g1,
+                        .w_q = w_dn_q,
+                        .w_ms = w_dn_ms,
+                        .w_s = w_dn_s,
+                        .w_sdn = w_sdn_h,
+                        .ms_sdn = ms_sdn,
+                        .ws_sdn = ws_sdn,
+                        .out = og1,
+                    };
+                    _ = try moe_u.encodeMoeUnifiedDecodeS2MidFused(ctx.dev, cache, &enc_f, mid_spec);
+                    if (is_mutant) {
+                        mid_spec.out = or1;
+                        _ = try moe_u.encodeMoeUnifiedDecodeS2MidFused(ctx.dev, &ctx.pipelines, &enc_f, mid_spec);
+                    }
+                    enc_f.end();
+                    _ = try cb_f.commitAndWait();
+                    if (!is_mutant) {
+                        try expectU16BitsEqual(og1.hostSlice(u16).?[0..h_dim], or1.hostSlice(u16).?[0..h_dim]);
+                    } else {
+                        try std.testing.expect(!std.mem.eql(u16, og1.hostSlice(u16).?[0..h_dim], or1.hostSlice(u16).?[0..h_dim]));
+                    }
+                }
+
                 // Reset `act_got` to normal non-zero values for clean mutant diff.
                 fillBf16(act_got.hostSlice(u16).?, seed + 77, 0.5);
                 var cb_m = try ctx.beginCommandBuffer(false);
