@@ -641,7 +641,8 @@ struct MoeHint4G16Decoder {
         const threadgroup float* lut_tg,
         uint lane,
         thread float& out_g,
-        thread float& out_u
+        thread float& out_u,
+        bool no_prefetch
     ) {
         if constexpr (LevelsT::kBits == 4u) {
         typedef typename ::qs_moeu_detail::Hint4MsTypes<LevelsT::kMs8Bit>::s1_t MsS1T;
@@ -665,9 +666,9 @@ struct MoeHint4G16Decoder {
         const uint sub0 = chunk32 << 1u;
         const uint sub1 = sub0 + 1u;
 
-        if constexpr (LevelsT::kMs8Bit) {
-            // Non-prefetch `g0 += 4` loop for `s16d16` (`M = 1..16`, `c2` and `c4`):
-            // wins in the whole-layer judge (`turbonax-judge-moe-s1-noprefetch-r2`) while preserving exact 0-ULP order.
+        if (LevelsT::kMs8Bit && no_prefetch) {
+            // Non-prefetch `g0 += 4` loop for `s16d16` (`M = 1..16`, `c2` and `c4`), exact 0-ULP order.
+            // `MoeUnifiedDecodeS1Core` owns the choice (`kS1PrefetchOneRow`).
             float acc_g = 0.0f;
             float acc_u = 0.0f;
             for (uint g0 = 0u; g0 < nb; g0 += 4u) {
@@ -697,11 +698,12 @@ struct MoeHint4G16Decoder {
             out_g = metal::simd_sum(acc_g);
             out_u = metal::simd_sum(acc_u);
         } else {
-            // Exact software double-buffered prefetch matching `Hint4lMoeDecodeS1SharedFastCore` (`kMs8Bit == false`).
+            // Exact software double-buffered prefetch matching `Hint4lMoeDecodeS1SharedFastCore`.
             uint4 pwg_cur = *reinterpret_cast<const device uint4*>(wg_row + w_lane_off);
             uint4 pwu_cur = *reinterpret_cast<const device uint4*>(wu_row + w_lane_off);
-            MsS1T msg_cur = msg[blk4];
-            MsS1T msu_cur = msu[blk4];
+            const uint ms_init = LevelsT::kMs8Bit ? ((blk4 << 3u) + chunk32) : blk4;
+            MsS1T msg_cur = msg[ms_init];
+            MsS1T msu_cur = msu[ms_init];
             float wsg_cur = wsg[blk4];
             float wsu_cur = wsu[blk4];
 
@@ -718,10 +720,11 @@ struct MoeHint4G16Decoder {
                 if (g0_nxt < nb) {
                     const uint g_nxt = g0_nxt + blk4;
                     const uint w_nxt = (g0_nxt << 7u) + w_lane_off;
+                    const uint ms_nxt = LevelsT::kMs8Bit ? ((g_nxt << 3u) + chunk32) : g_nxt;
                     pwg_nxt = *reinterpret_cast<const device uint4*>(wg_row + w_nxt);
                     pwu_nxt = *reinterpret_cast<const device uint4*>(wu_row + w_nxt);
-                    msg_nxt = msg[g_nxt];
-                    msu_nxt = msu[g_nxt];
+                    msg_nxt = msg[ms_nxt];
+                    msu_nxt = msu[ms_nxt];
                     wsg_nxt = wsg[g_nxt];
                     wsu_nxt = wsu[g_nxt];
                 }
@@ -729,12 +732,24 @@ struct MoeHint4G16Decoder {
                 const device bfloat* xp = x_row + (g0 << 8u) + x_lane_off;
                 metal::float4 x0, x1, x2, x3;
                 ::qs_moeu_detail::CommonMath::load_x16_bf16(xp, x0, x1, x2, x3);
-                const float dg0 = LevelsT::dot16_s1(pwg_cur.xy, msg_cur, sub0, lut_tg, x0, x1, x2, x3);
-                const float du0 = LevelsT::dot16_s1(pwu_cur.xy, msu_cur, sub0, lut_tg, x0, x1, x2, x3);
+                float dg0, du0;
+                if constexpr (LevelsT::kMs8Bit) {
+                    dg0 = LevelsT::dot16_s1(pwg_cur.xy, uint(msg_cur & 0xFFu), sub0, lut_tg, x0, x1, x2, x3);
+                    du0 = LevelsT::dot16_s1(pwu_cur.xy, uint(msu_cur & 0xFFu), sub0, lut_tg, x0, x1, x2, x3);
+                } else {
+                    dg0 = LevelsT::dot16_s1(pwg_cur.xy, msg_cur, sub0, lut_tg, x0, x1, x2, x3);
+                    du0 = LevelsT::dot16_s1(pwu_cur.xy, msu_cur, sub0, lut_tg, x0, x1, x2, x3);
+                }
 
                 ::qs_moeu_detail::CommonMath::load_x16_bf16(xp + 16u, x0, x1, x2, x3);
-                const float dg1 = LevelsT::dot16_s1(pwg_cur.zw, msg_cur, sub1, lut_tg, x0, x1, x2, x3);
-                const float du1 = LevelsT::dot16_s1(pwu_cur.zw, msu_cur, sub1, lut_tg, x0, x1, x2, x3);
+                float dg1, du1;
+                if constexpr (LevelsT::kMs8Bit) {
+                    dg1 = LevelsT::dot16_s1(pwg_cur.zw, uint(msg_cur >> 8u), sub1, lut_tg, x0, x1, x2, x3);
+                    du1 = LevelsT::dot16_s1(pwu_cur.zw, uint(msu_cur >> 8u), sub1, lut_tg, x0, x1, x2, x3);
+                } else {
+                    dg1 = LevelsT::dot16_s1(pwg_cur.zw, msg_cur, sub1, lut_tg, x0, x1, x2, x3);
+                    du1 = LevelsT::dot16_s1(pwu_cur.zw, msu_cur, sub1, lut_tg, x0, x1, x2, x3);
+                }
 
                 acc_g = metal::fma(dg0 + dg1, wsg_cur, acc_g);
                 acc_u = metal::fma(du0 + du1, wsu_cur, acc_u);
@@ -750,6 +765,7 @@ struct MoeHint4G16Decoder {
             out_u = metal::simd_sum(acc_u);
         }
         } else {
+            (void)no_prefetch; // The plane formats have only the loop without prefetch.
             typedef typename LevelsT::Plane Plane;
             typedef typename Plane::Pack32 Pack32;
             typedef typename Plane::Sel32Row Sel32Row;
@@ -884,10 +900,13 @@ struct MoeHint4G16Decoder {
 };
 
 // The generator declares each hook as a struct of its own, and Metal has no derived structs: a thin struct names the loop.
-#define QS_DEFINE_HINT4_DECODER(NAME, LEVELS) \
+// `S1_PREFETCH_ONE_ROW`: S1 at `M = 1` prefetches the next block of weights. `M = 2..16` never does (HINT4L always does).
+#define QS_DEFINE_HINT4_DECODER(NAME, LEVELS, S1_PREFETCH_ONE_ROW) \
 struct NAME { \
     typedef MoeHint4G16Decoder<LEVELS> Impl; \
     typedef LEVELS Levels; \
+    static_assert(!(S1_PREFETCH_ONE_ROW) || LEVELS::kBits == 4u, "only the 4-bit formats have an S1 loop with prefetch"); \
+    QS_STATIC_CONSTEXPR bool kS1PrefetchOneRow = S1_PREFETCH_ONE_ROW; \
     QS_STATIC_CONSTEXPR qs_u32 kPack = Impl::kPack; \
     QS_STATIC_CONSTEXPR QsReductionOrder kReductionOrder = Impl::kReductionOrder; \
     QS_STATIC_CONSTEXPR bool kFuseMidFwht = false; \
@@ -897,12 +916,14 @@ struct NAME { \
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } \
 };
 
-QS_DEFINE_HINT4_DECODER(MoeHint4lDecoder, Hint4TableLevels)
-QS_DEFINE_HINT4_DECODER(MoeHint2v2G8M5Decoder, HintV2PlaneLevels<2u>)
-QS_DEFINE_HINT4_DECODER(MoeHint4v2S16D16Decoder, Hint4HalfBitsS16D16Levels)
-QS_DEFINE_HINT4_DECODER(MoeHint5v2S16D16Decoder, HintV2PlaneLevels<5u>)
-QS_DEFINE_HINT4_DECODER(MoeHint6v2S16D16Decoder, HintV2PlaneLevels<6u>)
-QS_DEFINE_HINT4_DECODER(MoeHint3v2S16D16Decoder, HintV2PlaneLevels<3u>)
+QS_DEFINE_HINT4_DECODER(MoeHint4lDecoder, Hint4TableLevels, true)
+QS_DEFINE_HINT4_DECODER(MoeHint2v2G8M5Decoder, HintV2PlaneLevels<2u>, false)
+QS_DEFINE_HINT4_DECODER(MoeHint4v2S16D16Decoder, Hint4HalfBitsS16D16Levels, false)
+// S1 of HINT8-E4-P4: the server decodes faster with the prefetch.
+QS_DEFINE_HINT4_DECODER(MoeHint4v2S16D16S1PrefetchDecoder, Hint4HalfBitsS16D16Levels, true)
+QS_DEFINE_HINT4_DECODER(MoeHint5v2S16D16Decoder, HintV2PlaneLevels<5u>, false)
+QS_DEFINE_HINT4_DECODER(MoeHint6v2S16D16Decoder, HintV2PlaneLevels<6u>, false)
+QS_DEFINE_HINT4_DECODER(MoeHint3v2S16D16Decoder, HintV2PlaneLevels<3u>, false)
 
 // The same decoders with `MidFwht256` inside S2 (64 B of routes + 9,216 B of rotated activations).
 #define QS_DEFINE_HINT4_MID_FUSED_DECODER(NAME, LEVELS) \
@@ -1832,7 +1853,8 @@ struct MoeUnifiedDecodeS1Core {
                         return;
                     }
                     float g_val = 0.0f, u_val = 0.0f;
-                    RoutedDecoder::Impl::s1_gate_up_1tok(b, exp_id, col, inter, k_dim, x_row, lut_tg, lane, g_val, u_val);
+                    const bool no_prefetch = !RoutedDecoder::kS1PrefetchOneRow || is_s16_c4;
+                    RoutedDecoder::Impl::s1_gate_up_1tok(b, exp_id, col, inter, k_dim, x_row, lut_tg, lane, g_val, u_val, no_prefetch);
                     if (lane == 0u) {
                         sw_out[dst_row_off + size_t(col)] = ::qs_moeu_detail::CommonMath::swiglu_f32_hint(g_val, u_val);
                     }
