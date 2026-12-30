@@ -1198,8 +1198,8 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                         .patch = .{
                             .name = "attn_merge_bias",
                             .site_class = .reduction,
-                            .needle = "num += ctx.qs__op_part[off * 128ull + (qs_u64)col] * w;",
-                            .replacement = "num += ctx.qs__op_part[off * 128ull + (qs_u64)col] * w + 0.25f;",
+                            .needle = "num = add_split(num, p3, w3, s3);",
+                            .replacement = "num = add_split(num, p3, w3, s3) + 0.25f;",
                         },
                         .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
                     }},

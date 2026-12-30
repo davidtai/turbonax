@@ -76,7 +76,7 @@ The calling graphs use `qs_cores::MapCore`, which maps each thread to one output
 
 - Math mode: `mlx_safe` for the served rows and the default for unserved helper graphs.
 - DynConv V2: for output index `idx`, `t = idx >> 11`, `c = idx & 2047`, `g = c >> 4`. Ring position `pos` = `t` when `t < lb` else `t & (lb - 1)` (power-of-two `lb`) or `t % lb`. Accumulator starts at `0.0f` for stage 0 or `qs_f32_from_bf16_hw(res[idx])` for stage 1. For `tap = 0, 1`: `v` is `x[(t - tap) * 2048 + c]` when `pos >= tap`, else `0.0f`; `bv = base[(stage * 2 + tap) * 2048 + c]`; `dv = dyn_flat[((t * 2 + stage) * 2 + tap) * 128 + g]`; `acc += bv * v + dv * v`, in that order, in F32 after `qs_f32_from_bf16_hw` conversion. `StoreBf16HwElem` writes `qs_bf16_from_f32_hw(acc)`.
-- AttnMerge: for `col_idx`, `row = col_idx >> 7`, `col = col_idx & 127`. `gmax` is the max of `ml[sp, row, 0]` over splits with `ml[sp, row, 1] > 0`, starting at `-1e38f`. Then `num += part[sp, row, col] * w`, `den += s_sp * w` with `w = metal::fast::exp2(ml[sp, row, 0] - gmax)`; returns `den > 0 ? num / den : 0.0f`. The store writes BF16 via `qs_bf16_from_f32_hw`.
+- AttnMerge: for `col_idx`, `row = col_idx >> 7`, `col = col_idx & 127`. `gmax` is the max of `ml[sp, row, 0]` over splits with `ml[sp, row, 1] > 0`, starting at `-1e38f`. Then `num += part[sp, row, col] * w`, `den += s_sp * w` with `w = metal::fast::exp2(ml[sp, row, 0] - gmax)`, in split order and only for splits with `s_sp > 0`; returns `den > 0 ? num / den : 0.0f`. The splits are loaded four at a time without a branch. The store writes BF16 via `qs_bf16_from_f32_hw`.
 - File header states exact 0-ULP port of the v1 DFlash2 steps.
 
 ## Tests

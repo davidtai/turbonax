@@ -103,6 +103,18 @@ struct Dflash2DynConvV2S1Lb8Loader { typedef Dflash2DynConvV2Loader<1, 8> Impl; 
 struct Dflash2AttnMergeLoader {
     QS_STATIC_CONSTEXPR qs_u32 kHeadDim = 128u;
 
+    static QS_DEVICE QS_FORCEINLINE float weight(float m_sp, float gmax) {
+#if defined(__METAL_VERSION__)
+        return metal::fast::exp2(m_sp - gmax);
+#else
+        return qs_exp2_f32(m_sp - gmax);
+#endif
+    }
+
+    static QS_DEVICE QS_FORCEINLINE float add_split(float acc, float x, float w, float s_sp) {
+        return (s_sp > 0.0f) ? acc + x * w : acc;
+    }
+
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
 #if defined(__METAL_VERSION__)
@@ -128,20 +140,47 @@ struct Dflash2AttnMergeLoader {
                 gmax = m_sp;
             }
         }
+        // Four splits per step: their loads are issued together and none waits behind a branch on
+        // another one. The sums stay in split order, and a split with `s_sp <= 0` leaves them as they are.
         float num = 0.0f;
         float den = 0.0f;
-        for (qs_u32 sp = 0u; sp < splits; ++sp) {
-            const qs_u64 off = (qs_u64)sp * (qs_u64)rows + (qs_u64)row;
-            const float s_sp = ctx.qs__op_ml[off * 2ull + 1ull];
-            if (s_sp > 0.0f) {
-#if defined(__METAL_VERSION__)
-                const float w = metal::fast::exp2(ctx.qs__op_ml[off * 2ull] - gmax);
-#else
-                const float w = qs_exp2_f32(ctx.qs__op_ml[off * 2ull] - gmax);
-#endif
-                num += ctx.qs__op_part[off * 128ull + (qs_u64)col] * w;
-                den += s_sp * w;
-            }
+        const qs_u64 ml_step = (qs_u64)rows * 2ull;
+        const qs_u64 part_step = (qs_u64)rows * 128ull;
+        qs_u64 at_ml = (qs_u64)row * 2ull;
+        qs_u64 at_part = (qs_u64)row * 128ull + (qs_u64)col;
+        qs_u32 left = splits;
+        for (; left >= 4u; left -= 4u) {
+            const float p0 = ctx.qs__op_part[at_part];
+            const float p1 = ctx.qs__op_part[at_part + part_step];
+            const float p2 = ctx.qs__op_part[at_part + part_step * 2ull];
+            const float p3 = ctx.qs__op_part[at_part + part_step * 3ull];
+            const float s0 = ctx.qs__op_ml[at_ml + 1ull];
+            const float s1 = ctx.qs__op_ml[at_ml + ml_step + 1ull];
+            const float s2 = ctx.qs__op_ml[at_ml + ml_step * 2ull + 1ull];
+            const float s3 = ctx.qs__op_ml[at_ml + ml_step * 3ull + 1ull];
+            const float w0 = weight(ctx.qs__op_ml[at_ml], gmax);
+            const float w1 = weight(ctx.qs__op_ml[at_ml + ml_step], gmax);
+            const float w2 = weight(ctx.qs__op_ml[at_ml + ml_step * 2ull], gmax);
+            const float w3 = weight(ctx.qs__op_ml[at_ml + ml_step * 3ull], gmax);
+            num = add_split(num, p0, w0, s0);
+            num = add_split(num, p1, w1, s1);
+            num = add_split(num, p2, w2, s2);
+            num = add_split(num, p3, w3, s3);
+            den = add_split(den, s0, w0, s0);
+            den = add_split(den, s1, w1, s1);
+            den = add_split(den, s2, w2, s2);
+            den = add_split(den, s3, w3, s3);
+            at_ml += ml_step * 4ull;
+            at_part += part_step * 4ull;
+        }
+        for (; left > 0u; --left) {
+            const float p = ctx.qs__op_part[at_part];
+            const float s_sp = ctx.qs__op_ml[at_ml + 1ull];
+            const float w = weight(ctx.qs__op_ml[at_ml], gmax);
+            num = add_split(num, p, w, s_sp);
+            den = add_split(den, s_sp, w, s_sp);
+            at_ml += ml_step;
+            at_part += part_step;
         }
         // Drafter attention keeps this minimal check instead of QsSplitAttnRule: a NaN here only costs a rejected draft, never a wrong token.
         if (bad || qs_is_nonfinite_f32(den)) return qs_qnan_f32();
