@@ -212,7 +212,7 @@ struct HintV2GemvWeightLoaderBase {
         thread float4& w2,
         thread float4& w3
     ) {
-        Plane::decode16_canonical(pack.pw, pack.sel, w0, w1, w2, w3);
+        Plane::decode16_raw_sel(pack.pw, pack.sel, w0, w1, w2, w3);
     }
 
     template <typename Bindings>

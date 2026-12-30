@@ -498,6 +498,16 @@ struct Bf16IdentityEpilogue {
         const metal::vec<bfloat, 4> r1 = metal::vec<bfloat, 4>(bfloat(v4), bfloat(v5), bfloat(v6), bfloat(v7));
         *reinterpret_cast<device uint4*>(dst) = uint4(as_type<uint2>(r0), as_type<uint2>(r1));
     }
+
+    static QS_DEVICE QS_FORCEINLINE void store8(
+        threadgroup bfloat* dst,
+        float v0, float v1, float v2, float v3,
+        float v4, float v5, float v6, float v7
+    ) {
+        const metal::vec<bfloat, 4> r0 = metal::vec<bfloat, 4>(bfloat(v0), bfloat(v1), bfloat(v2), bfloat(v3));
+        const metal::vec<bfloat, 4> r1 = metal::vec<bfloat, 4>(bfloat(v4), bfloat(v5), bfloat(v6), bfloat(v7));
+        *reinterpret_cast<threadgroup uint4*>(dst) = uint4(as_type<uint2>(r0), as_type<uint2>(r1));
+    }
 #endif
 };
 
@@ -515,8 +525,9 @@ struct Fwht256RotEpilogue {
     typedef bfloat OutElemT;
 
     /// Contract-bounded `col_off <= 16384` LUT path (S20: avoids inlining the 64-bit SplitMix64 fallback).
+    template <typename DstPtr>
     static QS_DEVICE QS_FORCEINLINE void apply_and_store8_lut(
-        device bfloat* dst,
+        DstPtr dst,
         size_t row_off,
         qs_u32 col_off,
         qs_u32 lane,
@@ -538,21 +549,28 @@ struct Fwht256RotEpilogue {
 
 
 // SPDX-License-Identifier: Apache-2.0
-// Single-owner HINT v2 (HINT3/HINT4/HINT5/HINT6, 16s x 16d, `b256-plane`) half-bits weight
+// Single-owner HINT v2 (HINT2 G8M5, HINT3/HINT4/HINT5/HINT6 G16M8, `b256-plane`) half-bits weight
 // decoders and scale/shift parameter formulas.
 //
 // Reference spec & packed decoder (`davidtai/turbonax#301`):
-//   - Formula & hex constants : `tools/quantize/formats/formula_lut.py:141-171` (`verify_f32_fma` `:106-138`)
-//       s = float((sel & 15) + b) * kScale
-//       d = fma(float(sel >> 4), 2.0f * kShift, -15.0f * kShift)
-//       q = rint(fma(h, s, d))
-//   - `b256-plane` code layout: `tools/quantize/formats/block_lut.py:345-370` (`unpack_codes_b256_plane`)
+//   - Formula & hex constants : `tools/quantize/formats/formula_lut.py:141-178` (`verify_f32_fma` `:111-141`)
+//       G16M8 (B in {3,4,5,6}):
+//         s = float((sel & 15) + b) * kScale
+//         d = fma(float(sel >> 4), 2.0f * kShift, -15.0f * kShift)
+//         q = rint(fma(h, s, d))
+//       G8M5  (B == 2, 4s x 8d, `halfbits-w2-s1792-o1536-ns4-nd8-b3-d44-abs`, `0` `-0.0` pairs):
+//         s = float((sel & 3) + 3) * kScale
+//         d = fma(float(sel >> 2), 2.0f * kShift, -7.0f * kShift)
+//         q = rint(fma(h, s, d))
+//   - `b256-plane` code layout: `tools/quantize/formats/block_lut.py:250-275, 345-415`
 //       32 * Bits bytes per 256-weight block:
+//         B=2 (64 B) : [0..63]  2-bit pair-interleaved lo (`uint`/16w = 2 G8 groups), no hi plane;
+//                      mscales split-plane 20 B/256w (4 B aligned): [0..15] 32x4b lo nibbles, [16..19] u32 LE hi bits
 //         B=3 (96 B) : [0..63]  2-bit pair-interleaved lo (`uint`/G16), [64..95]  1-bit sign hi (`ushort`/G16)
 //         B=4 (128 B): [0..127] 4-bit nibble lo (`uint2`/G16),          no hi plane (locked HINT4 v2)
 //         B=5 (160 B): [0..127] 4-bit nibble lo (`uint2`/G16),          [128..159] 1-bit sign hi (`ushort`/G16)
 //         B=6 (192 B): [0..127] 4-bit nibble lo (`uint2`/G16),          [128..191] 2-bit pair-interleaved hi (`uint`/G16)
-//   - Packed int8 output      : `tools/quantize/hint_v2.py:278-323` (`decode_packed` -> exact `int8`, so zero is `+0.0f`)
+//   - Packed int8 output      : `tools/quantize/hint_v2.py:442-490` (`decode_packed` -> exact `int8`, so zero is `+0.0f`)
 //
 // Shared across all 10 reused MoE expert cores:
 //   - Unified MoE decode/verify (`moe_unified_decode_core.qkh.hpp`, M = 1..16)
@@ -660,6 +678,25 @@ template <qs_u32 Bits>
 struct HintV2Params;
 
 template <>
+struct HintV2Params<2u> {
+    QS_STATIC_CONSTEXPR qs_u32 kBits = 2u;
+    QS_STATIC_CONSTEXPR qs_u32 kBlockBytes = 64u;
+    QS_STATIC_CONSTEXPR qs_u32 kMsBlockBytes = 20u;
+    QS_STATIC_CONSTEXPR qs_u32 kStep = 1792u;
+    QS_STATIC_CONSTEXPR qs_u32 kOffPair = 0x06000600u; // 1536 packed into 2 x u16 (subnormal-free exp in {1,3})
+    QS_STATIC_CONSTEXPR qs_u32 kBOff = 3u;
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    /// Exact FMA order matching `tools/quantize/formats/formula_lut.py:111-149` (`verify_f32_fma`: 0/128 diffs, 0 `-0.0` pairs).
+    static QS_DEVICE QS_FORCEINLINE void decode_sd(uint sel, thread float& s, thread float& d) {
+        constexpr float kScale = 0x1.77b426p+15f;
+        constexpr float kShift = 0x1.623c24p+2f;
+        s = float((sel & 3u) + kBOff) * kScale;
+        d = metal::fma(float(sel >> 2u), 2.0f * kShift, -7.0f * kShift);
+    }
+#endif
+};
+
+template <>
 struct HintV2Params<3u> {
     QS_STATIC_CONSTEXPR qs_u32 kBits = 3u;
     QS_STATIC_CONSTEXPR qs_u32 kBlockBytes = 96u;
@@ -739,11 +776,101 @@ template <qs_u32 Bits>
 struct HalfBitsPlaneDecode;
 
 template <>
+struct HalfBitsPlaneDecode<4u> {
+    typedef HintV2Params<4u> Params;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = 4u;
+    QS_STATIC_CONSTEXPR qs_u32 kBlockBytes = Params::kBlockBytes; // 128
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    struct Pack16 {
+        uint2 lo;
+    };
+    struct Pack32 {
+        uint4 lo;
+    };
+
+    static QS_DEVICE QS_FORCEINLINE Pack16 zero16() { return { uint2(0u) }; }
+
+    static QS_DEVICE QS_FORCEINLINE Pack16 load16_at_blk(const device uchar* blk_ptr, uint sub) {
+        Pack16 p;
+        p.lo = reinterpret_cast<const device uint2*>(blk_ptr)[sub];
+        return p;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE Pack16 load16(const device uchar* w_row, uint blk, uint sub) {
+        return load16_at_blk(w_row + size_t(blk) * size_t(kBlockBytes), sub);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE Pack32 load32(const device uchar* w_row, uint blk, uint chunk32) {
+        const device uchar* blk_ptr = w_row + size_t(blk) * size_t(kBlockBytes);
+        Pack32 p;
+        p.lo = reinterpret_cast<const device uint4*>(blk_ptr)[chunk32];
+        return p;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE Pack16 sub0_of(Pack32 p) { return { p.lo.xy }; }
+    static QS_DEVICE QS_FORCEINLINE Pack16 sub1_of(Pack32 p) { return { p.lo.zw }; }
+
+    static QS_DEVICE QS_FORCEINLINE void decode16_raw(
+        Pack16 p, float s, float d,
+        thread metal::float4& w0, thread metal::float4& w1,
+        thread metal::float4& w2, thread metal::float4& w3
+    ) {
+        HalfBitsDecode::decode8_scale_shift_raw(p.lo.x, s, d, w0, w1);
+        HalfBitsDecode::decode8_scale_shift_raw(p.lo.y, s, d, w2, w3);
+    }
+
+    /// Direct F32 decode without `+0.0f` canonicalization (0-ULP exact inside F32 `fma(..., acc)`
+    /// accumulators initialized to `+0.0f`, since IEEE-754 `(-0.0f) + (+0.0f) == +0.0f`).
+    static QS_DEVICE QS_FORCEINLINE void decode16_raw_sel(
+        Pack16 p, uint sel,
+        thread metal::float4& w0, thread metal::float4& w1,
+        thread metal::float4& w2, thread metal::float4& w3
+    ) {
+        float s, d;
+        Params::decode_sd(sel, s, d);
+        decode16_raw(p, s, d, w0, w1, w2, w3);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void decode16_canonical(
+        Pack16 p, uint sel,
+        thread metal::float4& w0, thread metal::float4& w1,
+        thread metal::float4& w2, thread metal::float4& w3
+    ) {
+        float s, d;
+        Params::decode_sd(sel, s, d);
+        HalfBitsDecode::decode16_scale_shift(p.lo, s, d, w0, w1, w2, w3);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void decode32_bf16_u4(
+        Pack32 p, uint sel0, uint sel1, threadgroup uint4* wdst
+    ) {
+        metal::float4 w0, w1, w2, w3;
+        decode16_canonical(sub0_of(p), sel0, w0, w1, w2, w3);
+        wdst[0] = uint4(as_type<uint2>(metal::vec<bfloat, 4>(w0)), as_type<uint2>(metal::vec<bfloat, 4>(w1)));
+        wdst[1] = uint4(as_type<uint2>(metal::vec<bfloat, 4>(w2)), as_type<uint2>(metal::vec<bfloat, 4>(w3)));
+        decode16_canonical(sub1_of(p), sel1, w0, w1, w2, w3);
+        wdst[2] = uint4(as_type<uint2>(metal::vec<bfloat, 4>(w0)), as_type<uint2>(metal::vec<bfloat, 4>(w1)));
+        wdst[3] = uint4(as_type<uint2>(metal::vec<bfloat, 4>(w2)), as_type<uint2>(metal::vec<bfloat, 4>(w3)));
+    }
+
+    static QS_DEVICE QS_FORCEINLINE uint4 unpack16_i8(Pack16 p, uint sel) {
+        float s, d;
+        Params::decode_sd(sel, s, d);
+        return HalfBitsDecode::unpack_chunk16_scale_shift_i8(p.lo, s, d);
+    }
+#endif
+};
+
+template <>
 struct HalfBitsPlaneDecode<5u> {
     typedef HintV2Params<5u> Params;
     QS_STATIC_CONSTEXPR qs_u32 kBits = 5u;
     QS_STATIC_CONSTEXPR qs_u32 kBlockBytes = Params::kBlockBytes; // 160
+    QS_STATIC_CONSTEXPR qs_u32 kMsBlockBytes = 16u;
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    static QS_DEVICE QS_FORCEINLINE uint load_tail_sel(const device uchar* ms_ptr, size_t idx16) {
+        return uint(ms_ptr[idx16]);
+    }
     struct Pack16 {
         uint2 lo;
         ushort hi;
@@ -752,9 +879,23 @@ struct HalfBitsPlaneDecode<5u> {
         uint4 lo;
         uint hi;
     };
+    typedef uint Sel16;
+    struct Sel32 {
+        uint s0;
+        uint s1;
+    };
+    typedef ushort Sel32Row;
+    typedef uint Sel32Idx;
+    typedef const device ushort* SelRow32;
+    typedef const device uchar* SelRow16;
+    struct SelCoopCtx {
+        const device uchar* ms_base;
+        size_t k_chunks16;
+        size_t chunk_off;
+    };
 
     static QS_DEVICE QS_FORCEINLINE Pack16 zero16() { return { uint2(0u), ushort(0u) }; }
-    static QS_DEVICE QS_FORCEINLINE Pack32 zero32() { return { uint4(0u), 0u }; }
+    static QS_DEVICE QS_FORCEINLINE Sel32 zero_sel32() { return { 0u, 0u }; }
 
     static QS_DEVICE QS_FORCEINLINE Pack16 load16_at_blk(const device uchar* blk_ptr, uint sub) {
         Pack16 p;
@@ -778,6 +919,43 @@ struct HalfBitsPlaneDecode<5u> {
     static QS_DEVICE QS_FORCEINLINE Pack16 sub0_of(Pack32 p) { return { p.lo.xy, ushort(p.hi & 0xFFFFu) }; }
     static QS_DEVICE QS_FORCEINLINE Pack16 sub1_of(Pack32 p) { return { p.lo.zw, ushort(p.hi >> 16u) }; }
 
+    static QS_DEVICE QS_FORCEINLINE size_t make_sel_row32_stride(uint nb) { return size_t(nb << 3u); }
+    static QS_DEVICE QS_FORCEINLINE SelRow32 make_sel_row32(const device uchar* ms_base, size_t row, size_t stride) {
+        return reinterpret_cast<const device ushort*>(ms_base) + row * stride;
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32Idx make_sel32_idx(uint blk, uint chunk32) {
+        return (blk << 3u) + chunk32;
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32Row load_sel32_row(SelRow32 ms_row, Sel32Idx idx) {
+        return ms_row[idx];
+    }
+    static QS_DEVICE QS_FORCEINLINE size_t make_sel_row16_stride(uint nb) { return size_t(nb << 4u); }
+    static QS_DEVICE QS_FORCEINLINE SelRow16 make_sel_row16(const device uchar* ms_base, size_t row, size_t stride) {
+        return ms_base + row * stride;
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel16 load_sel16_row(SelRow16 ms_row, uint blk, uint sub) {
+        return uint(ms_row[(blk << 4u) + sub]);
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32 load_sel32_blk(const device uchar* ms_base, size_t blk_idx, uint chunk32) {
+        const ushort ms16 = reinterpret_cast<const device ushort*>(ms_base)[blk_idx * 8u + size_t(chunk32)];
+        return { uint(ms16 & 0xFFu), uint(ms16 >> 8u) };
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32 load_sel32_cold_s2(const device uchar* ms_base, size_t row_my, uint sub16) {
+        const ushort ms16 = reinterpret_cast<const device ushort*>(ms_base)[row_my * 16u + size_t(sub16)];
+        return { uint(ms16 & 0xFFu), uint(ms16 >> 8u) };
+    }
+    static QS_DEVICE QS_FORCEINLINE SelCoopCtx make_sel_coop_ctx(const device uchar* ms_base, int k_dim, int blk, uint sub) {
+        return { ms_base, size_t(k_dim >> 4), size_t(blk * 16) + size_t(sub) };
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel16 load_sel16_coop(SelCoopCtx ctx, size_t row) {
+        return uint(ctx.ms_base[row * ctx.k_chunks16 + ctx.chunk_off]);
+    }
+    static QS_DEVICE QS_FORCEINLINE uint widen_sel32_row(Sel32Row s) { return uint(s); }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel0_of(Sel32 s) { return s.s0; }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel1_of(Sel32 s) { return s.s1; }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel0_wide(uint s) { return s & 0xFFu; }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel1_wide(uint s) { return s >> 8u; }
+
     /// Exact formula matching `formula_lut.py:106-138` (`verify_f32_fma`: 0/8192 diffs vs f64 `table()`).
     static QS_DEVICE QS_FORCEINLINE void decode16_raw(
         Pack16 p, float s, float d,
@@ -797,6 +975,16 @@ struct HalfBitsPlaneDecode<5u> {
         w1 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01 >> 16u))), s, d));
         w2 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h23))), s, d));
         w3 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h23 >> 16u))), s, d));
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void decode16_raw_sel(
+        Pack16 p, uint sel,
+        thread metal::float4& w0, thread metal::float4& w1,
+        thread metal::float4& w2, thread metal::float4& w3
+    ) {
+        float s, d;
+        Params::decode_sd(sel, s, d);
+        decode16_raw(p, s, d, w0, w1, w2, w3);
     }
 
     /// Strict `+0.0`-canonical 16-weight decode matching `#301` `decode_packed` integer `0` across all 36 `-0.0` pairs.
@@ -826,6 +1014,12 @@ struct HalfBitsPlaneDecode<5u> {
         wdst[3] = uint4(as_type<uint2>(metal::vec<bfloat, 4>(w2)), as_type<uint2>(metal::vec<bfloat, 4>(w3)));
     }
 
+    static QS_DEVICE QS_FORCEINLINE void decode32_bf16_u4(
+        Pack32 p, Sel32 sel, threadgroup uint4* wdst
+    ) {
+        decode32_bf16_u4(p, sel0_of(sel), sel1_of(sel), wdst);
+    }
+
     static QS_DEVICE QS_FORCEINLINE uint4 unpack16_i8(Pack16 p, uint sel) {
         float s, d;
         Params::decode_sd(sel, s, d);
@@ -846,7 +1040,11 @@ struct HalfBitsPlaneDecode<6u> {
     typedef HintV2Params<6u> Params;
     QS_STATIC_CONSTEXPR qs_u32 kBits = 6u;
     QS_STATIC_CONSTEXPR qs_u32 kBlockBytes = Params::kBlockBytes; // 192
+    QS_STATIC_CONSTEXPR qs_u32 kMsBlockBytes = 16u;
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    static QS_DEVICE QS_FORCEINLINE uint load_tail_sel(const device uchar* ms_ptr, size_t idx16) {
+        return uint(ms_ptr[idx16]);
+    }
     struct Pack16 {
         uint2 lo;
         uint hi;
@@ -855,9 +1053,23 @@ struct HalfBitsPlaneDecode<6u> {
         uint4 lo;
         uint2 hi;
     };
+    typedef uint Sel16;
+    struct Sel32 {
+        uint s0;
+        uint s1;
+    };
+    typedef ushort Sel32Row;
+    typedef uint Sel32Idx;
+    typedef const device ushort* SelRow32;
+    typedef const device uchar* SelRow16;
+    struct SelCoopCtx {
+        const device uchar* ms_base;
+        size_t k_chunks16;
+        size_t chunk_off;
+    };
 
     static QS_DEVICE QS_FORCEINLINE Pack16 zero16() { return { uint2(0u), 0u }; }
-    static QS_DEVICE QS_FORCEINLINE Pack32 zero32() { return { uint4(0u), uint2(0u) }; }
+    static QS_DEVICE QS_FORCEINLINE Sel32 zero_sel32() { return { 0u, 0u }; }
 
     static QS_DEVICE QS_FORCEINLINE Pack16 load16_at_blk(const device uchar* blk_ptr, uint sub) {
         Pack16 p;
@@ -881,6 +1093,43 @@ struct HalfBitsPlaneDecode<6u> {
     static QS_DEVICE QS_FORCEINLINE Pack16 sub0_of(Pack32 p) { return { p.lo.xy, p.hi.x }; }
     static QS_DEVICE QS_FORCEINLINE Pack16 sub1_of(Pack32 p) { return { p.lo.zw, p.hi.y }; }
 
+    static QS_DEVICE QS_FORCEINLINE size_t make_sel_row32_stride(uint nb) { return size_t(nb << 3u); }
+    static QS_DEVICE QS_FORCEINLINE SelRow32 make_sel_row32(const device uchar* ms_base, size_t row, size_t stride) {
+        return reinterpret_cast<const device ushort*>(ms_base) + row * stride;
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32Idx make_sel32_idx(uint blk, uint chunk32) {
+        return (blk << 3u) + chunk32;
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32Row load_sel32_row(SelRow32 ms_row, Sel32Idx idx) {
+        return ms_row[idx];
+    }
+    static QS_DEVICE QS_FORCEINLINE size_t make_sel_row16_stride(uint nb) { return size_t(nb << 4u); }
+    static QS_DEVICE QS_FORCEINLINE SelRow16 make_sel_row16(const device uchar* ms_base, size_t row, size_t stride) {
+        return ms_base + row * stride;
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel16 load_sel16_row(SelRow16 ms_row, uint blk, uint sub) {
+        return uint(ms_row[(blk << 4u) + sub]);
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32 load_sel32_blk(const device uchar* ms_base, size_t blk_idx, uint chunk32) {
+        const ushort ms16 = reinterpret_cast<const device ushort*>(ms_base)[blk_idx * 8u + size_t(chunk32)];
+        return { uint(ms16 & 0xFFu), uint(ms16 >> 8u) };
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32 load_sel32_cold_s2(const device uchar* ms_base, size_t row_my, uint sub16) {
+        const ushort ms16 = reinterpret_cast<const device ushort*>(ms_base)[row_my * 16u + size_t(sub16)];
+        return { uint(ms16 & 0xFFu), uint(ms16 >> 8u) };
+    }
+    static QS_DEVICE QS_FORCEINLINE SelCoopCtx make_sel_coop_ctx(const device uchar* ms_base, int k_dim, int blk, uint sub) {
+        return { ms_base, size_t(k_dim >> 4), size_t(blk * 16) + size_t(sub) };
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel16 load_sel16_coop(SelCoopCtx ctx, size_t row) {
+        return uint(ctx.ms_base[row * ctx.k_chunks16 + ctx.chunk_off]);
+    }
+    static QS_DEVICE QS_FORCEINLINE uint widen_sel32_row(Sel32Row s) { return uint(s); }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel0_of(Sel32 s) { return s.s0; }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel1_of(Sel32 s) { return s.s1; }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel0_wide(uint s) { return s & 0xFFu; }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel1_wide(uint s) { return s >> 8u; }
+
     /// Exact formula matching `formula_lut.py:106-138` (`verify_f32_fma`: 0/16384 diffs vs f64 `table()`).
     static QS_DEVICE QS_FORCEINLINE void decode16_raw(
         Pack16 p, float s, float d,
@@ -901,6 +1150,16 @@ struct HalfBitsPlaneDecode<6u> {
         w1 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01 >> 16u))), s, d));
         w2 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h23))), s, d));
         w3 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h23 >> 16u))), s, d));
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void decode16_raw_sel(
+        Pack16 p, uint sel,
+        thread metal::float4& w0, thread metal::float4& w1,
+        thread metal::float4& w2, thread metal::float4& w3
+    ) {
+        float s, d;
+        Params::decode_sd(sel, s, d);
+        decode16_raw(p, s, d, w0, w1, w2, w3);
     }
 
     /// Strict `+0.0`-canonical 16-weight decode matching `#301` `decode_packed` integer `0` across all 75 `-0.0` pairs.
@@ -930,6 +1189,12 @@ struct HalfBitsPlaneDecode<6u> {
         wdst[3] = uint4(as_type<uint2>(metal::vec<bfloat, 4>(w2)), as_type<uint2>(metal::vec<bfloat, 4>(w3)));
     }
 
+    static QS_DEVICE QS_FORCEINLINE void decode32_bf16_u4(
+        Pack32 p, Sel32 sel, threadgroup uint4* wdst
+    ) {
+        decode32_bf16_u4(p, sel0_of(sel), sel1_of(sel), wdst);
+    }
+
     static QS_DEVICE QS_FORCEINLINE uint4 unpack16_i8(Pack16 p, uint sel) {
         float s, d;
         Params::decode_sd(sel, s, d);
@@ -950,7 +1215,11 @@ struct HalfBitsPlaneDecode<3u> {
     typedef HintV2Params<3u> Params;
     QS_STATIC_CONSTEXPR qs_u32 kBits = 3u;
     QS_STATIC_CONSTEXPR qs_u32 kBlockBytes = Params::kBlockBytes; // 96
+    QS_STATIC_CONSTEXPR qs_u32 kMsBlockBytes = 16u;
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    static QS_DEVICE QS_FORCEINLINE uint load_tail_sel(const device uchar* ms_ptr, size_t idx16) {
+        return uint(ms_ptr[idx16]);
+    }
     struct Pack16 {
         uint lo;
         ushort hi;
@@ -959,9 +1228,23 @@ struct HalfBitsPlaneDecode<3u> {
         uint2 lo;
         uint hi;
     };
+    typedef uint Sel16;
+    struct Sel32 {
+        uint s0;
+        uint s1;
+    };
+    typedef ushort Sel32Row;
+    typedef uint Sel32Idx;
+    typedef const device ushort* SelRow32;
+    typedef const device uchar* SelRow16;
+    struct SelCoopCtx {
+        const device uchar* ms_base;
+        size_t k_chunks16;
+        size_t chunk_off;
+    };
 
     static QS_DEVICE QS_FORCEINLINE Pack16 zero16() { return { 0u, ushort(0u) }; }
-    static QS_DEVICE QS_FORCEINLINE Pack32 zero32() { return { uint2(0u), 0u }; }
+    static QS_DEVICE QS_FORCEINLINE Sel32 zero_sel32() { return { 0u, 0u }; }
 
     static QS_DEVICE QS_FORCEINLINE Pack16 load16_at_blk(const device uchar* blk_ptr, uint sub) {
         Pack16 p;
@@ -985,6 +1268,43 @@ struct HalfBitsPlaneDecode<3u> {
     static QS_DEVICE QS_FORCEINLINE Pack16 sub0_of(Pack32 p) { return { p.lo.x, ushort(p.hi & 0xFFFFu) }; }
     static QS_DEVICE QS_FORCEINLINE Pack16 sub1_of(Pack32 p) { return { p.lo.y, ushort(p.hi >> 16u) }; }
 
+    static QS_DEVICE QS_FORCEINLINE size_t make_sel_row32_stride(uint nb) { return size_t(nb << 3u); }
+    static QS_DEVICE QS_FORCEINLINE SelRow32 make_sel_row32(const device uchar* ms_base, size_t row, size_t stride) {
+        return reinterpret_cast<const device ushort*>(ms_base) + row * stride;
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32Idx make_sel32_idx(uint blk, uint chunk32) {
+        return (blk << 3u) + chunk32;
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32Row load_sel32_row(SelRow32 ms_row, Sel32Idx idx) {
+        return ms_row[idx];
+    }
+    static QS_DEVICE QS_FORCEINLINE size_t make_sel_row16_stride(uint nb) { return size_t(nb << 4u); }
+    static QS_DEVICE QS_FORCEINLINE SelRow16 make_sel_row16(const device uchar* ms_base, size_t row, size_t stride) {
+        return ms_base + row * stride;
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel16 load_sel16_row(SelRow16 ms_row, uint blk, uint sub) {
+        return uint(ms_row[(blk << 4u) + sub]);
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32 load_sel32_blk(const device uchar* ms_base, size_t blk_idx, uint chunk32) {
+        const ushort ms16 = reinterpret_cast<const device ushort*>(ms_base)[blk_idx * 8u + size_t(chunk32)];
+        return { uint(ms16 & 0xFFu), uint(ms16 >> 8u) };
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32 load_sel32_cold_s2(const device uchar* ms_base, size_t row_my, uint sub16) {
+        const ushort ms16 = reinterpret_cast<const device ushort*>(ms_base)[row_my * 16u + size_t(sub16)];
+        return { uint(ms16 & 0xFFu), uint(ms16 >> 8u) };
+    }
+    static QS_DEVICE QS_FORCEINLINE SelCoopCtx make_sel_coop_ctx(const device uchar* ms_base, int k_dim, int blk, uint sub) {
+        return { ms_base, size_t(k_dim >> 4), size_t(blk * 16) + size_t(sub) };
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel16 load_sel16_coop(SelCoopCtx ctx, size_t row) {
+        return uint(ctx.ms_base[row * ctx.k_chunks16 + ctx.chunk_off]);
+    }
+    static QS_DEVICE QS_FORCEINLINE uint widen_sel32_row(Sel32Row s) { return uint(s); }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel0_of(Sel32 s) { return s.s0; }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel1_of(Sel32 s) { return s.s1; }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel0_wide(uint s) { return s & 0xFFu; }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel1_wide(uint s) { return s >> 8u; }
+
     /// Exact formula matching `formula_lut.py:106-138` (`verify_f32_fma`: 0/2048 diffs vs f64 `table()`).
     static QS_DEVICE QS_FORCEINLINE void decode16_raw(
         Pack16 p, float s, float d,
@@ -1004,6 +1324,16 @@ struct HalfBitsPlaneDecode<3u> {
         w1 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01 >> 16u))), s, d));
         w2 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h23))), s, d));
         w3 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h23 >> 16u))), s, d));
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void decode16_raw_sel(
+        Pack16 p, uint sel,
+        thread metal::float4& w0, thread metal::float4& w1,
+        thread metal::float4& w2, thread metal::float4& w3
+    ) {
+        float s, d;
+        Params::decode_sd(sel, s, d);
+        decode16_raw(p, s, d, w0, w1, w2, w3);
     }
 
     /// Strict `+0.0`-canonical 16-weight decode matching `#301` `decode_packed` integer `0` across all 9 `-0.0` pairs.
@@ -1033,11 +1363,220 @@ struct HalfBitsPlaneDecode<3u> {
         wdst[3] = uint4(as_type<uint2>(metal::vec<bfloat, 4>(w2)), as_type<uint2>(metal::vec<bfloat, 4>(w3)));
     }
 
+    static QS_DEVICE QS_FORCEINLINE void decode32_bf16_u4(
+        Pack32 p, Sel32 sel, threadgroup uint4* wdst
+    ) {
+        decode32_bf16_u4(p, sel0_of(sel), sel1_of(sel), wdst);
+    }
+
     static QS_DEVICE QS_FORCEINLINE uint4 unpack16_i8(Pack16 p, uint sel) {
         float s, d;
         Params::decode_sd(sel, s, d);
         metal::float4 w0, w1, w2, w3;
         decode16_raw(p, s, d, w0, w1, w2, w3);
+        return uint4(
+            as_type<uint>(metal::char4(w0)),
+            as_type<uint>(metal::char4(w1)),
+            as_type<uint>(metal::char4(w2)),
+            as_type<uint>(metal::char4(w3))
+        );
+    }
+#endif
+};
+
+template <>
+struct HalfBitsPlaneDecode<2u> {
+    typedef HintV2Params<2u> Params;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = 2u;
+    QS_STATIC_CONSTEXPR qs_u32 kBlockBytes = Params::kBlockBytes;     // 64
+    QS_STATIC_CONSTEXPR qs_u32 kMsBlockBytes = Params::kMsBlockBytes; // 20 (4 B aligned)
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    struct Pack16 {
+        uint lo;
+    };
+    struct Pack32 {
+        uint2 lo;
+    };
+    struct Sel16 {
+        uint sel0;
+        uint sel1;
+    };
+    struct Sel32 {
+        uint packed; // bits [0..15]: 4x4-bit low nibbles; bits [16..19]: 4x1-bit high bits
+    };
+    typedef Sel32 Sel32Row;
+    struct Sel32Idx {
+        uint blk;
+        uint chunk32;
+    };
+    typedef const device uchar* SelRow32;
+    typedef const device uchar* SelRow16;
+    struct SelCoopCtx {
+        const device uchar* ms_base;
+        size_t ms_row_bytes;
+        uint blk;
+        uint sub;
+    };
+
+    static QS_DEVICE QS_FORCEINLINE Pack16 zero16() { return { 0u }; }
+    static QS_DEVICE QS_FORCEINLINE Sel32 zero_sel32() { return { 0u }; }
+    static QS_DEVICE QS_FORCEINLINE Sel16 load_tail_sel(const device uchar* ms_ptr, size_t idx16) {
+        return load_sel16_at_blk(ms_ptr + (idx16 >> 4) * size_t(kMsBlockBytes), uint(idx16 & 15u));
+    }
+
+    static QS_DEVICE QS_FORCEINLINE Pack16 load16_at_blk(const device uchar* blk_ptr, uint sub) {
+        return { reinterpret_cast<const device uint*>(blk_ptr)[sub] };
+    }
+
+    static QS_DEVICE QS_FORCEINLINE Pack16 load16(const device uchar* w_row, uint blk, uint sub) {
+        return load16_at_blk(w_row + size_t(blk) * size_t(kBlockBytes), sub);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE Pack32 load32(const device uchar* w_row, uint blk, uint chunk32) {
+        return { reinterpret_cast<const device uint2*>(w_row + size_t(blk) * size_t(kBlockBytes))[chunk32] };
+    }
+
+    static QS_DEVICE QS_FORCEINLINE Pack16 sub0_of(Pack32 p) { return { p.lo.x }; }
+    static QS_DEVICE QS_FORCEINLINE Pack16 sub1_of(Pack32 p) { return { p.lo.y }; }
+
+    /// Strictly 4-byte-aligned split-plane `20 B / 256w` selector read (`block_lut.py:372-415`):
+    /// bytes `[0..15]` = 32x4-bit low nibbles, bytes `[16..19]` = little-endian `uint32` top shift bits.
+    /// Zero `uint2`/`uint4` casts on `mscales` (odd 256-weight blocks lie at `+20 B` offsets).
+    static QS_DEVICE QS_FORCEINLINE Sel16 load_sel16_at_blk(const device uchar* ms_blk_ptr, uint sub) {
+        const uint lo_b = uint(ms_blk_ptr[sub]);
+        const uint hi32 = *reinterpret_cast<const device uint*>(ms_blk_ptr + 16u);
+        const uint hi2 = hi32 >> (sub << 1u);
+        return {
+            (lo_b & 0xFu) | ((hi2 & 1u) << 4u),
+            (lo_b >> 4u) | (((hi2 >> 1u) & 1u) << 4u)
+        };
+    }
+
+    static QS_DEVICE QS_FORCEINLINE Sel16 load_sel16(const device uchar* ms_row, uint blk, uint sub) {
+        return load_sel16_at_blk(ms_row + size_t(blk) * size_t(kMsBlockBytes), sub);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE Sel32 load_sel32_at_blk(const device uchar* ms_blk_ptr, uint chunk32) {
+        const uint lo16 = uint(reinterpret_cast<const device ushort*>(ms_blk_ptr)[chunk32]);
+        const uint hi32 = *reinterpret_cast<const device uint*>(ms_blk_ptr + 16u);
+        const uint hi4 = (hi32 >> (chunk32 << 2u)) & 0xFu;
+        return { lo16 | (hi4 << 16u) };
+    }
+
+    static QS_DEVICE QS_FORCEINLINE Sel32 load_sel32(const device uchar* ms_row, uint blk, uint chunk32) {
+        return load_sel32_at_blk(ms_row + size_t(blk) * size_t(kMsBlockBytes), chunk32);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE size_t make_sel_row32_stride(uint nb) {
+        return size_t(nb) * size_t(kMsBlockBytes);
+    }
+    static QS_DEVICE QS_FORCEINLINE SelRow32 make_sel_row32(const device uchar* ms_base, size_t row, size_t stride) {
+        return ms_base + row * stride;
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32Idx make_sel32_idx(uint blk, uint chunk32) {
+        return { blk, chunk32 };
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32Row load_sel32_row(SelRow32 ms_row, Sel32Idx idx) {
+        return load_sel32(ms_row, idx.blk, idx.chunk32);
+    }
+    static QS_DEVICE QS_FORCEINLINE size_t make_sel_row16_stride(uint nb) {
+        return size_t(nb) * size_t(kMsBlockBytes);
+    }
+    static QS_DEVICE QS_FORCEINLINE SelRow16 make_sel_row16(const device uchar* ms_base, size_t row, size_t stride) {
+        return ms_base + row * stride;
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel16 load_sel16_row(SelRow16 ms_row, uint blk, uint sub) {
+        return load_sel16(ms_row, blk, sub);
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32 load_sel32_blk(const device uchar* ms_base, size_t blk_idx, uint chunk32) {
+        return load_sel32_at_blk(ms_base + blk_idx * size_t(kMsBlockBytes), chunk32);
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel32 load_sel32_cold_s2(const device uchar* ms_base, size_t row_my, uint sub16) {
+        return load_sel32(ms_base + row_my * (2u * size_t(kMsBlockBytes)), sub16 >> 3u, sub16 & 7u);
+    }
+    static QS_DEVICE QS_FORCEINLINE SelCoopCtx make_sel_coop_ctx(const device uchar* ms_base, int k_dim, int blk, uint sub) {
+        return { ms_base, size_t(k_dim >> 8) * size_t(kMsBlockBytes), uint(blk), sub };
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel16 load_sel16_coop(SelCoopCtx ctx, size_t row) {
+        return load_sel16(ctx.ms_base + row * ctx.ms_row_bytes, ctx.blk, ctx.sub);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE Sel32 widen_sel32_row(Sel32Row s) { return s; }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel0_of(Sel32 s) {
+        return {
+            (s.packed & 0xFu) | ((s.packed >> 12u) & 0x10u),
+            ((s.packed >> 4u) & 0xFu) | ((s.packed >> 13u) & 0x10u)
+        };
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel1_of(Sel32 s) {
+        return {
+            ((s.packed >> 8u) & 0xFu) | ((s.packed >> 14u) & 0x10u),
+            ((s.packed >> 12u) & 0xFu) | ((s.packed >> 15u) & 0x10u)
+        };
+    }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel0_wide(Sel32 s) { return sel0_of(s); }
+    static QS_DEVICE QS_FORCEINLINE Sel16 sel1_wide(Sel32 s) { return sel1_of(s); }
+
+    static QS_DEVICE QS_FORCEINLINE float pick4(metal::float4 t, uint c) {
+        const float lo = ((c & 1u) != 0u) ? t.y : t.x;
+        const float hi = ((c & 1u) != 0u) ? t.w : t.z;
+        return ((c & 2u) != 0u) ? hi : lo;
+    }
+
+    /// Zero-LUT factored formula matching `formula_lut.py:111-149` (`HINT2V2_TABLE`, 0/128 diffs,
+    /// 0 `-0.0` pairs): evaluates the 4 levels once per 8-weight group via `rint(fma(kH4, s, d))`,
+    /// halving FMAs/rints and eliminating all half-bit packing/unpacking with zero LUT memory.
+    static QS_DEVICE QS_FORCEINLINE void decode16_raw(
+        Pack16 p, Sel16 sel,
+        thread metal::float4& w0, thread metal::float4& w1,
+        thread metal::float4& w2, thread metal::float4& w3
+    ) {
+        constexpr metal::float4 kH4 = metal::float4(
+            0x1.800000p-14f, 0x1.400000p-12f, -0x1.800000p-14f, -0x1.400000p-12f
+        );
+        float s0, d0, s1, d1;
+        Params::decode_sd(sel.sel0, s0, d0);
+        Params::decode_sd(sel.sel1, s1, d1);
+        const metal::float4 t0 = metal::rint(metal::fma(kH4, s0, d0));
+        const metal::float4 t1 = metal::rint(metal::fma(kH4, s1, d1));
+        const uint v = p.lo;
+        w0 = metal::float4(pick4(t0, v), pick4(t0, v >> 2u), pick4(t0, v >> 4u), pick4(t0, v >> 6u));
+        w1 = metal::float4(pick4(t0, v >> 16u), pick4(t0, v >> 18u), pick4(t0, v >> 20u), pick4(t0, v >> 22u));
+        w2 = metal::float4(pick4(t1, v >> 8u), pick4(t1, v >> 10u), pick4(t1, v >> 12u), pick4(t1, v >> 14u));
+        w3 = metal::float4(pick4(t1, v >> 24u), pick4(t1, v >> 26u), pick4(t1, v >> 28u), pick4(t1, v >> 30u));
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void decode16_raw_sel(
+        Pack16 p, Sel16 sel,
+        thread metal::float4& w0, thread metal::float4& w1,
+        thread metal::float4& w2, thread metal::float4& w3
+    ) {
+        decode16_raw(p, sel, w0, w1, w2, w3);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void decode16_canonical(
+        Pack16 p, Sel16 sel,
+        thread metal::float4& w0, thread metal::float4& w1,
+        thread metal::float4& w2, thread metal::float4& w3
+    ) {
+        decode16_raw(p, sel, w0, w1, w2, w3);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void decode32_bf16_u4(
+        Pack32 p, Sel32 sel, threadgroup uint4* wdst
+    ) {
+        metal::float4 w0, w1, w2, w3;
+        decode16_raw(sub0_of(p), sel0_of(sel), w0, w1, w2, w3);
+        wdst[0] = uint4(as_type<uint2>(metal::vec<bfloat, 4>(w0)), as_type<uint2>(metal::vec<bfloat, 4>(w1)));
+        wdst[1] = uint4(as_type<uint2>(metal::vec<bfloat, 4>(w2)), as_type<uint2>(metal::vec<bfloat, 4>(w3)));
+        decode16_raw(sub1_of(p), sel1_of(sel), w0, w1, w2, w3);
+        wdst[2] = uint4(as_type<uint2>(metal::vec<bfloat, 4>(w0)), as_type<uint2>(metal::vec<bfloat, 4>(w1)));
+        wdst[3] = uint4(as_type<uint2>(metal::vec<bfloat, 4>(w2)), as_type<uint2>(metal::vec<bfloat, 4>(w3)));
+    }
+
+    static QS_DEVICE QS_FORCEINLINE uint4 unpack16_i8(Pack16 p, Sel16 sel) {
+        metal::float4 w0, w1, w2, w3;
+        decode16_raw(p, sel, w0, w1, w2, w3);
         return uint4(
             as_type<uint>(metal::char4(w0)),
             as_type<uint>(metal::char4(w1)),
@@ -1136,6 +1675,22 @@ struct CommonMath {
         x3 = metal::float4(as_type<metal::vec<bfloat, 4>>(u1.zw));
     }
 
+    static QS_DEVICE QS_FORCEINLINE void load_x16_bf16(
+        const threadgroup bfloat* xp,
+        thread metal::float4& x0,
+        thread metal::float4& x1,
+        thread metal::float4& x2,
+        thread metal::float4& x3
+    ) {
+        const threadgroup uint4* xu = reinterpret_cast<const threadgroup uint4*>(xp);
+        const uint4 u0 = xu[0];
+        const uint4 u1 = xu[1];
+        x0 = metal::float4(as_type<metal::vec<bfloat, 4>>(u0.xy));
+        x1 = metal::float4(as_type<metal::vec<bfloat, 4>>(u0.zw));
+        x2 = metal::float4(as_type<metal::vec<bfloat, 4>>(u1.xy));
+        x3 = metal::float4(as_type<metal::vec<bfloat, 4>>(u1.zw));
+    }
+
     static QS_DEVICE QS_FORCEINLINE float dot16_i8_u4(
         uint4 w4,
         metal::float4 x0,
@@ -1213,8 +1768,9 @@ struct CommonMath {
         return h4_s1_dot16_wregs_f32(w0, w1, w2, w3, x0, x1, x2, x3);
     }
 
+    template <typename ActPtr>
     static QS_DEVICE QS_FORCEINLINE float h4_s2_dot16(
-        const device bfloat* x,
+        ActPtr x,
         metal::float4 w0,
         metal::float4 w1,
         metal::float4 w2,
@@ -1531,8 +2087,9 @@ struct Hint4TableLevels {
     ) {
         return ::qs_moeu_detail::CommonMath::h4_s1_dot16_tg_f32_regs(pw, m64, sub, lut_tg, x0, x1, x2, x3);
     }
+    template <typename ActPtr>
     static QS_DEVICE QS_FORCEINLINE float dot16_s2(
-        const device bfloat* act_row, uint k0, uint2 pw, ulong m64, uint sub, const threadgroup float* lut_tg
+        ActPtr act_row, uint k0, uint2 pw, ulong m64, uint sub, const threadgroup float* lut_tg
     ) {
         metal::float4 w0, w1, w2, w3;
         ::qs_moeu_detail::CommonMath::decode_h4_tg_16(pw, m64, sub, lut_tg, w0, w1, w2, w3);
@@ -1558,8 +2115,9 @@ struct Hint4HalfBitsS16D16Levels {
         HalfBitsDecode::decode8_scale_shift_raw(pw.y, s, d, w2, w3);
         return ::qs_moeu_detail::CommonMath::h4_s1_dot16_wregs_f32(w0, w1, w2, w3, x0, x1, x2, x3);
     }
+    template <typename ActPtr>
     static QS_DEVICE QS_FORCEINLINE float dot16_s2(
-        const device bfloat* act_row, uint k0, uint2 pw, uchar sel, uint, const threadgroup float*
+        ActPtr act_row, uint k0, uint2 pw, uchar sel, uint, const threadgroup float*
     ) {
         float s, d;
         Hint4v2S16D16Params::decode_sd(uint(sel), s, d);
@@ -1571,8 +2129,9 @@ struct Hint4HalfBitsS16D16Levels {
 #endif
 };
 
-/// `HintV2PlaneLevels<Bits>`: width-parameterized HINT v2 (`b256-plane`, `16s x 16d`) for `Bits` in `{3, 5, 6}`.
-/// Uses `+0.0`-canonical decode (`HalfBitsPlaneDecode<Bits>::decode16_canonical`) matching `#301` `decode_packed`.
+/// `HintV2PlaneLevels<Bits>`: width-parameterized HINT v2 (`b256-plane`) for `Bits` in `{2, 3, 5, 6}`.
+/// Uses `Plane::Sel16` and `Plane::decode16_canonical` (`+0.0`-canonical for widths with `-0.0` pairs;
+/// zero-overhead direct alias for HINT2 which has 0 `-0.0` pairs) matching `#301` `decode_packed`.
 template <qs_u32 Bits>
 struct HintV2PlaneLevels {
     typedef HalfBitsPlaneDecode<Bits> Plane;
@@ -1581,25 +2140,26 @@ struct HintV2PlaneLevels {
     QS_STATIC_CONSTEXPR qs_u32 kBits = Bits;
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     static QS_DEVICE QS_FORCEINLINE float dot16_s1(
-        typename Plane::Pack16 pw, uint sel, uint, const threadgroup float*,
+        typename Plane::Pack16 pw, typename Plane::Sel16 sel, uint, const threadgroup float*,
         metal::float4 x0, metal::float4 x1, metal::float4 x2, metal::float4 x3
     ) {
         metal::float4 w0, w1, w2, w3;
-        Plane::decode16_canonical(pw, sel, w0, w1, w2, w3);
+        Plane::decode16_raw_sel(pw, sel, w0, w1, w2, w3);
         return ::qs_moeu_detail::CommonMath::h4_s1_dot16_wregs_f32(w0, w1, w2, w3, x0, x1, x2, x3);
     }
+    template <typename ActPtr>
     static QS_DEVICE QS_FORCEINLINE float dot16_s2(
-        const device bfloat* act_row, uint k0, typename Plane::Pack16 pw, uchar sel, uint, const threadgroup float*
+        ActPtr act_row, uint k0, typename Plane::Pack16 pw, typename Plane::Sel16 sel, uint, const threadgroup float*
     ) {
         metal::float4 w0, w1, w2, w3;
-        Plane::decode16_canonical(pw, uint(sel), w0, w1, w2, w3);
+        Plane::decode16_raw_sel(pw, sel, w0, w1, w2, w3);
         return ::qs_moeu_detail::CommonMath::h4_s2_dot16(act_row + k0, w0, w1, w2, w3);
     }
 #endif
 };
 
 /// HINT4 G16 packed 4-bit routed expert decoder (`[E, N, K/2] u8`, `[E, N, NB] u64` or `[E, N, K/16] u8`, `[E, N, NB] f32`),
-/// one shared loop for all level sources (parameterized on `LevelsT::kBits` for `b256-plane` widths `{3, 4, 5, 6}`).
+/// one shared loop for all level sources (parameterized on `LevelsT::kBits` for `b256-plane` widths `{2, 3, 4, 5, 6}`).
 template <typename LevelsT>
 struct MoeHint4G16Decoder {
     using Levels = LevelsT;
@@ -1625,8 +2185,7 @@ struct MoeHint4G16Decoder {
         const threadgroup float* lut_tg,
         uint lane,
         thread float& out_g,
-        thread float& out_u,
-        bool no_prefetch = false
+        thread float& out_u
     ) {
         if constexpr (LevelsT::kBits == 4u) {
         typedef typename ::qs_moeu_detail::Hint4MsTypes<LevelsT::kMs8Bit>::s1_t MsS1T;
@@ -1650,9 +2209,9 @@ struct MoeHint4G16Decoder {
         const uint sub0 = chunk32 << 1u;
         const uint sub1 = sub0 + 1u;
 
-        if (LevelsT::kMs8Bit && no_prefetch) {
-            // Non-prefetch `g0 += 4` loop for `s16d16` verify (`M = 2..16`, `c4` TG=(32,4,1)):
-            // frees software-prefetch registers across K=2048 while preserving exact 0-ULP order.
+        if constexpr (LevelsT::kMs8Bit) {
+            // Non-prefetch `g0 += 4` loop for `s16d16` (`M = 1..16`, `c2` and `c4`):
+            // wins in the whole-layer judge (`turbonax-judge-moe-s1-noprefetch-r2`) while preserving exact 0-ULP order.
             float acc_g = 0.0f;
             float acc_u = 0.0f;
             for (uint g0 = 0u; g0 < nb; g0 += 4u) {
@@ -1682,12 +2241,11 @@ struct MoeHint4G16Decoder {
             out_g = metal::simd_sum(acc_g);
             out_u = metal::simd_sum(acc_u);
         } else {
-            // Exact software double-buffered prefetch matching `Hint4lMoeDecodeS1SharedFastCore`.
+            // Exact software double-buffered prefetch matching `Hint4lMoeDecodeS1SharedFastCore` (`kMs8Bit == false`).
             uint4 pwg_cur = *reinterpret_cast<const device uint4*>(wg_row + w_lane_off);
             uint4 pwu_cur = *reinterpret_cast<const device uint4*>(wu_row + w_lane_off);
-            const uint ms_init = LevelsT::kMs8Bit ? ((blk4 << 3u) + chunk32) : blk4;
-            MsS1T msg_cur = msg[ms_init];
-            MsS1T msu_cur = msu[ms_init];
+            MsS1T msg_cur = msg[blk4];
+            MsS1T msu_cur = msu[blk4];
             float wsg_cur = wsg[blk4];
             float wsu_cur = wsu[blk4];
 
@@ -1704,11 +2262,10 @@ struct MoeHint4G16Decoder {
                 if (g0_nxt < nb) {
                     const uint g_nxt = g0_nxt + blk4;
                     const uint w_nxt = (g0_nxt << 7u) + w_lane_off;
-                    const uint ms_nxt = LevelsT::kMs8Bit ? ((g_nxt << 3u) + chunk32) : g_nxt;
                     pwg_nxt = *reinterpret_cast<const device uint4*>(wg_row + w_nxt);
                     pwu_nxt = *reinterpret_cast<const device uint4*>(wu_row + w_nxt);
-                    msg_nxt = msg[ms_nxt];
-                    msu_nxt = msu[ms_nxt];
+                    msg_nxt = msg[g_nxt];
+                    msu_nxt = msu[g_nxt];
                     wsg_nxt = wsg[g_nxt];
                     wsu_nxt = wsu[g_nxt];
                 }
@@ -1716,24 +2273,12 @@ struct MoeHint4G16Decoder {
                 const device bfloat* xp = x_row + (g0 << 8u) + x_lane_off;
                 metal::float4 x0, x1, x2, x3;
                 ::qs_moeu_detail::CommonMath::load_x16_bf16(xp, x0, x1, x2, x3);
-                float dg0, du0;
-                if constexpr (LevelsT::kMs8Bit) {
-                    dg0 = LevelsT::dot16_s1(pwg_cur.xy, uint(msg_cur & 0xFFu), sub0, lut_tg, x0, x1, x2, x3);
-                    du0 = LevelsT::dot16_s1(pwu_cur.xy, uint(msu_cur & 0xFFu), sub0, lut_tg, x0, x1, x2, x3);
-                } else {
-                    dg0 = LevelsT::dot16_s1(pwg_cur.xy, msg_cur, sub0, lut_tg, x0, x1, x2, x3);
-                    du0 = LevelsT::dot16_s1(pwu_cur.xy, msu_cur, sub0, lut_tg, x0, x1, x2, x3);
-                }
+                const float dg0 = LevelsT::dot16_s1(pwg_cur.xy, msg_cur, sub0, lut_tg, x0, x1, x2, x3);
+                const float du0 = LevelsT::dot16_s1(pwu_cur.xy, msu_cur, sub0, lut_tg, x0, x1, x2, x3);
 
                 ::qs_moeu_detail::CommonMath::load_x16_bf16(xp + 16u, x0, x1, x2, x3);
-                float dg1, du1;
-                if constexpr (LevelsT::kMs8Bit) {
-                    dg1 = LevelsT::dot16_s1(pwg_cur.zw, uint(msg_cur >> 8u), sub1, lut_tg, x0, x1, x2, x3);
-                    du1 = LevelsT::dot16_s1(pwu_cur.zw, uint(msu_cur >> 8u), sub1, lut_tg, x0, x1, x2, x3);
-                } else {
-                    dg1 = LevelsT::dot16_s1(pwg_cur.zw, msg_cur, sub1, lut_tg, x0, x1, x2, x3);
-                    du1 = LevelsT::dot16_s1(pwu_cur.zw, msu_cur, sub1, lut_tg, x0, x1, x2, x3);
-                }
+                const float dg1 = LevelsT::dot16_s1(pwg_cur.zw, msg_cur, sub1, lut_tg, x0, x1, x2, x3);
+                const float du1 = LevelsT::dot16_s1(pwu_cur.zw, msu_cur, sub1, lut_tg, x0, x1, x2, x3);
 
                 acc_g = metal::fma(dg0 + dg1, wsg_cur, acc_g);
                 acc_u = metal::fma(du0 + du1, wsu_cur, acc_u);
@@ -1751,6 +2296,8 @@ struct MoeHint4G16Decoder {
         } else {
             typedef typename LevelsT::Plane Plane;
             typedef typename Plane::Pack32 Pack32;
+            typedef typename Plane::Sel32Row Sel32Row;
+            typedef typename Plane::SelRow32 SelRow32;
             const uint nb = k_dim >> 8u;
             const uint n_tot = inter << 1u;
             const size_t k_row_bytes = size_t(nb) * size_t(Plane::kBlockBytes);
@@ -1758,9 +2305,10 @@ struct MoeHint4G16Decoder {
             const size_t row_u = row_g + size_t(inter);
             const device uchar* wg_row = reinterpret_cast<const device uchar*>(b.qs__op_w_q) + row_g * k_row_bytes;
             const device uchar* wu_row = reinterpret_cast<const device uchar*>(b.qs__op_w_q) + row_u * k_row_bytes;
-            const size_t ms_stride = size_t(nb << 3u);
-            const device ushort* msg = reinterpret_cast<const device ushort*>(b.qs__op_w_ms) + row_g * ms_stride;
-            const device ushort* msu = reinterpret_cast<const device ushort*>(b.qs__op_w_ms) + row_u * ms_stride;
+            const size_t ms_row_stride = Plane::make_sel_row32_stride(nb);
+            const device uchar* ms_base = reinterpret_cast<const device uchar*>(b.qs__op_w_ms);
+            const SelRow32 msg_row = Plane::make_sel_row32(ms_base, row_g, ms_row_stride);
+            const SelRow32 msu_row = Plane::make_sel_row32(ms_base, row_u, ms_row_stride);
             const device float* wsg = reinterpret_cast<const device float*>(b.qs__op_w_s) + row_g * size_t(nb);
             const device float* wsu = reinterpret_cast<const device float*>(b.qs__op_w_s) + row_u * size_t(nb);
 
@@ -1770,98 +2318,46 @@ struct MoeHint4G16Decoder {
             const uint sub0 = chunk32 << 1u;
             const uint sub1 = sub0 + 1u;
 
-            if (no_prefetch) {
-                float acc_g = 0.0f;
-                float acc_u = 0.0f;
-                for (uint g0 = 0u; g0 < nb; g0 += 4u) {
-                    const uint g = g0 + blk4;
-                    const uint ms_off = (g << 3u) + chunk32;
-                    const Pack32 pwg_cur = Plane::load32(wg_row, g, chunk32);
-                    const Pack32 pwu_cur = Plane::load32(wu_row, g, chunk32);
-                    const ushort msg_cur = msg[ms_off];
-                    const ushort msu_cur = msu[ms_off];
-                    const float wsg_cur = wsg[g];
-                    const float wsu_cur = wsu[g];
+            float acc_g = 0.0f;
+            float acc_u = 0.0f;
+            for (uint g0 = 0u; g0 < nb; g0 += 4u) {
+                const uint g = g0 + blk4;
+                const typename Plane::Sel32Idx ms_off = Plane::make_sel32_idx(g, chunk32);
+                const Pack32 pwg_cur = Plane::load32(wg_row, g, chunk32);
+                const Pack32 pwu_cur = Plane::load32(wu_row, g, chunk32);
+                const Sel32Row msg_cur = Plane::load_sel32_row(msg_row, ms_off);
+                const Sel32Row msu_cur = Plane::load_sel32_row(msu_row, ms_off);
+                const float wsg_cur = wsg[g];
+                const float wsu_cur = wsu[g];
 
-                    const device bfloat* xp = x_row + (g0 << 8u) + x_lane_off;
-                    metal::float4 x0, x1, x2, x3;
-                    ::qs_moeu_detail::CommonMath::load_x16_bf16(xp, x0, x1, x2, x3);
-                    const float dg0 = LevelsT::dot16_s1(Plane::sub0_of(pwg_cur), uint(msg_cur & 0xFFu), sub0, lut_tg, x0, x1, x2, x3);
-                    const float du0 = LevelsT::dot16_s1(Plane::sub0_of(pwu_cur), uint(msu_cur & 0xFFu), sub0, lut_tg, x0, x1, x2, x3);
+                const device bfloat* xp = x_row + (g0 << 8u) + x_lane_off;
+                metal::float4 x0, x1, x2, x3;
+                ::qs_moeu_detail::CommonMath::load_x16_bf16(xp, x0, x1, x2, x3);
+                const auto msg_w = Plane::widen_sel32_row(msg_cur);
+                const float dg0 = LevelsT::dot16_s1(Plane::sub0_of(pwg_cur), Plane::sel0_wide(msg_w), sub0, lut_tg, x0, x1, x2, x3);
+                const auto msu_w = Plane::widen_sel32_row(msu_cur);
+                const float du0 = LevelsT::dot16_s1(Plane::sub0_of(pwu_cur), Plane::sel0_wide(msu_w), sub0, lut_tg, x0, x1, x2, x3);
 
-                    ::qs_moeu_detail::CommonMath::load_x16_bf16(xp + 16u, x0, x1, x2, x3);
-                    const float dg1 = LevelsT::dot16_s1(Plane::sub1_of(pwg_cur), uint(msg_cur >> 8u), sub1, lut_tg, x0, x1, x2, x3);
-                    const float du1 = LevelsT::dot16_s1(Plane::sub1_of(pwu_cur), uint(msu_cur >> 8u), sub1, lut_tg, x0, x1, x2, x3);
+                ::qs_moeu_detail::CommonMath::load_x16_bf16(xp + 16u, x0, x1, x2, x3);
+                const float dg1 = LevelsT::dot16_s1(Plane::sub1_of(pwg_cur), Plane::sel1_wide(msg_w), sub1, lut_tg, x0, x1, x2, x3);
+                const float du1 = LevelsT::dot16_s1(Plane::sub1_of(pwu_cur), Plane::sel1_wide(msu_w), sub1, lut_tg, x0, x1, x2, x3);
 
-                    acc_g = metal::fma(dg0 + dg1, wsg_cur, acc_g);
-                    acc_u = metal::fma(du0 + du1, wsu_cur, acc_u);
-                }
-                out_g = metal::simd_sum(acc_g);
-                out_u = metal::simd_sum(acc_u);
-            } else {
-                Pack32 pwg_cur = Plane::load32(wg_row, blk4, chunk32);
-                Pack32 pwu_cur = Plane::load32(wu_row, blk4, chunk32);
-                const uint ms_init = (blk4 << 3u) + chunk32;
-                ushort msg_cur = msg[ms_init];
-                ushort msu_cur = msu[ms_init];
-                float wsg_cur = wsg[blk4];
-                float wsu_cur = wsu[blk4];
-
-                float acc_g = 0.0f;
-                float acc_u = 0.0f;
-                for (uint g0 = 0u; g0 < nb; g0 += 4u) {
-                    Pack32 pwg_nxt = Plane::zero32();
-                    Pack32 pwu_nxt = Plane::zero32();
-                    ushort msg_nxt = 0u;
-                    ushort msu_nxt = 0u;
-                    float wsg_nxt = 0.0f;
-                    float wsu_nxt = 0.0f;
-                    const uint g0_nxt = g0 + 4u;
-                    if (g0_nxt < nb) {
-                        const uint g_nxt = g0_nxt + blk4;
-                        const uint ms_nxt = (g_nxt << 3u) + chunk32;
-                        pwg_nxt = Plane::load32(wg_row, g_nxt, chunk32);
-                        pwu_nxt = Plane::load32(wu_row, g_nxt, chunk32);
-                        msg_nxt = msg[ms_nxt];
-                        msu_nxt = msu[ms_nxt];
-                        wsg_nxt = wsg[g_nxt];
-                        wsu_nxt = wsu[g_nxt];
-                    }
-
-                    const device bfloat* xp = x_row + (g0 << 8u) + x_lane_off;
-                    metal::float4 x0, x1, x2, x3;
-                    ::qs_moeu_detail::CommonMath::load_x16_bf16(xp, x0, x1, x2, x3);
-                    const float dg0 = LevelsT::dot16_s1(Plane::sub0_of(pwg_cur), uint(msg_cur & 0xFFu), sub0, lut_tg, x0, x1, x2, x3);
-                    const float du0 = LevelsT::dot16_s1(Plane::sub0_of(pwu_cur), uint(msu_cur & 0xFFu), sub0, lut_tg, x0, x1, x2, x3);
-
-                    ::qs_moeu_detail::CommonMath::load_x16_bf16(xp + 16u, x0, x1, x2, x3);
-                    const float dg1 = LevelsT::dot16_s1(Plane::sub1_of(pwg_cur), uint(msg_cur >> 8u), sub1, lut_tg, x0, x1, x2, x3);
-                    const float du1 = LevelsT::dot16_s1(Plane::sub1_of(pwu_cur), uint(msu_cur >> 8u), sub1, lut_tg, x0, x1, x2, x3);
-
-                    acc_g = metal::fma(dg0 + dg1, wsg_cur, acc_g);
-                    acc_u = metal::fma(du0 + du1, wsu_cur, acc_u);
-
-                    pwg_cur = pwg_nxt;
-                    pwu_cur = pwu_nxt;
-                    msg_cur = msg_nxt;
-                    msu_cur = msu_nxt;
-                    wsg_cur = wsg_nxt;
-                    wsu_cur = wsu_nxt;
-                }
-                out_g = metal::simd_sum(acc_g);
-                out_u = metal::simd_sum(acc_u);
+                acc_g = metal::fma(dg0 + dg1, wsg_cur, acc_g);
+                acc_u = metal::fma(du0 + du1, wsu_cur, acc_u);
             }
+            out_g = metal::simd_sum(acc_g);
+            out_u = metal::simd_sum(acc_u);
         }
     }
 
-    template <typename Bindings>
+    template <typename Bindings, typename ActPtr>
     static QS_DEVICE QS_FORCEINLINE float s2_routed_lane_acc(
         QS_CONST_REF(Bindings) b,
         uint exp_id,
         uint col,
         uint h_dim,
         uint inter,
-        const device bfloat* act_row,
+        ActPtr act_row,
         const threadgroup float* lut_tg,
         uint half_sg,
         uint sub
@@ -1901,14 +2397,15 @@ struct MoeHint4G16Decoder {
             const uint nb = inter >> 8u;
             const size_t row = size_t(exp_id) * size_t(h_dim) + size_t(col);
             const device uchar* w_row = reinterpret_cast<const device uchar*>(b.qs__op_w_q) + row * (size_t(nb) * size_t(Plane::kBlockBytes));
-            const device uchar* ms_row = reinterpret_cast<const device uchar*>(b.qs__op_w_ms) + row * size_t(nb << 4u);
+            const size_t ms_row_stride = Plane::make_sel_row16_stride(nb);
+            const typename Plane::SelRow16 ms_row = Plane::make_sel_row16(reinterpret_cast<const device uchar*>(b.qs__op_w_ms), row, ms_row_stride);
             const device float* ws_row = reinterpret_cast<const device float*>(b.qs__op_w_s) + row * size_t(nb);
             if (nb == 2u) {
                 const uint k0 = (half_sg << 8u) + (sub << 4u);
                 const typename Plane::Pack16 pw = Plane::load16(w_row, half_sg, sub);
-                const uchar ms_val = ms_row[(half_sg << 4u) + sub];
+                const typename Plane::Sel16 sel = Plane::load_sel16_row(ms_row, half_sg, sub);
                 return metal::fma(
-                    LevelsT::dot16_s2(act_row, k0, pw, ms_val, sub, lut_tg),
+                    LevelsT::dot16_s2(act_row, k0, pw, sel, sub, lut_tg),
                     ws_row[half_sg],
                     0.0f
                 );
@@ -1917,9 +2414,9 @@ struct MoeHint4G16Decoder {
             for (uint g = half_sg; g < nb; g += 2u) {
                 const uint k0 = (g << 8u) + (sub << 4u);
                 const typename Plane::Pack16 pw = Plane::load16(w_row, g, sub);
-                const uchar ms_val = ms_row[(g << 4u) + sub];
+                const typename Plane::Sel16 sel = Plane::load_sel16_row(ms_row, g, sub);
                 expert_acc = metal::fma(
-                    LevelsT::dot16_s2(act_row, k0, pw, ms_val, sub, lut_tg),
+                    LevelsT::dot16_s2(act_row, k0, pw, sel, sub, lut_tg),
                     ws_row[g],
                     expert_acc
                 );
@@ -1937,6 +2434,7 @@ struct NAME { \
     typedef LEVELS Levels; \
     QS_STATIC_CONSTEXPR qs_u32 kPack = Impl::kPack; \
     QS_STATIC_CONSTEXPR QsReductionOrder kReductionOrder = Impl::kReductionOrder; \
+    QS_STATIC_CONSTEXPR bool kFuseMidFwht = false; \
     QS_STATIC_CONSTEXPR qs_u32 kDecodeS1SmemBytes = Impl::kDecodeS1SmemBytes; \
     QS_STATIC_CONSTEXPR qs_u32 kDecodeS2SmemBytes = Impl::kDecodeS2SmemBytes; \
     template <typename CtxT> \
@@ -1944,9 +2442,23 @@ struct NAME { \
 };
 
 QS_DEFINE_HINT4_DECODER(MoeHint4lDecoder, Hint4TableLevels)
+QS_DEFINE_HINT4_DECODER(MoeHint2v2G8M5Decoder, HintV2PlaneLevels<2u>)
 QS_DEFINE_HINT4_DECODER(MoeHint4v2S16D16Decoder, Hint4HalfBitsS16D16Levels)
 QS_DEFINE_HINT4_DECODER(MoeHint5v2S16D16Decoder, HintV2PlaneLevels<5u>)
 QS_DEFINE_HINT4_DECODER(MoeHint6v2S16D16Decoder, HintV2PlaneLevels<6u>)
+QS_DEFINE_HINT4_DECODER(MoeHint3v2S16D16Decoder, HintV2PlaneLevels<3u>)
+
+struct MoeHint4v2S16D16MidFusedDecoder {
+    typedef MoeHint4G16Decoder<Hint4HalfBitsS16D16Levels> Impl;
+    typedef Hint4HalfBitsS16D16Levels Levels;
+    QS_STATIC_CONSTEXPR qs_u32 kPack = Impl::kPack;
+    QS_STATIC_CONSTEXPR QsReductionOrder kReductionOrder = Impl::kReductionOrder;
+    QS_STATIC_CONSTEXPR bool kFuseMidFwht = true;
+    QS_STATIC_CONSTEXPR qs_u32 kDecodeS1SmemBytes = 0u;
+    QS_STATIC_CONSTEXPR qs_u32 kDecodeS2SmemBytes = 64u + 9216u;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
+};
 
 /// oQ4e Affine Q4-G64 Routed Expert Decoder (`[E, N, K/8] u32`, `[E, N, K/64] bf16` scales & biases).
 struct MoeAffineQ4G64Decoder {
@@ -2262,13 +2774,13 @@ struct MoeHint4lSharedI8Decoder {
         out_u = metal::simd_sum(acc_u);
     }
 
-    template <typename Bindings>
+    template <typename Bindings, typename ActPtr>
     static QS_DEVICE QS_FORCEINLINE float s2_shared_tot(
         QS_CONST_REF(Bindings) b,
         uint col,
         uint h_dim,
         uint ns,
-        const device bfloat* act_row,
+        ActPtr act_row,
         uint half_sg,
         uint sub
     ) {
@@ -2302,6 +2814,197 @@ struct MoeHint4lSharedI8Decoder {
     }
 #endif
 };
+
+/// HINTv2 (`b256-plane`, row-major `[N, K/16]` `u8` `m_scales`, block-major `[K/256, N]` `f32` `w_s`)
+/// inline Shared Expert Decoder for `Bits` in `{4, 5, 6}`. Mirrors `MoeHint4lSharedI8Decoder`'s
+/// exact 32-lane double-buffered loop and `simd_sum` order with `decode16_canonical` (`+0.0f` under
+/// `.mlx_safe`) for 0-ULP bit-for-bit equality against `MoeHint4lSharedI8Decoder` fed `#301`-decoded `int8`.
+template <qs_u32 Bits>
+struct MoeHintV2SharedDecoderBase {
+    typedef HalfBitsPlaneDecode<Bits> Plane;
+    QS_STATIC_CONSTEXPR qs_u32 kPack = ::qs_moeu_detail::kPackHint4l;
+    QS_STATIC_CONSTEXPR QsReductionOrder kReductionOrder = QsReductionOrder::kHint4lSharedI8SimdSum;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) {
+        (void)ctx;
+        return v;
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void s1_gate_up_1tok(
+        QS_CONST_REF(Bindings) b,
+        uint col,
+        uint ns,
+        uint k_dim,
+        const device bfloat* x_row,
+        uint lane,
+        thread float& out_g,
+        thread float& out_u
+    ) {
+        const uint nb = k_dim >> 8u;
+        const uint n_tot = ns << 1u;
+        const uint half_sg = lane >> 4u;
+        const uint sub = lane & 15u;
+        const size_t row_w_stride = size_t(nb) * size_t(Plane::kBlockBytes);
+        const size_t row_ms_stride = size_t(nb << 4u);
+
+        const device uchar* w_base = reinterpret_cast<const device uchar*>(b.qs__op_w_sgu);
+        const device uchar* ms_base = reinterpret_cast<const device uchar*>(b.qs__op_ms_sgu);
+        const device float* s_base = reinterpret_cast<const device float*>(b.qs__op_ws_sgu);
+        const device uchar* wg_row = w_base + size_t(col) * row_w_stride;
+        const device uchar* wu_row = wg_row + size_t(ns) * row_w_stride;
+        const device uchar* msg_row = ms_base + size_t(col) * row_ms_stride;
+        const device uchar* msu_row = msg_row + size_t(ns) * row_ms_stride;
+        const device float* sg_col = s_base + size_t(col);
+        const device float* su_col = sg_col + size_t(ns);
+
+        typename Plane::Pack16 wg_cur = Plane::load16(wg_row, half_sg, sub);
+        typename Plane::Pack16 wu_cur = Plane::load16(wu_row, half_sg, sub);
+        const uint ms_init = (half_sg << 4u) + sub;
+        uchar msg_cur = msg_row[ms_init];
+        uchar msu_cur = msu_row[ms_init];
+        float wsg_cur = sg_col[half_sg * n_tot];
+        float wsu_cur = su_col[half_sg * n_tot];
+
+        float acc_g = 0.0f;
+        float acc_u = 0.0f;
+        for (uint g = half_sg; g < nb; g += 2u) {
+            typename Plane::Pack16 wg_nxt = Plane::zero16();
+            typename Plane::Pack16 wu_nxt = Plane::zero16();
+            uchar msg_nxt = 0u;
+            uchar msu_nxt = 0u;
+            float wsg_nxt = 0.0f;
+            float wsu_nxt = 0.0f;
+            const uint g_nxt = g + 2u;
+            if (g_nxt < nb) {
+                wg_nxt = Plane::load16(wg_row, g_nxt, sub);
+                wu_nxt = Plane::load16(wu_row, g_nxt, sub);
+                const uint ms_nxt = (g_nxt << 4u) + sub;
+                msg_nxt = msg_row[ms_nxt];
+                msu_nxt = msu_row[ms_nxt];
+                const uint s_nxt = g_nxt * n_tot;
+                wsg_nxt = sg_col[s_nxt];
+                wsu_nxt = su_col[s_nxt];
+            }
+
+            const uint k0 = (g << 8u) + (sub << 4u);
+            const device uint4* xu = reinterpret_cast<const device uint4*>(x_row + k0);
+            const uint4 u0 = xu[0];
+            const uint4 u1 = xu[1];
+            const metal::float4 x0 = metal::float4(as_type<metal::vec<bfloat, 4>>(u0.xy));
+            const metal::float4 x1 = metal::float4(as_type<metal::vec<bfloat, 4>>(u0.zw));
+            const metal::float4 x2 = metal::float4(as_type<metal::vec<bfloat, 4>>(u1.xy));
+            const metal::float4 x3 = metal::float4(as_type<metal::vec<bfloat, 4>>(u1.zw));
+
+            metal::float4 w0, w1, w2, w3;
+            Plane::decode16_raw_sel(wg_cur, msg_cur, w0, w1, w2, w3);
+            float dg = metal::dot(w0, x0) + metal::dot(w1, x1);
+            dg += metal::dot(w2, x2) + metal::dot(w3, x3);
+            acc_g = metal::fma(dg, wsg_cur, acc_g);
+
+            Plane::decode16_raw_sel(wu_cur, msu_cur, w0, w1, w2, w3);
+            float du = metal::dot(w0, x0) + metal::dot(w1, x1);
+            du += metal::dot(w2, x2) + metal::dot(w3, x3);
+            acc_u = metal::fma(du, wsu_cur, acc_u);
+
+            wg_cur = wg_nxt;
+            wu_cur = wu_nxt;
+            msg_cur = msg_nxt;
+            msu_cur = msu_nxt;
+            wsg_cur = wsg_nxt;
+            wsu_cur = wsu_nxt;
+        }
+        out_g = metal::simd_sum(acc_g);
+        out_u = metal::simd_sum(acc_u);
+    }
+
+    template <typename Bindings, typename ActPtr>
+    static QS_DEVICE QS_FORCEINLINE float s2_shared_tot(
+        QS_CONST_REF(Bindings) b,
+        uint col,
+        uint h_dim,
+        uint ns,
+        ActPtr act_row,
+        uint half_sg,
+        uint sub
+    ) {
+        const uint nb = ns >> 8u;
+        const device uchar* w_row =
+            reinterpret_cast<const device uchar*>(b.qs__op_w_sdn) + size_t(col) * size_t(nb) * size_t(Plane::kBlockBytes);
+        const device uchar* ms_row =
+            reinterpret_cast<const device uchar*>(b.qs__op_ms_sdn) + size_t(col) * size_t(nb << 4u);
+        const device float* s_col = reinterpret_cast<const device float*>(b.qs__op_ws_sdn) + size_t(col);
+        if (nb == 2u) {
+            const uint k0 = (half_sg << 8u) + (sub << 4u);
+            const typename Plane::Pack16 pw = Plane::load16(w_row, half_sg, sub);
+            const uchar ms_val = ms_row[(half_sg << 4u) + sub];
+            metal::float4 w0, w1, w2, w3;
+            Plane::decode16_raw_sel(pw, ms_val, w0, w1, w2, w3);
+            const float ws_s = s_col[half_sg * h_dim];
+            const float d = ::qs_moeu_detail::CommonMath::h4_s2_dot16(act_row + k0, w0, w1, w2, w3);
+            return metal::simd_sum(metal::fma(d, ws_s, 0.0f));
+        }
+        float sh_acc = 0.0f;
+        for (uint g = half_sg; g < nb; g += 2u) {
+            const uint k0 = (g << 8u) + (sub << 4u);
+            const typename Plane::Pack16 pw = Plane::load16(w_row, g, sub);
+            const uchar ms_val = ms_row[(g << 4u) + sub];
+            metal::float4 w0, w1, w2, w3;
+            Plane::decode16_raw_sel(pw, ms_val, w0, w1, w2, w3);
+            const float ws_s = s_col[g * h_dim];
+            const float d = ::qs_moeu_detail::CommonMath::h4_s2_dot16(act_row + k0, w0, w1, w2, w3);
+            sh_acc = metal::fma(d, ws_s, sh_acc);
+        }
+        return metal::simd_sum(sh_acc);
+    }
+#endif
+};
+
+#define QS_DEFINE_HINT_V2_SHARED_DECODER(NAME, BITS) \
+struct NAME { \
+    typedef MoeHintV2SharedDecoderBase<BITS> Impl; \
+    QS_STATIC_CONSTEXPR qs_u32 kPack = Impl::kPack; \
+    QS_STATIC_CONSTEXPR QsReductionOrder kReductionOrder = Impl::kReductionOrder; \
+    template <typename CtxT> \
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) { return Impl::apply(v, ctx); } \
+    template <typename Bindings> \
+    static QS_DEVICE QS_FORCEINLINE void s1_gate_up_1tok( \
+        QS_CONST_REF(Bindings) b, uint col, uint ns, uint k_dim, const device bfloat* x_row, \
+        uint lane, thread float& out_g, thread float& out_u \
+    ) { Impl::s1_gate_up_1tok(b, col, ns, k_dim, x_row, lane, out_g, out_u); } \
+    template <typename Bindings> \
+    static QS_DEVICE QS_FORCEINLINE float s2_shared_tot( \
+        QS_CONST_REF(Bindings) b, uint col, uint h_dim, uint ns, const device bfloat* act_row, \
+        uint half_sg, uint sub \
+    ) { return Impl::s2_shared_tot(b, col, h_dim, ns, act_row, half_sg, sub); } \
+};
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+QS_DEFINE_HINT_V2_SHARED_DECODER(MoeHint4v2S16D16SharedDecoder, 4u)
+QS_DEFINE_HINT_V2_SHARED_DECODER(MoeHint5v2S16D16SharedDecoder, 5u)
+QS_DEFINE_HINT_V2_SHARED_DECODER(MoeHint6v2S16D16SharedDecoder, 6u)
+#else
+struct MoeHint4v2S16D16SharedDecoder {
+    QS_STATIC_CONSTEXPR qs_u32 kPack = ::qs_moeu_detail::kPackHint4l;
+    QS_STATIC_CONSTEXPR QsReductionOrder kReductionOrder = QsReductionOrder::kHint4lSharedI8SimdSum;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) { (void)ctx; return v; }
+};
+struct MoeHint5v2S16D16SharedDecoder {
+    QS_STATIC_CONSTEXPR qs_u32 kPack = ::qs_moeu_detail::kPackHint4l;
+    QS_STATIC_CONSTEXPR QsReductionOrder kReductionOrder = QsReductionOrder::kHint4lSharedI8SimdSum;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) { (void)ctx; return v; }
+};
+struct MoeHint6v2S16D16SharedDecoder {
+    QS_STATIC_CONSTEXPR qs_u32 kPack = ::qs_moeu_detail::kPackHint4l;
+    QS_STATIC_CONSTEXPR QsReductionOrder kReductionOrder = QsReductionOrder::kHint4lSharedI8SimdSum;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) { (void)ctx; return v; }
+};
+#endif
 
 /// oQ4e Affine Q8-G128 Shared Expert Decoder (`sg_w_*`/`su_w_*` on S1, `sd_w_*` with
 /// 2-warp K-split rebalance on S2).
@@ -2636,8 +3339,7 @@ struct MoeUnifiedDecodeS1Core {
                     }
                 }
             } else {
-                // HINT4L / HINT4v2 s16d16 c2: TG = (32, 2, 1), 2 cols/TG.
-                // HINT4v2 s16d16 c4: TG = (32, 4, 1), 4 cols/TG without prefetch (width owned by `s1Hint4Cols` via FC_S1_H4_COLS).
+                // HINT4L (`c2`) and HINTv2 (`c2` at M=1, `c4` at M=2..16; width owned by `s1Hint4Cols` via FC_S1_H4_COLS).
                 const bool is_s16_c4 = (RoutedDecoder::Levels::kMs8Bit && (tnx_fc_moeu_s1_h4_cols == 4u));
                 const uint col = is_s16_c4 ? ((tile_x << 2u) + sgid) : ((tile_x << 1u) + sgid);
 
@@ -2668,7 +3370,7 @@ struct MoeUnifiedDecodeS1Core {
                         return;
                     }
                     float g_val = 0.0f, u_val = 0.0f;
-                    RoutedDecoder::Impl::s1_gate_up_1tok(b, exp_id, col, inter, k_dim, x_row, lut_tg, lane, g_val, u_val, is_s16_c4);
+                    RoutedDecoder::Impl::s1_gate_up_1tok(b, exp_id, col, inter, k_dim, x_row, lut_tg, lane, g_val, u_val);
                     if (lane == 0u) {
                         sw_out[dst_row_off + size_t(col)] = ::qs_moeu_detail::CommonMath::swiglu_f32_hint(g_val, u_val);
                     }
@@ -2819,6 +3521,48 @@ struct MoeUnifiedDecodeS2WsumCore {
         return qs_moeu_in_unwrap<typename Binding::in_t>::routed_t::kDecodeS2SmemBytes;
     }
 
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <uint kNumSgs>
+    static QS_DEVICE QS_FORCEINLINE void fuse_mid_fwht_to_tg(
+        const device float* sw_in,
+        threadgroup bfloat* act_tg,
+        uint m_rows,
+        uint tok,
+        uint pair_base,
+        uint inter,
+        uint ns,
+        uint sgid,
+        uint lane
+    ) {
+        constexpr uint TOPK = 8u;
+        const uint n_r_blks = inter >> 8u;
+        const uint n_s_blks = ns >> 8u;
+        const uint total_r_blks = TOPK * n_r_blks;
+        const uint total_blks = total_r_blks + n_s_blks;
+        const bool r_is_2 = (n_r_blks == 2u);
+        for (uint bidx = sgid; bidx < total_blks; bidx += kNumSgs) {
+            const bool is_sh = (bidx >= total_r_blks);
+            const uint g_loc = is_sh ? (bidx - total_r_blks) : (r_is_2 ? (bidx & 1u) : 0u);
+            const uint slot_loc = is_sh ? 0u : (r_is_2 ? (bidx >> 1u) : bidx);
+            const size_t src_row_off = is_sh
+                ? (size_t(m_rows << 3u) * size_t(inter) + size_t(tok) * size_t(ns))
+                : (size_t(pair_base + slot_loc) * size_t(inter));
+            const size_t dst_row_off = is_sh
+                ? (size_t(TOPK) * size_t(inter))
+                : (size_t(slot_loc) * size_t(inter));
+            const uint k0 = (g_loc << 8u) + (lane << 3u);
+            const device float* src = sw_in + src_row_off + size_t(k0);
+            const metal::float4 a0 = *reinterpret_cast<const device metal::float4*>(src);
+            const metal::float4 a1 = *reinterpret_cast<const device metal::float4*>(src + 4u);
+            ::qs_hooks::Fwht256RotEpilogue::apply_and_store8_lut(
+                act_tg, dst_row_off, k0, lane,
+                a0.x, a0.y, a0.z, a0.w,
+                a1.x, a1.y, a1.z, a1.w
+            );
+        }
+    }
+#endif
+
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run_impl(
         QS_CONST_REF(Bindings) b,
@@ -2905,27 +3649,53 @@ struct MoeUnifiedDecodeS2WsumCore {
                 ex_tg[tid] = b.qs__op_inds[pair_base + tid];
                 sc_tg[tid] = float(scores[pair_base + tid]);
             }
+            constexpr uint kS2ColShift = 3u;
+            constexpr uint kS2NumSgs = 1u << kS2ColShift;
+            QS_STATIC_ASSERT(kS2NumSgs == 8u, "S2 decode grid assumes TG=256 (8 simdgroups)");
+            if constexpr (RoutedDecoder::kFuseMidFwht) {
+                fuse_mid_fwht_to_tg<kS2NumSgs>(
+                    reinterpret_cast<const device float*>(b.qs__op_act_in),
+                    reinterpret_cast<threadgroup bfloat*>(smem + 64u),
+                    m_rows, tok, pair_base, inter, ns, sgid, lane
+                );
+            }
             metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-            const uint col = (col_blk << 3u) + sgid;
+            const uint col = (col_blk << kS2ColShift) + sgid;
             if (col >= h_dim) return;
             const uint half_sg = lane >> 4u;
             const uint sub = lane & 15u;
 
-            const device bfloat* sh_act = act_in + size_t(m_rows << 3u) * size_t(inter) + size_t(tok) * size_t(ns);
-            const float sh_tot = SharedDecoder::s2_shared_tot(
-                b, col, h_dim, ns, sh_act, half_sg, sub
-            );
-
+            float sh_tot;
             float tok_acc = 0.0f;
-            for (uint t = 0u; t < TOPK; ++t) {
-                const uint exp_id = ex_tg[t];
-                if (exp_id >= e_dim) continue;
-                const float w_score = sc_tg[t];
-                const float expert_acc = RoutedDecoder::Impl::s2_routed_lane_acc(
-                    b, exp_id, col, h_dim, inter, act_in + size_t(pair_base + t) * size_t(inter), lut_tg, half_sg, sub
+            if constexpr (RoutedDecoder::kFuseMidFwht) {
+                const threadgroup bfloat* act_tg = reinterpret_cast<const threadgroup bfloat*>(smem + 64u);
+                sh_tot = SharedDecoder::s2_shared_tot(
+                    b, col, h_dim, ns, act_tg + size_t(TOPK) * size_t(inter), half_sg, sub
                 );
-                tok_acc = metal::fma(expert_acc, w_score, tok_acc);
+                for (uint t = 0u; t < TOPK; ++t) {
+                    const uint exp_id = ex_tg[t];
+                    if (exp_id >= e_dim) continue;
+                    const float w_score = sc_tg[t];
+                    const float expert_acc = RoutedDecoder::Impl::s2_routed_lane_acc(
+                        b, exp_id, col, h_dim, inter, act_tg + size_t(t) * size_t(inter), lut_tg, half_sg, sub
+                    );
+                    tok_acc = metal::fma(expert_acc, w_score, tok_acc);
+                }
+            } else {
+                const device bfloat* sh_act = act_in + size_t(m_rows << 3u) * size_t(inter) + size_t(tok) * size_t(ns);
+                sh_tot = SharedDecoder::s2_shared_tot(
+                    b, col, h_dim, ns, sh_act, half_sg, sub
+                );
+                for (uint t = 0u; t < TOPK; ++t) {
+                    const uint exp_id = ex_tg[t];
+                    if (exp_id >= e_dim) continue;
+                    const float w_score = sc_tg[t];
+                    const float expert_acc = RoutedDecoder::Impl::s2_routed_lane_acc(
+                        b, exp_id, col, h_dim, inter, act_in + size_t(pair_base + t) * size_t(inter), lut_tg, half_sg, sub
+                    );
+                    tok_acc = metal::fma(expert_acc, w_score, tok_acc);
+                }
             }
             const float total = metal::simd_sum(tok_acc);
             if (lane == 0u) {
@@ -3183,6 +3953,16 @@ struct Bf16IdentityEpilogue {
         const metal::vec<bfloat, 4> r1 = metal::vec<bfloat, 4>(bfloat(v4), bfloat(v5), bfloat(v6), bfloat(v7));
         *reinterpret_cast<device uint4*>(dst) = uint4(as_type<uint2>(r0), as_type<uint2>(r1));
     }
+
+    static QS_DEVICE QS_FORCEINLINE void store8(
+        threadgroup bfloat* dst,
+        float v0, float v1, float v2, float v3,
+        float v4, float v5, float v6, float v7
+    ) {
+        const metal::vec<bfloat, 4> r0 = metal::vec<bfloat, 4>(bfloat(v0), bfloat(v1), bfloat(v2), bfloat(v3));
+        const metal::vec<bfloat, 4> r1 = metal::vec<bfloat, 4>(bfloat(v4), bfloat(v5), bfloat(v6), bfloat(v7));
+        *reinterpret_cast<threadgroup uint4*>(dst) = uint4(as_type<uint2>(r0), as_type<uint2>(r1));
+    }
 #endif
 };
 
@@ -3200,8 +3980,9 @@ struct Fwht256RotEpilogue {
     typedef bfloat OutElemT;
 
     /// Contract-bounded `col_off <= 16384` LUT path (S20: avoids inlining the 64-bit SplitMix64 fallback).
+    template <typename DstPtr>
     static QS_DEVICE QS_FORCEINLINE void apply_and_store8_lut(
-        device bfloat* dst,
+        DstPtr dst,
         size_t row_off,
         qs_u32 col_off,
         qs_u32 lane,
