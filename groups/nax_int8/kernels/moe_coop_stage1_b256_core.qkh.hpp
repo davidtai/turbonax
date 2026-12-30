@@ -333,6 +333,23 @@ struct Stage1Hint6v2S16D16KOuterWeightHook {
 #endif
 };
 
+struct Stage1Hint3v2S16D16KOuterWeightHook {
+    typedef Stage1HintV2PlaneKOuterWeightHook<3u> Impl;
+    QS_STATIC_CONSTEXPR bool is_split_w = Impl::is_split_w;
+    QS_STATIC_CONSTEXPR bool uses_tgp_b = Impl::uses_tgp_b;
+    QS_STATIC_CONSTEXPR bool kMs8Bit = Impl::kMs8Bit;
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void unpack_dual_bn32(
+        QS_CONST_REF(Bindings) b, threadgroup int8_t* wb_g, threadgroup int8_t* wb_u,
+        size_t g0, size_t u0, size_t g1, size_t u1, ulong m0, ulong m1, ulong m2, ulong m3,
+        uint r_w, uint c_in_row, int b_i, int hk, int k_dim, int bk
+    ) {
+        Impl::unpack_dual_bn32(b, wb_g, wb_u, g0, u0, g1, u1, m0, m1, m2, m3, r_w, c_in_row, b_i, hk, k_dim, bk);
+    }
+#endif
+};
+
 /// Input loader for inline-unpack HINT4L-G16 K-outer Coop Stage-1 (`BM=32, BN=32, NSG=4, F=2`, `14,848 B <= 16 KiB`).
 struct MoeCoopStage1Hint4lKo32F2Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = false;

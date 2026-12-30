@@ -196,6 +196,8 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_moe_coop_stage1_hint5v2_s16d16_ko64_f1_b256_bf16", 2 },
     .{ "nax_int8_moe_coop_stage1_hint6v2_s16d16_ko32_f2_b256_bf16", 4 },
     .{ "nax_int8_moe_coop_stage1_hint6v2_s16d16_ko64_f1_b256_bf16", 2 },
+    .{ "nax_int8_moe_coop_stage1_hint3v2_s16d16_ko32_f2_b256_bf16", 4 },
+    .{ "nax_int8_moe_coop_stage1_hint3v2_s16d16_ko64_f1_b256_bf16", 2 },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm32", 1 },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm64", 1 },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32", 1 },
@@ -206,6 +208,8 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint5v2_s16d16_bm64", 1 },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint6v2_s16d16_bm32", 1 },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint6v2_s16d16_bm64", 1 },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint3v2_s16d16_bm32", 1 },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint3v2_s16d16_bm64", 1 },
     // Prefill Dense Stage-1 SwiGLU+Quant (`L129`, `FUSED_MOE_MODE==18`) & Pre-allocated Coop
     // Stage-1 (`L367`, `FUSED_MOE_MODE==20`): verbatim-v1-matched MPP accumulators
     // (`BM=32, BN=256, NSG=8 -> CAP=32`).
@@ -217,16 +221,19 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_hint4v2_s16d16_moe_s1_sorted_out_cold_bf16", 3 },
     .{ "nax_int8_hint5v2_s16d16_moe_s1_sorted_out_cold_bf16", 3 },
     .{ "nax_int8_hint6v2_s16d16_moe_s1_sorted_out_cold_bf16", 3 },
+    .{ "nax_int8_hint3v2_s16d16_moe_s1_sorted_out_cold_bf16", 3 },
     // Wave 11 Hot BF16 NAX MoE Stage-1 (`MODE 24`) & Stage-2 (`MODE 25`): verbatim-v1-matched
     // MPP accumulators (`acc0..acc3[8]`, `BM_STEP=16, BN=64, NSG=4 -> CAP=8`; `tok_r0..3` scalarized to 0 allocas).
     .{ "nax_int8_hint4l_moe_hot_s1_ws_bf16", 4 },
     .{ "nax_int8_hint4v2_s16d16_moe_hot_s1_ws_bf16", 4 },
     .{ "nax_int8_hint5v2_s16d16_moe_hot_s1_ws_bf16", 4 },
     .{ "nax_int8_hint6v2_s16d16_moe_hot_s1_ws_bf16", 4 },
+    .{ "nax_int8_hint3v2_s16d16_moe_hot_s1_ws_bf16", 4 },
     .{ "nax_int8_hint4l_moe_hot_s2_ws_bf16", 4 },
     .{ "nax_int8_hint4v2_s16d16_moe_hot_s2_ws_bf16", 4 },
     .{ "nax_int8_hint5v2_s16d16_moe_hot_s2_ws_bf16", 4 },
     .{ "nax_int8_hint6v2_s16d16_moe_hot_s2_ws_bf16", 4 },
+    .{ "nax_int8_hint3v2_s16d16_moe_hot_s2_ws_bf16", 4 },
     // L278 (`HINT4_MOE_MODE == 37`, `hint4l_moe_regdirect_s2_sorted`): verbatim v1 kernel body
     // (`acc[8]`, `acc0[8]`, `acc1[8]`) kept untouched for identical AIR/speed; KGDAG refactor in #189.
     .{ "nax_int8_hint4l_moe_regdirect_s2_sorted_bf16", 3 },
@@ -326,10 +333,12 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "nax_int8_hint4v2_s16d16_moe_hot_s1_ws_bf16", " = alloca [8 x float]," },
     .{ "nax_int8_hint5v2_s16d16_moe_hot_s1_ws_bf16", " = alloca [8 x float]," },
     .{ "nax_int8_hint6v2_s16d16_moe_hot_s1_ws_bf16", " = alloca [8 x float]," },
+    .{ "nax_int8_hint3v2_s16d16_moe_hot_s1_ws_bf16", " = alloca [8 x float]," },
     .{ "nax_int8_hint4l_moe_hot_s2_ws_bf16", " = alloca [8 x float]," },
     .{ "nax_int8_hint4v2_s16d16_moe_hot_s2_ws_bf16", " = alloca [8 x float]," },
     .{ "nax_int8_hint5v2_s16d16_moe_hot_s2_ws_bf16", " = alloca [8 x float]," },
     .{ "nax_int8_hint6v2_s16d16_moe_hot_s2_ws_bf16", " = alloca [8 x float]," },
+    .{ "nax_int8_hint3v2_s16d16_moe_hot_s2_ws_bf16", " = alloca [8 x float]," },
     .{ "nax_int8_hint4l_moe_regdirect_s2_sorted_bf16", " = alloca [8 x float]," },
     .{ "nax_int8_moe_coop_stage1_direct_b256_bf16", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage1_direct_b256_splitw_bf16", " = alloca [16 x float]," },
@@ -341,6 +350,8 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "nax_int8_moe_coop_stage1_hint5v2_s16d16_ko64_f1_b256_bf16", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage1_hint6v2_s16d16_ko32_f2_b256_bf16", " = alloca [8 x float]," },
     .{ "nax_int8_moe_coop_stage1_hint6v2_s16d16_ko64_f1_b256_bf16", " = alloca [16 x float]," },
+    .{ "nax_int8_moe_coop_stage1_hint3v2_s16d16_ko32_f2_b256_bf16", " = alloca [8 x float]," },
+    .{ "nax_int8_moe_coop_stage1_hint3v2_s16d16_ko64_f1_b256_bf16", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm32", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm64", " = alloca [32 x float]," },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32", " = alloca [16 x float]," },
@@ -351,6 +362,8 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint5v2_s16d16_bm64", " = alloca [32 x float]," },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint6v2_s16d16_bm32", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint6v2_s16d16_bm64", " = alloca [32 x float]," },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint3v2_s16d16_bm32", " = alloca [16 x float]," },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint3v2_s16d16_bm64", " = alloca [32 x float]," },
     .{ "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512", " = alloca [32 x float]," },
     .{ "hc_prefill_down_split_inj_f16", " = alloca [32 x float]," },
     .{ "hc_prefill_down_split_noinj_f16", " = alloca [32 x float]," },
@@ -5148,13 +5161,14 @@ fn mslCallsOutsideHeader(msl: []const u8, needles: []const []const u8) bool {
 }
 
 /// True when the generated `namespace qs_gen__` binding block instantiates an active
-/// Hint4v2 / Hint5v2 / Hint6v2 hook whose canonical `+0.0f` decode helper is referenced.
+/// Hint3v2 / Hint4v2 / Hint5v2 / Hint6v2 hook whose canonical `+0.0f` decode helper is referenced.
 fn mslActiveCanonicalDecode(msl: []const u8, calls_4b: bool, calls_plane: bool) bool {
     const gen_idx = std.mem.indexOf(u8, msl, "namespace qs_gen__") orelse return false;
     const tail = msl[gen_idx..];
     if (calls_4b and std.mem.indexOf(u8, tail, "Hint4v2") != null) return true;
     if (calls_plane and (std.mem.indexOf(u8, tail, "Hint5v2") != null or
-        std.mem.indexOf(u8, tail, "Hint6v2") != null)) return true;
+        std.mem.indexOf(u8, tail, "Hint6v2") != null or
+        std.mem.indexOf(u8, tail, "Hint3v2") != null)) return true;
     return false;
 }
 

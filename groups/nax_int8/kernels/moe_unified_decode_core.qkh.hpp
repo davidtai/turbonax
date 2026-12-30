@@ -942,6 +942,7 @@ QS_DEFINE_HINT4_DECODER(MoeHint4lDecoder, Hint4TableLevels)
 QS_DEFINE_HINT4_DECODER(MoeHint4v2S16D16Decoder, Hint4HalfBitsS16D16Levels)
 QS_DEFINE_HINT4_DECODER(MoeHint5v2S16D16Decoder, HintV2PlaneLevels<5u>)
 QS_DEFINE_HINT4_DECODER(MoeHint6v2S16D16Decoder, HintV2PlaneLevels<6u>)
+QS_DEFINE_HINT4_DECODER(MoeHint3v2S16D16Decoder, HintV2PlaneLevels<3u>)
 
 /// oQ4e Affine Q4-G64 Routed Expert Decoder (`[E, N, K/8] u32`, `[E, N, K/64] bf16` scales & biases).
 struct MoeAffineQ4G64Decoder {
