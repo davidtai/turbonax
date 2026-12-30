@@ -3715,36 +3715,41 @@ fn fakeContractFacts(shape: []const usize, dtype: qs.op_contract.DType, buf_id: 
     };
 }
 
-test "hint4v2 prompt parity: regime borders 511/512, 2048/2049, 5120/5121, 7168/7169 + HINT5/6 named refusal + contract pins" {
+test "hint4v2 prompt parity: regime borders 511/512, 2048/2049, 5120/5121, 7168/7169 + HINT4/5/6 served picker + unserved refusal + contract pins" {
     const oc = qs.op_contract;
     const fmt = hyb.HintPromptFormat.hint4v2_s16d16;
 
-    // 0. Single-owner prompt picker (`selectHintPromptPath`) across all HINT4v2 borders and out-of-domain bounds,
-    //    PLUS fail-closed `error.UnservedPromptWidth` for HINT5/HINT6/HINT3 until their own M5 Ultra gate locks borders!
+    // 0. Single-owner prompt picker (`selectHintPromptPath`) across all served HINT3/4/5/6v2 borders
+    //    (HINT3/5/6 use HINT4v2's borders as starting values, not measured yet) and out-of-domain bounds,
+    //    PLUS fail-closed `error.UnservedPromptWidth` when `served_expert_prompt = false`.
+    for (ALL_V2_PROMPT_FMTS) |f_v2| {
+        for ([_]hyb.HintPromptStage{ .stage1, .stage2 }) |st| {
+            try std.testing.expectError(error.InvalidShape, hyb.selectHintPromptPath(f_v2, st, 16));
+            try std.testing.expectEqual(hyb.HintPromptPath.hybrid, try hyb.selectHintPromptPath(f_v2, st, 17));
+            try std.testing.expectEqual(hyb.HintPromptPath.hybrid, try hyb.selectHintPromptPath(f_v2, st, 511));
+            try std.testing.expectEqual(hyb.HintPromptPath.unpack_direct, try hyb.selectHintPromptPath(f_v2, st, 16383));
+            try std.testing.expectEqual(hyb.HintPromptPath.unpack_direct, try hyb.selectHintPromptPath(f_v2, st, 63488));
+            try std.testing.expectError(error.InvalidShape, hyb.selectHintPromptPath(f_v2, st, 63489));
+            try std.testing.expectError(error.InvalidShape, hyb.selectHintPromptPath(f_v2, st, 65536));
+        }
+        try std.testing.expectEqual(hyb.HintPromptPath.coop_s1_ko32_f2, try hyb.selectHintPromptPath(f_v2, .stage1, 512));
+        try std.testing.expectEqual(hyb.HintPromptPath.coop_s1_ko32_f2, try hyb.selectHintPromptPath(f_v2, .stage1, 2048));
+        try std.testing.expectEqual(hyb.HintPromptPath.coop_s1_ko64_f1, try hyb.selectHintPromptPath(f_v2, .stage1, 2049));
+        try std.testing.expectEqual(hyb.HintPromptPath.coop_s1_ko64_f1, try hyb.selectHintPromptPath(f_v2, .stage1, 5120));
+        try std.testing.expectEqual(hyb.HintPromptPath.unpack_direct, try hyb.selectHintPromptPath(f_v2, .stage1, 5121));
+        try std.testing.expectEqual(hyb.HintPromptPath.coop_s2_bm32, try hyb.selectHintPromptPath(f_v2, .stage2, 512));
+        try std.testing.expectEqual(hyb.HintPromptPath.coop_s2_bm32, try hyb.selectHintPromptPath(f_v2, .stage2, 1004));
+        try std.testing.expectEqual(hyb.HintPromptPath.coop_s2_bm64, try hyb.selectHintPromptPath(f_v2, .stage2, 1005));
+        try std.testing.expectEqual(hyb.HintPromptPath.coop_s2_bm64, try hyb.selectHintPromptPath(f_v2, .stage2, 7168));
+        try std.testing.expectEqual(hyb.HintPromptPath.unpack_direct, try hyb.selectHintPromptPath(f_v2, .stage2, 7169));
+    }
+    var unserved = fmt.facts();
+    unserved.served_expert_prompt = false;
     for ([_]hyb.HintPromptStage{ .stage1, .stage2 }) |st| {
-        try std.testing.expectError(error.InvalidShape, hyb.selectHintPromptPath(fmt, st, 16));
-        try std.testing.expectEqual(hyb.HintPromptPath.hybrid, try hyb.selectHintPromptPath(fmt, st, 17));
-        try std.testing.expectEqual(hyb.HintPromptPath.hybrid, try hyb.selectHintPromptPath(fmt, st, 511));
-        try std.testing.expectEqual(hyb.HintPromptPath.unpack_direct, try hyb.selectHintPromptPath(fmt, st, 16383));
-        try std.testing.expectEqual(hyb.HintPromptPath.unpack_direct, try hyb.selectHintPromptPath(fmt, st, 63488));
-        try std.testing.expectError(error.InvalidShape, hyb.selectHintPromptPath(fmt, st, 63489));
-        try std.testing.expectError(error.InvalidShape, hyb.selectHintPromptPath(fmt, st, 65536));
-        for ([_]hyb.HintPromptFormat{ .hint5v2_s16d16, .hint6v2_s16d16, .hint3v2_s16d16 }) |new_fmt| {
-            for ([_]u32{ 17, 511, 512, 2048, 5121, 7168, 16383, 63488 }) |m| {
-                try std.testing.expectError(error.UnservedPromptWidth, hyb.selectHintPromptPath(new_fmt, st, m));
-            }
+        for ([_]u32{ 17, 511, 512, 2048, 5121, 7168, 16383, 63488 }) |m| {
+            try std.testing.expectError(error.UnservedPromptWidth, hyb.selectHintPromptPathForFacts(unserved, st, m));
         }
     }
-    try std.testing.expectEqual(hyb.HintPromptPath.coop_s1_ko32_f2, try hyb.selectHintPromptPath(fmt, .stage1, 512));
-    try std.testing.expectEqual(hyb.HintPromptPath.coop_s1_ko32_f2, try hyb.selectHintPromptPath(fmt, .stage1, 2048));
-    try std.testing.expectEqual(hyb.HintPromptPath.coop_s1_ko64_f1, try hyb.selectHintPromptPath(fmt, .stage1, 2049));
-    try std.testing.expectEqual(hyb.HintPromptPath.coop_s1_ko64_f1, try hyb.selectHintPromptPath(fmt, .stage1, 5120));
-    try std.testing.expectEqual(hyb.HintPromptPath.unpack_direct, try hyb.selectHintPromptPath(fmt, .stage1, 5121));
-    try std.testing.expectEqual(hyb.HintPromptPath.coop_s2_bm32, try hyb.selectHintPromptPath(fmt, .stage2, 512));
-    try std.testing.expectEqual(hyb.HintPromptPath.coop_s2_bm32, try hyb.selectHintPromptPath(fmt, .stage2, 1004));
-    try std.testing.expectEqual(hyb.HintPromptPath.coop_s2_bm64, try hyb.selectHintPromptPath(fmt, .stage2, 1005));
-    try std.testing.expectEqual(hyb.HintPromptPath.coop_s2_bm64, try hyb.selectHintPromptPath(fmt, .stage2, 7168));
-    try std.testing.expectEqual(hyb.HintPromptPath.unpack_direct, try hyb.selectHintPromptPath(fmt, .stage2, 7169));
 
     // 1. Border 511 / 512: Hybrid Cold/Hot S1 & S2 accept 511 and fail-closed on 512.
     for ([_]usize{ 511, 512 }) |m| {
