@@ -1448,7 +1448,8 @@ ORACLE_SHARDS = ("model-00001-of-00002.safetensors", "model-00002-of-00002.safet
 def oracle_checkpoint(src_dir: Path, rng: np.random.Generator) -> Dict[str, np.ndarray]:
     """The oracle's synthetic 16-bit checkpoint, written into src_dir (which must exist): two BF16 shards
     (ORACLE_SHARDS), the index and a config.json. Shard 1: a trunk q_proj [64, 512], a K = 300 tensor (skipped), a norm
-    and lm_head [128, 512]; shard 2: a stacked expert bank gate_up_proj [4, 32, 512] and a 2-D expert w1 [32, 512].
+    and lm_head [128, 512]; shard 2: a stacked expert bank gate_up_proj [4, 32, 512] in layer 0 and a 2-D expert w1
+    [32, 512] in layer 1 (a layer's experts have one format, and the donor splice replaces only stacked banks).
     Draws from rng in a fixed order; returns the f32 weights by tensor name (before the BF16 rounding). The one
     builder, for run_oracle and tests/standard_recipe_test.py."""
     w_q = rng.normal(0.0, 0.25, (64, 512)).astype(np.float32)
@@ -1467,7 +1468,7 @@ def oracle_checkpoint(src_dir: Path, rng: np.random.Generator) -> Dict[str, np.n
         ],
         shard2: [
             ("model.layers.0.mlp.experts.gate_up_proj", w_exp3d),
-            ("model.layers.0.block_sparse_moe.experts.0.w1.weight", w_exp2d),
+            ("model.layers.1.block_sparse_moe.experts.0.w1.weight", w_exp2d),
         ],
     }
     for shard, tensors in by_shard.items():

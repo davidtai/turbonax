@@ -266,7 +266,7 @@ RECIPE_QUANTIZED = (  # the tensors the recipe quantizes in recipe_inputs' check
     "model.layers.0.self_attn.q_proj.weight",
     "lm_head.weight",
     "model.layers.0.mlp.experts.gate_up_proj",
-    "model.layers.0.block_sparse_moe.experts.0.w1.weight",
+    "model.layers.1.block_sparse_moe.experts.0.w1.weight",
     "mtp.layers.0.self_attn.q_proj.weight",
     "mtp.layers.0.mlp.experts.gate_up_proj",
 )
@@ -307,7 +307,7 @@ def recipe_inputs(root):
     h1.mkdir(parents=True)
     np.save(h1 / "layers.0.self_attn.q_proj.npy", blocks(2))
     np.save(h1 / "lm_head.npy", blocks(2))
-    np.save(h1 / "layers.0.block_sparse_moe.experts.0.w1.npy", blocks(2))
+    np.save(h1 / "layers.1.block_sparse_moe.experts.0.w1.npy", blocks(2))
     bank = "layers.0.mlp.experts.gate_up_proj"
     np.save(h1 / f"{bank}.npy", np.stack([blocks(2) for _ in range(4)]))
     np.save(h1 / f"{bank}.bank.npy", blocks(2))
