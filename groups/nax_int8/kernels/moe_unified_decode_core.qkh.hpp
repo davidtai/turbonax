@@ -1898,7 +1898,10 @@ struct MoeUnifiedDecodeS1Core {
                         return;
                     }
                     float g_val = 0.0f, u_val = 0.0f;
-                    RoutedDecoder::Impl::s1_gate_up_1tok(b, exp_id, col, inter, k_dim, x_row, lut_tg, lane, g_val, u_val, is_s16_c4);
+                    // HINTv2 (s16d16 / g8m5) drops outer software prefetch at M=1 (c2) as well as M>=2 (c4)
+                    // to stay off the 117-123 reg occupancy cliff on K=2048; loops stay unrolled as served.
+                    const bool s16_no_prefetch = RoutedDecoder::Levels::kMs8Bit;
+                    RoutedDecoder::Impl::s1_gate_up_1tok(b, exp_id, col, inter, k_dim, x_row, lut_tg, lane, g_val, u_val, s16_no_prefetch);
                     if (lane == 0u) {
                         sw_out[dst_row_off + size_t(col)] = ::qs_moeu_detail::CommonMath::swiglu_f32_hint(g_val, u_val);
                     }
