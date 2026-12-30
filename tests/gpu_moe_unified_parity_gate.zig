@@ -1499,7 +1499,7 @@ fn expectHint4PackParity(pack: moe_u.Pack) !void {
         .ns = NS_DIM,
         .e_dim = E_TEST,
     });
-    const expected_warmed: u32 = if (moe_u.useFusedMidS2(pack, null, 1, INTER, NS_DIM)) 50 else 49;
+    const expected_warmed: u32 = if (moe_u.useFusedMidS2(pack, null, 1, INTER, NS_DIM)) 49 + moe_u.FUSED_MID_S2_MAX_M else 49;
     try std.testing.expectEqual(expected_warmed, warmed);
 
     var arena = try ctx.createArena(256 * 1024 * 1024);
@@ -1908,8 +1908,12 @@ fn expectHint4PackParity(pack: moe_u.Pack) !void {
 
         const used_elems = m * (TOPK * INTER + NS_DIM);
         try scratch.assertHeadTail(used_elems, "hint4l_verify_scratch");
-        try expectAllRowsActEqual(pack, m, ref_routed_act, ref_shared_act, null, act_ver.payload(), INTER, NS_DIM, "hint4l_ver_s1_routed", "hint4l_ver_s1_shared");
-        try act_ver.assertHeadTail(used_elems, CANARY_U16, "hint4l_act_guard");
+        if (moe_u.useFusedMidS2(pack, null, @intCast(m), INTER, NS_DIM)) {
+            try act_ver.assertHeadTail(0, CANARY_U16, "hint4l_fused_act_untouched");
+        } else {
+            try expectAllRowsActEqual(pack, m, ref_routed_act, ref_shared_act, null, act_ver.payload(), INTER, NS_DIM, "hint4l_ver_s1_routed", "hint4l_ver_s1_shared");
+            try act_ver.assertHeadTail(used_elems, CANARY_U16, "hint4l_act_guard");
+        }
         try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_out[0 .. m * H_DIM], out_ver.payload()[0 .. m * H_DIM], "hint4l_ver_s2_out"));
         try out_ver.assertHeadTail(m, CANARY_U16, "hint4l_out_guard");
     }
@@ -2657,7 +2661,10 @@ test "moe unified parity: 0/4/8-shared, overflow, OOR+Inf/NaN (N5), and guard ca
 
                 const av = act_ver.payload();
                 const ov = out_ver.payload();
-                if (!is_oor_pat) {
+                const fused_mid = moe_u.useFusedMidS2(pk, null, @intCast(m), INTER, NS_DIM);
+                if (fused_mid) {
+                    try act_ver.assertHeadTail(0, SENTINEL, "matrix_fused_act_untouched");
+                } else if (!is_oor_pat) {
                     try expectAllRowsActEqual(pk, m, ref_routed_act, ref_shared_act, if (pk == .oq4e) ref_gate[0..m] else null, av, INTER, NS_DIM, "matrix_s1_routed", "matrix_s1_shared");
                 } else {
                     // N14: Even with OOR slots, every in-range routed slot's S1 act MUST match bit-for-bit!
@@ -2688,7 +2695,7 @@ test "moe unified parity: 0/4/8-shared, overflow, OOR+Inf/NaN (N5), and guard ca
                         try std.testing.expect(nonzero > (m * H_DIM) / 2);
                     }
                 }
-                try act_ver.assertHeadTail(m * row_stride, SENTINEL, "matrix_act_guard");
+                if (!fused_mid) try act_ver.assertHeadTail(m * row_stride, SENTINEL, "matrix_act_guard");
                 try out_ver.assertHeadTail(m, SENTINEL, "matrix_out_guard");
             }
         }
@@ -4050,8 +4057,12 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, HINT2v2, HI
             _ = try cb.commitAndWait();
 
             try scratch.assertHeadTail(if (pk == .oq4e) 0 else m * (TOPK * INTER + NS_DIM), "b4_cancel_scratch");
-            try expectAllRowsActEqual(pk, m, ref_routed_act, ref_shared_act, if (pk == .oq4e) ref_gate[0..m] else null, act_ver.payload(), INTER, NS_DIM, "b4_cancel_s1_routed", "b4_cancel_s1_shared");
-            try act_ver.assertHeadTail(m * row_stride, CANARY_U16, "b4_cancel_act_guard");
+            if (moe_u.useFusedMidS2(pk, null, @intCast(m), INTER, NS_DIM)) {
+                try act_ver.assertHeadTail(0, CANARY_U16, "b4_cancel_fused_act_untouched");
+            } else {
+                try expectAllRowsActEqual(pk, m, ref_routed_act, ref_shared_act, if (pk == .oq4e) ref_gate[0..m] else null, act_ver.payload(), INTER, NS_DIM, "b4_cancel_s1_routed", "b4_cancel_s1_shared");
+                try act_ver.assertHeadTail(m * row_stride, CANARY_U16, "b4_cancel_act_guard");
+            }
             try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_out[0 .. m * H_DIM], out_ver.payload()[0 .. m * H_DIM], "b4_cancel_s2_out"));
             try out_ver.assertHeadTail(m, CANARY_U16, "b4_cancel_out_guard");
         }
@@ -7429,7 +7440,11 @@ test "moe unified parity: HINT2/4/5/6v2 GPU exact 128/4096/8192/16384-pair #301 
                             });
                             enc0.end();
                             _ = try cb0.commitAndWait();
-                            try injectHintV2MutantInCache(alloc, ctx.dev, &priv_cache, b_s2, pack, mk);
+                            const b_s2_ver = if (moe_u.useFusedMidS2(pack, null, 2, INTER, NS_DIM))
+                                try findServedUnifiedBundle("nax_int8_moe_unified_decode_s2_mid_hint4v2_s16d16_bf16")
+                            else
+                                b_s2;
+                            try injectHintV2MutantInCache(alloc, ctx.dev, &priv_cache, b_s2_ver, pack, mk);
                         }
                     }
 
@@ -8258,6 +8273,7 @@ test "moe unified parity: M=1 S2-fused MidFwht256 (HINT8-E4-P4) 0-ULP vs unfused
                 .out = out_fus,
             }));
             enc_unprewarmed.end();
+            _ = try cb_unprewarmed.commitAndWait();
             try std.testing.expectEqual(rt_before, ctx.dev.runtimeCompileCount());
         }
 
@@ -8601,5 +8617,184 @@ test "moe unified parity: M=1 S2-fused MidFwht256 (HINT8-E4-P4) 0-ULP vs unfused
                 try std.testing.expect(diffs > 0);
             }
         }
+    }
+
+    // 3. Multi-row verify (`M = 2..4` fused via `encodeMoeUnifiedVerify`, `M = 5, 8` unfused) on served (512, 512):
+    //    - Verifies `prewarmMoeUnifiedPack(..., max_m = 8)` warms 29 PSOs with `rt_jit == 0`.
+    //    - Verifies `M = 2, 3, 4` dispatch `decode_s2_mid_hint4v2_s16d16_bf16` without touching `act_scratch`,
+    //      and match an explicit 3-launch unfused `M = 1` row-by-row reference at 0-ULP (both `r_logits != null` and `null`).
+    //    - Verifies `M = 5, 8` stay on unfused `decode_s2_hint4v2_s16d16_bf16`.
+    {
+        const V_INTER: i32 = 512;
+        const V_NS: i32 = 512;
+        const MAX_M: i32 = 8;
+        const ACT_PER_ROW: i32 = @as(i32, TOPK) * V_INTER + V_NS;
+
+        var pc: qs.PipelineCache = .init(alloc);
+        defer pc.deinit();
+        var sub = try ctx.createArena(96 * 1024 * 1024);
+        defer sub.deinit();
+
+        const warmed = try moe_u.prewarmMoeUnifiedPack(ctx.dev, &pc, .hint4v2_s16d16, .{
+            .k_dim = K_DIM,
+            .h_dim = H_DIM,
+            .inter = @intCast(V_INTER),
+            .ns = @intCast(V_NS),
+            .e_dim = E_TEST,
+            .max_m = @intCast(MAX_M),
+        });
+        try std.testing.expectEqual(@as(u32, 1 + @as(u32, @intCast(MAX_M)) * 3 + moe_u.FUSED_MID_S2_MAX_M), warmed);
+        const rt_after_prewarm = ctx.dev.runtimeCompileCount();
+
+        const x_in = try sub.allocTensor(&.{ MAX_M, K_DIM }, .bfloat16);
+        const r_logits = try sub.allocTensor(&.{ MAX_M, E_TEST }, .bfloat16);
+        const inds_ref = try sub.allocTensor(&.{MAX_M * @as(i32, TOPK)}, .uint32);
+        const scores_ref = try sub.allocTensor(&.{MAX_M * @as(i32, TOPK)}, .bfloat16);
+        const inds_ver = try sub.allocTensor(&.{MAX_M * @as(i32, TOPK)}, .uint32);
+        const scores_ver = try sub.allocTensor(&.{MAX_M * @as(i32, TOPK)}, .bfloat16);
+        const gate_in = try sub.allocTensor(&.{MAX_M}, .bfloat16);
+        const w_gu = try sub.allocTensor(&.{ E_TEST, 2 * V_INTER, K_DIM / 2 }, .uint8);
+        const ms_gu = try sub.allocTensor(&.{ E_TEST, 2 * V_INTER, K_DIM / 16 }, .uint8);
+        const ws_gu = try sub.allocTensor(&.{ E_TEST, 2 * V_INTER, K_DIM / 256 }, .float32);
+        const w_sgu = try sub.allocTensor(&.{ 2 * V_NS, K_DIM }, .int8);
+        const ws_sgu = try sub.allocTensor(&.{ K_DIM / 256, 2 * V_NS }, .float32);
+        const w_dn = try sub.allocTensor(&.{ E_TEST, H_DIM, @divExact(V_INTER, 2) }, .uint8);
+        const ms_dn = try sub.allocTensor(&.{ E_TEST, H_DIM, @divExact(V_INTER, 16) }, .uint8);
+        const ws_dn = try sub.allocTensor(&.{ E_TEST, H_DIM, @divExact(V_INTER, 256) }, .float32);
+        const w_sdn = try sub.allocTensor(&.{ H_DIM, V_NS }, .int8);
+        const ws_sdn = try sub.allocTensor(&.{ @divExact(V_NS, 256), H_DIM }, .float32);
+        const sw_ref = try sub.allocTensor(&.{ACT_PER_ROW}, .float32);
+        const act_ref = try sub.allocTensor(&.{ACT_PER_ROW}, .bfloat16);
+        const out_ref = try sub.allocTensor(&.{ MAX_M, H_DIM }, .bfloat16);
+        const sw_ver = try sub.allocTensor(&.{MAX_M * ACT_PER_ROW}, .float32);
+        const act_ver = try sub.allocTensor(&.{MAX_M * ACT_PER_ROW}, .bfloat16);
+        const out_ver = try sub.allocTensor(&.{ MAX_M, H_DIM }, .bfloat16);
+
+        fillU8(w_gu.hostSlice(u8).?, 0xF910);
+        fillU8(ms_gu.hostSlice(u8).?, 0xF911);
+        fillF32(ws_gu.hostSlice(f32).?, 0xF912, 0.02);
+        fillI8(w_sgu.hostSlice(i8).?, 0xF913);
+        fillF32(ws_sgu.hostSlice(f32).?, 0xF914, 0.02);
+        fillU8(w_dn.hostSlice(u8).?, 0xF915);
+        fillU8(ms_dn.hostSlice(u8).?, 0xF916);
+        fillF32(ws_dn.hostSlice(f32).?, 0xF917, 0.02);
+        fillI8(w_sdn.hostSlice(i8).?, 0xF918);
+        fillF32(ws_sdn.hostSlice(f32).?, 0xF919, 0.02);
+        fillBf16(x_in.hostSlice(u16).?, 0xF920, 0.5);
+        fillBf16(r_logits.hostSlice(u16).?, 0xF921, 2.0);
+        fillBf16(gate_in.hostSlice(u16).?, 0xF922, 1.0);
+
+        // Build exact M=1 unfused reference across all MAX_M rows.
+        for (0..@as(usize, @intCast(MAX_M))) |row| {
+            const r_u32: u32 = @intCast(row);
+            const x_row = try x_in.sliceDim0(r_u32, 1);
+            const rl_row = try r_logits.sliceDim0(r_u32, 1);
+            const ind_row = try inds_ref.sliceDim0(r_u32 * TOPK, TOPK);
+            const sc_row = try scores_ref.sliceDim0(r_u32 * TOPK, TOPK);
+            const g_row = try gate_in.sliceDim0(r_u32, 1);
+            const o_row = try out_ref.sliceDim0(r_u32, 1);
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            _ = try moe_u.encodeMoeUnifiedDecodeS1FusedRouter(ctx.dev, &pc, &enc, .{
+                .pack = .hint4v2_s16d16,
+                .k_dim = K_DIM,
+                .inter = @intCast(V_INTER),
+                .ns = @intCast(V_NS),
+                .e_dim = E_TEST,
+                .x_in = x_row,
+                .r_logits = rl_row,
+                .inds = ind_row,
+                .scores = sc_row,
+                .w_q = w_gu,
+                .w_ms = ms_gu,
+                .w_s = ws_gu,
+                .w_sgu = w_sgu,
+                .ws_sgu = ws_sgu,
+                .sw_scratch_f32 = sw_ref,
+                .act_out = act_ref,
+            });
+            enc.memoryBarrierBuffers();
+            _ = try moe_u.encodeMoeUnifiedDecodeS2(ctx.dev, &pc, &enc, .{
+                .pack = .hint4v2_s16d16,
+                .h_dim = H_DIM,
+                .inter = @intCast(V_INTER),
+                .ns = @intCast(V_NS),
+                .e_dim = E_TEST,
+                .act_in = act_ref,
+                .inds = ind_row,
+                .scores = sc_row,
+                .gate = g_row,
+                .w_q = w_dn,
+                .w_ms = ms_dn,
+                .w_s = ws_dn,
+                .w_sdn = w_sdn,
+                .ws_sdn = ws_sdn,
+                .out = o_row,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        for ([_]u32{ 2, 3, 4, 5, 8 }) |m_rows| {
+            const want_fused = (m_rows <= moe_u.FUSED_MID_S2_MAX_M);
+            for ([_]bool{ true, false }) |use_router| {
+                @memset(act_ver.hostSlice(u16).?, 0xDEDE);
+                @memset(out_ver.hostSlice(u16).?, 0x5A5A);
+                if (!use_router) {
+                    @memcpy(inds_ver.hostSlice(u32).?[0 .. m_rows * TOPK], inds_ref.hostSlice(u32).?[0 .. m_rows * TOPK]);
+                    @memcpy(scores_ver.hostSlice(u16).?[0 .. m_rows * TOPK], scores_ref.hostSlice(u16).?[0 .. m_rows * TOPK]);
+                }
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                const res = try moe_u.encodeMoeUnifiedVerify(ctx.dev, &pc, &enc, .{
+                    .pack = .hint4v2_s16d16,
+                    .m_rows = m_rows,
+                    .k_dim = K_DIM,
+                    .h_dim = H_DIM,
+                    .inter = @intCast(V_INTER),
+                    .ns = @intCast(V_NS),
+                    .e_dim = E_TEST,
+                    .x_in = x_in,
+                    .r_logits = if (use_router) r_logits else null,
+                    .inds = inds_ver,
+                    .scores = scores_ver,
+                    .gate = gate_in,
+                    .w_gu_q = w_gu,
+                    .w_gu_ms = ms_gu,
+                    .w_gu_s = ws_gu,
+                    .w_sgu = w_sgu,
+                    .ws_sgu = ws_sgu,
+                    .w_dn_q = w_dn,
+                    .w_dn_ms = ms_dn,
+                    .w_dn_s = ws_dn,
+                    .w_sdn = w_sdn,
+                    .ws_sdn = ws_sdn,
+                    .sw_scratch_f32 = sw_ver,
+                    .act_scratch = act_ver,
+                    .out = out_ver,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+
+                if (want_fused) {
+                    try std.testing.expect(std.mem.indexOf(u8, res.graph_name, "decode_s2_mid_hint4v2_s16d16_bf16") != null);
+                    try std.testing.expectEqual(moe_u_g.SMEM_DECODE_S2_MID_FUSED, res.metrics.static_tg_memory_bytes);
+                    // Verify act_scratch was completely untouched on fused verify.
+                    for (act_ver.hostSlice(u16).?[0 .. m_rows * @as(usize, @intCast(ACT_PER_ROW))]) |v| {
+                        try std.testing.expectEqual(@as(u16, 0xDEDE), v);
+                    }
+                } else {
+                    try std.testing.expect(std.mem.indexOf(u8, res.graph_name, "decode_s2_hint4v2_s16d16_bf16") != null);
+                    try std.testing.expectEqual(moe_u_g.SMEM_DECODE_S2_HINT4V2, res.metrics.static_tg_memory_bytes);
+                }
+                try std.testing.expectEqualSlices(u32, inds_ref.hostSlice(u32).?[0 .. m_rows * TOPK], inds_ver.hostSlice(u32).?[0 .. m_rows * TOPK]);
+                try std.testing.expectEqualSlices(u16, scores_ref.hostSlice(u16).?[0 .. m_rows * TOPK], scores_ver.hostSlice(u16).?[0 .. m_rows * TOPK]);
+                try std.testing.expectEqual(
+                    @as(usize, 0),
+                    countDiffsU16(out_ref.hostSlice(u16).?[0 .. m_rows * H_DIM], out_ver.hostSlice(u16).?[0 .. m_rows * H_DIM], "s2_mid_fused_verify"),
+                );
+            }
+        }
+        try std.testing.expectEqual(rt_after_prewarm, ctx.dev.runtimeCompileCount());
     }
 }
