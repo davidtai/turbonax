@@ -344,7 +344,8 @@ struct NaxInt8GemvCore {
         constexpr qs_u32 BN = NSG * ROWS_SG;
 
         QS_STATIC_ASSERT(NSG == 4u, "NaxInt8GemvCore requires NSG == 4");
-        QS_STATIC_ASSERT(RPT == 1u || RPT == 2u, "NaxInt8GemvCore requires RPT in {1, 2}");
+        QS_STATIC_ASSERT(RPT == 1u || RPT == 2u || (RPT == 4u && BM == 1u),
+                         "NaxInt8GemvCore requires RPT in {1, 2}, or RPT == 4 at BM == 1");
         QS_STATIC_ASSERT(BM >= 1u && BM <= 12u, "NaxInt8GemvCore requires BM in 1..12");
         QS_STATIC_ASSERT(!PAIR || (BM == 1u && RPT == 1u), "NaxInt8GemvCore PAIR path requires BM == 1 and RPT == 1");
         QS_STATIC_ASSERT(RPT == 1u || BM <= 6u, "NaxInt8GemvCore RPT == 2 path requires BM in 1..6");
@@ -487,6 +488,93 @@ struct NaxInt8GemvCore {
                     if constexpr (BM >= 5u) Store::store_gemv_elem(b, 4, n_row1, N, r1_4);
                     if constexpr (BM >= 6u) Store::store_gemv_elem(b, 5, n_row1, N, r1_5);
                 }
+            }
+            return;
+        }
+
+        if constexpr (RPT == 4u) {
+            // The `RPT == 2` path for one activation row with four output rows a half-simdgroup:
+            // one `load_x_block16` (a whole FWHT for the inline-rotation loader) serves all four.
+            const int n_row0 = n_tg + (int)sgi * (int)ROWS_SG + row_in_sg;
+            const int n_row1 = n_row0 + (int)BASE_ROWS_SG;
+            const int n_row2 = n_row1 + (int)BASE_ROWS_SG;
+            const int n_row3 = n_row2 + (int)BASE_ROWS_SG;
+            const bool live_n0 = (n_row0 < N);
+            const bool live_n1 = (n_row1 < N);
+            const bool live_n2 = (n_row2 < N);
+            const bool live_n3 = (n_row3 < N);
+            const int n_safe0 = live_n0 ? n_row0 : (N - 1);
+            const int n_safe1 = live_n1 ? n_row1 : (N - 1);
+            const int n_safe2 = live_n2 ? n_row2 : (N - 1);
+            const int n_safe3 = live_n3 ? n_row3 : (N - 1);
+
+            float r0= 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+
+            typedef typename WeightLoader::Pack16 Pack16;
+
+            if (nb > 0) {
+                Pack16 pk_cur0 = WeightLoader::load_gemv_pack(b, n_safe0, 0, lk, nb, K);
+                Pack16 pk_cur1 = WeightLoader::load_gemv_pack(b, n_safe1, 0, lk, nb, K);
+                Pack16 pk_cur2 = WeightLoader::load_gemv_pack(b, n_safe2, 0, lk, nb, K);
+                Pack16 pk_cur3 = WeightLoader::load_gemv_pack(b, n_safe3, 0, lk, nb, K);
+                float ws_cur0 = WeightLoader::load_gemv_scale(b, n_safe0, 0, N);
+                float ws_cur1 = WeightLoader::load_gemv_scale(b, n_safe1, 0, N);
+                float ws_cur2 = WeightLoader::load_gemv_scale(b, n_safe2, 0, N);
+                float ws_cur3 = WeightLoader::load_gemv_scale(b, n_safe3, 0, N);
+
+                for (int blk = 0; blk < nb; ++blk) {
+                    Pack16 pk_nxt0 = WeightLoader::zero_pack();
+                    Pack16 pk_nxt1 = WeightLoader::zero_pack();
+                    Pack16 pk_nxt2 = WeightLoader::zero_pack();
+                    Pack16 pk_nxt3 = WeightLoader::zero_pack();
+                    float ws_nxt0 = 0.0f, ws_nxt1 = 0.0f, ws_nxt2 = 0.0f, ws_nxt3 = 0.0f;
+                    if (blk + 1 < nb) {
+                        pk_nxt0 = WeightLoader::load_gemv_pack(b, n_safe0, blk + 1, lk, nb, K);
+                        pk_nxt1 = WeightLoader::load_gemv_pack(b, n_safe1, blk + 1, lk, nb, K);
+                        pk_nxt2 = WeightLoader::load_gemv_pack(b, n_safe2, blk + 1, lk, nb, K);
+                        pk_nxt3 = WeightLoader::load_gemv_pack(b, n_safe3, blk + 1, lk, nb, K);
+                        ws_nxt0 = WeightLoader::load_gemv_scale(b, n_safe0, blk + 1, N);
+                        ws_nxt1 = WeightLoader::load_gemv_scale(b, n_safe1, blk + 1, N);
+                        ws_nxt2 = WeightLoader::load_gemv_scale(b, n_safe2, blk + 1, N);
+                        ws_nxt3 = WeightLoader::load_gemv_scale(b, n_safe3, blk + 1, N);
+                    }
+                    float4 x0_f, x1_f, x2_f, x3_f;
+                    ActLoader::load_x_block16(b, 0, blk * (int)FG + lk * 16, K, x0_f, x1_f, x2_f, x3_f);
+                    auto accum_row = [&](Pack16 pk, float ws, thread float& acc) __attribute__((always_inline)) {
+                        float4 w0, w1, w2, w3;
+                        WeightLoader::decode_gemv_pack(pk, w0, w1, w2, w3);
+                        const float d = metal::dot(x0_f, w0) + metal::dot(x1_f, w1) +
+                                        metal::dot(x2_f, w2) + metal::dot(x3_f, w3);
+                        acc = KFold::fold_gemv(acc, d, ws);
+                    };
+                    accum_row(pk_cur0, ws_cur0, r0);
+                    accum_row(pk_cur1, ws_cur1, r1);
+                    accum_row(pk_cur2, ws_cur2, r2);
+                    accum_row(pk_cur3, ws_cur3, r3);
+                    pk_cur0 = pk_nxt0;
+                    pk_cur1 = pk_nxt1;
+                    pk_cur2 = pk_nxt2;
+                    pk_cur3 = pk_nxt3;
+                    ws_cur0 = ws_nxt0;
+                    ws_cur1 = ws_nxt1;
+                    ws_cur2 = ws_nxt2;
+                    ws_cur3 = ws_nxt3;
+                }
+            }
+
+#pragma clang loop unroll(full)
+            for (ushort off = 1u; off < (ushort)LPR; off <<= 1u) {
+                r0 += metal::simd_shuffle_xor(r0, off);
+                r1 += metal::simd_shuffle_xor(r1, off);
+                r2 += metal::simd_shuffle_xor(r2, off);
+                r3 += metal::simd_shuffle_xor(r3, off);
+            }
+
+            if (lk == 0) {
+                if (live_n0) Store::store_gemv_elem(b, 0, n_row0, N, r0);
+                if (live_n1) Store::store_gemv_elem(b, 0, n_row1, N, r1);
+                if (live_n2) Store::store_gemv_elem(b, 0, n_row2, N, r2);
+                if (live_n3) Store::store_gemv_elem(b, 0, n_row3, N, r3);
             }
             return;
         }

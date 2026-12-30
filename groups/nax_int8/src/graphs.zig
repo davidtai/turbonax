@@ -258,8 +258,14 @@ const METAL_ONLY_BACKEND: c.BackendImpls = .{
     .rdna4_hsa = null,
 };
 
-const TILES_GEMV: [MAX_COMPILED_BM + FAST1_MAX_BM]c.TileShape = blk: {
-    var tiles: [MAX_COMPILED_BM + FAST1_MAX_BM]c.TileShape = undefined;
+/// Output rows a half-simdgroup and a threadgroup of the one-row inline-rotation GEMV. Every
+/// half-simdgroup rotates the whole input, so four rows share that work.
+const GEMV_INLROT_RPT: u32 = 4;
+pub const GEMV_INLROT_BN: u32 = 8 * GEMV_INLROT_RPT;
+
+const TILES_GEMV: [MAX_COMPILED_BM + FAST1_MAX_BM + 1]c.TileShape = blk: {
+    var tiles: [MAX_COMPILED_BM + FAST1_MAX_BM + 1]c.TileShape = undefined;
+    tiles[MAX_COMPILED_BM + FAST1_MAX_BM] = .{ .m = 1, .n = GEMV_INLROT_BN, .k = 256 };
     for (0..MAX_COMPILED_BM) |i| {
         tiles[i] = .{ .m = @intCast(i + 1), .n = 8, .k = 256 };
     }
@@ -1748,7 +1754,7 @@ pub const node_bf16_act_loader: tree.KernelNode = tree.KernelNode.init(
 );
 
 const TILES_GEMV_INLROT_M1 = [_]c.TileShape{
-    .{ .m = 1, .n = 16, .k = 256 },
+    .{ .m = 1, .n = GEMV_INLROT_BN, .k = 256 },
 };
 
 pub const node_bf16_inline_fwht256_act_loader: tree.KernelNode = tree.KernelNode.init(
@@ -2070,7 +2076,7 @@ pub const graph_nax_int8_gemv_inlrot_i8_b256f_fast1_m1_bf16: tree.Graph =
     makeGemvGraphWithActAndWeight(
         "nax_int8_gemv_inlrot_i8_b256f_fast1_m1_bf16",
         1,
-        16,
+        GEMV_INLROT_BN,
         &node_bf16_inline_fwht256_act_loader,
         &node_int8_weight_loader,
         &node_nax_store_bf16,
@@ -5356,7 +5362,7 @@ const EXTRA_GRAPHS = [_]ExtraGraphSpec{
 const INLROT_GEMV_GRAPHS = [_]GraphEntry{
     .{
         .graph = graph_nax_int8_gemv_inlrot_i8_b256f_fast1_m1_bf16,
-        .gemv_tile = .{ .bm = 1, .bn = 16, .fg = 256, .nsg = 4, .rpt = 2, .pair = false, .out_f32 = false },
+        .gemv_tile = .{ .bm = 1, .bn = GEMV_INLROT_BN, .fg = 256, .nsg = 4, .rpt = GEMV_INLROT_RPT,.pair = false, .out_f32 = false },
         .unserved_math_mode = "mlx_safe",
     },
 };

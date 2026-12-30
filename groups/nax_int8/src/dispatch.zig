@@ -599,7 +599,7 @@ fn encodeGemvInlineRotM1Impl(
         .n_dim = v.dims.n,
         .k_dim = v.dims.k,
     };
-    const grid: [3]u32 = .{ ceilDiv(v.dims.n, GEMV_FAST1_BN), 1, 1 };
+    const grid: [3]u32 = .{ ceilDiv(v.dims.n, graphs.GEMV_INLROT_BN), 1, 1 };
     const tg: [3]u32 = .{ SIMD_WIDTH, GEMV_NSG, 1 };
 
     const pso = if (comptime require_fc) blk: {

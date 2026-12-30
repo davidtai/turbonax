@@ -2660,7 +2660,7 @@ test "gpu-gdn-unified-parity: gdn_in_inlrot_m1 0-ULP vs served + CPU ref + edge 
             try enc.setTensorReadOnly(w_s, comptime nax_int8.dispatch.bufSlot(root, "w_s"));
             try enc.setTensor(mut_qkvz, comptime nax_int8.dispatch.bufSlot(root, "y_out"));
             try enc.setValue(nax_int8.graphs.GemvParams, &p, comptime nax_int8.dispatch.paramsSlot(root));
-            try enc.launchThreadgroups(v.ticket(), .{ @intCast((n_edge + 15) / 16), 1, 1 }, .{ 32, 4, 1 });
+            try enc.launchThreadgroups(v.ticket(), .{ @divExact(@as(u32, n_edge), nax_int8.graphs.GEMV_INLROT_BN), 1, 1 }, .{ 32, 4, 1 });
             enc.end();
             _ = try cb.commitAndWait();
             try std.testing.expect(!std.mem.eql(u16, fc_qkvz.view.hostSlice(u16).?, mut_qkvz.hostSlice(u16).?));
@@ -2748,7 +2748,7 @@ test "gpu-gdn-unified-parity: gdn_in_inlrot_m1 0-ULP vs served + CPU ref + edge 
             try enc.setTensorReadOnly(w_s, comptime nax_int8.dispatch.bufSlot(root, "w_s"));
             try enc.setTensor(mut_qkvz, comptime nax_int8.dispatch.bufSlot(root, "y_out"));
             try enc.setValue(nax_int8.graphs.GemvParams, &p, comptime nax_int8.dispatch.paramsSlot(root));
-            try enc.launchThreadgroups(v.ticket(), .{ @intCast((n_edge + 15) / 16), 1, 1 }, .{ 32, 4, 1 });
+            try enc.launchThreadgroups(v.ticket(), .{ @divExact(@as(u32, n_edge), nax_int8.graphs.GEMV_INLROT_BN), 1, 1 }, .{ 32, 4, 1 });
             enc.end();
             _ = try cb.commitAndWait();
             for (fc_qkvz.view.hostSlice(u16).?, mut_qkvz.hostSlice(u16).?) |a, b| {
