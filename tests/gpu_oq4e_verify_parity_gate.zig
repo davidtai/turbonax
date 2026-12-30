@@ -760,7 +760,9 @@ test "gpu-oq4e-verify-parity: Q8-G64 & Q6-G64 RowExact 0-ULP M=1..16 (RED on aff
 
     const MAX_M: usize = 16;
     const K: usize = 2048;
-    const N: usize = 512;
+    // 2048 columns run the kernels of 5 to 8 rows at 9 to 15 rows; the first 512 alone keep the one of 4.
+    const N: usize = 2048;
+    const N_FEW: usize = 512;
     const x_all = try arena.allocTensor(&.{ MAX_M, K }, .bfloat16);
     const w8 = try arena.allocTensor(&.{ N, K / 4 }, .uint32);
     const s8 = try arena.allocTensor(&.{ N, K / 64 }, .bfloat16);
@@ -809,8 +811,8 @@ test "gpu-oq4e-verify-parity: Q8-G64 & Q6-G64 RowExact 0-ULP M=1..16 (RED on aff
     }
     const q8_old = diffSummaryU16(y_old.hostSlice(u16).?[0 .. 8 * N], y_ref[0 .. 8 * N]);
     const q8_new = diffSummaryU16(y_new.hostSlice(u16).?[0 .. 8 * N], y_ref[0 .. 8 * N]);
-    logDiff("q8g64_old_affine_matmul_M8", "8x512", q8_old);
-    logDiff("q8g64_new_row_exact_qmv_M8", "8x512", q8_new);
+    logDiff("q8g64_old_affine_matmul_M8", "8x2048", q8_old);
+    logDiff("q8g64_new_row_exact_qmv_M8", "8x2048", q8_new);
     try std.testing.expect(q8_old.diffs > 0);
     try std.testing.expectEqual(@as(usize, 0), q8_new.diffs);
 
@@ -825,10 +827,23 @@ test "gpu-oq4e-verify-parity: Q8-G64 & Q6-G64 RowExact 0-ULP M=1..16 (RED on aff
             .biases = b8,
             .y_out = firstRows(y_new, m),
         });
-        try std.testing.expectEqual(passes(.q8_single, m), r.grid[1]);
+        try std.testing.expectEqual(passes(.{ .q8_single = N }, m), r.grid[1]);
+        const y_few = try arena.allocTensor(&.{ @intCast(m), N_FEW }, .bfloat16);
+        const r_few = try nax_bf16.row_exact_qmv.encodeQ8G64(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = firstRows(x_all, m),
+            .w_q = firstRows(w8, N_FEW),
+            .scales = firstRows(s8, N_FEW),
+            .biases = firstRows(b8, N_FEW),
+            .y_out = y_few,
+        });
+        try std.testing.expectEqual(passes(.{ .q8_single = N_FEW }, m), r_few.grid[1]);
         enc.end();
         _ = try cb.commitAndWait();
         try std.testing.expectEqual(@as(usize, 0), diffCountU16(y_new.hostSlice(u16).?[0 .. m * N], y_ref[0 .. m * N]));
+        for (0..m) |row| {
+            const got = y_few.hostSlice(u16).?[row * N_FEW ..][0..N_FEW];
+            try std.testing.expectEqual(@as(usize, 0), diffCountU16(got, y_ref[row * N ..][0..N_FEW]));
+        }
     }
     {
         const s_sl = s8.hostSlice(u16).?;

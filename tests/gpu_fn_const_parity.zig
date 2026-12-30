@@ -377,21 +377,25 @@ test "gpu-fn-const-parity: live Metal 0-ULP parity, fail-closed refusal, and zer
     }
 
     // ── Rank 3a: a load that prepares `Q8G64_KERNEL_ROWS` serves every row count without a compile ──
-    {
+    // A matrix with few columns never runs the kernel of 8 rows.
+    for ([_]struct { n: u32, kernels: usize }{
+        .{ .n = 2048, .kernels = nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS.len },
+        .{ .n = 512, .kernels = nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS.len - 1 },
+    }) |shape| {
         try arena.reset();
-        const N: u32 = 1024;
-        const K: u32 = 4096;
+        const N = shape.n;
+        const K: u32 = 1024;
         const x = try arena.allocTensor(&.{ 16, K }, .bfloat16);
-        const wq = try arena.allocTensor(&.{ N, K / 4 }, .uint32);
-        const sc = try arena.allocTensor(&.{ N, K / 64 }, .bfloat16);
-        const bi = try arena.allocTensor(&.{ N, K / 64 }, .bfloat16);
-        const y = try arena.allocTensor(&.{ 16, N }, .bfloat16);
+        const wq = try arena.allocTensor(&.{ @intCast(N), K / 4 }, .uint32);
+        const sc = try arena.allocTensor(&.{ @intCast(N), K / 64 }, .bfloat16);
+        const bi = try arena.allocTensor(&.{ @intCast(N), K / 64 }, .bfloat16);
+        const y = try arena.allocTensor(&.{ 16, @intCast(N) }, .bfloat16);
         const before = ctx.pipelines.count();
         for (nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS) |m| {
             _ = try nax_bf16.prewarmQ8G64Fc(ctx.dev, &ctx.pipelines, m, N, K);
         }
         const prepared = ctx.pipelines.count();
-        try std.testing.expectEqual(before + nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS.len, prepared);
+        try std.testing.expectEqual(before + shape.kernels, prepared);
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
         for (1..17) |m| {
