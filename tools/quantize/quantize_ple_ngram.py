@@ -808,6 +808,23 @@ def verify_artifact(out: Path, src: Source, fmt: Fmt, sample: int = 2048,
         raise SystemExit("STOP sampled decode error above 0.05")
 
 
+def _read_json_dict(path: Path) -> Dict:
+    try:
+        obj = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"STOP {path}: unreadable or invalid JSON ({exc})") from None
+    if not isinstance(obj, dict):
+        raise SystemExit(f"STOP {path}: expected a JSON object")
+    return obj
+
+
+def _require_row_bytes(obj: Dict, path: Path) -> int:
+    rb = obj.get("row_bytes")
+    if not isinstance(rb, int) or isinstance(rb, bool) or rb <= 0:
+        raise SystemExit(f"STOP {path}: missing or invalid integer row_bytes ({rb!r})")
+    return rb
+
+
 def verify_ple_artifact(art: Path) -> Tuple[Dict, Dict[str, str], Dict]:
     """Single verification owner for a converted PLE artifact directory (called by table, assemble, expand, verify).
 
@@ -818,9 +835,9 @@ def verify_ple_artifact(art: Path) -> Tuple[Dict, Dict[str, str], Dict]:
     for req in ("ple_ngram_quant.json", "ple_ngram.index.json", "ple_ngram_report.json"):
         if not (art / req).is_file():
             raise SystemExit(f"STOP {art}: missing {req} (incomplete or unverified PLE artifact)")
-    marker = json.loads((art / "ple_ngram_quant.json").read_text())
-    art_idx = json.loads((art / "ple_ngram.index.json").read_text())
-    report = json.loads((art / "ple_ngram_report.json").read_text())
+    marker = _read_json_dict(art / "ple_ngram_quant.json")
+    art_idx = _read_json_dict(art / "ple_ngram.index.json")
+    report = _read_json_dict(art / "ple_ngram_report.json")
     if marker.get("verified") is not True:
         raise SystemExit(f"STOP {art}: ple_ngram_quant.json is not marked verified=true")
     files_sha = marker.get("files_sha256")
@@ -829,9 +846,9 @@ def verify_ple_artifact(art: Path) -> Tuple[Dict, Dict[str, str], Dict]:
     files = sorted(set(art_idx.values()))
     if sorted(files_sha) != files or sorted(report.get("files_sha256") or {}) != files:
         raise SystemExit(f"STOP {art}: artifact marker, report, and index name different files")
-    if report["files_sha256"] != files_sha:
+    if report.get("files_sha256") != files_sha:
         raise SystemExit(f"STOP {art}: artifact marker and report files_sha256 disagree")
-    row_bytes = int(marker["row_bytes"])
+    row_bytes = _require_row_bytes(marker, art / "ple_ngram_quant.json")
     hdrs: Dict[str, Dict] = {}
     for fname in files:
         p = art / fname
@@ -856,22 +873,36 @@ def verify_ple_table(table_dir: Path, expect_sha256: Optional[str] = None) -> Tu
         raise SystemExit(f"STOP {table_dir}: missing {TABLE_MANIFEST}")
     if not index_path.is_file():
         raise SystemExit(f"STOP {table_dir}: missing model.safetensors.index.json")
-    raw = manifest_path.read_bytes()
+    try:
+        raw = manifest_path.read_bytes()
+    except OSError as exc:
+        raise SystemExit(f"STOP {manifest_path}: unreadable ({exc})") from None
     got_manifest = hashlib.sha256(raw).hexdigest()
     if expect_sha256 is not None and got_manifest != expect_sha256.strip().lower():
         raise SystemExit(
             f"STOP {manifest_path} sha256 {got_manifest}, --expect-sha256 {expect_sha256}: refused "
             "(not the expected table); nothing written"
         )
-    manifest = json.loads(raw)
+    try:
+        manifest = json.loads(raw)
+    except ValueError as exc:
+        raise SystemExit(f"STOP {manifest_path}: invalid JSON ({exc})") from None
+    if not isinstance(manifest, dict):
+        raise SystemExit(f"STOP {manifest_path}: expected a JSON object")
     files_sha = manifest.get("files_sha256")
     if not isinstance(files_sha, dict) or not files_sha:
         raise SystemExit(f"STOP {table_dir}: {TABLE_MANIFEST} missing files_sha256")
-    wm = json.loads(index_path.read_text())["weight_map"]
+    fmt_obj = manifest.get("format")
+    if not isinstance(fmt_obj, dict):
+        raise SystemExit(f"STOP {manifest_path}: missing or invalid 'format' object")
+    row_bytes = _require_row_bytes(fmt_obj, manifest_path)
+    idx_obj = _read_json_dict(index_path)
+    wm = idx_obj.get("weight_map")
+    if not isinstance(wm, dict) or not wm:
+        raise SystemExit(f"STOP {index_path}: missing or empty weight_map")
     files = sorted(set(wm.values()))
     if sorted(files_sha) != files:
         raise SystemExit(f"STOP {table_dir}: {TABLE_MANIFEST} and index name different files")
-    row_bytes = int(manifest["format"]["row_bytes"])
     hdrs: Dict[str, Dict] = {}
     for fname in files:
         p = table_dir / fname

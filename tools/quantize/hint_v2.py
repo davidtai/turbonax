@@ -611,10 +611,6 @@ def new_shard(base: Path, name: str, part: Path, repl: Dict[str, List[Any]]) -> 
     st.write_shard(part / name, meta, ent + [e for b in sorted(repl) for e in repl[b]])
 
 
-def begin(dst: Path, *, src: Optional[Path] = None) -> Path:
-    return begin_pack_dir(dst, src=src)
-
-
 def probe(a: argparse.Namespace) -> int:
     if round_tensor is _DEFAULT_ROUND_TENSOR and not qh.is_gpu_available():
         raise SystemExit(
@@ -738,7 +734,7 @@ def build(a: argparse.Namespace) -> int:
     _validate_build_targets(a.base, base_cfg, by_shard, src)
 
     emit_i8 = bool(getattr(a, "emit_as_hint8", False))
-    part = begin(a.dst, src=a.base)
+    part = begin_pack_dir(a.dst, src=a.base)
     errs: Dict[str, Dict[str, float]] = {sc: {} for sc in scopes}
     built_tensors: Dict[str, List[str]] = {sc: [] for sc in scopes}
     for shard, items in by_shard.items():
@@ -848,7 +844,7 @@ def expand(a: argparse.Namespace) -> int:
             raise SystemExit(f"expand: no packed targets found in {a.pack} for scope={sc}")
 
     src = st.Source(a.pack)
-    part = begin(a.dst, src=a.pack)
+    part = begin_pack_dir(a.dst, src=a.pack)
     for shard, items in by_shard.items():
         repl: Dict[str, List[Any]] = {}
         for b, kind in items:

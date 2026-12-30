@@ -529,7 +529,7 @@ def mem_guard(limit_gib: Optional[float], cache_gib: Optional[float]) -> None:
 
 def collect(args: argparse.Namespace) -> int:
     out = args.out
-    part = check_pack_dir(out, src=args.model)
+    check_pack_dir(out, src=args.model)
     if mx is None:
         raise SystemExit(
             "MLX is not installed or unavailable. GPU quantization and Hessian collection require "
@@ -601,9 +601,9 @@ def collect(args: argparse.Namespace) -> int:
                 f"MLX active {mx.get_active_memory() / 2 ** 30:.1f} GiB")
 
     if args.counts_only:
-        return write_counts(args, sums, part, out, fwd_rec, calib_meta, tok_sha, n_seq, ctx, B, nll0, t_start)
+        return write_counts(args, sums, out, fwd_rec, calib_meta, tok_sha, n_seq, ctx, B, nll0, t_start)
     if fk is not None:
-        return write_full_k(args, sums, part, out, fwd_rec, calib_meta, tok_sha, s0, n_seq, ctx, B, nll0, t_start)
+        return write_full_k(args, sums, out, fwd_rec, calib_meta, tok_sha, s0, n_seq, ctx, B, nll0, t_start)
 
     # ── write ──
     part = begin_pack_dir(out, src=args.model)
@@ -696,7 +696,7 @@ def collect(args: argparse.Namespace) -> int:
     return 0
 
 
-def write_counts(args, sums: Sums, part: Path, out: Path, fwd_rec: dict, calib_meta: dict, tok_sha: str, n_seq: int,
+def write_counts(args, sums: Sums, out: Path, fwd_rec: dict, calib_meta: dict, tok_sha: str, n_seq: int,
                  ctx: int, B: int, nll0: Optional[float], t_start: float) -> int:
     """--counts-only's output: <out>/h1/<bank>.tokens.npy (each routed expert's routed-token count) and meta.json; no H1."""
     part = begin_pack_dir(out, src=args.model)
@@ -726,7 +726,7 @@ def write_counts(args, sums: Sums, part: Path, out: Path, fwd_rec: dict, calib_m
     return 0
 
 
-def write_full_k(args, sums: Sums, part: Path, out: Path, fwd_rec: dict, calib_meta: dict, tok_sha: str, s0: int,
+def write_full_k(args, sums: Sums, out: Path, fwd_rec: dict, calib_meta: dict, tok_sha: str, s0: int,
                  n_seq: int, ctx: int, B: int, nll0: Optional[float], t_start: float) -> int:
     """--full-k-layers' output: per summed bank, h1/<bank>.npy f32 [E, K, K] (each expert's mean x^T x over its routed
     tokens, rotated into the H256 basis like the blocks form, quantize_hint4l.py --hessians reads it as per-expert

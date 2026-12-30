@@ -61,13 +61,17 @@ def atomic_write_text(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
-def _copy_entry(src_entry: Path, dst_entry: Path) -> None:
+def _copy_entry(src_entry: Path, dst_entry: Path, *, dir_symlinks: bool = True) -> None:
     if src_entry.is_symlink():
         os.symlink(os.readlink(src_entry), dst_entry)
     elif src_entry.is_dir():
-        shutil.copytree(src_entry, dst_entry, symlinks=True)
+        shutil.copytree(src_entry, dst_entry, symlinks=dir_symlinks)
     elif src_entry.is_file():
         shutil.copy2(src_entry, dst_entry, follow_symlinks=False)
+    else:
+        raise SystemExit(
+            f"STOP {src_entry}: unsupported file type (expected regular file, directory, or symlink)"
+        )
 
 
 def publish_pack(
@@ -93,27 +97,34 @@ def publish_pack(
       - `side_entries`: explicit entry names to copy from `base` (`quantize_hint4l.convert` passes
                         `AUX_COPY_ITEMS` so upstream HF `*.bin`/`original/*.pth` weights are not copied).
                         When None (all pack-to-pack callers), copies every entry in `base` including
-                        dotfiles and subdirectories, skipping only `config.json`,
-                        `model.safetensors.index.json`, `hint4l_report.json`, `*.safetensors`, and
-                        `part.name`/`dst.name`.
+                        dotfiles, subdirectories, and any non-indexed `.safetensors`, skipping only
+                        `config.json`, `model.safetensors.index.json`, `hint4l_report.json`, indexed
+                        shard files (from `base` and `wm`), and `part.name`/`dst.name`.
     """
     from format_records import pack_headers, write_format_records
 
-    shards = sorted(set(wm.values()))
-    total_size = 0
+    sorted_wm = dict(sorted(wm.items()))
+    shards = sorted(set(sorted_wm.values()))
     hdrs_by_shard: Dict[str, Dict[str, Any]] = {}
     for sname in shards:
         sfile = part / sname
         hdr, _base = read_safetensors_header(sfile)
         hdrs_by_shard[sname] = hdr
-        for k, meta in hdr.items():
-            if k != "__metadata__":
-                total_size += int(meta["data_offsets"][1]) - int(meta["data_offsets"][0])
-    for tname, sname in wm.items():
-        if tname not in hdrs_by_shard[sname]:
+        for k in hdr:
+            if k == "__metadata__":
+                continue
+            if sorted_wm.get(k) != sname:
+                raise SystemExit(
+                    f"STOP {part}: staged shard {sname!r} contains unreferenced tensor {k!r} "
+                    f"(weight_map has {sorted_wm.get(k)!r})"
+                )
+    total_size = 0
+    for tname, sname in sorted_wm.items():
+        meta = hdrs_by_shard[sname].get(tname)
+        if meta is None:
             raise SystemExit(f"STOP {part}: weight_map tensor {tname!r} missing from staged shard {sname!r}")
+        total_size += int(meta["data_offsets"][1]) - int(meta["data_offsets"][0])
 
-    sorted_wm = dict(sorted(wm.items()))
     if is_sharded:
         index_obj = {"metadata": {"total_size": total_size}, "weight_map": sorted_wm}
         atomic_write_text(part / "model.safetensors.index.json", json.dumps(index_obj, indent=2) + "\n")
@@ -127,16 +138,27 @@ def publish_pack(
         atomic_write_text(part / "hint4l_report.json", json.dumps(report, indent=2) + "\n")
 
     if side_entries is not None:
+        # Upstream HF checkpoints may hold relative symlinks inside subdirs (e.g. HF cache snapshots);
+        # dereference directory symlinks (dir_symlinks=False) so copied subdirs never dangle.
         for name in side_entries:
             sp = base / name
             if sp.is_symlink() or sp.exists():
-                _copy_entry(sp, part / name)
+                _copy_entry(sp, part / name, dir_symlinks=False)
     else:
-        skip = _PACK_MANAGED_FILES | {part.name, dst.name}
+        base_shards: set[str] = set()
+        base_idx = base / "model.safetensors.index.json"
+        if base_idx.is_file():
+            try:
+                base_wm = json.loads(base_idx.read_text()).get("weight_map")
+                if isinstance(base_wm, dict):
+                    base_shards = {str(v) for v in base_wm.values()}
+            except (OSError, ValueError):
+                pass
+        skip = _PACK_MANAGED_FILES | {part.name, dst.name} | set(shards) | base_shards
         for p in sorted(base.iterdir()):
-            if p.name in skip or p.suffix == ".safetensors":
+            if p.name in skip:
                 continue
-            _copy_entry(p, part / p.name)
+            _copy_entry(p, part / p.name, dir_symlinks=True)
 
     commit_pack_dir(part, dst)
     return written_cfg

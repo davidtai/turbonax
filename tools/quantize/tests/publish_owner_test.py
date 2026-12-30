@@ -41,6 +41,7 @@ import quantize_hint4l as qh  # noqa: E402
 import quantize_ple_ngram as qn  # noqa: E402
 import splice_trunk as st  # noqa: E402
 from formats.formula_lut import HINT4V2_TABLE  # noqa: E402
+from formats.staging import begin_pack_dir, publish_pack  # noqa: E402
 
 
 def _write_raw_st(path: Path, header: dict, payload: bytes) -> None:
@@ -626,6 +627,173 @@ def test_staging_guards_all_writers() -> None:
             pass
 
 
+# ── R1: non-indexed extra.safetensors preserved across assemble, expand, build ─
+
+
+def test_r1_non_indexed_safetensors_preserved() -> None:
+    with tempfile.TemporaryDirectory(prefix="r1_") as td:
+        root = Path(td)
+        base, _ = _make_base_and_donor_packs(root)
+        # Put a non-indexed extra.safetensors (e.g. separate mtp.safetensors) in base
+        qh.write_safetensors(base / "extra.safetensors", [("extra.w", "F32", [2], np.ones(2, dtype=np.float32).tobytes())])
+
+        # 1. hint_v2.expand preserves extra.safetensors
+        exp_dst = root / "hv2_exp"
+        assert hv2.expand(argparse.Namespace(pack=base, dst=exp_dst, scope="experts", bits=4, trunk_bits=None, down_bits=None)) == 0
+        assert (exp_dst / "extra.safetensors").is_file(), "R1: hint_v2.expand dropped non-indexed extra.safetensors!"
+
+        # 2. hint_v2.build preserves extra.safetensors (mocked rounder, pure CPU)
+        bf16_src = root / "bf16_src"
+        bf16_src.mkdir()
+        e_bf16 = qh._f32_to_bf16_bytes(np.ones((2, 4, 256), dtype=np.float32))
+        q_bf16 = qh._f32_to_bf16_bytes(np.ones((4, 256), dtype=np.float32))
+        bf16_ents = [
+            ("model.layers.0.self_attn.q_proj.weight", "BF16", [4, 256], q_bf16),
+            ("model.layers.0.mlp.experts.gate_up_proj.weight", "BF16", [2, 4, 256], e_bf16),
+            ("model.layers.0.mlp.experts.down_proj.weight", "BF16", [2, 4, 256], e_bf16),
+        ]
+        qh.write_safetensors(bf16_src / "model-00001-of-00001.safetensors", bf16_ents)
+        (bf16_src / "model.safetensors.index.json").write_text(
+            json.dumps({"metadata": {}, "weight_map": {e[0]: "model-00001-of-00001.safetensors" for e in bf16_ents}})
+        )
+        (bf16_src / "config.json").write_text("{}\n")
+        h1_root = root / "h1_run"
+        h1_dir = h1_root / "h1"
+        h1_dir.mkdir(parents=True)
+        (h1_root / "meta.json").write_text(json.dumps({"forward": "custom", "sequences": 1}))
+        eye = np.eye(256, dtype=np.float32)
+        for bname in ("model.layers.0.mlp.experts.gate_up_proj", "model.layers.0.mlp.experts.down_proj"):
+            np.save(h1_dir / f"{bname}.npy", np.broadcast_to(eye[None, None, :, :], (2, 1, 256, 256)).copy())
+            np.save(h1_dir / f"{bname}.tokens.npy", np.array([1024, 1024], dtype=np.int64))
+            np.save(h1_dir / f"{bname}.bank.npy", eye[None, :, :].copy())
+
+        def fake_bank_input(_src, _hdir, _b):
+            return np.ones((2, 4, 256), dtype=np.float32), np.broadcast_to(eye[None, None, :, :], (2, 1, 256, 256)).copy(), {}
+
+        def fake_round(rot, _h, form):
+            c = np.zeros((2, 4, 128), dtype=np.uint8)
+            ms = np.zeros((2, 4, 16), dtype=np.uint8)
+            sc = np.ones((2, 4, 1), dtype=np.float32)
+            q = hv2.decode_packed(c, ms, HINT4V2_TABLE.table(), 4, stacked=True)
+            return c, ms, sc, q
+
+        bld_dst = root / "hv2_bld"
+        with (
+            mock.patch.object(hv2, "bank_input", side_effect=fake_bank_input),
+            mock.patch.object(hv2, "round_tensor", side_effect=fake_round),
+            mock.patch.object(hv2, "h_error", return_value=0.01),
+        ):
+            assert hv2.build(argparse.Namespace(
+                src=bf16_src, hessians=h1_dir, base=base, dst=bld_dst,
+                bits=4, trunk_bits=None, down_bits=None, scope="experts", emit_as_hint8=False,
+            )) == 0
+        assert (bld_dst / "extra.safetensors").is_file(), "R1: hint_v2.build dropped non-indexed extra.safetensors!"
+
+        # 3. quantize_ple_ngram.cmd_assemble preserves extra.safetensors
+        ple_src = _make_ple_src(root)
+        art = root / "art"
+        patches = _ple_patches(_nonzero_packed, verify_fn=lambda *_a, **_kw: None)
+        for p in patches:
+            p.start()
+        try:
+            assert qn.cmd_convert(argparse.Namespace(src=ple_src, out=art, format="hint4v2", gram="balanced", source_name="test")) == 0
+        finally:
+            for p in reversed(patches):
+                p.stop()
+        tbl = root / "tbl"
+        assert qn.cmd_table(argparse.Namespace(artifact=art, dst=tbl, repo="test/repo")) == 0
+        # Give base a ple_ngram_table so cmd_assemble --table replaces it
+        cfg = json.loads((base / "config.json").read_text())
+        cfg["ple_ngram_quant"] = qn.fmt_of("hint4v2").marker()
+        cfg["ple_ngram_table"] = {"repo": "old/repo", "dir": "old", "sha256": "0" * 64}
+        (base / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
+        asm_dst = root / "ple_asm"
+        assert qn.cmd_assemble(argparse.Namespace(pack=base, dst=asm_dst, table=tbl, artifact=None, expect_sha256=None)) == 0
+        assert (asm_dst / "extra.safetensors").is_file(), "R1: cmd_assemble dropped non-indexed extra.safetensors!"
+
+        # 4. quantize_ple_ngram.cmd_expand preserves extra.safetensors (when MLX GPU is available)
+        if qh.is_gpu_available():
+            ple_exp = root / "ple_exp"
+            assert qn.cmd_expand(argparse.Namespace(artifact=art, pack=asm_dst, dst=ple_exp)) == 0
+            assert (ple_exp / "extra.safetensors").is_file(), "R1: cmd_expand dropped non-indexed extra.safetensors!"
+
+
+# ── R2: unsupported file type (FIFO) refused by name, never silently dropped ─
+
+
+def test_r2_special_file_fifo_refused_by_name() -> None:
+    with tempfile.TemporaryDirectory(prefix="r2_") as td:
+        root = Path(td)
+        base, _ = _make_base_and_donor_packs(root)
+        fifo = base / "weird.fifo"
+        os.mkfifo(fifo)
+        dst = root / "dst"
+        part = begin_pack_dir(dst, src=base)
+        os.link(base / "model-00001-of-00001.safetensors", part / "model-00001-of-00001.safetensors")
+        wm = json.loads((base / "model.safetensors.index.json").read_text())["weight_map"]
+        cfg = json.loads((base / "config.json").read_text())
+        try:
+            publish_pack(base, part, dst, wm, cfg)
+            raise AssertionError("R2: publish_pack silently dropped FIFO weird.fifo!")
+        except SystemExit as e:
+            assert "weird.fifo" in str(e), str(e)
+        assert not dst.exists()
+
+
+# ── R3: unreferenced tensor in staged shard refused by tensor + shard name ───
+
+
+def test_r3_orphan_tensor_in_staged_shard_refused() -> None:
+    with tempfile.TemporaryDirectory(prefix="r3_") as td:
+        root = Path(td)
+        base, _ = _make_base_and_donor_packs(root)
+        dst = root / "dst"
+        part = begin_pack_dir(dst, src=base)
+        # Staged shard has BOTH mapped.weight and unreferenced orphan.weight
+        qh.write_safetensors(
+            part / "s.safetensors",
+            [
+                ("mapped.weight", "F32", [4], np.ones(4, dtype=np.float32).tobytes()),
+                ("orphan.weight", "F32", [4], np.ones(4, dtype=np.float32).tobytes()),
+            ],
+        )
+        try:
+            publish_pack(base, part, dst, {"mapped.weight": "s.safetensors"}, None)
+            raise AssertionError("R3: publish_pack accepted unreferenced orphan.weight in staged shard!")
+        except SystemExit as e:
+            s = str(e)
+            assert "orphan.weight" in s and "s.safetensors" in s, s
+        assert not dst.exists()
+
+
+# ── N4: corrupt JSON in verify_ple_artifact / verify_ple_table gives named STOP ─
+
+
+def test_n4_corrupt_ple_json_gives_named_stop() -> None:
+    with tempfile.TemporaryDirectory(prefix="n4_") as td:
+        root = Path(td)
+        bad_art = root / "bad_art"
+        bad_art.mkdir()
+        (bad_art / "ple_ngram_quant.json").write_text("{not valid json")
+        (bad_art / "ple_ngram.index.json").write_text("{}")
+        (bad_art / "ple_ngram_report.json").write_text("{}")
+        try:
+            qn.verify_ple_artifact(bad_art)
+            raise AssertionError("N4: verify_ple_artifact accepted corrupt JSON")
+        except SystemExit as e:
+            assert "ple_ngram_quant.json" in str(e), str(e)
+
+        bad_tbl = root / "bad_tbl"
+        bad_tbl.mkdir()
+        (bad_tbl / qn.TABLE_MANIFEST).write_text('{"format": {}, "files_sha256": {"a.safetensors": "0"}}')
+        (bad_tbl / "model.safetensors.index.json").write_text('{"weight_map": {"t": "a.safetensors"}}')
+        try:
+            qn.verify_ple_table(bad_tbl)
+            raise AssertionError("N4: verify_ple_table accepted manifest missing row_bytes")
+        except SystemExit as e:
+            assert "row_bytes" in str(e) or "ple_ngram_table.json" in str(e), str(e)
+
+
 TESTS = [
     ("F1a", test_f1a_convert_verify_fail_leaves_no_finished_dir),
     ("F1b", test_f1b_convert_finished_out_refuses_rerun),
@@ -637,6 +805,10 @@ TESTS = [
     ("F4", test_f4_side_files_subdirs_dotfiles_and_hf_filter),
     ("F5", test_f5_splice_donor_and_layers_drop_stale_report),
     ("STG", test_staging_guards_all_writers),
+    ("R1", test_r1_non_indexed_safetensors_preserved),
+    ("R2", test_r2_special_file_fifo_refused_by_name),
+    ("R3", test_r3_orphan_tensor_in_staged_shard_refused),
+    ("N4", test_n4_corrupt_ple_json_gives_named_stop),
 ]
 
 
