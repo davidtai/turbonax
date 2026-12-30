@@ -1714,6 +1714,48 @@ pub const node_int8_weight_loader: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+fn makeHintV2WeightLoaderNode(comptime id: []const u8, comptime cpp_symbol: []const u8) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .tile_2d,
+            .supported_tiles = &TILES_GEMV,
+            .type_pairs = &.{.{ .in = VT_U8, .out = VT_U8 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{
+                .{
+                    .name = "w_q",
+                    .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .tile } },
+                    .required = true,
+                },
+                .{
+                    .name = "w_ms",
+                    .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .group } },
+                    .required = true,
+                },
+            },
+            .needs_context = COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = 256,
+            .cpp_symbol = cpp_symbol,
+            .cpp_header = "nax_int8/nax_int8_gemv_core.qkh.hpp",
+        },
+        refWeightLoader,
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
+
+pub const node_hint4v2_weight_loader = makeHintV2WeightLoaderNode("nax_int8_hint4v2_gemv_weight_loader", "Hint4v2GemvWeightLoader");
+pub const node_hint5v2_weight_loader = makeHintV2WeightLoaderNode("nax_int8_hint5v2_gemv_weight_loader", "Hint5v2GemvWeightLoader");
+pub const node_hint6v2_weight_loader = makeHintV2WeightLoaderNode("nax_int8_hint6v2_gemv_weight_loader", "Hint6v2GemvWeightLoader");
+
 pub const node_w8a16_b256f_fold: tree.KernelNode = tree.KernelNode.init(
     "nax_int8_w8a16_b256f_scale_fold",
     .{
@@ -1831,7 +1873,10 @@ const GEMV_SLOTS_BF16: tree.GemvSlotContracts = .{
     .weight = .{
         .accepted_granularity = .tile_2d,
         .accepted_tiles = &TILES_GEMV,
-        .accepted_type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
+        .accepted_type_pairs = &.{
+            .{ .in = VT_I8, .out = VT_I8 },
+            .{ .in = VT_U8, .out = VT_U8 },
+        },
         .accepted_width_ratio = RATIO_1_1,
         .accepted_transforms = c.TransformSet.only_none,
         .available_context = FULL_CONTEXT,
@@ -1863,10 +1908,11 @@ const GEMV_SLOTS_BF16: tree.GemvSlotContracts = .{
     },
 };
 
-fn makeGemvGraph(
+fn makeGemvGraphWithWeight(
     comptime id: []const u8,
     comptime bm: u32,
     comptime bn: u32,
+    comptime weight_node: *const tree.KernelNode,
     comptime store_node: *const tree.KernelNode,
 ) tree.Graph {
     return .{
@@ -1900,7 +1946,7 @@ fn makeGemvGraph(
                 .{
                     .act_prepass = null,
                     .act = &node_bf16_act_loader,
-                    .weight = &node_int8_weight_loader,
+                    .weight = weight_node,
                     .k_fold = &node_w8a16_b256f_fold,
                     .store = store_node,
                 },
@@ -1908,6 +1954,15 @@ fn makeGemvGraph(
             ).withFnConstParams(&.{ "n_dim", "k_dim" }),
         },
     };
+}
+
+fn makeGemvGraph(
+    comptime id: []const u8,
+    comptime bm: u32,
+    comptime bn: u32,
+    comptime store_node: *const tree.KernelNode,
+) tree.Graph {
+    return makeGemvGraphWithWeight(id, bm, bn, &node_int8_weight_loader, store_node);
 }
 
 // ── PR #8: Prefill INT8 MoE Router (`L132`, `L300`/`L751`, `L301`/`L752`),
@@ -3157,6 +3212,10 @@ pub const node_coop_s1_hint4v2_s16d16_hook = makeCoopS1Hint4WeightHook(
     "nax_int8_coop_s1_hint4v2_s16d16_kouter_hook",
     "Stage1Hint4v2S16D16KOuterWeightHook",
 );
+pub const node_coop_s1_hint2v2_g8m5_hook = makeCoopS1Hint4WeightHook(
+    "nax_int8_coop_s1_hint2v2_g8m5_kouter_hook",
+    "Stage1Hint2v2G8M5KOuterWeightHook",
+);
 pub const node_coop_s1_hint5v2_s16d16_hook = makeCoopS1Hint4WeightHook(
     "nax_int8_coop_s1_hint5v2_s16d16_kouter_hook",
     "Stage1Hint5v2S16D16KOuterWeightHook",
@@ -3247,6 +3306,18 @@ pub const node_coop_s1_hint4v2_s16d16_ko64_f1_loader = makeCoopS1Hint4Loader(
     "MoeCoopStage1Hint4lKo64F1Loader",
     &COOP_S1_HINT4V2_M8_LOADER_OPERANDS,
     &node_coop_s1_hint4v2_s16d16_hook,
+);
+pub const node_coop_s1_hint2v2_g8m5_ko32_f2_loader = makeCoopS1Hint4Loader(
+    "nax_int8_coop_s1_hint2v2_g8m5_ko32_f2_loader",
+    "MoeCoopStage1Hint4lKo32F2Loader",
+    &COOP_S1_HINT4V2_M8_LOADER_OPERANDS,
+    &node_coop_s1_hint2v2_g8m5_hook,
+);
+pub const node_coop_s1_hint2v2_g8m5_ko64_f1_loader = makeCoopS1Hint4Loader(
+    "nax_int8_coop_s1_hint2v2_g8m5_ko64_f1_loader",
+    "MoeCoopStage1Hint4lKo64F1Loader",
+    &COOP_S1_HINT4V2_M8_LOADER_OPERANDS,
+    &node_coop_s1_hint2v2_g8m5_hook,
 );
 pub const node_coop_s1_hint5v2_s16d16_ko32_f2_loader = makeCoopS1Hint4Loader(
     "nax_int8_coop_s1_hint5v2_s16d16_ko32_f2_loader",
@@ -3441,6 +3512,10 @@ pub const graph_nax_int8_moe_coop_stage1_hint4v2_s16d16_ko32_f2_b256_bf16 =
     makeCoopS1Hint4Graph("nax_int8_moe_coop_stage1_hint4v2_s16d16_ko32_f2_b256_bf16", &node_coop_s1_hint4v2_s16d16_ko32_f2_loader, COOP_S1_HINT4L_KO32_SMEM_BYTES);
 pub const graph_nax_int8_moe_coop_stage1_hint4v2_s16d16_ko64_f1_b256_bf16 =
     makeCoopS1Hint4Graph("nax_int8_moe_coop_stage1_hint4v2_s16d16_ko64_f1_b256_bf16", &node_coop_s1_hint4v2_s16d16_ko64_f1_loader, COOP_S1_HINT4L_KO64_SMEM_BYTES);
+pub const graph_nax_int8_moe_coop_stage1_hint2v2_g8m5_ko32_f2_b256_bf16 =
+    makeCoopS1Hint4Graph("nax_int8_moe_coop_stage1_hint2v2_g8m5_ko32_f2_b256_bf16", &node_coop_s1_hint2v2_g8m5_ko32_f2_loader, COOP_S1_HINT4L_KO32_SMEM_BYTES);
+pub const graph_nax_int8_moe_coop_stage1_hint2v2_g8m5_ko64_f1_b256_bf16 =
+    makeCoopS1Hint4Graph("nax_int8_moe_coop_stage1_hint2v2_g8m5_ko64_f1_b256_bf16", &node_coop_s1_hint2v2_g8m5_ko64_f1_loader, COOP_S1_HINT4L_KO64_SMEM_BYTES);
 pub const graph_nax_int8_moe_coop_stage1_hint5v2_s16d16_ko32_f2_b256_bf16 =
     makeCoopS1Hint4Graph("nax_int8_moe_coop_stage1_hint5v2_s16d16_ko32_f2_b256_bf16", &node_coop_s1_hint5v2_s16d16_ko32_f2_loader, COOP_S1_HINT4L_KO32_SMEM_BYTES);
 pub const graph_nax_int8_moe_coop_stage1_hint5v2_s16d16_ko64_f1_b256_bf16 =
@@ -3574,6 +3649,8 @@ pub const node_coop_s2_bm32_hint4l_hook = makeCoopS2Hint4PolicyHook("nax_int8_co
 pub const node_coop_s2_bm64_hint4l_hook = makeCoopS2Hint4PolicyHook("nax_int8_coop_s2_bm64_hint4l_hook", "Stage2Bm64Hint4lPolicyHook", 64);
 pub const node_coop_s2_bm32_hint4v2_s16d16_hook = makeCoopS2Hint4PolicyHook("nax_int8_coop_s2_bm32_hint4v2_s16d16_hook", "Stage2Bm32Hint4v2S16D16PolicyHook", 32);
 pub const node_coop_s2_bm64_hint4v2_s16d16_hook = makeCoopS2Hint4PolicyHook("nax_int8_coop_s2_bm64_hint4v2_s16d16_hook", "Stage2Bm64Hint4v2S16D16PolicyHook", 64);
+pub const node_coop_s2_bm32_hint2v2_g8m5_hook = makeCoopS2Hint4PolicyHook("nax_int8_coop_s2_bm32_hint2v2_g8m5_hook", "Stage2Bm32Hint2v2G8M5PolicyHook", 32);
+pub const node_coop_s2_bm64_hint2v2_g8m5_hook = makeCoopS2Hint4PolicyHook("nax_int8_coop_s2_bm64_hint2v2_g8m5_hook", "Stage2Bm64Hint2v2G8M5PolicyHook", 64);
 pub const node_coop_s2_bm32_hint5v2_s16d16_hook = makeCoopS2Hint4PolicyHook("nax_int8_coop_s2_bm32_hint5v2_s16d16_hook", "Stage2Bm32Hint5v2S16D16PolicyHook", 32);
 pub const node_coop_s2_bm64_hint5v2_s16d16_hook = makeCoopS2Hint4PolicyHook("nax_int8_coop_s2_bm64_hint5v2_s16d16_hook", "Stage2Bm64Hint5v2S16D16PolicyHook", 64);
 pub const node_coop_s2_bm32_hint6v2_s16d16_hook = makeCoopS2Hint4PolicyHook("nax_int8_coop_s2_bm32_hint6v2_s16d16_hook", "Stage2Bm32Hint6v2S16D16PolicyHook", 32);
@@ -3622,6 +3699,8 @@ pub const node_coop_s2_bm32_hint4l_loader = makeCoopS2Hint4lLoader("nax_int8_coo
 pub const node_coop_s2_bm64_hint4l_loader = makeCoopS2Hint4lLoader("nax_int8_coop_s2_bm64_hint4l_loader", &node_coop_s2_bm64_hint4l_hook, 64, VT_U64);
 pub const node_coop_s2_bm32_hint4v2_s16d16_loader = makeCoopS2Hint4lLoader("nax_int8_coop_s2_bm32_hint4v2_s16d16_loader", &node_coop_s2_bm32_hint4v2_s16d16_hook, 32, VT_U8);
 pub const node_coop_s2_bm64_hint4v2_s16d16_loader = makeCoopS2Hint4lLoader("nax_int8_coop_s2_bm64_hint4v2_s16d16_loader", &node_coop_s2_bm64_hint4v2_s16d16_hook, 64, VT_U8);
+pub const node_coop_s2_bm32_hint2v2_g8m5_loader = makeCoopS2Hint4lLoader("nax_int8_coop_s2_bm32_hint2v2_g8m5_loader", &node_coop_s2_bm32_hint2v2_g8m5_hook, 32, VT_U8);
+pub const node_coop_s2_bm64_hint2v2_g8m5_loader = makeCoopS2Hint4lLoader("nax_int8_coop_s2_bm64_hint2v2_g8m5_loader", &node_coop_s2_bm64_hint2v2_g8m5_hook, 64, VT_U8);
 pub const node_coop_s2_bm32_hint5v2_s16d16_loader = makeCoopS2Hint4lLoader("nax_int8_coop_s2_bm32_hint5v2_s16d16_loader", &node_coop_s2_bm32_hint5v2_s16d16_hook, 32, VT_U8);
 pub const node_coop_s2_bm64_hint5v2_s16d16_loader = makeCoopS2Hint4lLoader("nax_int8_coop_s2_bm64_hint5v2_s16d16_loader", &node_coop_s2_bm64_hint5v2_s16d16_hook, 64, VT_U8);
 pub const node_coop_s2_bm32_hint6v2_s16d16_loader = makeCoopS2Hint4lLoader("nax_int8_coop_s2_bm32_hint6v2_s16d16_loader", &node_coop_s2_bm32_hint6v2_s16d16_hook, 32, VT_U8);
@@ -3727,6 +3806,10 @@ pub const graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm32 =
     makeCoopS2Graph("nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm32", &node_coop_s2_bm32_hint4v2_s16d16_loader, 32, COOP_S2_HINT4L_BM32_SMEM_BYTES);
 pub const graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm64 =
     makeCoopS2Graph("nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm64", &node_coop_s2_bm64_hint4v2_s16d16_loader, 64, COOP_S2_HINT4L_BM64_SMEM_BYTES);
+pub const graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint2v2_g8m5_bm32 =
+    makeCoopS2Graph("nax_int8_moe_coop_stage2_det5_rc_b256_hint2v2_g8m5_bm32", &node_coop_s2_bm32_hint2v2_g8m5_loader, 32, COOP_S2_HINT4L_BM32_SMEM_BYTES);
+pub const graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint2v2_g8m5_bm64 =
+    makeCoopS2Graph("nax_int8_moe_coop_stage2_det5_rc_b256_hint2v2_g8m5_bm64", &node_coop_s2_bm64_hint2v2_g8m5_loader, 64, COOP_S2_HINT4L_BM64_SMEM_BYTES);
 pub const graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint5v2_s16d16_bm32 =
     makeCoopS2Graph("nax_int8_moe_coop_stage2_det5_rc_b256_hint5v2_s16d16_bm32", &node_coop_s2_bm32_hint5v2_s16d16_loader, 32, COOP_S2_HINT4L_BM32_SMEM_BYTES);
 pub const graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint5v2_s16d16_bm64 =
@@ -3920,11 +4003,14 @@ fn makeH4ColdS1Graph(comptime id: []const u8, comptime loader: *const tree.Kerne
     };
 }
 
+pub const node_h2v2_g8m5_cold_s1_loader = makeH4ColdS1Loader("nax_int8_h2v2_g8m5_cold_s1_loader", "Hint2v2G8M5ColdS1Bf16Loader", VT_U8);
 pub const node_h4v2_s16d16_cold_s1_loader = makeH4ColdS1Loader("nax_int8_h4v2_s16d16_cold_s1_loader", "Hint4v2S16D16ColdS1Bf16Loader", VT_U8);
 pub const node_h5v2_s16d16_cold_s1_loader = makeH4ColdS1Loader("nax_int8_h5v2_s16d16_cold_s1_loader", "Hint5v2S16D16ColdS1Bf16Loader", VT_U8);
 pub const node_h6v2_s16d16_cold_s1_loader = makeH4ColdS1Loader("nax_int8_h6v2_s16d16_cold_s1_loader", "Hint6v2S16D16ColdS1Bf16Loader", VT_U8);
 pub const node_h3v2_s16d16_cold_s1_loader = makeH4ColdS1Loader("nax_int8_h3v2_s16d16_cold_s1_loader", "Hint3v2S16D16ColdS1Bf16Loader", VT_U8);
 
+pub const graph_nax_int8_hint2v2_g8m5_moe_s1_sorted_out_cold_bf16 =
+    makeH4ColdS1Graph("nax_int8_hint2v2_g8m5_moe_s1_sorted_out_cold_bf16", &node_h2v2_g8m5_cold_s1_loader);
 pub const graph_nax_int8_hint4l_moe_s1_sorted_out_cold_bf16 =
     makeH4ColdS1Graph("nax_int8_hint4l_moe_s1_sorted_out_cold_bf16", &node_h4_cold_s1_loader);
 pub const graph_nax_int8_hint4v2_s16d16_moe_s1_sorted_out_cold_bf16 =
@@ -4096,11 +4182,14 @@ fn makeH4ColdS2Graph(comptime id: []const u8, comptime loader: *const tree.Kerne
     };
 }
 
+pub const node_h2v2_g8m5_cold_s2_loader = makeH4ColdS2Loader("nax_int8_h2v2_g8m5_cold_s2_loader", "Hint2v2G8M5ColdS2Bf16Loader", VT_U8);
 pub const node_h4v2_s16d16_cold_s2_loader = makeH4ColdS2Loader("nax_int8_h4v2_s16d16_cold_s2_loader", "Hint4v2S16D16ColdS2Bf16Loader", VT_U8);
 pub const node_h5v2_s16d16_cold_s2_loader = makeH4ColdS2Loader("nax_int8_h5v2_s16d16_cold_s2_loader", "Hint5v2S16D16ColdS2Bf16Loader", VT_U8);
 pub const node_h6v2_s16d16_cold_s2_loader = makeH4ColdS2Loader("nax_int8_h6v2_s16d16_cold_s2_loader", "Hint6v2S16D16ColdS2Bf16Loader", VT_U8);
 pub const node_h3v2_s16d16_cold_s2_loader = makeH4ColdS2Loader("nax_int8_h3v2_s16d16_cold_s2_loader", "Hint3v2S16D16ColdS2Bf16Loader", VT_U8);
 
+pub const graph_nax_int8_hint2v2_g8m5_moe_s2_reuse2_sorted_io_cold_bf16 =
+    makeH4ColdS2Graph("nax_int8_hint2v2_g8m5_moe_s2_reuse2_sorted_io_cold_bf16", &node_h2v2_g8m5_cold_s2_loader);
 pub const graph_nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16 =
     makeH4ColdS2Graph("nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16", &node_h4_cold_s2_loader);
 pub const graph_nax_int8_hint4v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16 =
@@ -4244,11 +4333,14 @@ fn makeH4HotS1Graph(comptime id: []const u8, comptime loader: *const tree.Kernel
     };
 }
 
+pub const node_h2v2_g8m5_hot_s1_loader = makeH4HotS1Loader("nax_int8_h2v2_g8m5_hot_s1_loader", "Hint2v2G8M5HotS1Bf16Loader", VT_U8);
 pub const node_h4v2_s16d16_hot_s1_loader = makeH4HotS1Loader("nax_int8_h4v2_s16d16_hot_s1_loader", "Hint4v2S16D16HotS1Bf16Loader", VT_U8);
 pub const node_h5v2_s16d16_hot_s1_loader = makeH4HotS1Loader("nax_int8_h5v2_s16d16_hot_s1_loader", "Hint5v2S16D16HotS1Bf16Loader", VT_U8);
 pub const node_h6v2_s16d16_hot_s1_loader = makeH4HotS1Loader("nax_int8_h6v2_s16d16_hot_s1_loader", "Hint6v2S16D16HotS1Bf16Loader", VT_U8);
 pub const node_h3v2_s16d16_hot_s1_loader = makeH4HotS1Loader("nax_int8_h3v2_s16d16_hot_s1_loader", "Hint3v2S16D16HotS1Bf16Loader", VT_U8);
 
+pub const graph_nax_int8_hint2v2_g8m5_moe_hot_s1_ws_bf16 =
+    makeH4HotS1Graph("nax_int8_hint2v2_g8m5_moe_hot_s1_ws_bf16", &node_h2v2_g8m5_hot_s1_loader);
 pub const graph_nax_int8_hint4l_moe_hot_s1_ws_bf16 =
     makeH4HotS1Graph("nax_int8_hint4l_moe_hot_s1_ws_bf16", &node_h4_hot_s1_loader);
 pub const graph_nax_int8_hint4v2_s16d16_moe_hot_s1_ws_bf16 =
@@ -4390,11 +4482,14 @@ fn makeH4HotS2Graph(comptime id: []const u8, comptime loader: *const tree.Kernel
     };
 }
 
+pub const node_h2v2_g8m5_hot_s2_loader = makeH4HotS2Loader("nax_int8_h2v2_g8m5_hot_s2_loader", "Hint2v2G8M5HotS2Bf16Loader", VT_U8);
 pub const node_h4v2_s16d16_hot_s2_loader = makeH4HotS2Loader("nax_int8_h4v2_s16d16_hot_s2_loader", "Hint4v2S16D16HotS2Bf16Loader", VT_U8);
 pub const node_h5v2_s16d16_hot_s2_loader = makeH4HotS2Loader("nax_int8_h5v2_s16d16_hot_s2_loader", "Hint5v2S16D16HotS2Bf16Loader", VT_U8);
 pub const node_h6v2_s16d16_hot_s2_loader = makeH4HotS2Loader("nax_int8_h6v2_s16d16_hot_s2_loader", "Hint6v2S16D16HotS2Bf16Loader", VT_U8);
 pub const node_h3v2_s16d16_hot_s2_loader = makeH4HotS2Loader("nax_int8_h3v2_s16d16_hot_s2_loader", "Hint3v2S16D16HotS2Bf16Loader", VT_U8);
 
+pub const graph_nax_int8_hint2v2_g8m5_moe_hot_s2_ws_bf16 =
+    makeH4HotS2Graph("nax_int8_hint2v2_g8m5_moe_hot_s2_ws_bf16", &node_h2v2_g8m5_hot_s2_loader);
 pub const graph_nax_int8_hint4l_moe_hot_s2_ws_bf16 =
     makeH4HotS2Graph("nax_int8_hint4l_moe_hot_s2_ws_bf16", &node_h4_hot_s2_loader);
 pub const graph_nax_int8_hint4v2_s16d16_moe_hot_s2_ws_bf16 =
@@ -4706,6 +4801,25 @@ pub const graph_nax_int8_hint8_to_q2_g64 = makeQ2MapGraph(
     VT_U8,
 );
 
+fn makeHintV2ToQ2Graph(comptime id: []const u8, comptime loader_sym: []const u8) tree.Graph {
+    return makeQ2MapGraph(
+        id,
+        loader_sym,
+        "Hint8ToQ2G64Store",
+        "Hint8ToQ2G64Core",
+        &.{ q2RoBuf("wq", VT_U8), q2RoBuf("w_ms", VT_U8), q2RoBuf("ws", VT_F32) },
+        &.{ q2WoBuf("wq_q2", VT_U8), q2WoBuf("ws_q2", VT_F16), q2WoBuf("wb_q2", VT_F16) },
+        &.{ q2U32Param("n_rows"), q2U32Param("k_dim") },
+        0,
+        VT_U8,
+        VT_U8,
+    );
+}
+
+pub const graph_nax_int8_hint4v2_to_q2_g64 = makeHintV2ToQ2Graph("nax_int8_hint4v2_to_q2_g64", "Hint4v2ToQ2G64Loader");
+pub const graph_nax_int8_hint5v2_to_q2_g64 = makeHintV2ToQ2Graph("nax_int8_hint5v2_to_q2_g64", "Hint5v2ToQ2G64Loader");
+pub const graph_nax_int8_hint6v2_to_q2_g64 = makeHintV2ToQ2Graph("nax_int8_hint6v2_to_q2_g64", "Hint6v2ToQ2G64Loader");
+
 const q2_p1_in_ops = [_]c.OperandDecl{
     q2RoBuf("x_rot", VT_F16),
     q2RoBuf("wq_q2", VT_U8),
@@ -4805,6 +4919,52 @@ pub const graph_nax_int8_q2_top32_rerank_blk_nolse_k16_bf16 = makeQ2MapGraph(
     VT_BF16,
     VT_I32,
 );
+
+fn makeHintV2Q2RerankLseGraph(comptime id: []const u8, comptime loader_sym: []const u8, comptime x_vt: c.ValueType) tree.Graph {
+    return makeQ2MapGraphWithFnConsts(
+        id,
+        loader_sym,
+        "Q2Top32RerankStore",
+        "Q2Top32RerankBlkCore",
+        &.{ q2RoBuf("x_rot", x_vt), q2RoBuf("wq", VT_U8), q2RoBuf("w_ms", VT_U8), q2RoBuf("ws", VT_F32), q2RoBuf("out_v", VT_F32), q2RoBuf("out_i", VT_I32), q2RoBuf("out_max", VT_F32), q2RoBuf("out_sum", VT_F32) },
+        &.{ q2WoBuf("top_ids", VT_I32), q2WoBuf("top_lps", VT_F32) },
+        &.{ q2U32Param("vocab"), q2U32Param("num_tgs"), q2U32Param("n_tot"), q2U32Param("k_dim"), q2U32Param("topk") },
+        Q2_RERANK_LSE_SMEM_BYTES,
+        x_vt,
+        VT_I32,
+        &Q2_RERANK_LSE_FN_CONSTS,
+    );
+}
+
+fn makeHintV2Q2RerankNoLseGraph(comptime id: []const u8, comptime loader_sym: []const u8, comptime x_vt: c.ValueType) tree.Graph {
+    return makeQ2MapGraph(
+        id,
+        loader_sym,
+        "Q2Top32RerankStore",
+        "Q2Top32RerankBlkCore",
+        &.{ q2RoBuf("x_rot", x_vt), q2RoBuf("wq", VT_U8), q2RoBuf("w_ms", VT_U8), q2RoBuf("ws", VT_F32), q2RoBuf("out_v", VT_F32), q2RoBuf("out_i", VT_I32) },
+        &.{q2WoBuf("top_ids", VT_I32)},
+        &.{ q2U32Param("vocab"), q2U32Param("num_tgs"), q2U32Param("n_tot"), q2U32Param("k_dim"), q2U32Param("topk") },
+        Q2_RERANK_NOLSE_K16_SMEM_BYTES,
+        x_vt,
+        VT_I32,
+    );
+}
+
+pub const graph_nax_int8_q2_top32_rerank_blk_hint4v2_lse_f16 = makeHintV2Q2RerankLseGraph("nax_int8_q2_top32_rerank_blk_hint4v2_lse_f16", "Q2Top32RerankBlkHint4v2LseLoader", VT_F16);
+pub const graph_nax_int8_q2_top32_rerank_blk_hint4v2_nolse_k16_f16 = makeHintV2Q2RerankNoLseGraph("nax_int8_q2_top32_rerank_blk_hint4v2_nolse_k16_f16", "Q2Top32RerankBlkHint4v2NoLseK16Loader", VT_F16);
+pub const graph_nax_int8_q2_top32_rerank_blk_hint4v2_lse_bf16 = makeHintV2Q2RerankLseGraph("nax_int8_q2_top32_rerank_blk_hint4v2_lse_bf16", "Q2Top32RerankBlkHint4v2LseBf16Loader", VT_BF16);
+pub const graph_nax_int8_q2_top32_rerank_blk_hint4v2_nolse_k16_bf16 = makeHintV2Q2RerankNoLseGraph("nax_int8_q2_top32_rerank_blk_hint4v2_nolse_k16_bf16", "Q2Top32RerankBlkHint4v2NoLseK16Bf16Loader", VT_BF16);
+
+pub const graph_nax_int8_q2_top32_rerank_blk_hint5v2_lse_f16 = makeHintV2Q2RerankLseGraph("nax_int8_q2_top32_rerank_blk_hint5v2_lse_f16", "Q2Top32RerankBlkHint5v2LseLoader", VT_F16);
+pub const graph_nax_int8_q2_top32_rerank_blk_hint5v2_nolse_k16_f16 = makeHintV2Q2RerankNoLseGraph("nax_int8_q2_top32_rerank_blk_hint5v2_nolse_k16_f16", "Q2Top32RerankBlkHint5v2NoLseK16Loader", VT_F16);
+pub const graph_nax_int8_q2_top32_rerank_blk_hint5v2_lse_bf16 = makeHintV2Q2RerankLseGraph("nax_int8_q2_top32_rerank_blk_hint5v2_lse_bf16", "Q2Top32RerankBlkHint5v2LseBf16Loader", VT_BF16);
+pub const graph_nax_int8_q2_top32_rerank_blk_hint5v2_nolse_k16_bf16 = makeHintV2Q2RerankNoLseGraph("nax_int8_q2_top32_rerank_blk_hint5v2_nolse_k16_bf16", "Q2Top32RerankBlkHint5v2NoLseK16Bf16Loader", VT_BF16);
+
+pub const graph_nax_int8_q2_top32_rerank_blk_hint6v2_lse_f16 = makeHintV2Q2RerankLseGraph("nax_int8_q2_top32_rerank_blk_hint6v2_lse_f16", "Q2Top32RerankBlkHint6v2LseLoader", VT_F16);
+pub const graph_nax_int8_q2_top32_rerank_blk_hint6v2_nolse_k16_f16 = makeHintV2Q2RerankNoLseGraph("nax_int8_q2_top32_rerank_blk_hint6v2_nolse_k16_f16", "Q2Top32RerankBlkHint6v2NoLseK16Loader", VT_F16);
+pub const graph_nax_int8_q2_top32_rerank_blk_hint6v2_lse_bf16 = makeHintV2Q2RerankLseGraph("nax_int8_q2_top32_rerank_blk_hint6v2_lse_bf16", "Q2Top32RerankBlkHint6v2LseBf16Loader", VT_BF16);
+pub const graph_nax_int8_q2_top32_rerank_blk_hint6v2_nolse_k16_bf16 = makeHintV2Q2RerankNoLseGraph("nax_int8_q2_top32_rerank_blk_hint6v2_nolse_k16_bf16", "Q2Top32RerankBlkHint6v2NoLseK16Bf16Loader", VT_BF16);
 
 fn makeHint4v2UnpackGraph(
     comptime id: []const u8,
@@ -4926,6 +5086,11 @@ fn makeHint4v2UnpackGraph(
     };
 }
 
+pub const graph_nax_int8_hint2v2_g8m5_unpack_g16_i8 = makeHint4v2UnpackGraph(
+    "nax_int8_hint2v2_g8m5_unpack_g16_i8",
+    "Hint2v2G8M5UnpackLoader",
+    VT_U8,
+);
 pub const graph_nax_int8_hint4v2_s16d16_unpack_g16_i8 = makeHint4v2UnpackGraph(
     "nax_int8_hint4v2_s16d16_unpack_g16_i8",
     "Hint4v2S16D16UnpackLoader",
@@ -4952,10 +5117,13 @@ pub const Hint4v2UnpackParams = params.HostParamsType(graph_nax_int8_hint4v2_s16
 const NSG4_F32_COUNT: u32 = MAX_COMPILED_F32_BM - FAST1_MAX_BM; // BM=7..8 -> 2
 const FAST1_BF16_COUNT: u32 = FAST1_BF16_BMS.len; // BM in {1, 4, 5, 6} served in BF16 at N=248320 (`RPT=2, BN=16`)
 const TOTAL_GEMV_GRAPHS: u32 = MAX_COMPILED_BM + FAST1_BF16_COUNT + FAST1_MAX_BM + NSG4_F32_COUNT; // 12 + 4 + 6 + 2 = 24
+const HINTV2_GEMV_WIDTH_COUNT: u32 = 3; // HINT4v2, HINT5v2, HINT6v2
+const TOTAL_HINTV2_GEMV_GRAPHS: u32 = HINTV2_GEMV_WIDTH_COUNT * TOTAL_GEMV_GRAPHS; // 72
 
 const ExtraGraphSpec = struct {
     graph: tree.Graph,
     served_base_name: ?[]const u8 = null,
+    unserved_math_mode: ?[]const u8 = null,
 };
 
 const EXTRA_GRAPHS = [_]ExtraGraphSpec{
@@ -4986,6 +5154,8 @@ const EXTRA_GRAPHS = [_]ExtraGraphSpec{
     .{ .graph = graph_nax_int8_moe_coop_stage1_hint4l_ko64_f1_b256_bf16 },
     .{ .graph = graph_nax_int8_moe_coop_stage1_hint4v2_s16d16_ko32_f2_b256_bf16 },
     .{ .graph = graph_nax_int8_moe_coop_stage1_hint4v2_s16d16_ko64_f1_b256_bf16 },
+    .{ .graph = graph_nax_int8_moe_coop_stage1_hint2v2_g8m5_ko32_f2_b256_bf16 },
+    .{ .graph = graph_nax_int8_moe_coop_stage1_hint2v2_g8m5_ko64_f1_b256_bf16 },
     .{ .graph = graph_nax_int8_moe_coop_stage1_hint5v2_s16d16_ko32_f2_b256_bf16 },
     .{ .graph = graph_nax_int8_moe_coop_stage1_hint5v2_s16d16_ko64_f1_b256_bf16 },
     .{ .graph = graph_nax_int8_moe_coop_stage1_hint6v2_s16d16_ko32_f2_b256_bf16 },
@@ -4998,6 +5168,8 @@ const EXTRA_GRAPHS = [_]ExtraGraphSpec{
     .{ .graph = graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64 },
     .{ .graph = graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm32 },
     .{ .graph = graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm64 },
+    .{ .graph = graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint2v2_g8m5_bm32 },
+    .{ .graph = graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint2v2_g8m5_bm64 },
     .{ .graph = graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint5v2_s16d16_bm32 },
     .{ .graph = graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint5v2_s16d16_bm64 },
     .{ .graph = graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint6v2_s16d16_bm32 },
@@ -5006,25 +5178,30 @@ const EXTRA_GRAPHS = [_]ExtraGraphSpec{
     .{ .graph = graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint3v2_s16d16_bm64 },
     .{ .graph = graph_nax_int8_hint4l_moe_s1_sorted_out_cold_bf16, .served_base_name = "hint4l_moe_s1_sorted_out_cold" },
     .{ .graph = graph_nax_int8_hint4v2_s16d16_moe_s1_sorted_out_cold_bf16 },
+    .{ .graph = graph_nax_int8_hint2v2_g8m5_moe_s1_sorted_out_cold_bf16 },
     .{ .graph = graph_nax_int8_hint5v2_s16d16_moe_s1_sorted_out_cold_bf16 },
     .{ .graph = graph_nax_int8_hint6v2_s16d16_moe_s1_sorted_out_cold_bf16 },
     .{ .graph = graph_nax_int8_hint3v2_s16d16_moe_s1_sorted_out_cold_bf16 },
     .{ .graph = graph_nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16, .served_base_name = "hint4l_moe_s2_reuse2_sorted_io_cold" },
     .{ .graph = graph_nax_int8_hint4v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16 },
+    .{ .graph = graph_nax_int8_hint2v2_g8m5_moe_s2_reuse2_sorted_io_cold_bf16 },
     .{ .graph = graph_nax_int8_hint5v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16 },
     .{ .graph = graph_nax_int8_hint6v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16 },
     .{ .graph = graph_nax_int8_hint3v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16 },
     .{ .graph = graph_nax_int8_hint4l_moe_hot_s1_ws_bf16, .served_base_name = "hint4l_moe_hot_s1_ws_bf16" },
     .{ .graph = graph_nax_int8_hint4v2_s16d16_moe_hot_s1_ws_bf16 },
+    .{ .graph = graph_nax_int8_hint2v2_g8m5_moe_hot_s1_ws_bf16 },
     .{ .graph = graph_nax_int8_hint5v2_s16d16_moe_hot_s1_ws_bf16 },
     .{ .graph = graph_nax_int8_hint6v2_s16d16_moe_hot_s1_ws_bf16 },
     .{ .graph = graph_nax_int8_hint3v2_s16d16_moe_hot_s1_ws_bf16 },
     .{ .graph = graph_nax_int8_hint4l_moe_hot_s2_ws_bf16, .served_base_name = "hint4l_moe_hot_s2_ws_bf16" },
     .{ .graph = graph_nax_int8_hint4v2_s16d16_moe_hot_s2_ws_bf16 },
+    .{ .graph = graph_nax_int8_hint2v2_g8m5_moe_hot_s2_ws_bf16 },
     .{ .graph = graph_nax_int8_hint5v2_s16d16_moe_hot_s2_ws_bf16 },
     .{ .graph = graph_nax_int8_hint6v2_s16d16_moe_hot_s2_ws_bf16 },
     .{ .graph = graph_nax_int8_hint3v2_s16d16_moe_hot_s2_ws_bf16 },
     .{ .graph = graph_nax_int8_hint4v2_s16d16_unpack_g16_i8 },
+    .{ .graph = graph_nax_int8_hint2v2_g8m5_unpack_g16_i8 },
     .{ .graph = graph_nax_int8_hint5v2_s16d16_unpack_g16_i8 },
     .{ .graph = graph_nax_int8_hint6v2_s16d16_unpack_g16_i8 },
     .{ .graph = graph_nax_int8_hint3v2_s16d16_unpack_g16_i8 },
@@ -5038,10 +5215,26 @@ const EXTRA_GRAPHS = [_]ExtraGraphSpec{
     .{ .graph = graph_nax_int8_q2_top32_rerank_blk_nolse_k16_f16, .served_base_name = "tnx_q2_top32_rerank_blk_nolse_k16" },
     .{ .graph = graph_nax_int8_q2_top32_rerank_blk_lse_bf16 },
     .{ .graph = graph_nax_int8_q2_top32_rerank_blk_nolse_k16_bf16 },
+    .{ .graph = graph_nax_int8_hint4v2_to_q2_g64, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_hint5v2_to_q2_g64, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_hint6v2_to_q2_g64, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_q2_top32_rerank_blk_hint4v2_lse_f16, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_q2_top32_rerank_blk_hint4v2_nolse_k16_f16, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_q2_top32_rerank_blk_hint4v2_lse_bf16, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_q2_top32_rerank_blk_hint4v2_nolse_k16_bf16, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_q2_top32_rerank_blk_hint5v2_lse_f16, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_q2_top32_rerank_blk_hint5v2_nolse_k16_f16, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_q2_top32_rerank_blk_hint5v2_lse_bf16, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_q2_top32_rerank_blk_hint5v2_nolse_k16_bf16, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_q2_top32_rerank_blk_hint6v2_lse_f16, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_q2_top32_rerank_blk_hint6v2_nolse_k16_f16, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_q2_top32_rerank_blk_hint6v2_lse_bf16, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_q2_top32_rerank_blk_hint6v2_nolse_k16_bf16, .unserved_math_mode = "mlx_safe" },
 };
 
-pub const GRAPHS: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.len + w8a16_graphs.GRAPHS.len + legacy_moe_graphs.GRAPHS.len + f5a_graphs.GRAPHS.len + f5b_graphs.GRAPHS.len + moe_unified_graphs.GRAPHS.len]GraphEntry = blk: {
-    var entries: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.len + w8a16_graphs.GRAPHS.len + legacy_moe_graphs.GRAPHS.len + f5a_graphs.GRAPHS.len + f5b_graphs.GRAPHS.len + moe_unified_graphs.GRAPHS.len]GraphEntry = undefined;
+pub const GRAPHS: [TOTAL_GEMV_GRAPHS + TOTAL_HINTV2_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.len + w8a16_graphs.GRAPHS.len + legacy_moe_graphs.GRAPHS.len + f5a_graphs.GRAPHS.len + f5b_graphs.GRAPHS.len + moe_unified_graphs.GRAPHS.len]GraphEntry = blk: {
+    @setEvalBranchQuota(200_000);
+    var entries: [TOTAL_GEMV_GRAPHS + TOTAL_HINTV2_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.len + w8a16_graphs.GRAPHS.len + legacy_moe_graphs.GRAPHS.len + f5a_graphs.GRAPHS.len + f5b_graphs.GRAPHS.len + moe_unified_graphs.GRAPHS.len]GraphEntry = undefined;
     var idx: usize = 0;
     // 1..12: small/medium-N BF16 (`BM=1` fast3 PAIR=true, `BM=2..12` nsg4 RPT=1)
     for (0..MAX_COMPILED_BM) |i| {
@@ -5082,11 +5275,63 @@ pub const GRAPHS: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.
         };
         idx += 1;
     }
+    // 2D trunk HINT4v2 / HINT5v2 / HINT6v2 (`[N, K/16]` row-major `w_ms`, strict `.mlx_safe`)
+    const HintV2GemvWidth = struct {
+        tag: []const u8,
+        weight_node: *const tree.KernelNode,
+    };
+    const hintv2_widths = [_]HintV2GemvWidth{
+        .{ .tag = "hint4v2", .weight_node = &node_hint4v2_weight_loader },
+        .{ .tag = "hint5v2", .weight_node = &node_hint5v2_weight_loader },
+        .{ .tag = "hint6v2", .weight_node = &node_hint6v2_weight_loader },
+    };
+    for (hintv2_widths) |hw| {
+        for (0..MAX_COMPILED_BM) |i| {
+            const bm: u32 = @intCast(i + 1);
+            const name = std.fmt.comptimePrint("nax_int8_gemv_{s}_b256f_m{d}_bf16", .{ hw.tag, bm });
+            entries[idx] = .{
+                .graph = makeGemvGraphWithWeight(name, bm, 8, hw.weight_node, &node_nax_store_bf16),
+                .gemv_tile = .{ .bm = bm, .bn = 8, .fg = 256, .nsg = 4, .rpt = 1, .pair = (bm == 1), .out_f32 = false },
+                .unserved_math_mode = "mlx_safe",
+            };
+            idx += 1;
+        }
+        for (FAST1_BF16_BMS) |bm| {
+            const name = std.fmt.comptimePrint("nax_int8_gemv_{s}_b256f_fast1_m{d}_bf16", .{ hw.tag, bm });
+            entries[idx] = .{
+                .graph = makeGemvGraphWithWeight(name, bm, 16, hw.weight_node, &node_nax_store_bf16),
+                .gemv_tile = .{ .bm = bm, .bn = 16, .fg = 256, .nsg = 4, .rpt = 2, .pair = false, .out_f32 = false },
+                .unserved_math_mode = "mlx_safe",
+            };
+            idx += 1;
+        }
+        for (0..FAST1_MAX_BM) |i| {
+            const bm: u32 = @intCast(i + 1);
+            const name = std.fmt.comptimePrint("nax_int8_gemv_{s}_b256f_fast1_m{d}_f32", .{ hw.tag, bm });
+            entries[idx] = .{
+                .graph = makeGemvGraphWithWeight(name, bm, 16, hw.weight_node, &node_nax_store_f32),
+                .gemv_tile = .{ .bm = bm, .bn = 16, .fg = 256, .nsg = 4, .rpt = 2, .pair = false, .out_f32 = true },
+                .unserved_math_mode = "mlx_safe",
+            };
+            idx += 1;
+        }
+        for (FAST1_MAX_BM..MAX_COMPILED_F32_BM) |i| {
+            const bm: u32 = @intCast(i + 1);
+            const name = std.fmt.comptimePrint("nax_int8_gemv_{s}_b256f_m{d}_f32", .{ hw.tag, bm });
+            entries[idx] = .{
+                .graph = makeGemvGraphWithWeight(name, bm, 8, hw.weight_node, &node_nax_store_f32),
+                .gemv_tile = .{ .bm = bm, .bn = 8, .fg = 256, .nsg = 4, .rpt = 1, .pair = false, .out_f32 = true },
+                .unserved_math_mode = "mlx_safe",
+            };
+            idx += 1;
+        }
+    }
     for (EXTRA_GRAPHS) |eg| {
         entries[idx] = .{
             .graph = eg.graph,
             .gemv_tile = null,
             .served_base_name = eg.served_base_name,
+            .unserved_math_mode = eg.unserved_math_mode,
         };
         idx += 1;
     }
@@ -5155,6 +5400,7 @@ pub const GRAPHS: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.
 };
 
 pub const graph_nax_int8_gemv_i8_b256f_m1_bf16 = GRAPHS[0].graph;
+pub const graph_nax_int8_gemv_hint4v2_b256f_m1_bf16 = GRAPHS[TOTAL_GEMV_GRAPHS].graph;
 
 pub const GemvParams = params.HostParamsType(graph_nax_int8_gemv_i8_b256f_m1_bf16.single);
 
@@ -5177,21 +5423,25 @@ comptime {
         if (std.mem.startsWith(u8, rid, "nax_int8_moe_router_softmax") or
             std.mem.eql(u8, rid, "nax_int8_hint4l_moe_s1_sorted_out_cold_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint4v2_s16d16_moe_s1_sorted_out_cold_bf16") or
+            std.mem.eql(u8, rid, "nax_int8_hint2v2_g8m5_moe_s1_sorted_out_cold_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint5v2_s16d16_moe_s1_sorted_out_cold_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint6v2_s16d16_moe_s1_sorted_out_cold_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint3v2_s16d16_moe_s1_sorted_out_cold_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint4v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16") or
+            std.mem.eql(u8, rid, "nax_int8_hint2v2_g8m5_moe_s2_reuse2_sorted_io_cold_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint5v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint6v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint3v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint4l_moe_hot_s1_ws_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint4v2_s16d16_moe_hot_s1_ws_bf16") or
+            std.mem.eql(u8, rid, "nax_int8_hint2v2_g8m5_moe_hot_s1_ws_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint5v2_s16d16_moe_hot_s1_ws_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint6v2_s16d16_moe_hot_s1_ws_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint3v2_s16d16_moe_hot_s1_ws_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint4l_moe_hot_s2_ws_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint4v2_s16d16_moe_hot_s2_ws_bf16") or
+            std.mem.eql(u8, rid, "nax_int8_hint2v2_g8m5_moe_hot_s2_ws_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint5v2_s16d16_moe_hot_s2_ws_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint6v2_s16d16_moe_hot_s2_ws_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint3v2_s16d16_moe_hot_s2_ws_bf16") or
@@ -5213,14 +5463,18 @@ comptime {
             @sizeOf(f5b_graphs.F5bMRowsSoftcapParams)
         else if (std.mem.startsWith(u8, rid, "nax_int8_f5b_"))
             @sizeOf(f5b_graphs.F5bSoftcapParams)
-        else if (std.mem.eql(u8, rid, "nax_int8_hint4v2_s16d16_unpack_g16_i8") or
+        else if (std.mem.eql(u8, rid, "nax_int8_hint2v2_g8m5_unpack_g16_i8") or
+            std.mem.eql(u8, rid, "nax_int8_hint4v2_s16d16_unpack_g16_i8") or
             std.mem.eql(u8, rid, "nax_int8_hint5v2_s16d16_unpack_g16_i8") or
             std.mem.eql(u8, rid, "nax_int8_hint6v2_s16d16_unpack_g16_i8") or
             std.mem.eql(u8, rid, "nax_int8_hint3v2_s16d16_unpack_g16_i8"))
             @sizeOf(Hint4v2UnpackParams)
         else if (std.mem.eql(u8, rid, "nax_int8_moe_coop_stage1_direct_b256_splitw_bf16"))
             @sizeOf(MoeCoopStage1SplitWParams)
-        else if (std.mem.eql(u8, rid, "nax_int8_hint8_to_q2_g64"))
+        else if (std.mem.eql(u8, rid, "nax_int8_hint8_to_q2_g64") or
+            std.mem.eql(u8, rid, "nax_int8_hint4v2_to_q2_g64") or
+            std.mem.eql(u8, rid, "nax_int8_hint5v2_to_q2_g64") or
+            std.mem.eql(u8, rid, "nax_int8_hint6v2_to_q2_g64"))
             @sizeOf(Hint8ToQ2Params)
         else if (std.mem.startsWith(u8, rid, "nax_int8_q2_g64_nax_smallm_"))
             @sizeOf(Q2NaxSmallMParams)

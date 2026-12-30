@@ -58,9 +58,19 @@ pub const GraphEntry = struct {
 pub const HcQuant = enum(u8) {
     hint8,
     q8g64,
+    hint4v2,
+    hint5v2,
+    hint6v2,
+
+    pub fn isHintV2(self: HcQuant) bool {
+        return switch (self) {
+            .hint4v2, .hint5v2, .hint6v2 => true,
+            .hint8, .q8g64 => false,
+        };
+    }
 };
 
-const ALL_DTYPES = [_]c.DType{ .float32, .bfloat16, .int8, .uint32 };
+const ALL_DTYPES = [_]c.DType{ .float32, .bfloat16, .int8, .uint8, .uint32 };
 const ALL_QUANTS = [_]c.QuantFormat{.bf16};
 const ALL_VT: c.ValueTypeSet = .{ .dtypes = &ALL_DTYPES, .quants = &ALL_QUANTS };
 const ALL_ADDR: c.AddrSpaceSet = .{ .device_global = true, .constant = true, .threadgroup = false };
@@ -87,6 +97,7 @@ const RATIO_1_1: c.WidthRatio = .{ .in_width = 1, .out_width = 1 };
 const VT_F32: c.ValueType = .{ .dtype = .float32 };
 const VT_BF16: c.ValueType = .{ .dtype = .bfloat16 };
 const VT_I8: c.ValueType = .{ .dtype = .int8 };
+const VT_U8: c.ValueType = .{ .dtype = .uint8 };
 const VT_U32: c.ValueType = .{ .dtype = .uint32 };
 
 const METAL_ONLY: c.BackendImpls = .{
@@ -123,6 +134,7 @@ const TILES_L1 = [_]c.TileShape{.{ .m = MAX_BM, .n = SUPPORTED_N_DOWN, .k = SUPP
 const TILES_L2 = [_]c.TileShape{.{ .m = MAX_BM, .n = SUPPORTED_HIDDEN, .k = SUPPORTED_N_DOWN }};
 
 const HDR = "hc/hc_unified_core.qkh.hpp";
+const HDR_HINTV2 = "hc/hc_unified_hintv2_decoders.qkh.hpp";
 
 fn roBuf(comptime name: []const u8, comptime vt: c.ValueType) c.OperandDecl {
     return .{ .name = name, .spec = .{ .buffer_ro = .{ .value_type = vt, .addr_space = .device_global, .index_domain = .row } }, .required = true };
@@ -185,10 +197,16 @@ fn makeUnifiedL1Graph(
     const q_id = switch (quant) {
         .hint8 => "hint8",
         .q8g64 => "q8g64",
+        .hint4v2 => "hint4v2",
+        .hint5v2 => "hint5v2",
+        .hint6v2 => "hint6v2",
     };
     const q_sym = switch (quant) {
         .hint8 => "HcHint8L1",
         .q8g64 => "HcAffineQ8G64L1",
+        .hint4v2 => "HcHint4v2L1",
+        .hint5v2 => "HcHint5v2L1",
+        .hint6v2 => "HcHint6v2L1",
     };
     const id_wr = if (with_write) "_write" else "";
     const id_inj = if (with_inj) "_inj" else "_noinj";
@@ -198,11 +216,12 @@ fn makeUnifiedL1Graph(
     const sym_inj = if (with_inj) "WithInj" else "NoInj";
     const decoder_sym = q_sym ++ sym_wr ++ sym_inj ++ "Decoder";
     const store_sym = switch (quant) {
-        .hint8 => "HcUnifiedHintL1" ++ sym_wr ++ sym_inj ++ "Store",
+        .hint8, .hint4v2, .hint5v2, .hint6v2 => "HcUnifiedHintL1" ++ sym_wr ++ sym_inj ++ "Store",
         .q8g64 => "HcUnifiedAffineL1" ++ sym_wr ++ "Store",
     };
 
     const ops_h8 = [_]c.OperandDecl{ roBuf("h_in", VT_BF16), roBuf("norm_w", VT_BF16), roBuf("down_q", VT_I8), roBuf("down_s", VT_F32) };
+    const ops_hv2 = [_]c.OperandDecl{ roBuf("h_in", VT_BF16), roBuf("norm_w", VT_BF16), roBuf("down_q", VT_U8), roBuf("down_ms", VT_U8), roBuf("down_s", VT_F32) };
     const ops_q8 = [_]c.OperandDecl{ roBuf("h_in", VT_BF16), roBuf("norm_w", VT_BF16), roBuf("down_w", VT_U32), roBuf("down_s", VT_BF16), roBuf("down_b", VT_BF16) };
 
     const ops_inj_hint = [_]c.OperandDecl{roBuf("inj_w", VT_BF16)};
@@ -211,6 +230,7 @@ fn makeUnifiedL1Graph(
 
     const in_ops: []const c.OperandDecl = switch (quant) {
         .hint8 => if (with_write and with_inj) &(ops_h8 ++ ops_inj_hint ++ ops_wr) else if (with_write) &(ops_h8 ++ ops_wr) else if (with_inj) &(ops_h8 ++ ops_inj_hint) else &ops_h8,
+        .hint4v2, .hint5v2, .hint6v2 => if (with_write and with_inj) &(ops_hv2 ++ ops_inj_hint ++ ops_wr) else if (with_write) &(ops_hv2 ++ ops_wr) else if (with_inj) &(ops_hv2 ++ ops_inj_hint) else &ops_hv2,
         .q8g64 => if (with_write and with_inj) &(ops_q8 ++ ops_inj_q8 ++ ops_wr) else if (with_write) &(ops_q8 ++ ops_wr) else if (with_inj) &(ops_q8 ++ ops_inj_q8) else &ops_q8,
     };
 
@@ -220,16 +240,17 @@ fn makeUnifiedL1Graph(
     const out_q8_wr = [_]c.OperandDecl{ woBuf("h_next", VT_BF16), woBuf("xn", VT_BF16), woBuf("parts", VT_F32) };
 
     const out_ops: []const c.OperandDecl = switch (quant) {
-        .hint8 => if (with_write) &out_hint_wr else &out_hint_nw,
+        .hint8, .hint4v2, .hint5v2, .hint6v2 => if (with_write) &out_hint_wr else &out_hint_nw,
         .q8g64 => if (with_write) &out_q8_wr else &out_q8_nw,
     };
 
     const core_ops_hint = [_]c.OperandDecl{scalarU32("m_rows")};
     const core_ops_q8 = [_]c.OperandDecl{ scalarU32("m_rows"), scalarF32("eps"), scalarF32("norm_add") };
     const core_ops: []const c.OperandDecl = switch (quant) {
-        .hint8 => &core_ops_hint,
+        .hint8, .hint4v2, .hint5v2, .hint6v2 => &core_ops_hint,
         .q8g64 => &core_ops_q8,
     };
+    const loader_hdr = if (quant.isHintV2()) HDR_HINTV2 else HDR;
 
     const H = struct {
         const loader = tree.KernelNode.init(
@@ -249,7 +270,7 @@ fn makeUnifiedL1Graph(
                 .block_m = MAX_BM,
                 .block_k = SUPPORTED_K,
                 .cpp_symbol = decoder_sym,
-                .cpp_header = HDR,
+                .cpp_header = loader_hdr,
             },
             refStub(id ++ "_loader"),
             METAL_ONLY,
@@ -325,10 +346,16 @@ fn makeUnifiedL2Graph(
     const q_id = switch (quant) {
         .hint8 => "hint8",
         .q8g64 => "q8g64",
+        .hint4v2 => "hint4v2",
+        .hint5v2 => "hint5v2",
+        .hint6v2 => "hint6v2",
     };
     const q_sym = switch (quant) {
         .hint8 => "HcHint8L2",
         .q8g64 => "HcAffineQ8G64L2",
+        .hint4v2 => "HcHint4v2L2",
+        .hint5v2 => "HcHint5v2L2",
+        .hint6v2 => "HcHint6v2L2",
     };
     const id_inj = if (with_inj) "_inj" else "_noinj";
     const id = "hc_unified_l2_" ++ q_id ++ id_inj;
@@ -340,10 +367,14 @@ fn makeUnifiedL2Graph(
     const in_h8_base = [_]c.OperandDecl{ roBuf("down_part", VT_F32), roBuf("up_q", VT_I8), roBuf("up_s", VT_F32), roBuf("n4", VT_BF16) };
     const in_h8_inj = in_h8_base ++ [_]c.OperandDecl{roBuf("inj_part", VT_F32)};
 
+    const in_hv2_base = [_]c.OperandDecl{ roBuf("down_part", VT_F32), roBuf("up_q", VT_U8), roBuf("up_ms", VT_U8), roBuf("up_s", VT_F32), roBuf("n4", VT_BF16) };
+    const in_hv2_inj = in_hv2_base ++ [_]c.OperandDecl{roBuf("inj_part", VT_F32)};
+
     const in_q8 = [_]c.OperandDecl{ roBuf("xn", VT_BF16), roBuf("parts", VT_F32), roBuf("up_w", VT_U32), roBuf("up_s", VT_BF16), roBuf("up_b", VT_BF16) };
 
     const in_ops: []const c.OperandDecl = switch (quant) {
         .hint8 => if (with_inj) &in_h8_inj else &in_h8_base,
+        .hint4v2, .hint5v2, .hint6v2 => if (with_inj) &in_hv2_inj else &in_hv2_base,
         .q8g64 => &in_q8,
     };
 
@@ -354,9 +385,10 @@ fn makeUnifiedL2Graph(
     const core_ops_hint = [_]c.OperandDecl{scalarU32("m_rows")};
     const core_ops_q8 = [_]c.OperandDecl{ scalarU32("m_rows"), scalarF32("inv_hc") };
     const core_ops: []const c.OperandDecl = switch (quant) {
-        .hint8 => &core_ops_hint,
+        .hint8, .hint4v2, .hint5v2, .hint6v2 => &core_ops_hint,
         .q8g64 => &core_ops_q8,
     };
+    const loader_hdr = if (quant.isHintV2()) HDR_HINTV2 else HDR;
 
     const H = struct {
         const loader = tree.KernelNode.init(
@@ -376,7 +408,7 @@ fn makeUnifiedL2Graph(
                 .block_m = MAX_BM,
                 .block_k = SUPPORTED_N_DOWN,
                 .cpp_symbol = decoder_sym,
-                .cpp_header = HDR,
+                .cpp_header = loader_hdr,
             },
             refStub(id ++ "_loader"),
             METAL_ONLY,
@@ -538,7 +570,7 @@ fn makeUnifiedL2Pre243Graph(comptime with_inj: bool) tree.Graph {
     };
 }
 
-// ── 8 Unified L1 graphs (4x HINT8 + 4x oQ4e Q8-G64) ──
+// ── 20 Unified L1 graphs (4x HINT8 + 4x oQ4e Q8-G64 + 12x HINT4/5/6v2) ──
 pub const graph_hc_unified_l1_hint8_noinj = makeUnifiedL1Graph(.hint8, false, false);
 pub const graph_hc_unified_l1_hint8_inj = makeUnifiedL1Graph(.hint8, false, true);
 pub const graph_hc_unified_l1_hint8_write_noinj = makeUnifiedL1Graph(.hint8, true, false);
@@ -549,7 +581,22 @@ pub const graph_hc_unified_l1_q8g64_inj = makeUnifiedL1Graph(.q8g64, false, true
 pub const graph_hc_unified_l1_q8g64_write_noinj = makeUnifiedL1Graph(.q8g64, true, false);
 pub const graph_hc_unified_l1_q8g64_write_inj = makeUnifiedL1Graph(.q8g64, true, true);
 
-// ── 6 Unified L2 graphs (2x HINT8 + 2x oQ4e Q8-G64 #243 + 2x oQ4e Q8-G64 pre-#243 M=3/6) ──
+pub const graph_hc_unified_l1_hint4v2_noinj = makeUnifiedL1Graph(.hint4v2, false, false);
+pub const graph_hc_unified_l1_hint4v2_inj = makeUnifiedL1Graph(.hint4v2, false, true);
+pub const graph_hc_unified_l1_hint4v2_write_noinj = makeUnifiedL1Graph(.hint4v2, true, false);
+pub const graph_hc_unified_l1_hint4v2_write_inj = makeUnifiedL1Graph(.hint4v2, true, true);
+
+pub const graph_hc_unified_l1_hint5v2_noinj = makeUnifiedL1Graph(.hint5v2, false, false);
+pub const graph_hc_unified_l1_hint5v2_inj = makeUnifiedL1Graph(.hint5v2, false, true);
+pub const graph_hc_unified_l1_hint5v2_write_noinj = makeUnifiedL1Graph(.hint5v2, true, false);
+pub const graph_hc_unified_l1_hint5v2_write_inj = makeUnifiedL1Graph(.hint5v2, true, true);
+
+pub const graph_hc_unified_l1_hint6v2_noinj = makeUnifiedL1Graph(.hint6v2, false, false);
+pub const graph_hc_unified_l1_hint6v2_inj = makeUnifiedL1Graph(.hint6v2, false, true);
+pub const graph_hc_unified_l1_hint6v2_write_noinj = makeUnifiedL1Graph(.hint6v2, true, false);
+pub const graph_hc_unified_l1_hint6v2_write_inj = makeUnifiedL1Graph(.hint6v2, true, true);
+
+// ── 12 Unified L2 graphs (2x HINT8 + 2x oQ4e Q8-G64 #243 + 2x oQ4e Q8-G64 pre-#243 M=3/6 + 6x HINT4/5/6v2) ──
 pub const graph_hc_unified_l2_hint8_noinj = makeUnifiedL2Graph(.hint8, false);
 pub const graph_hc_unified_l2_hint8_inj = makeUnifiedL2Graph(.hint8, true);
 
@@ -558,6 +605,13 @@ pub const graph_hc_unified_l2_q8g64_inj = makeUnifiedL2Graph(.q8g64, true);
 
 pub const graph_hc_unified_l2_q8g64_pre243_noinj = makeUnifiedL2Pre243Graph(false);
 pub const graph_hc_unified_l2_q8g64_pre243_inj = makeUnifiedL2Pre243Graph(true);
+
+pub const graph_hc_unified_l2_hint4v2_noinj = makeUnifiedL2Graph(.hint4v2, false);
+pub const graph_hc_unified_l2_hint4v2_inj = makeUnifiedL2Graph(.hint4v2, true);
+pub const graph_hc_unified_l2_hint5v2_noinj = makeUnifiedL2Graph(.hint5v2, false);
+pub const graph_hc_unified_l2_hint5v2_inj = makeUnifiedL2Graph(.hint5v2, true);
+pub const graph_hc_unified_l2_hint6v2_noinj = makeUnifiedL2Graph(.hint6v2, false);
+pub const graph_hc_unified_l2_hint6v2_inj = makeUnifiedL2Graph(.hint6v2, true);
 
 pub const HcUnifiedL1HintParams = params.HostParamsType(graph_hc_unified_l1_hint8_noinj.single);
 pub const HcUnifiedL1AffineParams = params.HostParamsType(graph_hc_unified_l1_q8g64_noinj.single);
@@ -573,17 +627,35 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_hc_unified_l1_q8g64_inj },
     .{ .graph = graph_hc_unified_l1_q8g64_write_noinj },
     .{ .graph = graph_hc_unified_l1_q8g64_write_inj },
+    .{ .graph = graph_hc_unified_l1_hint4v2_noinj, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_hc_unified_l1_hint4v2_inj, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_hc_unified_l1_hint4v2_write_noinj, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_hc_unified_l1_hint4v2_write_inj, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_hc_unified_l1_hint5v2_noinj, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_hc_unified_l1_hint5v2_inj, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_hc_unified_l1_hint5v2_write_noinj, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_hc_unified_l1_hint5v2_write_inj, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_hc_unified_l1_hint6v2_noinj, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_hc_unified_l1_hint6v2_inj, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_hc_unified_l1_hint6v2_write_noinj, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_hc_unified_l1_hint6v2_write_inj, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_hc_unified_l2_hint8_noinj },
     .{ .graph = graph_hc_unified_l2_hint8_inj },
     .{ .graph = graph_hc_unified_l2_q8g64_noinj },
     .{ .graph = graph_hc_unified_l2_q8g64_inj },
     .{ .graph = graph_hc_unified_l2_q8g64_pre243_noinj },
     .{ .graph = graph_hc_unified_l2_q8g64_pre243_inj },
+    .{ .graph = graph_hc_unified_l2_hint4v2_noinj, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_hc_unified_l2_hint4v2_inj, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_hc_unified_l2_hint5v2_noinj, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_hc_unified_l2_hint5v2_inj, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_hc_unified_l2_hint6v2_noinj, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_hc_unified_l2_hint6v2_inj, .unserved_math_mode = "mlx_safe" },
 };
 
 comptime {
-    @setEvalBranchQuota(500_000);
-    if (GRAPHS.len != 14) @compileError("unified_graphs.GRAPHS must contain exactly 14 served unified HC graphs");
+    @setEvalBranchQuota(1_500_000);
+    if (GRAPHS.len != 32) @compileError("unified_graphs.GRAPHS must contain exactly 32 served unified HC graphs");
     if (@sizeOf(HcUnifiedL1HintParams) != 4) @compileError("HcUnifiedL1HintParams must be 4 bytes");
     if (@sizeOf(HcUnifiedL1AffineParams) != 12) @compileError("HcUnifiedL1AffineParams must be 12 bytes");
     if (@sizeOf(HcUnifiedL2HintParams) != 4) @compileError("HcUnifiedL2HintParams must be 4 bytes");

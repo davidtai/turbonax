@@ -608,7 +608,11 @@ test "gpu-hc-unified-parity: HINT8 + oQ4e 0-ULP parity vs dedicated HC kernels, 
                 .quant = quant,
                 .h_in = h_r,
                 .norm_w = norm_w,
-                .down_w = switch (quant) { .hint8 => h8_down_q, .q8g64 => q8_down_w },
+                .down_w = switch (quant) {
+                    .hint8 => h8_down_q,
+                    .q8g64 => q8_down_w,
+                    .hint4v2, .hint5v2, .hint6v2 => unreachable,
+                },
                 .down_s = if (quant == .q8g64) q8_down_s else h8_down_s,
                 .down_b = if (quant == .q8g64) q8_down_b else null,
                 .inj_w = if (quant == .q8g64) q8_inj_w else h8_inj_w,
@@ -625,7 +629,11 @@ test "gpu-hc-unified-parity: HINT8 + oQ4e 0-ULP parity vs dedicated HC kernels, 
             _ = try hc.encodeHcL2Unified(ctx.dev, &ctx.pipelines, &enc, .{
                 .quant = quant,
                 .down_part = dp_m1,
-                .up_w = switch (quant) { .hint8 => h8_up_q, .q8g64 => q8_up_w },
+                .up_w = switch (quant) {
+                    .hint8 => h8_up_q,
+                    .q8g64 => q8_up_w,
+                    .hint4v2, .hint5v2, .hint6v2 => unreachable,
+                },
                 .up_s = if (quant == .q8g64) q8_up_s else h8_up_s,
                 .up_b = if (quant == .q8g64) q8_up_b else null,
                 .n4 = n4_m1,
@@ -648,7 +656,11 @@ test "gpu-hc-unified-parity: HINT8 + oQ4e 0-ULP parity vs dedicated HC kernels, 
             .quant = quant,
             .h_in = h_in_full,
             .norm_w = norm_w,
-            .down_w = switch (quant) { .hint8 => h8_down_q, .q8g64 => q8_down_w },
+            .down_w = switch (quant) {
+                .hint8 => h8_down_q,
+                .q8g64 => q8_down_w,
+                .hint4v2, .hint5v2, .hint6v2 => unreachable,
+            },
             .down_s = if (quant == .q8g64) q8_down_s else h8_down_s,
             .down_b = if (quant == .q8g64) q8_down_b else null,
             .inj_w = if (quant == .q8g64) q8_inj_w else h8_inj_w,
@@ -665,7 +677,11 @@ test "gpu-hc-unified-parity: HINT8 + oQ4e 0-ULP parity vs dedicated HC kernels, 
         _ = try hc.encodeHcL2Unified(ctx.dev, &ctx.pipelines, &enc8, .{
             .quant = quant,
             .down_part = dp_m8,
-            .up_w = switch (quant) { .hint8 => h8_up_q, .q8g64 => q8_up_w },
+            .up_w = switch (quant) {
+                .hint8 => h8_up_q,
+                .q8g64 => q8_up_w,
+                .hint4v2, .hint5v2, .hint6v2 => unreachable,
+            },
             .up_s = if (quant == .q8g64) q8_up_s else h8_up_s,
             .up_b = if (quant == .q8g64) q8_up_b else null,
             .n4 = uni_n4,
@@ -692,7 +708,11 @@ test "gpu-hc-unified-parity: HINT8 + oQ4e 0-ULP parity vs dedicated HC kernels, 
             .quant = quant,
             .h_in = try viewSlice(h_in_full, &.{ 1, HC, H }, .bfloat16),
             .norm_w = norm_w,
-            .down_w = switch (quant) { .hint8 => h8_down_q, .q8g64 => q8_down_w },
+            .down_w = switch (quant) {
+                .hint8 => h8_down_q,
+                .q8g64 => q8_down_w,
+                .hint4v2, .hint5v2, .hint6v2 => unreachable,
+            },
             .down_s = if (quant == .q8g64) q8_down_s else h8_down_s,
             .down_b = if (quant == .q8g64) q8_down_b else null,
             .n4_out = try viewSlice(ref_n4, &.{ 1, HC, H }, .bfloat16),
@@ -703,7 +723,11 @@ test "gpu-hc-unified-parity: HINT8 + oQ4e 0-ULP parity vs dedicated HC kernels, 
         _ = try hc.encodeHcL2Unified(ctx.dev, &ctx.pipelines, &enc_clean, .{
             .quant = quant,
             .down_part = dp_ref,
-            .up_w = switch (quant) { .hint8 => h8_up_q, .q8g64 => q8_up_w },
+            .up_w = switch (quant) {
+                .hint8 => h8_up_q,
+                .q8g64 => q8_up_w,
+                .hint4v2, .hint5v2, .hint6v2 => unreachable,
+            },
             .up_s = if (quant == .q8g64) q8_up_s else h8_up_s,
             .up_b = if (quant == .q8g64) q8_up_b else null,
             .n4 = try viewSlice(ref_n4, &.{ 1, HC, H }, .bfloat16),
@@ -734,7 +758,11 @@ test "gpu-hc-unified-parity: HINT8 + oQ4e 0-ULP parity vs dedicated HC kernels, 
             .quant = quant,
             .h_in = try viewSlice(h_in_full, &.{ 1, HC, H }, .bfloat16),
             .norm_w = norm_w,
-            .down_w = switch (quant) { .hint8 => h8_down_q, .q8g64 => q8_down_w },
+            .down_w = switch (quant) {
+                .hint8 => h8_down_q,
+                .q8g64 => q8_down_w,
+                .hint4v2, .hint5v2, .hint6v2 => unreachable,
+            },
             .down_s = if (quant == .q8g64) q8_down_s else h8_down_s,
             .down_b = if (quant == .q8g64) q8_down_b else null,
             .n4_out = try viewSlice(uni_n4, &.{ 1, HC, H }, .bfloat16),
@@ -745,7 +773,11 @@ test "gpu-hc-unified-parity: HINT8 + oQ4e 0-ULP parity vs dedicated HC kernels, 
         _ = try hc.encodeHcL2Unified(ctx.dev, &ctx.pipelines, &enc_mut, .{
             .quant = quant,
             .down_part = dp_uni,
-            .up_w = switch (quant) { .hint8 => h8_up_q, .q8g64 => q8_up_w },
+            .up_w = switch (quant) {
+                .hint8 => h8_up_q,
+                .q8g64 => q8_up_w,
+                .hint4v2, .hint5v2, .hint6v2 => unreachable,
+            },
             .up_s = if (quant == .q8g64) q8_up_s else h8_up_s,
             .up_b = if (quant == .q8g64) q8_up_b else null,
             .n4 = try viewSlice(uni_n4, &.{ 1, HC, H }, .bfloat16),
@@ -1025,7 +1057,11 @@ test "gpu-hc-unified-parity: independent >1M-output/case check vs main 1-row dec
                                 .quant = quant,
                                 .h_in = h_r,
                                 .norm_w = norm_w,
-                                .down_w = switch (quant) { .hint8 => h8_down_q, .q8g64 => q8_down_w },
+                                .down_w = switch (quant) {
+                                    .hint8 => h8_down_q,
+                                    .q8g64 => q8_down_w,
+                                    .hint4v2, .hint5v2, .hint6v2 => unreachable,
+                                },
                                 .down_s = if (quant == .q8g64) q8_down_s else h8_down_s,
                                 .down_b = if (quant == .q8g64) q8_down_b else null,
                                 .inj_w = if (with_inj) (if (quant == .q8g64) q8_inj_w else h8_inj_w) else null,
@@ -1052,7 +1088,11 @@ test "gpu-hc-unified-parity: independent >1M-output/case check vs main 1-row dec
                             _ = try hc.encodeHcL2Unified(ctx.dev, &ctx.pipelines, &enc_ref, .{
                                 .quant = quant,
                                 .down_part = dp_r,
-                                .up_w = switch (quant) { .hint8 => h8_up_q, .q8g64 => q8_up_w },
+                                .up_w = switch (quant) {
+                                    .hint8 => h8_up_q,
+                                    .q8g64 => q8_up_w,
+                                    .hint4v2, .hint5v2, .hint6v2 => unreachable,
+                                },
                                 .up_s = if (quant == .q8g64) q8_up_s else h8_up_s,
                                 .up_b = if (quant == .q8g64) q8_up_b else null,
                                 .n4 = n4_r,
@@ -1117,7 +1157,11 @@ test "gpu-hc-unified-parity: independent >1M-output/case check vs main 1-row dec
                                 .quant = quant,
                                 .h_in = h_c,
                                 .norm_w = norm_w,
-                                .down_w = switch (quant) { .hint8 => h8_down_q, .q8g64 => q8_down_w },
+                                .down_w = switch (quant) {
+                                    .hint8 => h8_down_q,
+                                    .q8g64 => q8_down_w,
+                                    .hint4v2, .hint5v2, .hint6v2 => unreachable,
+                                },
                                 .down_s = if (quant == .q8g64) q8_down_s else h8_down_s,
                                 .down_b = if (quant == .q8g64) q8_down_b else null,
                                 .inj_w = if (with_inj) (if (quant == .q8g64) q8_inj_w else h8_inj_w) else null,
@@ -1146,7 +1190,11 @@ test "gpu-hc-unified-parity: independent >1M-output/case check vs main 1-row dec
                             _ = try hc.encodeHcL2Unified(ctx.dev, &ctx.pipelines, &enc_u, .{
                                 .quant = quant,
                                 .down_part = dp_c,
-                                .up_w = switch (quant) { .hint8 => h8_up_q, .q8g64 => q8_up_w },
+                                .up_w = switch (quant) {
+                                    .hint8 => h8_up_q,
+                                    .q8g64 => q8_up_w,
+                                    .hint4v2, .hint5v2, .hint6v2 => unreachable,
+                                },
                                 .up_s = if (quant == .q8g64) q8_up_s else h8_up_s,
                                 .up_b = if (quant == .q8g64) q8_up_b else null,
                                 .n4 = n4_c,
@@ -1540,7 +1588,11 @@ test "gpu-hc-unified-parity: chunked M = 9, 11, 12, 14, 16 (zero new pipelines) 
                                 .quant = quant,
                                 .h_in = h_r,
                                 .norm_w = norm_w,
-                                .down_w = switch (quant) { .hint8 => h8_down_q, .q8g64 => q8_down_w },
+                                .down_w = switch (quant) {
+                                    .hint8 => h8_down_q,
+                                    .q8g64 => q8_down_w,
+                                    .hint4v2, .hint5v2, .hint6v2 => unreachable,
+                                },
                                 .down_s = if (quant == .q8g64) q8_down_s else h8_down_s,
                                 .down_b = if (quant == .q8g64) q8_down_b else null,
                                 .inj_w = if (with_inj) (if (quant == .q8g64) q8_inj_w else h8_inj_w) else null,
@@ -1567,7 +1619,11 @@ test "gpu-hc-unified-parity: chunked M = 9, 11, 12, 14, 16 (zero new pipelines) 
                             _ = try hc.encodeHcL2Unified(ctx.dev, &ctx.pipelines, &enc, .{
                                 .quant = quant,
                                 .down_part = dp_r,
-                                .up_w = switch (quant) { .hint8 => h8_up_q, .q8g64 => q8_up_w },
+                                .up_w = switch (quant) {
+                                    .hint8 => h8_up_q,
+                                    .q8g64 => q8_up_w,
+                                    .hint4v2, .hint5v2, .hint6v2 => unreachable,
+                                },
                                 .up_s = if (quant == .q8g64) q8_up_s else h8_up_s,
                                 .up_b = if (quant == .q8g64) q8_up_b else null,
                                 .n4 = n4_r,
@@ -1653,7 +1709,11 @@ test "gpu-hc-unified-parity: chunked M = 9, 11, 12, 14, 16 (zero new pipelines) 
                             .quant = quant,
                             .h_in = h_in_v,
                             .norm_w = norm_w,
-                            .down_w = switch (quant) { .hint8 => h8_down_q, .q8g64 => q8_down_w },
+                            .down_w = switch (quant) {
+                                .hint8 => h8_down_q,
+                                .q8g64 => q8_down_w,
+                                .hint4v2, .hint5v2, .hint6v2 => unreachable,
+                            },
                             .down_s = if (quant == .q8g64) q8_down_s else h8_down_s,
                             .down_b = if (quant == .q8g64) q8_down_b else null,
                             .inj_w = if (with_inj) (if (quant == .q8g64) q8_inj_w else h8_inj_w) else null,
@@ -1670,7 +1730,11 @@ test "gpu-hc-unified-parity: chunked M = 9, 11, 12, 14, 16 (zero new pipelines) 
                         _ = try hc.encodeHcL2Unified(ctx.dev, &ctx.pipelines, &enc, .{
                             .quant = quant,
                             .down_part = dp_v,
-                            .up_w = switch (quant) { .hint8 => h8_up_q, .q8g64 => q8_up_w },
+                            .up_w = switch (quant) {
+                                .hint8 => h8_up_q,
+                                .q8g64 => q8_up_w,
+                                .hint4v2, .hint5v2, .hint6v2 => unreachable,
+                            },
                             .up_s = if (quant == .q8g64) q8_up_s else h8_up_s,
                             .up_b = if (quant == .q8g64) q8_up_b else null,
                             .n4 = n4_v,
@@ -1919,10 +1983,10 @@ test "gpu-hc-unified-parity: compiled GPU shader mutants across HINT8 and oQ4e (
 
     // Exercise BOTH weight-hoist and row-par / RPS schedules for L1 across both served packs!
     const l1_suites = [_]L1Suite{
-        .{ .quant = .hint8, .m = 4, .mutants = &l1_hint8_mutants },  // weight-hoist (k_row_par=0)
-        .{ .quant = .hint8, .m = 5, .mutants = &l1_hint8_mutants },  // row-par (k_row_par=1)
-        .{ .quant = .q8g64, .m = 2, .mutants = &l1_q8_mutants },      // k_rps=1 weight-hoist
-        .{ .quant = .q8g64, .m = 4, .mutants = &l1_q8_mutants },      // k_rps=4 multi-row
+        .{ .quant = .hint8, .m = 4, .mutants = &l1_hint8_mutants }, // weight-hoist (k_row_par=0)
+        .{ .quant = .hint8, .m = 5, .mutants = &l1_hint8_mutants }, // row-par (k_row_par=1)
+        .{ .quant = .q8g64, .m = 2, .mutants = &l1_q8_mutants }, // k_rps=1 weight-hoist
+        .{ .quant = .q8g64, .m = 4, .mutants = &l1_q8_mutants }, // k_rps=4 multi-row
     };
 
     var total_l1_kills: usize = 0;
@@ -1956,7 +2020,11 @@ test "gpu-hc-unified-parity: compiled GPU shader mutants across HINT8 and oQ4e (
                     .quant = suite.quant,
                     .h_in = h_r,
                     .norm_w = norm_w,
-                    .down_w = switch (suite.quant) { .hint8 => h8_down_q, .q8g64 => q8_down_w },
+                    .down_w = switch (suite.quant) {
+                        .hint8 => h8_down_q,
+                        .q8g64 => q8_down_w,
+                        .hint4v2, .hint5v2, .hint6v2 => unreachable,
+                    },
                     .down_s = if (suite.quant == .q8g64) q8_down_s else h8_down_s,
                     .down_b = if (suite.quant == .q8g64) q8_down_b else null,
                     .inj_w = if (suite.quant == .q8g64) q8_inj_w else h8_inj_w,
@@ -1990,7 +2058,11 @@ test "gpu-hc-unified-parity: compiled GPU shader mutants across HINT8 and oQ4e (
             .quant = suite.quant,
             .h_in = try viewSlice(h_in_full, &.{ mi, HC, H }, .bfloat16),
             .norm_w = norm_w,
-            .down_w = switch (suite.quant) { .hint8 => h8_down_q, .q8g64 => q8_down_w },
+            .down_w = switch (suite.quant) {
+                .hint8 => h8_down_q,
+                .q8g64 => q8_down_w,
+                .hint4v2, .hint5v2, .hint6v2 => unreachable,
+            },
             .down_s = if (suite.quant == .q8g64) q8_down_s else h8_down_s,
             .down_b = if (suite.quant == .q8g64) q8_down_b else null,
             .inj_w = if (suite.quant == .q8g64) q8_inj_w else h8_inj_w,
@@ -2178,11 +2250,11 @@ test "gpu-hc-unified-parity: compiled GPU shader mutants across HINT8 and oQ4e (
     };
 
     const l2_suites = [_]L2Suite{
-        .{ .quant = .hint8, .m = 4, .mutants = &l2_hint8_mutants },  // pre-barrier n4 prefetch (k_rows<=4)
-        .{ .quant = .hint8, .m = 8, .mutants = &l2_hint8_mutants },  // on-demand n4 (k_rows>4)
-        .{ .quant = .q8g64, .m = 1, .mutants = &l2_q8_mutants },      // M=1 #243 pipeline
+        .{ .quant = .hint8, .m = 4, .mutants = &l2_hint8_mutants }, // pre-barrier n4 prefetch (k_rows<=4)
+        .{ .quant = .hint8, .m = 8, .mutants = &l2_hint8_mutants }, // on-demand n4 (k_rows>4)
+        .{ .quant = .q8g64, .m = 1, .mutants = &l2_q8_mutants }, // M=1 #243 pipeline
         .{ .quant = .q8g64, .m = 3, .mutants = &l2_q8_pre243_mutants, .check_n4 = false }, // M=3 pre-#243 NO=64
-        .{ .quant = .q8g64, .m = 4, .mutants = &l2_q8_mutants },      // M=4 #243 pipeline
+        .{ .quant = .q8g64, .m = 4, .mutants = &l2_q8_mutants }, // M=4 #243 pipeline
         .{ .quant = .q8g64, .m = 6, .mutants = &l2_q8_pre243_mutants, .check_n4 = false }, // M=6 pre-#243 NO=128
         .{ .quant = .q8g64, .m = 8, .mutants = &l2_q8_mutants, .check_n4 = false }, // M=8 #243 pipeline
     };
@@ -2212,7 +2284,11 @@ test "gpu-hc-unified-parity: compiled GPU shader mutants across HINT8 and oQ4e (
                     .quant = suite.quant,
                     .h_in = h_r,
                     .norm_w = norm_w,
-                    .down_w = switch (suite.quant) { .hint8 => h8_down_q, .q8g64 => q8_down_w },
+                    .down_w = switch (suite.quant) {
+                        .hint8 => h8_down_q,
+                        .q8g64 => q8_down_w,
+                        .hint4v2, .hint5v2, .hint6v2 => unreachable,
+                    },
                     .down_s = if (suite.quant == .q8g64) q8_down_s else h8_down_s,
                     .down_b = if (suite.quant == .q8g64) q8_down_b else null,
                     .inj_w = if (suite.quant == .q8g64) q8_inj_w else h8_inj_w,
@@ -2236,7 +2312,11 @@ test "gpu-hc-unified-parity: compiled GPU shader mutants across HINT8 and oQ4e (
                 _ = try hc.encodeHcL2Unified(ctx.dev, &ctx.pipelines, &enc, .{
                     .quant = suite.quant,
                     .down_part = dp_r,
-                    .up_w = switch (suite.quant) { .hint8 => h8_up_q, .q8g64 => q8_up_w },
+                    .up_w = switch (suite.quant) {
+                        .hint8 => h8_up_q,
+                        .q8g64 => q8_up_w,
+                        .hint4v2, .hint5v2, .hint6v2 => unreachable,
+                    },
                     .up_s = if (suite.quant == .q8g64) q8_up_s else h8_up_s,
                     .up_b = if (suite.quant == .q8g64) q8_up_b else null,
                     .n4 = n4_r,
@@ -2260,7 +2340,11 @@ test "gpu-hc-unified-parity: compiled GPU shader mutants across HINT8 and oQ4e (
         const l2_spec: hc.HcL2UnifiedSpec = .{
             .quant = suite.quant,
             .down_part = if (suite.quant == .q8g64) try viewSlice(ref_pt, &.{ mi, HC, R + HC }, .float32) else try viewSlice(ref_dp, &.{ mi, HC, R }, .float32),
-            .up_w = switch (suite.quant) { .hint8 => h8_up_q, .q8g64 => q8_up_w },
+            .up_w = switch (suite.quant) {
+                .hint8 => h8_up_q,
+                .q8g64 => q8_up_w,
+                .hint4v2, .hint5v2, .hint6v2 => unreachable,
+            },
             .up_s = if (suite.quant == .q8g64) q8_up_s else h8_up_s,
             .up_b = if (suite.quant == .q8g64) q8_up_b else null,
             .n4 = try viewSlice(ref_n4, &.{ mi, HC, H }, .bfloat16),

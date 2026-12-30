@@ -78,6 +78,18 @@ struct Hint4v2S16D16HotS1Bf16Loader {
     }
 };
 
+struct Hint2v2G8M5HotS1Bf16Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 2u;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = 2u;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_rot[(size_t)ctx.row_idx * (size_t)TNX_H4_DECODE_S1_K + (size_t)ctx.col_idx];
+    }
+};
+
 struct Hint5v2S16D16HotS1Bf16Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
@@ -290,9 +302,11 @@ struct Hint4lMoeHotS1WsBf16Core {
                 }
             } else {
                 typedef ::qs_hooks::HalfBitsPlaneDecode<Loader::kBits> Plane;
-                const typename Plane::Pack32 pw = Plane::load32(w_row_ptr, uint(g), chunk32);
-                const ushort ms16 = reinterpret_cast<const device ushort*>(b.qs__op_ms)[(ms_row_base + size_t(g)) * 8u + size_t(chunk32)];
-                Plane::decode32_bf16_u4(pw, uint(ms16 & 0xFFu), uint(ms16 >> 8u), wdst);
+                const typename Plane::Pack32 pw_p = Plane::load32(w_row_ptr, uint(g), chunk32);
+                const typename Plane::Sel32 sel = Plane::load_sel32_blk(
+                    reinterpret_cast<const device uchar*>(b.qs__op_ms), ms_row_base + size_t(g), chunk32
+                );
+                Plane::decode32_bf16_u4(pw_p, sel, wdst);
             }
 
             const size_t k_off = size_t(sl) * size_t(BK) + size_t(x_c0);

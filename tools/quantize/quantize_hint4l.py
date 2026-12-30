@@ -568,7 +568,7 @@ def discover_shards(src: Path) -> Tuple[Path, List[str], Dict[str, str], bool]:
 def target_bpw(fmt: str, k: int) -> float:
     if fmt == "hint4l-g8":
         return 4.625
-    if fmt in ("hint4l-g16b", "hint4l-g16-m6"):
+    if fmt == "hint4l-g16b":
         return 4.500
     if fmt == "hint4l-g16-m8":
         return 4.625
@@ -962,6 +962,10 @@ def round_settings(args: argparse.Namespace, in_memory_sketch: bool = False
         if a.sketch is not None or in_memory_sketch:
             raise ValueError("--sweep-only with a sketch (--sketch or an in-memory sketch store): the sketch rounder "
                              "(yaqa_round_bank) has no sweep-only form; refused")
+        if bool(a.no_hessians):
+            raise ValueError("--sweep-only with --no-hessians: RTN runs no GPTQ sweep; refused")
+        if a.expert_format == "hint4l-g16b" or a.trunk_format == "hint4l-g16b":
+            raise ValueError("--sweep-only with hint4l-g16b (L4G16B): no sweep-only form for L4G16B; refused")
         cd_iters: Optional[int] = None
     else:
         cd_iters = 2 if a.cd_iters is None else int(a.cd_iters)
@@ -1006,6 +1010,8 @@ def convert_settings(args: argparse.Namespace, in_memory_sketch: bool = False) -
     if hessians is None and sketch_use is None and not no_hessians and not bool(a.dry_run):
         raise ValueError("no Hessian source. Refused: the standard recipe rounds by GPTQ on collect_h1.py's Hessians: "
                          "give --hessians <collect_h1.py --out>/h1, or --no-hessians to round RTN (experimental)")
+    if a.lut_npy is not None and a.expert_format != "hint4l-g16-m8":
+        raise ValueError(f"--lut-npy is only valid with --expert-format hint4l-g16-m8 (got {a.expert_format!r})")
     return {
         "src": a.src,
         "dst": a.dst,
@@ -1048,11 +1054,10 @@ def convert_settings(args: argparse.Namespace, in_memory_sketch: bool = False) -
 
 def hint4l_group_lut(fmt: str, lut_npy: Optional[Path]) -> Tuple[int, np.ndarray, str]:
     """(group size, LUT, selector dtype) of a HINT4 format: the one owner, for convert and yaqa_sketch.py group."""
-    if fmt in ("hint4l-g16-m6", "hint4l-g16-m8"):
+    if fmt == "hint4l-g16-m8":
         if lut_npy is None:
             raise ValueError(f"--lut-npy is required for {fmt}")
-        lut = load_m8_lut(lut_npy) if fmt == "hint4l-g16-m8" else np.load(lut_npy).astype(np.int8)
-        return 16, lut, "U8"
+        return 16, load_m8_lut(lut_npy), "U8"
     group_size = 8 if fmt == "hint4l-g8" else (16 if fmt == "hint4l-g16" else 32)
     return group_size, default_lut_for_group(group_size), ("U32" if group_size == 32 else "U64")
 
@@ -1953,7 +1958,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--dst", type=Path, help="Destination output directory")
     ap.add_argument(
         "--expert-format",
-        choices=("hint4l-g8", "hint4l-g16b", "hint4l-g16-m6", "hint4l-g16-m8", "hint4l-g16", "hint4l-g32", "hint8", "raw"),
+        choices=("hint4l-g8", "hint4l-g16b", "hint4l-g16-m8", "hint4l-g16", "hint4l-g32", "hint8", "raw"),
         default="hint4l-g16",
         help="Format for MoE expert weights (default: hint4l-g16)",
     )
@@ -2006,7 +2011,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--verify", action=argparse.BooleanOptionalAction, default=True,
                     help="Verify the bit-exact unpack round trip of every quantized tensor (on by default; --no-verify "
                          "skips it)")
-    ap.add_argument("--lut-npy", type=Path, default=None, help="Path to custom int8 LUT .npy for hint4l-g16-m6 or hint4l-g16-m8 (HINT4XL)")
+    ap.add_argument("--lut-npy", type=Path, default=None, help="Path to the HINT4XL (hint4l-g16-m8) int8 LUT .npy")
     ap.add_argument("--rounding", choices=("gptq", "yaqa"), default="gptq",
                     help="gptq: GPTQ/LDLQ with --hessians (the default, the standard recipe), RTN with --no-hessians; "
                          "yaqa: two-sided LDLQ from --sketch "
