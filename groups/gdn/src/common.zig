@@ -22,6 +22,8 @@ pub const DispatchResult = struct {
 
 pub const DispatchError = qs.Error || qs.op_contract.Error || error{
     OccupancyFloorFailed,
+    UnsupportedDecodeTl,
+    UnsupportedDecodeEpilogue,
 };
 
 pub fn ceilDiv(a: u32, b: u32) u32 {

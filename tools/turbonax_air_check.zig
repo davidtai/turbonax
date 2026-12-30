@@ -3750,6 +3750,9 @@ const VerbatimMainAirProof = struct {
 };
 
 const MAIN_9DBC4E5B_QS_KERNEL_PREFIX = @embedFile("air_refs/main_9dbc4e5b_qs_kernel_prefix.h");
+// Reuses `base_8bdc9f06_prefix_0.metal.inc` because the Metal 4.0 generated prelude on `main`
+// `e0f2f941` is byte-identical to `base_8bdc9f06_prefix_0.metal.inc` (verified by SHA-256 test).
+const MAIN_E0F2F941_GDN_PREFIX = @embedFile("air_refs/base_8bdc9f06_prefix_0.metal.inc") ++ "\n";
 
 const MOE_BM64_VERBATIM_MAIN_PROOFS = [_]VerbatimMainAirProof{
     .{
@@ -3814,9 +3817,40 @@ const MOE_BM64_VERBATIM_MAIN_PROOFS = [_]VerbatimMainAirProof{
     },
 };
 
-fn buildVerbatimMainMetal(allocator: std.mem.Allocator, ref_body: []const u8) ![]u8 {
-    return std.mem.concat(allocator, u8, &.{ MAIN_9DBC4E5B_QS_KERNEL_PREFIX, ref_body });
+fn buildVerbatimMainMetal(allocator: std.mem.Allocator, prefix: []const u8, ref_body: []const u8) ![]u8 {
+    return std.mem.concat(allocator, u8, &.{ prefix, ref_body });
 }
+
+// Permanent 0-byte verbatim-main (e0f2f941) Metal 4.0 AIR identity guards (one per served GDN core
+// header included by `gdn_decode_1disp_core.qkh.hpp`: `gdn_norm_gate_unified_core.qkh.hpp` and
+// `gdn_step_unified_core.qkh.hpp`; neither served header is edited by this PR). Captured from
+// unmodified origin/main e0f2f941 via `zig build gpu-gdn-unified-compile -Dprecompile-metal=false`.
+const GDN_UNIFIED_VERBATIM_MAIN_PROOFS = [_]VerbatimMainAirProof{
+    .{
+        .name = "main_e0f2f941_verbatim_gdn_norm_gate_unified_fwht256_rot_bf16",
+        .filename = "gdn_norm_gate_unified_fwht256_rot_bf16_metal.metal",
+        .fn_name = "qs_fus__gdn_norm_gate_unified_fwht256_rot_bf16",
+        .ref_body = @embedFile("air_refs/main_e0f2f941_gdn_norm_gate_unified_fwht256_rot_bf16.metal.inc"),
+        .expected_full_sha256 = "6308a39bfe7f79befcf4f839f6c43bf5e775ec92c682610754722855466af844".*,
+        .mut_needle = "Store::storeFwhtOut8(b, p, m, 0u, blk, hv, col_off, lane, v0, v1, v2, v3, v4, v5, v6, v7);",
+        .mut_replacement = "Store::storeFwhtOut8(b, p, m, 0u, blk, hv, col_off, lane, v0 + 1.0f, v1, v2, v3, v4, v5, v6, v7);",
+        .file_gen = "air_gdn_gdn_norm_gate_unified_fwht256_rot_bf16_gen.metal",
+        .file_ref = "air_gdn_gdn_norm_gate_unified_fwht256_rot_bf16_ref.metal",
+        .file_mut = "air_gdn_gdn_norm_gate_unified_fwht256_rot_bf16_mut.metal",
+    },
+    .{
+        .name = "main_e0f2f941_verbatim_gdn_step_split4_dec_bf16_tl1",
+        .filename = "gdn_step_split4_dec_bf16_tl1_metal.metal",
+        .fn_name = "qs_fus__gdn_step_split4_dec_bf16_tl1",
+        .ref_body = @embedFile("air_refs/main_e0f2f941_gdn_step_split4_dec_bf16_tl1.metal.inc"),
+        .expected_full_sha256 = "7f0f8e574a5d233755d9bb6f3f70e7cdb48d2535186d78757e000181b0183cff".*,
+        .mut_needle = "const float delta = (vt_r - kv_mem) * beta;",
+        .mut_replacement = "const float delta = (vt_r - kv_mem) * beta * 0.5f;",
+        .file_gen = "air_gdn_gdn_step_split4_dec_bf16_tl1_gen.metal",
+        .file_ref = "air_gdn_gdn_step_split4_dec_bf16_tl1_ref.metal",
+        .file_mut = "air_gdn_gdn_step_split4_dec_bf16_tl1_mut.metal",
+    },
+};
 
 fn runVerbatimMainAirProof(
     allocator: std.mem.Allocator,
@@ -3825,6 +3859,7 @@ fn runVerbatimMainAirProof(
     tc: MetalToolchain,
     generated_dir: []const u8,
     work_dir: []const u8,
+    prefix: []const u8,
     proof: VerbatimMainAirProof,
 ) !void {
     const src_path = try std.fs.path.join(allocator, &.{ generated_dir, proof.filename });
@@ -3839,7 +3874,7 @@ fn runVerbatimMainAirProof(
     };
     defer allocator.free(src);
 
-    const ref_src = try buildVerbatimMainMetal(allocator, proof.ref_body);
+    const ref_src = try buildVerbatimMainMetal(allocator, prefix, proof.ref_body);
     defer allocator.free(ref_src);
 
     if (std.mem.indexOf(u8, proof.ref_body, proof.mut_needle) == null) {
@@ -3851,7 +3886,7 @@ fn runVerbatimMainAirProof(
     }
     const mut_body = try std.mem.replaceOwned(u8, allocator, proof.ref_body, proof.mut_needle, proof.mut_replacement);
     defer allocator.free(mut_body);
-    const mut_src = try buildVerbatimMainMetal(allocator, mut_body);
+    const mut_src = try buildVerbatimMainMetal(allocator, prefix, mut_body);
     defer allocator.free(mut_src);
 
     const p_gen = try std.fs.path.join(allocator, &.{ work_dir, proof.file_gen });
@@ -4606,9 +4641,13 @@ pub fn main(init: std.process.Init) !void {
         try runProof(allocator, io, cwd, tc, gen_dir, work_dir, proof);
     }
 
-    // Phase 1b: 0-byte verbatim-main (9dbc4e5b) Metal 4.0 AIR proofs for MoE prefill BM=64 (>1024 rows).
+    // Phase 1b: 0-byte verbatim-main (9dbc4e5b) Metal 4.0 AIR proofs for MoE prefill BM=64 (>1024 rows)
+    // and verbatim-main (e0f2f941) Metal 4.0 AIR proofs for all 19 pre-existing unified GDN graphs.
     for (MOE_BM64_VERBATIM_MAIN_PROOFS) |vproof| {
-        try runVerbatimMainAirProof(allocator, io, cwd, tc, gen_dir, work_dir, vproof);
+        try runVerbatimMainAirProof(allocator, io, cwd, tc, gen_dir, work_dir, MAIN_9DBC4E5B_QS_KERNEL_PREFIX, vproof);
+    }
+    for (GDN_UNIFIED_VERBATIM_MAIN_PROOFS) |vproof| {
+        try runVerbatimMainAirProof(allocator, io, cwd, tc, gen_dir, work_dir, MAIN_E0F2F941_GDN_PREFIX, vproof);
     }
 
     // Phase 1c: permanent byte-for-byte AIR identity proof for all pre-existing pipelines of
@@ -6218,10 +6257,19 @@ test "turbonax-air-check: extractNormalizedKernelModuleIr catches LUT global and
     try std.testing.expect(!std.mem.eql(u8, n0, n_fc));
 }
 
-test "turbonax-air-check: verbatim main 9dbc4e5b generated .metal references match pinned SHA-256s" {
+test "turbonax-air-check: verbatim main 9dbc4e5b and e0f2f941 generated .metal references match pinned SHA-256s" {
     const a = std.testing.allocator;
     for (MOE_BM64_VERBATIM_MAIN_PROOFS) |proof| {
-        const full = try buildVerbatimMainMetal(a, proof.ref_body);
+        const full = try buildVerbatimMainMetal(a, MAIN_9DBC4E5B_QS_KERNEL_PREFIX, proof.ref_body);
+        defer a.free(full);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(full, &digest, .{});
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        try std.testing.expectEqualStrings(&proof.expected_full_sha256, &hex);
+        try std.testing.expect(std.mem.indexOf(u8, proof.ref_body, proof.mut_needle) != null);
+    }
+    for (GDN_UNIFIED_VERBATIM_MAIN_PROOFS) |proof| {
+        const full = try buildVerbatimMainMetal(a, MAIN_E0F2F941_GDN_PREFIX, proof.ref_body);
         defer a.free(full);
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(full, &digest, .{});

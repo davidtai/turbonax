@@ -1,6 +1,6 @@
 """The quantizer's memory owner, for every pack builder (convert, splice_trunk, quantize_ple_ngram) and round_tensor.
 
-A GPU pack job on a shared box hung it (a watchdog panic, 2026-12-20) after its rounding: MLX's buffer cache was left
+A GPU quantization job on a high-memory Mac hung it (a watchdog panic, 2026-12-20) after its rounding: MLX's buffer cache was left
 at its default limit (about 486 GB on a 512 GB Mac), holding freed buffers of hundreds of tensor shapes, and plain
 reads of the source safetensors filled the page cache. Three rules, one place:
 
@@ -10,10 +10,10 @@ reads of the source safetensors filled the page cache. Three rules, one place:
   with F_NOCACHE and reads of whole pages into a page-aligned buffer. On Darwin only that form bypasses the cache: an
   F_NOCACHE read into an ordinary buffer still leaves the pages resident (measured on an M5 Max, 2026-12-20).
 - A job declares its peak at start (the largest tensor's working set plus ADMIT_MARGIN) and admit refuses it by name
-  when the box's available memory cannot hold it, before anything is read or written; an admitted job's MLX memory
+  when available system memory cannot hold it, before anything is read or written; an admitted job's MLX memory
   limit is set to its peak.
 - No GPU loop allocates a buffer per step whose size changes step by step (the shrinking trailing update of the
-  chunked sweeps, which left MLX a new size each time and filled 488 GiB on m2): the sweeps and CD rounds of gpu_lut
+  chunked sweeps, which left MLX a new size each time and filled ~488 GiB on a 512 GiB Apple Silicon host): the sweeps and CD rounds of gpu_lut
   are left-looking over fixed-size blocks.
 """
 from __future__ import annotations
@@ -166,14 +166,14 @@ def tensor_bill(shape: Sequence[int], hessian_k: Optional[int] = None, experts_a
 
 
 def admit(peak_bytes: int, what: str, available: Optional[int] = None) -> int:
-    """Refuse a job whose declared peak (plus ADMIT_MARGIN) the box cannot hold now, by name, before it reads or
+    """Refuse a job whose declared peak (plus ADMIT_MARGIN) the machine cannot hold now, by name, before it reads or
     writes anything. Returns the available bytes it was checked against."""
     avail = available_bytes() if available is None else int(available)
     need = int(peak_bytes) + ADMIT_MARGIN
     if need > avail:
         raise MemoryError(f"{what}: needs {need / 2**30:.1f} GiB (its peak {peak_bytes / 2**30:.1f} GiB + "
                           f"{ADMIT_MARGIN / 2**30:.0f} GiB margin), {avail / 2**30:.1f} GiB available. Refused: "
-                          "free memory on the box or round a smaller tensor set")
+                          "free memory on this machine or quantize a smaller tensor set")
     configure_mlx()
     if mx is not None:
         # MLX's memory guideline at the declared bill (default 1.5 x the recommended working set): MLX frees its cache

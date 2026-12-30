@@ -1846,6 +1846,18 @@ test "gpu-gdn-unified-parity: step_split4_decode refuses f32 state before any GP
 //    and StepSplit4 (Decode TL=1/8, VerifyLinear TL=4) against legacy references.
 // ============================================================================
 
+fn fillBf16Positive(dst: []u16, seed: u64, base_mag: f32, eps_mag: f32) void {
+    var st: u64 = seed | 1;
+    for (dst) |*v| {
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        const r01: f32 = @as(f32, @floatFromInt(st & 0xFFFF)) / 65535.0;
+        const jitter: f32 = (r01 * 2.0 - 1.0) * eps_mag;
+        v.* = f32ToBf16Bits(base_mag + jitter);
+    }
+}
+
 fn fillBf16Canceling(dst: []u16, seed: u64, big_mag: f32, eps_mag: f32) void {
     var st: u64 = seed | 1;
     for (dst, 0..) |*v, i| {
@@ -1941,7 +1953,7 @@ test "gpu-gdn-unified-parity: canceling-sum 0-ULP order proof across NormGate an
         }
     }
 
-    // 9B. StepSplit4 Decode (TL=1, 8) and VerifyLinear (TL=4) with canceling qkv/state/x_in/w_ab!
+    // 9B. StepSplit4 Decode (TL=1, 8) and VerifyLinear (TL=4) with alternating-sign qkv/state/x_in/w_ab.
     const conv_w = try arena.allocTensor(&.{ @intCast(C_DIM), 4 }, .bfloat16);
     const a_log = try arena.allocTensor(&.{@intCast(HV)}, .bfloat16);
     const dt_bias = try arena.allocTensor(&.{@intCast(HV)}, .bfloat16);
@@ -2090,7 +2102,7 @@ test "gpu-gdn-unified-parity: canceling-sum 0-ULP order proof across NormGate an
 //       + 16-lane dot/FMA/XOR reduction + 128-chunk balanced binary-tree AB reduction)
 //     - Row invariance vs served `M = 4` (row 0 bit-identical)
 //     - Hard edge values: tail `N = 259`, canceling sums, all `-0.0`, `qNaN`/`+Inf`/`-Inf`
-//     - 3 live GPU mutants: dropped BF16 round, flipped sign bit, perturbed AB chunk
+//     - 4 live GPU mutants: dropped BF16 round, flipped sign bit, stage-reorder, perturbed AB chunk
 // ============================================================================
 
 fn cpuDot4Exact(a0: f32, a1: f32, a2: f32, a3: f32, b0: f32, b1: f32, b2: f32, b3: f32) f32 {
@@ -2807,4 +2819,900 @@ test "gpu-gdn-unified-parity: gdn_in_inlrot_m1 0-ULP vs served + CPU ref + edge 
 
         std.debug.print("[GDN-UNIFIED] PASS gdn_in_inlrot_m1 (0-ULP vs served + CPU ref + M=4 row-inv + edge cases + 4/4 mutants caught; fwht_dyn_range_20 killed stage_reorder: {d}/{d} elems differ)\n", .{ stage_reorder_diffs, n_edge });
     }
+}
+
+// ============================================================================
+// 11. GdnDecode1DispCore (TL == 1, 16 TGs, 1-dispatch) 0-ULP Parity vs Served
+//     GdnStepSplit4Core(TL=1) + GdnNormGateUnifiedCore(.fwht256_rot):
+//     - Fail-closed prewarm (`error.PipelineNotPrepared` before prewarm, `rt_jit == 0` after)
+//     - Served joined qkvz + separate a/b (RT & FC)
+//     - Standalone qkv/z + joined ab + in-place state_out == state_in
+//     - Canceling sums + edge/non-finite inputs (NaN, +/-Inf in state_in, conv_state, z; apd extremes; -0.0)
+//     - Rule-1 row invariance: 8x M=1 1-disp == TL=8 2-disp
+//     - Live GPU shader mutants (recurrence delta + Stage-4 FWHT scale)
+// ============================================================================
+
+test "gpu-gdn-unified-parity: decode_1disp_tl1 0-ULP vs step_split4_2disp (served, layouts, in-place, NaN/Inf, row-invariance, mutants)" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (!isMetal(&ctx)) return error.SkipZigTest;
+
+    var arena = try ctx.createArena(128 * 1024 * 1024);
+    defer arena.deinit();
+
+    const conv_st = try arena.allocTensor(&.{ 1, 3, @intCast(C_DIM) }, .bfloat16);
+    const state_in = try arena.allocTensor(&.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16);
+    const conv_w = try arena.allocTensor(&.{ @intCast(C_DIM), 4 }, .bfloat16);
+    const a_log = try arena.allocTensor(&.{@intCast(HV)}, .bfloat16);
+    const dt_bias = try arena.allocTensor(&.{@intCast(HV)}, .bfloat16);
+    const q_sc = try arena.allocTensor(&.{1}, .bfloat16);
+    const k_sc = try arena.allocTensor(&.{1}, .bfloat16);
+    const norm_w = try arena.allocTensor(&.{@intCast(DV)}, .bfloat16);
+
+    fillBf16Rand(conv_st.hostSlice(u16).?, 10101, 0.4);
+    fillBf16Rand(state_in.hostSlice(u16).?, 10102, 0.25);
+    fillBf16Rand(conv_w.hostSlice(u16).?, 10103, 0.3);
+    fillBf16Rand(a_log.hostSlice(u16).?, 10104, 0.5);
+    fillBf16Rand(dt_bias.hostSlice(u16).?, 10105, 0.5);
+    q_sc.hostSlice(u16).?[0] = f32ToBf16Bits(1.0 / 128.0);
+    k_sc.hostSlice(u16).?[0] = f32ToBf16Bits(1.0 / @sqrt(@as(f32, 128.0)));
+    fillBf16Rand(norm_w.hostSlice(u16).?, 10106, 0.8);
+
+    // 11A. Exact served qwen4 form: joined qkvz (12288, z_off=8192) + separate a/b (32, 0, 0),
+    //      prewarmDecodeRouteFc -> rt_jit == 0, RT & FC & route-level & in-place state_out == state_in.
+    //      One-signed positive conv_w/conv_st/qkvz yield positive near-constant kk/qq so the
+    //      alternating-sign state_in genuinely cancels in `kv_mem` and `out` `simd_sum` reductions.
+    {
+        const cw_can = try arena.allocTensor(&.{ @intCast(C_DIM), 4 }, .bfloat16);
+        const cs_can = try arena.allocTensor(&.{ 1, 3, @intCast(C_DIM) }, .bfloat16);
+        const st_can = try arena.allocTensor(&.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16);
+        const qkvz = try arena.allocTensor(&.{ 1, 1, @intCast(gdn.graphs.SUPPORTED_QKV_STRIDE) }, .bfloat16);
+        const a_in = try arena.allocTensor(&.{ 1, 1, @intCast(HV) }, .bfloat16);
+        const b_in = try arena.allocTensor(&.{ 1, 1, @intCast(HV) }, .bfloat16);
+        fillBf16Positive(cw_can.hostSlice(u16).?, 10200, 1.0, 0.02);
+        fillBf16Positive(cs_can.hostSlice(u16).?, 10204, 1.0, 0.02);
+        fillBf16Canceling(st_can.hostSlice(u16).?, 10205, 4.0, 0.02);
+        fillBf16Positive(qkvz.hostSlice(u16).?, 10201, 1.0, 0.02);
+        fillBf16Rand(a_in.hostSlice(u16).?, 10202, 3.0);
+        fillBf16Rand(b_in.hostSlice(u16).?, 10203, 2.0);
+        a_in.hostSlice(u16).?[0] = f32ToBf16Bits(24.0);
+        a_in.hostSlice(u16).?[1] = f32ToBf16Bits(-35.0);
+        a_in.hostSlice(u16).?[2] = 0x8000; // -0.0
+        b_in.hostSlice(u16).?[2] = 0x8000; // -0.0
+
+        const y_ref = try arena.allocTensor(&.{ 1, @intCast(HV), @intCast(DV) }, .bfloat16);
+        const xr_ref = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(ROW_DIM) }, .bfloat16, false);
+        const co_ref = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(C_DIM) }, .bfloat16, false);
+        const so_ref = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16, false);
+
+        const xr_rt = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(ROW_DIM) }, .bfloat16, true);
+        const co_rt = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(C_DIM) }, .bfloat16, true);
+        const so_rt = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16, true);
+
+        const xr_fc = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(ROW_DIM) }, .bfloat16, true);
+        const co_fc = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(C_DIM) }, .bfloat16, true);
+        const so_fc = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16, true);
+        @memcpy(so_fc.view.hostSlice(u16).?, st_can.hostSlice(u16).?);
+
+        // Fail-closed: FC encoder MUST refuse with PipelineNotPrepared before prewarm (0 compiles).
+        {
+            const jit_before_un = ctx.dev.runtimeCompileCount();
+            var cb_un = try ctx.beginCommandBuffer(false);
+            var enc_un = try cb_un.beginCompute();
+            try std.testing.expectError(error.PipelineNotPrepared, gdn.encodeDecodeRouteFc(ctx.dev, &ctx.pipelines, &enc_un, .{
+                .qkv = qkvz,
+                .a_in = a_in,
+                .b_in = b_in,
+                .conv_state = cs_can,
+                .state_in = so_fc.view,
+                .conv_w = cw_can,
+                .a_log = a_log,
+                .dt_bias = dt_bias,
+                .q_scale = q_sc,
+                .k_scale = k_sc,
+                .z_buf = qkvz,
+                .norm_w = norm_w,
+                .out = xr_fc.view,
+                .conv_out = co_fc.view,
+                .state_out = so_fc.view,
+                .epilogue = .fwht256_rot,
+                .z_off = gdn.graphs.SUPPORTED_Z_OFF,
+                .eps = 1e-6,
+            }));
+            enc_un.end();
+            _ = try cb_un.commitAndWait();
+            try std.testing.expectEqual(jit_before_un, ctx.dev.runtimeCompileCount());
+        }
+
+        const route_policy = try gdn.prewarmDecodeRouteFc(ctx.dev, &ctx.pipelines, .{
+            .tl = 1,
+            .epilogue = .fwht256_rot,
+            .qs_stride = gdn.graphs.SUPPORTED_QKV_STRIDE,
+            .ab_stride = @intCast(HV),
+            .a_off = 0,
+            .b_off = 0,
+            .z_off = gdn.graphs.SUPPORTED_Z_OFF,
+            .z_stride = gdn.graphs.SUPPORTED_Z_STRIDE,
+            .eps_bits = @bitCast(@as(f32, 1e-6)),
+        });
+        try std.testing.expectEqual(gdn.DecodeDispatchRoute.decode_1disp_tl1_fwht256_rot, route_policy.route);
+        try std.testing.expect(!route_policy.needs_y_scratch);
+        const rt_before = ctx.dev.runtimeCompileCount();
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        const res_fc = try gdn.encodeDecodeRouteFc(ctx.dev, &ctx.pipelines, &enc, .{
+            .qkv = qkvz,
+            .a_in = a_in,
+            .b_in = b_in,
+            .conv_state = cs_can,
+            .state_in = so_fc.view, // in-place state_out == state_in
+            .conv_w = cw_can,
+            .a_log = a_log,
+            .dt_bias = dt_bias,
+            .q_scale = q_sc,
+            .k_scale = k_sc,
+            .z_buf = qkvz,
+            .norm_w = norm_w,
+            .out = xr_fc.view,
+            .conv_out = co_fc.view,
+            .state_out = so_fc.view,
+            .epilogue = .fwht256_rot,
+            .z_off = gdn.graphs.SUPPORTED_Z_OFF,
+            .eps = 1e-6,
+        });
+        try std.testing.expectEqual([3]u32{ 1, 16, 1 }, res_fc.grid);
+        try std.testing.expectEqual([3]u32{ 32, 32, 1 }, res_fc.tg);
+        try std.testing.expectEqual(rt_before, ctx.dev.runtimeCompileCount());
+
+        _ = try gdn.encodeDecode1DispTl1(ctx.dev, &ctx.pipelines, &enc, .{
+            .qkv = qkvz,
+            .a_in = a_in,
+            .b_in = b_in,
+            .conv_state = cs_can,
+            .state_in = st_can,
+            .conv_w = cw_can,
+            .a_log = a_log,
+            .dt_bias = dt_bias,
+            .q_scale = q_sc,
+            .k_scale = k_sc,
+            .z_buf = qkvz,
+            .norm_w = norm_w,
+            .x_rot = xr_rt.view,
+            .conv_out = co_rt.view,
+            .state_out = so_rt.view,
+            .z_off = gdn.graphs.SUPPORTED_Z_OFF,
+            .eps = 1e-6,
+        });
+        _ = try gdn.encodeStepSplit4Decode2Disp(ctx.dev, &ctx.pipelines, &enc, .{
+            .step = .{
+                .qkv = qkvz,
+                .a_in = a_in,
+                .b_in = b_in,
+                .conv_state = cs_can,
+                .state_in = st_can,
+                .conv_w = cw_can,
+                .a_log = a_log,
+                .dt_bias = dt_bias,
+                .q_scale = q_sc,
+                .k_scale = k_sc,
+                .y_out = y_ref,
+                .conv_out = co_ref.view,
+                .state_out = so_ref.view,
+            },
+            .z_buf = qkvz,
+            .norm_w = norm_w,
+            .out = xr_ref.view,
+            .epilogue = .fwht256_rot,
+            .z_off = gdn.graphs.SUPPORTED_Z_OFF,
+            .eps = 1e-6,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const pairs_rt = [_]harness.OutputPair{
+            .{ .name = "d1d_served_rt.x_rot", .v1 = xr_ref, .v2 = xr_rt },
+            .{ .name = "d1d_served_rt.conv_out", .v1 = co_ref, .v2 = co_rt },
+            .{ .name = "d1d_served_rt.state_out", .v1 = so_ref, .v2 = so_rt },
+        };
+        try harness.verifyAllOutputsExact(&pairs_rt, "decode_1disp_tl1_served_rt");
+        const pairs_fc = [_]harness.OutputPair{
+            .{ .name = "d1d_served_fc_inplace.x_rot", .v1 = xr_ref, .v2 = xr_fc },
+            .{ .name = "d1d_served_fc_inplace.conv_out", .v1 = co_ref, .v2 = co_fc },
+            .{ .name = "d1d_served_fc_inplace.state_out", .v1 = so_ref, .v2 = so_fc },
+        };
+        try harness.verifyAllOutputsExact(&pairs_fc, "decode_1disp_tl1_served_fc_inplace");
+    }
+
+    // 11B. Standalone qkv (8192) + standalone z (4096) + joined ab (64, 0, 32).
+    {
+        const qkv_sa = try arena.allocTensor(&.{ 1, 1, @intCast(C_DIM) }, .bfloat16);
+        const z_sa = try arena.allocTensor(&.{ 1, 1, @intCast(ROW_DIM) }, .bfloat16);
+        const ab_j = try arena.allocTensor(&.{ 1, 1, @intCast(gdn.graphs.SUPPORTED_AB_STRIDE) }, .bfloat16);
+        fillBf16Rand(qkv_sa.hostSlice(u16).?, 10301, 0.5);
+        fillBf16Rand(z_sa.hostSlice(u16).?, 10302, 1.3);
+        fillBf16Rand(ab_j.hostSlice(u16).?, 10303, 2.0);
+
+        const y_ref = try arena.allocTensor(&.{ 1, @intCast(HV), @intCast(DV) }, .bfloat16);
+        const xr_ref = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(ROW_DIM) }, .bfloat16, false);
+        const co_ref = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(C_DIM) }, .bfloat16, false);
+        const so_ref = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16, false);
+
+        const xr_new = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(ROW_DIM) }, .bfloat16, true);
+        const co_new = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(C_DIM) }, .bfloat16, true);
+        const so_new = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16, true);
+
+        // Fail-closed: standalone/joined-ab FC key was NOT prewarmed yet -> PipelineNotPrepared (0 compiles).
+        {
+            const jit_before_sa = ctx.dev.runtimeCompileCount();
+            var cb_sa = try ctx.beginCommandBuffer(false);
+            var enc_sa = try cb_sa.beginCompute();
+            try std.testing.expectError(error.PipelineNotPrepared, gdn.encodeDecode1DispTl1Fc(ctx.dev, &ctx.pipelines, &enc_sa, .{
+                .qkv = qkv_sa,
+                .a_in = ab_j,
+                .b_in = ab_j,
+                .conv_state = conv_st,
+                .state_in = state_in,
+                .conv_w = conv_w,
+                .a_log = a_log,
+                .dt_bias = dt_bias,
+                .q_scale = q_sc,
+                .k_scale = k_sc,
+                .z_buf = z_sa,
+                .norm_w = norm_w,
+                .x_rot = xr_new.view,
+                .conv_out = co_new.view,
+                .state_out = so_new.view,
+                .a_off = gdn.graphs.SUPPORTED_A_OFF,
+                .b_off = gdn.graphs.SUPPORTED_B_OFF,
+                .z_off = 0,
+                .eps = 1e-6,
+            }));
+            enc_sa.end();
+            _ = try cb_sa.commitAndWait();
+            try std.testing.expectEqual(jit_before_sa, ctx.dev.runtimeCompileCount());
+        }
+
+        _ = try gdn.prewarmDecode1DispTl1Fc(ctx.dev, &ctx.pipelines, .{
+            .qs_stride = @intCast(C_DIM),
+            .ab_stride = gdn.graphs.SUPPORTED_AB_STRIDE,
+            .a_off = gdn.graphs.SUPPORTED_A_OFF,
+            .b_off = gdn.graphs.SUPPORTED_B_OFF,
+            .z_off = 0,
+            .z_stride = @intCast(ROW_DIM),
+            .eps_bits = @bitCast(@as(f32, 1e-6)),
+        });
+        const rt_sa_before = ctx.dev.runtimeCompileCount();
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try gdn.encodeStepSplit4Decode2Disp(ctx.dev, &ctx.pipelines, &enc, .{
+            .step = .{
+                .qkv = qkv_sa,
+                .a_in = ab_j,
+                .b_in = ab_j,
+                .conv_state = conv_st,
+                .state_in = state_in,
+                .conv_w = conv_w,
+                .a_log = a_log,
+                .dt_bias = dt_bias,
+                .q_scale = q_sc,
+                .k_scale = k_sc,
+                .y_out = y_ref,
+                .conv_out = co_ref.view,
+                .state_out = so_ref.view,
+                .a_off = gdn.graphs.SUPPORTED_A_OFF,
+                .b_off = gdn.graphs.SUPPORTED_B_OFF,
+            },
+            .z_buf = z_sa,
+            .norm_w = norm_w,
+            .out = xr_ref.view,
+            .epilogue = .fwht256_rot,
+            .z_off = 0,
+            .eps = 1e-6,
+        });
+        _ = try gdn.encodeDecode1DispTl1Fc(ctx.dev, &ctx.pipelines, &enc, .{
+            .qkv = qkv_sa,
+            .a_in = ab_j,
+            .b_in = ab_j,
+            .conv_state = conv_st,
+            .state_in = state_in,
+            .conv_w = conv_w,
+            .a_log = a_log,
+            .dt_bias = dt_bias,
+            .q_scale = q_sc,
+            .k_scale = k_sc,
+            .z_buf = z_sa,
+            .norm_w = norm_w,
+            .x_rot = xr_new.view,
+            .conv_out = co_new.view,
+            .state_out = so_new.view,
+            .a_off = gdn.graphs.SUPPORTED_A_OFF,
+            .b_off = gdn.graphs.SUPPORTED_B_OFF,
+            .z_off = 0,
+            .eps = 1e-6,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+        try std.testing.expectEqual(rt_sa_before, ctx.dev.runtimeCompileCount());
+
+        const pairs = [_]harness.OutputPair{
+            .{ .name = "d1d_standalone.x_rot", .v1 = xr_ref, .v2 = xr_new },
+            .{ .name = "d1d_standalone.conv_out", .v1 = co_ref, .v2 = co_new },
+            .{ .name = "d1d_standalone.state_out", .v1 = so_ref, .v2 = so_new },
+        };
+        try harness.verifyAllOutputsExact(&pairs, "decode_1disp_tl1_standalone_joined_ab");
+    }
+
+    // 11C. Non-finite inputs (NaN, +Inf, -Inf in state_in, conv_state, and z) vs today's served split4 + NormGate.
+    {
+        const qkvz_nf = try arena.allocTensor(&.{ 1, 1, @intCast(gdn.graphs.SUPPORTED_QKV_STRIDE) }, .bfloat16);
+        const cs_nf = try arena.allocTensor(&.{ 1, 3, @intCast(C_DIM) }, .bfloat16);
+        const st_nf = try arena.allocTensor(&.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16);
+        const a_nf = try arena.allocTensor(&.{ 1, 1, @intCast(HV) }, .bfloat16);
+        const b_nf = try arena.allocTensor(&.{ 1, 1, @intCast(HV) }, .bfloat16);
+        fillBf16Rand(qkvz_nf.hostSlice(u16).?, 10401, 0.5);
+        @memcpy(cs_nf.hostSlice(u16).?, conv_st.hostSlice(u16).?);
+        @memcpy(st_nf.hostSlice(u16).?, state_in.hostSlice(u16).?);
+        fillBf16Rand(a_nf.hostSlice(u16).?, 10402, 2.0);
+        fillBf16Rand(b_nf.hostSlice(u16).?, 10403, 2.0);
+
+        // Inject NaN / +Inf / -Inf into disjoint heads of state_in, conv_state, and z slice of qkvz:
+        //   - state_in: head 0 -> qNaN, head 2 -> +Inf, head 4 -> -Inf
+        st_nf.hostSlice(u16).?[0 * DV * DK + 7] = 0x7FC0;
+        st_nf.hostSlice(u16).?[2 * DV * DK + 13] = 0x7F80;
+        st_nf.hostSlice(u16).?[4 * DV * DK + 19] = 0xFF80;
+        //   - conv_state: Q head 3 (hk=3 -> hv=6,7) -> qNaN, V head 8 -> +Inf, V head 10 -> -Inf
+        cs_nf.hostSlice(u16).?[1 * C_DIM + 3 * DK + 5] = 0x7FC0;
+        cs_nf.hostSlice(u16).?[2 * C_DIM + (2 * HK + 8) * DV + 9] = 0x7F80;
+        cs_nf.hostSlice(u16).?[0 * C_DIM + (2 * HK + 10) * DV + 11] = 0xFF80;
+        //   - z slice (offset 8192): head 12 -> qNaN, head 14 -> +Inf, head 16 -> -Inf, head 18 -> -0.0
+        qkvz_nf.hostSlice(u16).?[gdn.graphs.SUPPORTED_Z_OFF + 12 * DV + 3] = 0x7FC0;
+        qkvz_nf.hostSlice(u16).?[gdn.graphs.SUPPORTED_Z_OFF + 14 * DV + 4] = 0x7F80;
+        qkvz_nf.hostSlice(u16).?[gdn.graphs.SUPPORTED_Z_OFF + 16 * DV + 5] = 0xFF80;
+        qkvz_nf.hostSlice(u16).?[gdn.graphs.SUPPORTED_Z_OFF + 18 * DV + 6] = 0x8000;
+
+        const y_ref = try arena.allocTensor(&.{ 1, @intCast(HV), @intCast(DV) }, .bfloat16);
+        const xr_ref = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(ROW_DIM) }, .bfloat16, false);
+        const co_ref = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(C_DIM) }, .bfloat16, false);
+        const so_ref = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16, false);
+
+        const xr_new = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(ROW_DIM) }, .bfloat16, true);
+        const co_new = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(C_DIM) }, .bfloat16, true);
+        const so_new = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16, true);
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try gdn.encodeStepSplit4Decode2Disp(ctx.dev, &ctx.pipelines, &enc, .{
+            .step = .{
+                .qkv = qkvz_nf,
+                .a_in = a_nf,
+                .b_in = b_nf,
+                .conv_state = cs_nf,
+                .state_in = st_nf,
+                .conv_w = conv_w,
+                .a_log = a_log,
+                .dt_bias = dt_bias,
+                .q_scale = q_sc,
+                .k_scale = k_sc,
+                .y_out = y_ref,
+                .conv_out = co_ref.view,
+                .state_out = so_ref.view,
+            },
+            .z_buf = qkvz_nf,
+            .norm_w = norm_w,
+            .out = xr_ref.view,
+            .epilogue = .fwht256_rot,
+            .z_off = gdn.graphs.SUPPORTED_Z_OFF,
+            .eps = 1e-6,
+        });
+        _ = try gdn.encodeDecode1DispTl1Fc(ctx.dev, &ctx.pipelines, &enc, .{
+            .qkv = qkvz_nf,
+            .a_in = a_nf,
+            .b_in = b_nf,
+            .conv_state = cs_nf,
+            .state_in = st_nf,
+            .conv_w = conv_w,
+            .a_log = a_log,
+            .dt_bias = dt_bias,
+            .q_scale = q_sc,
+            .k_scale = k_sc,
+            .z_buf = qkvz_nf,
+            .norm_w = norm_w,
+            .x_rot = xr_new.view,
+            .conv_out = co_new.view,
+            .state_out = so_new.view,
+            .z_off = gdn.graphs.SUPPORTED_Z_OFF,
+            .eps = 1e-6,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        // Confirm non-finite values actually propagated in x_rot (test is non-vacuous) and match bit-for-bit.
+        var nan_count: usize = 0;
+        for (xr_ref.view.hostSlice(u16).?) |bits| {
+            if ((bits & 0x7FFF) > 0x7F80) nan_count += 1;
+        }
+        try std.testing.expect(nan_count >= 256);
+
+        const pairs = [_]harness.OutputPair{
+            .{ .name = "d1d_nonfinite.x_rot", .v1 = xr_ref, .v2 = xr_new },
+            .{ .name = "d1d_nonfinite.conv_out", .v1 = co_ref, .v2 = co_new },
+            .{ .name = "d1d_nonfinite.state_out", .v1 = so_ref, .v2 = so_new },
+        };
+        try harness.verifyAllOutputsExact(&pairs, "decode_1disp_tl1_nonfinite");
+    }
+
+    // 11D. Rule-1 row invariance: 8 sequential M=1 encodeDecode1DispTl1Fc == TL=8 encodeStepSplit4Decode2Disp.
+    {
+        const tl: usize = 8;
+        const tl_i: i32 = 8;
+        const qkvz = try arena.allocTensor(&.{ 1, tl_i, @intCast(gdn.graphs.SUPPORTED_QKV_STRIDE) }, .bfloat16);
+        const a_in = try arena.allocTensor(&.{ 1, tl_i, @intCast(HV) }, .bfloat16);
+        const b_in = try arena.allocTensor(&.{ 1, tl_i, @intCast(HV) }, .bfloat16);
+        fillBf16Rand(qkvz.hostSlice(u16).?, 10501, 0.5);
+        fillBf16Rand(a_in.hostSlice(u16).?, 10502, 3.0);
+        fillBf16Rand(b_in.hostSlice(u16).?, 10503, 2.0);
+
+        const y_m = try arena.allocTensor(&.{ tl_i, @intCast(HV), @intCast(DV) }, .bfloat16);
+        const xr_m = try arena.allocTensor(&.{ tl_i, @intCast(ROW_DIM) }, .bfloat16);
+        const co_m = try arena.allocTensor(&.{ 1, 3, @intCast(C_DIM) }, .bfloat16);
+        const so_m = try arena.allocTensor(&.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16);
+        @memcpy(so_m.hostSlice(u16).?, state_in.hostSlice(u16).?);
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try gdn.encodeStepSplit4Decode2Disp(ctx.dev, &ctx.pipelines, &enc, .{
+            .step = .{
+                .qkv = qkvz,
+                .a_in = a_in,
+                .b_in = b_in,
+                .conv_state = conv_st,
+                .state_in = so_m,
+                .conv_w = conv_w,
+                .a_log = a_log,
+                .dt_bias = dt_bias,
+                .q_scale = q_sc,
+                .k_scale = k_sc,
+                .y_out = y_m,
+                .conv_out = co_m,
+                .state_out = so_m,
+            },
+            .z_buf = qkvz,
+            .norm_w = norm_w,
+            .out = xr_m,
+            .epilogue = .fwht256_rot,
+            .z_off = gdn.graphs.SUPPORTED_Z_OFF,
+            .eps = 1e-6,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const cs_a = try arena.allocTensor(&.{ 1, 3, @intCast(C_DIM) }, .bfloat16);
+        const cs_b = try arena.allocTensor(&.{ 1, 3, @intCast(C_DIM) }, .bfloat16);
+        const st_seq = try arena.allocTensor(&.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16);
+        const q1 = try arena.allocTensor(&.{ 1, 1, @intCast(gdn.graphs.SUPPORTED_QKV_STRIDE) }, .bfloat16);
+        const a1 = try arena.allocTensor(&.{ 1, 1, @intCast(HV) }, .bfloat16);
+        const b1 = try arena.allocTensor(&.{ 1, 1, @intCast(HV) }, .bfloat16);
+        const xr1 = try arena.allocTensor(&.{ 1, @intCast(ROW_DIM) }, .bfloat16);
+        @memcpy(cs_a.hostSlice(u16).?, conv_st.hostSlice(u16).?);
+        @memcpy(st_seq.hostSlice(u16).?, state_in.hostSlice(u16).?);
+
+        var cur_cs = cs_a;
+        var nxt_cs = cs_b;
+        for (0..tl) |t| {
+            const q_row = t * gdn.graphs.SUPPORTED_QKV_STRIDE;
+            @memcpy(q1.hostSlice(u16).?, qkvz.hostSlice(u16).?[q_row .. q_row + gdn.graphs.SUPPORTED_QKV_STRIDE]);
+            @memcpy(a1.hostSlice(u16).?, a_in.hostSlice(u16).?[t * HV .. (t + 1) * HV]);
+            @memcpy(b1.hostSlice(u16).?, b_in.hostSlice(u16).?[t * HV .. (t + 1) * HV]);
+
+            var cb1 = try ctx.beginCommandBuffer(false);
+            var enc1 = try cb1.beginCompute();
+            _ = try gdn.encodeDecode1DispTl1Fc(ctx.dev, &ctx.pipelines, &enc1, .{
+                .qkv = q1,
+                .a_in = a1,
+                .b_in = b1,
+                .conv_state = cur_cs,
+                .state_in = st_seq,
+                .conv_w = conv_w,
+                .a_log = a_log,
+                .dt_bias = dt_bias,
+                .q_scale = q_sc,
+                .k_scale = k_sc,
+                .z_buf = q1,
+                .norm_w = norm_w,
+                .x_rot = xr1,
+                .conv_out = nxt_cs,
+                .state_out = st_seq,
+                .z_off = gdn.graphs.SUPPORTED_Z_OFF,
+                .eps = 1e-6,
+            });
+            enc1.end();
+            _ = try cb1.commitAndWait();
+
+            const exp_row = xr_m.hostSlice(u16).?[t * ROW_DIM .. (t + 1) * ROW_DIM];
+            try std.testing.expectEqualSlices(u16, exp_row, xr1.hostSlice(u16).?);
+            const tmp = cur_cs;
+            cur_cs = nxt_cs;
+            nxt_cs = tmp;
+        }
+        try std.testing.expectEqualSlices(u16, co_m.hostSlice(u16).?, cur_cs.hostSlice(u16).?);
+        try std.testing.expectEqualSlices(u16, so_m.hostSlice(u16).?, st_seq.hostSlice(u16).?);
+    }
+    std.debug.print("[GDN-UNIFIED] PASS decode_1disp_tl1 0-ULP comparisons (11A served/FC/in-place, 11B standalone/joined-ab, 11C NaN/Inf, 11D 8x M=1 vs TL=8 row-invariance)\n", .{});
+
+    // 11E. Live GPU shader mutants on gdn_decode_1disp_tl1_fwht256_rot_bf16.
+    {
+        const qkvz = try arena.allocTensor(&.{ 1, 1, @intCast(gdn.graphs.SUPPORTED_QKV_STRIDE) }, .bfloat16);
+        const a_in = try arena.allocTensor(&.{ 1, 1, @intCast(HV) }, .bfloat16);
+        const b_in = try arena.allocTensor(&.{ 1, 1, @intCast(HV) }, .bfloat16);
+        fillBf16Rand(qkvz.hostSlice(u16).?, 10601, 0.5);
+        fillBf16Rand(a_in.hostSlice(u16).?, 10602, 2.0);
+        fillBf16Rand(b_in.hostSlice(u16).?, 10603, 2.0);
+
+        const xr_ref = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(ROW_DIM) }, .bfloat16, false);
+        const co_ref = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(C_DIM) }, .bfloat16, false);
+        const so_ref = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16, false);
+        const xr_mut = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(ROW_DIM) }, .bfloat16, true);
+        const co_mut = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(C_DIM) }, .bfloat16, true);
+        const so_mut = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16, true);
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try gdn.encodeDecode1DispTl1(ctx.dev, &ctx.pipelines, &enc, .{
+            .qkv = qkvz,
+            .a_in = a_in,
+            .b_in = b_in,
+            .conv_state = conv_st,
+            .state_in = state_in,
+            .conv_w = conv_w,
+            .a_log = a_log,
+            .dt_bias = dt_bias,
+            .q_scale = q_sc,
+            .k_scale = k_sc,
+            .z_buf = qkvz,
+            .norm_w = norm_w,
+            .x_rot = xr_ref.view,
+            .conv_out = co_ref.view,
+            .state_out = so_ref.view,
+            .z_off = gdn.graphs.SUPPORTED_Z_OFF,
+            .eps = 1e-6,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const MutCtx = struct { spec: gdn.Decode1DispTl1Spec };
+        const mctx: MutCtx = .{
+            .spec = .{
+                .qkv = qkvz,
+                .a_in = a_in,
+                .b_in = b_in,
+                .conv_state = conv_st,
+                .state_in = state_in,
+                .conv_w = conv_w,
+                .a_log = a_log,
+                .dt_bias = dt_bias,
+                .q_scale = q_sc,
+                .k_scale = k_sc,
+                .z_buf = qkvz,
+                .norm_w = norm_w,
+                .x_rot = xr_mut.view,
+                .conv_out = co_mut.view,
+                .state_out = so_mut.view,
+                .z_off = gdn.graphs.SUPPORTED_Z_OFF,
+                .eps = 1e-6,
+            },
+        };
+        const Dispatch = struct {
+            fn run(c: *qs.Context, pso: qs.Pipeline, u: MutCtx) anyerror!void {
+                var cb_m = try c.beginCommandBuffer(false);
+                var enc_m = try cb_m.beginCompute();
+                _ = try gdn.encodeDecode1DispTl1WithPso(&enc_m, pso, false, u.spec);
+                enc_m.end();
+                _ = try cb_m.commitAndWait();
+            }
+        };
+        const outs = [_]harness.OutputPair{
+            .{ .name = "d1d_mut.x_rot", .v1 = xr_ref, .v2 = xr_mut },
+            .{ .name = "d1d_mut.conv_out", .v1 = co_ref, .v2 = co_mut },
+            .{ .name = "d1d_mut.state_out", .v1 = so_ref, .v2 = so_mut },
+        };
+        const cases = [_]harness.MutantExpectation{
+            .{
+                .patch = .{
+                    .name = "d1d_recurrence_delta_half",
+                    .site_class = .rounding,
+                    .needle = "const float delta = (vt_r - kv_mem) * beta;",
+                    .replacement = "const float delta = (vt_r - kv_mem) * beta * 0.5f;",
+                },
+                .killed_outputs = &.{
+                    .{ .output_idx = 0, .min_kills = 1 },
+                    .{ .output_idx = 2, .min_kills = 1 },
+                },
+                .unchanged_outputs = &.{1},
+            },
+            .{
+                .patch = .{
+                    .name = "d1d_fwht_scale_corrupt",
+                    .site_class = .sign_or_scale,
+                    .needle = "::qs_fwht::scale_vec8(v0, v1, v2, v3, v4, v5, v6, v7, as_type<float>(0x3D800000u));\n            Store::storeXRot8(b, b_idx, k_blk, v0, v1, v2, v3, v4, v5, v6, v7);",
+                    .replacement = "::qs_fwht::scale_vec8(v0, v1, v2, v3, v4, v5, v6, v7, as_type<float>(0x3E000000u));\n            Store::storeXRot8(b, b_idx, k_blk, v0, v1, v2, v3, v4, v5, v6, v7);",
+                },
+                .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+                .unchanged_outputs = &.{ 1, 2 },
+            },
+        };
+        const bundle = gdn.decode1DispTl1Bundle();
+        try harness.runGpuMutantSuite(
+            MutCtx,
+            allocator,
+            &ctx,
+            "decode_1disp_tl1_fwht256_rot",
+            bundle.fn_name_z,
+            bundle.msl_source.?,
+            bundle.math_mode,
+            &outs,
+            &cases,
+            mctx,
+            Dispatch.run,
+        );
+    }
+
+    // 11F. Route-level `.step_split4_2disp` GPU parity (C2): prewarmDecodeRouteFc -> encodeDecodeRouteFc
+    //      with rt_jit == 0 and 0-ULP exact match vs encodeStepSplit4Decode2Disp at:
+    //        - TL=8, .fwht256_rot
+    //        - TL=1, .bf16
+    //      Uses an isolated PipelineCache so fail-closed PipelineNotPrepared before prewarm is guaranteed.
+    {
+        var route_cache = qs.PipelineCache.init(allocator);
+        defer route_cache.deinit();
+
+        // Case 1: TL=8, .fwht256_rot
+        {
+            const tl: usize = 8;
+            const tl_i: i32 = @intCast(tl);
+            const qkvz8 = try arena.allocTensor(&.{ 1, tl_i, @intCast(gdn.graphs.SUPPORTED_QKV_STRIDE) }, .bfloat16);
+            const a8 = try arena.allocTensor(&.{ 1, tl_i, @intCast(HV) }, .bfloat16);
+            const b8 = try arena.allocTensor(&.{ 1, tl_i, @intCast(HV) }, .bfloat16);
+            fillBf16Rand(qkvz8.hostSlice(u16).?, 10701, 0.6);
+            fillBf16Rand(a8.hostSlice(u16).?, 10702, 2.0);
+            fillBf16Rand(b8.hostSlice(u16).?, 10703, 2.0);
+
+            const y_ref = try arena.allocTensor(&.{ tl_i, @intCast(HV), @intCast(DV) }, .bfloat16);
+            const y_rt = try arena.allocTensor(&.{ tl_i, @intCast(HV), @intCast(DV) }, .bfloat16);
+            const xr_ref = try harness.allocGuardedTensor(&arena, &.{ tl_i, @intCast(ROW_DIM) }, .bfloat16, false);
+            const co_ref = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(C_DIM) }, .bfloat16, false);
+            const so_ref = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16, false);
+            const xr_fc = try harness.allocGuardedTensor(&arena, &.{ tl_i, @intCast(ROW_DIM) }, .bfloat16, true);
+            const co_fc = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(C_DIM) }, .bfloat16, true);
+            const so_fc = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16, true);
+
+            // Fail-closed before prewarm (0 compiles).
+            {
+                const j0 = ctx.dev.runtimeCompileCount();
+                var cb_un = try ctx.beginCommandBuffer(false);
+                var enc_un = try cb_un.beginCompute();
+                try std.testing.expectError(error.PipelineNotPrepared, gdn.encodeDecodeRouteFc(ctx.dev, &route_cache, &enc_un, .{
+                    .qkv = qkvz8,
+                    .a_in = a8,
+                    .b_in = b8,
+                    .conv_state = conv_st,
+                    .state_in = state_in,
+                    .conv_w = conv_w,
+                    .a_log = a_log,
+                    .dt_bias = dt_bias,
+                    .q_scale = q_sc,
+                    .k_scale = k_sc,
+                    .z_buf = qkvz8,
+                    .norm_w = norm_w,
+                    .out = xr_fc.view,
+                    .conv_out = co_fc.view,
+                    .state_out = so_fc.view,
+                    .y_scratch = y_rt,
+                    .epilogue = .fwht256_rot,
+                    .z_off = gdn.graphs.SUPPORTED_Z_OFF,
+                    .eps = 1e-6,
+                }));
+                enc_un.end();
+                _ = try cb_un.commitAndWait();
+                try std.testing.expectEqual(j0, ctx.dev.runtimeCompileCount());
+            }
+
+            const pol = try gdn.prewarmDecodeRouteFc(ctx.dev, &route_cache, .{
+                .tl = 8,
+                .epilogue = .fwht256_rot,
+                .qs_stride = gdn.graphs.SUPPORTED_QKV_STRIDE,
+                .ab_stride = @intCast(HV),
+                .a_off = 0,
+                .b_off = 0,
+                .z_off = gdn.graphs.SUPPORTED_Z_OFF,
+                .z_stride = gdn.graphs.SUPPORTED_Z_STRIDE,
+                .eps_bits = @bitCast(@as(f32, 1e-6)),
+            });
+            try std.testing.expectEqual(gdn.DecodeDispatchRoute.step_split4_2disp, pol.route);
+            try std.testing.expect(pol.needs_y_scratch);
+
+            const j_route = ctx.dev.runtimeCompileCount();
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try gdn.encodeDecodeRouteFc(ctx.dev, &route_cache, &enc, .{
+                .qkv = qkvz8,
+                .a_in = a8,
+                .b_in = b8,
+                .conv_state = conv_st,
+                .state_in = state_in,
+                .conv_w = conv_w,
+                .a_log = a_log,
+                .dt_bias = dt_bias,
+                .q_scale = q_sc,
+                .k_scale = k_sc,
+                .z_buf = qkvz8,
+                .norm_w = norm_w,
+                .out = xr_fc.view,
+                .conv_out = co_fc.view,
+                .state_out = so_fc.view,
+                .y_scratch = y_rt,
+                .epilogue = .fwht256_rot,
+                .z_off = gdn.graphs.SUPPORTED_Z_OFF,
+                .eps = 1e-6,
+            });
+            try std.testing.expectEqual(j_route, ctx.dev.runtimeCompileCount());
+            _ = try gdn.encodeStepSplit4Decode2Disp(ctx.dev, &ctx.pipelines, &enc, .{
+                .step = .{
+                    .qkv = qkvz8,
+                    .a_in = a8,
+                    .b_in = b8,
+                    .conv_state = conv_st,
+                    .state_in = state_in,
+                    .conv_w = conv_w,
+                    .a_log = a_log,
+                    .dt_bias = dt_bias,
+                    .q_scale = q_sc,
+                    .k_scale = k_sc,
+                    .y_out = y_ref,
+                    .conv_out = co_ref.view,
+                    .state_out = so_ref.view,
+                },
+                .z_buf = qkvz8,
+                .norm_w = norm_w,
+                .out = xr_ref.view,
+                .epilogue = .fwht256_rot,
+                .z_off = gdn.graphs.SUPPORTED_Z_OFF,
+                .eps = 1e-6,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const pairs8 = [_]harness.OutputPair{
+                .{ .name = "route_tl8_rot.x_rot", .v1 = xr_ref, .v2 = xr_fc },
+                .{ .name = "route_tl8_rot.conv_out", .v1 = co_ref, .v2 = co_fc },
+                .{ .name = "route_tl8_rot.state_out", .v1 = so_ref, .v2 = so_fc },
+            };
+            try harness.verifyAllOutputsExact(&pairs8, "decode_route_fc_tl8_fwht256_rot");
+        }
+
+        // Case 2: TL=1, .bf16
+        {
+            const qkvz1 = try arena.allocTensor(&.{ 1, 1, @intCast(gdn.graphs.SUPPORTED_QKV_STRIDE) }, .bfloat16);
+            const a1 = try arena.allocTensor(&.{ 1, 1, @intCast(HV) }, .bfloat16);
+            const b1 = try arena.allocTensor(&.{ 1, 1, @intCast(HV) }, .bfloat16);
+            fillBf16Rand(qkvz1.hostSlice(u16).?, 10801, 0.6);
+            fillBf16Rand(a1.hostSlice(u16).?, 10802, 2.0);
+            fillBf16Rand(b1.hostSlice(u16).?, 10803, 2.0);
+
+            const y_ref = try arena.allocTensor(&.{ 1, @intCast(HV), @intCast(DV) }, .bfloat16);
+            const y_rt = try arena.allocTensor(&.{ 1, @intCast(HV), @intCast(DV) }, .bfloat16);
+            const out_ref = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(HV), @intCast(DV) }, .bfloat16, false);
+            const co_ref = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(C_DIM) }, .bfloat16, false);
+            const so_ref = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16, false);
+            const out_fc = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(HV), @intCast(DV) }, .bfloat16, true);
+            const co_fc = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(C_DIM) }, .bfloat16, true);
+            const so_fc = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16, true);
+
+            // Fail-closed before prewarm (0 compiles).
+            {
+                const j0 = ctx.dev.runtimeCompileCount();
+                var cb_un = try ctx.beginCommandBuffer(false);
+                var enc_un = try cb_un.beginCompute();
+                try std.testing.expectError(error.PipelineNotPrepared, gdn.encodeDecodeRouteFc(ctx.dev, &route_cache, &enc_un, .{
+                    .qkv = qkvz1,
+                    .a_in = a1,
+                    .b_in = b1,
+                    .conv_state = conv_st,
+                    .state_in = state_in,
+                    .conv_w = conv_w,
+                    .a_log = a_log,
+                    .dt_bias = dt_bias,
+                    .q_scale = q_sc,
+                    .k_scale = k_sc,
+                    .z_buf = qkvz1,
+                    .norm_w = norm_w,
+                    .out = out_fc.view,
+                    .conv_out = co_fc.view,
+                    .state_out = so_fc.view,
+                    .y_scratch = y_rt,
+                    .epilogue = .bf16,
+                    .z_off = gdn.graphs.SUPPORTED_Z_OFF,
+                    .eps = 1e-6,
+                }));
+                enc_un.end();
+                _ = try cb_un.commitAndWait();
+                try std.testing.expectEqual(j0, ctx.dev.runtimeCompileCount());
+            }
+
+            const pol = try gdn.prewarmDecodeRouteFc(ctx.dev, &route_cache, .{
+                .tl = 1,
+                .epilogue = .bf16,
+                .qs_stride = gdn.graphs.SUPPORTED_QKV_STRIDE,
+                .ab_stride = @intCast(HV),
+                .a_off = 0,
+                .b_off = 0,
+                .z_off = gdn.graphs.SUPPORTED_Z_OFF,
+                .z_stride = gdn.graphs.SUPPORTED_Z_STRIDE,
+                .eps_bits = @bitCast(@as(f32, 1e-6)),
+            });
+            try std.testing.expectEqual(gdn.DecodeDispatchRoute.step_split4_2disp, pol.route);
+            try std.testing.expect(pol.needs_y_scratch);
+
+            const j_route = ctx.dev.runtimeCompileCount();
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try gdn.encodeDecodeRouteFc(ctx.dev, &route_cache, &enc, .{
+                .qkv = qkvz1,
+                .a_in = a1,
+                .b_in = b1,
+                .conv_state = conv_st,
+                .state_in = state_in,
+                .conv_w = conv_w,
+                .a_log = a_log,
+                .dt_bias = dt_bias,
+                .q_scale = q_sc,
+                .k_scale = k_sc,
+                .z_buf = qkvz1,
+                .norm_w = norm_w,
+                .out = out_fc.view,
+                .conv_out = co_fc.view,
+                .state_out = so_fc.view,
+                .y_scratch = y_rt,
+                .epilogue = .bf16,
+                .z_off = gdn.graphs.SUPPORTED_Z_OFF,
+                .eps = 1e-6,
+            });
+            try std.testing.expectEqual(j_route, ctx.dev.runtimeCompileCount());
+            _ = try gdn.encodeStepSplit4Decode2Disp(ctx.dev, &ctx.pipelines, &enc, .{
+                .step = .{
+                    .qkv = qkvz1,
+                    .a_in = a1,
+                    .b_in = b1,
+                    .conv_state = conv_st,
+                    .state_in = state_in,
+                    .conv_w = conv_w,
+                    .a_log = a_log,
+                    .dt_bias = dt_bias,
+                    .q_scale = q_sc,
+                    .k_scale = k_sc,
+                    .y_out = y_ref,
+                    .conv_out = co_ref.view,
+                    .state_out = so_ref.view,
+                },
+                .z_buf = qkvz1,
+                .norm_w = norm_w,
+                .out = out_ref.view,
+                .epilogue = .bf16,
+                .z_off = gdn.graphs.SUPPORTED_Z_OFF,
+                .eps = 1e-6,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const pairs1 = [_]harness.OutputPair{
+                .{ .name = "route_tl1_bf16.out", .v1 = out_ref, .v2 = out_fc },
+                .{ .name = "route_tl1_bf16.conv_out", .v1 = co_ref, .v2 = co_fc },
+                .{ .name = "route_tl1_bf16.state_out", .v1 = so_ref, .v2 = so_fc },
+            };
+            try harness.verifyAllOutputsExact(&pairs1, "decode_route_fc_tl1_bf16");
+        }
+    }
+    std.debug.print("[GDN-UNIFIED] PASS GdnDecode1DispCore TL=1 (served, standalone, in-place, NaN/Inf, row-invariance, 2/2 mutants, route-2disp TL8+TL1)\n", .{});
 }

@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Reproducible post-H256 synthetic Gaussian SQNR shootout for the HINT v2 family (docs/formats/hint-v2.md).
 
-CPU-only (numpy). Generates N = 512 blocks of 256 N(0, 1) weights (seed 292), applies the exact orthonormal
-H256 Sylvester-Hadamard transform, and evaluates RTN B256F outer-scale-refit SQNR across:
+CPU-only (numpy; no GPU or MLX required). Generates N = 512 blocks of 256 N(0, 1) weights (seed 292), applies the
+exact orthonormal H256 Sylvester-Hadamard transform, and evaluates RTN B256F outer-scale-refit SQNR across:
   - Canonical HINT2 (G8 4s x 8d), HINT3–HINT6 (G16 16s x 16d), and HINT8
   - Equal-bpw G8 (4s x 4d) vs G16 (16s x 16d) crossover across 2–6 bits
   - Sub-3-bit / 2-bit alternatives (5-level, 6-level, 2D k-means LUT, D4 lattice, I8-MUL1 trellis L=10)
   - Reference baselines (MXFP4, Affine-2/3/4, HINT4L SMEM LUT, HINT4XL 4 KB LUT)
+
+Example:
+    python3 tools/quantize/hint_v2_shootout.py --blocks 512 --trellis-blocks 64 --json shootout.json
 """
 
 from __future__ import annotations
@@ -17,7 +20,13 @@ import sys
 from pathlib import Path
 from typing import Dict, Tuple
 
-import numpy as np
+try:
+    import numpy as np
+except ModuleNotFoundError as exc:
+    raise SystemExit(
+        f"Missing required dependency ({exc}). Install CPU requirements first:\n"
+        f"  pip install -r {Path(__file__).resolve().parent / 'requirements.txt'}"
+    ) from None
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -174,15 +183,23 @@ def sqnr_trellis(W_sub: np.ndarray, rate: float, L: int = 10) -> float:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--blocks", type=int, default=512)
-    ap.add_argument("--trellis-blocks", type=int, default=64)
-    ap.add_argument("--json", type=Path, default=None)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--blocks", type=int, default=512,
+                    help="Number of 256-weight Gaussian blocks to evaluate (default: 512)")
+    ap.add_argument("--trellis-blocks", type=int, default=64,
+                    help="Subset of blocks evaluated by the slower trellis baselines (default: 64)")
+    ap.add_argument("--json", type=Path, default=None,
+                    help="Optional path to save {name: [bpw, sqnr_db]} results as JSON")
     args = ap.parse_args()
+    if args.blocks <= 0:
+        ap.error("--blocks must be a positive integer")
+    if args.trellis_blocks <= 0:
+        ap.error("--trellis-blocks must be a positive integer")
+    trellis_blocks = min(args.trellis_blocks, args.blocks)
 
     rng = np.random.default_rng(292)
     W = hadamard_256(rng.standard_normal((args.blocks, 256), dtype=np.float64))
-    Wt = W[: args.trellis_blocks]
+    Wt = W[:trellis_blocks]
 
     L5 = (-1.0, -0.4435, 0.0, 0.4435, 1.0)
     L6 = (-1.0, -0.5282, -0.1678, 0.1678, 0.5282, 1.0)
