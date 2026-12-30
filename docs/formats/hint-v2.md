@@ -179,9 +179,14 @@ across all scopes. Trunk `scales` remain block-major `F32 [K / 256, N]`, matchin
 
 ## Pack metadata
 
-`tools/quantize/hint_v2.py` records each scope that it rounded, `experts` or `trunk`, in `config.json`:
+**A record names a format if and only if the weights are stored in it.** One function writes the format records of
+`config.json` for every tool: `write_format_records` in `tools/quantize/format_records.py`. It is told the formats and
+checks them against the names, dtypes and shapes in the finished files. A mismatch stops the tool.
 
-- `hint_v2.<scope>`: `bits`, `format`, `layout`, `packing` (`b256-plane`), `emit_as_hint8`, `table`, `k_scale_hex`,
+The scopes are `experts` (the routed experts), `trunk` and the MTP head. Tensors under `mtp.` count for the MTP head only;
+their record is `hint4l_quant.mtp_splice`.
+
+- `hint_v2.<scope>`: `bits`, `format`, `layout`, `packing` (`b256-plane`), `table`, `k_scale_hex`,
   `k_shift_hex`, `levels` (the `ns × nd` by `2^B` int8 levels), `tensors`, `tool_commit`, `rounding`, `hessians`,
   `relative_h_error`, and `kept`.
 - **Uniform scopes:** `hint4l_quant.expert_format` / `expert_layout` match `hint_v2.experts.format` and `layout`
@@ -196,17 +201,32 @@ across all scopes. Trunk `scales` remain block-major `F32 [K / 256, N]`, matchin
   expert packs set `hint4l_quant.expert_format = "hint{B}+down{D}v2-g16-m8"` and
   `expert_layout = "L{B}+D{D}G16M8-H256-B256F-V2"` so readers that only support uniform experts fail closed. Mixing
   2-bit (`G8M5`) with `3..6`-bit (`G16M8`) via `--down-bits` is refused.
-- **Legacy mirror:** A pack with **uniform** 4-bit experts (`--bits 4` and no `--down-bits != 4`) also writes the
-  `hint4_v2` record of the [HINT4 v2 page](hint4-v2.md#pack-metadata-and-fail-closed-dispatch). Rebuilding experts at any
-  other width or with `--down-bits != 4` drops any inherited `hint4_v2` record.
+- **`hint4_v2`:** present if and only if all routed experts are stored as `hint4v2-g16-m8` (see the
+  [HINT4 v2 page](hint4-v2.md#pack-metadata-and-fail-closed-dispatch)). New packs have it beside `hint_v2.experts`. In
+  older packs it can stand alone, and it is enough.
+- **Expert layers in different formats:** `hint4l_quant.mixed_layers` maps each format that is not `expert_format` to its
+  list of layers, for example `{"hint8": [0, 1]}`. A pack with such layers and no list, or with a wrong list, is refused.
+- **`hint4l_quant.counts`:** `expert_packed`, `expert_hint8`, `trunk_packed`, `trunk_hint8` and `skipped`, counted from the
+  files.
 
-A pack that was decoded to HINT8, by `expand` or by `build --emit-as-hint8`, keeps the `hint_v2` record to show where its
-weights come from. Its `emit_as_hint8` is then `true`, and the `hint4l_quant` formats say `hint8`. The weights are HINT8.
+**Weights unpacked to HINT8** (`expand`, `build --emit-as-hint8`) are HINT8, and their `hint4l_quant` format says so. The
+record of their packed form moves to `decoded_from.<scope>`, with its table, Hessians and errors. `pack` names the pack
+that was expanded. No engine reads `decoded_from`. `decoded_from.ple_ngram` is the same for an expanded n-gram table.
+
+**Older packs.** Tools before `format_records.py` kept `hint_v2.<scope>` or `hint4_v2` beside HINT8 weights and marked them
+with `emit_as_hint8: true`, `expanded_from`, `expanded_scopes` or `ple_ngram_expanded_from`. `hint_v2.py restate` writes
+such a `config.json` again and leaves the weights alone; `restate --check` only says what is not true. A record beside HINT8
+weights without one of these marks is refused: nothing says where the weights came from.
+
+**What the files cannot show.** `hint4v2-g16-m8`, `hint4l-g16-m8` (HINT4XL) and `hint4l-g16-m6` store an expert bank with
+the same dtypes and shapes, and so do the n-gram rows of HINT4 v2 and HINT4XL. Every code is valid in each of their tables.
+So their format comes only from the tool that built them or from the record, and a wrong one cannot be found or repaired.
 
 A reader must refuse an unknown table name, any scope record (or `down_proj` sub-record) whose `bits`, `format`,
 `layout`, `packing`, `table`, `levels`, and `tensors` disagree, any `down_proj` sub-record outside `experts` or with
 `down_bits == bits` or mismatched `*.down_proj` tensor membership, or a `hint4l_quant` format that disagrees with the
-scope's expected uniform, mixed (`hint{B}+down{D}v2-*`), or `hint8` (`emit_as_hint8`) marker.
+scope's expected uniform or mixed (`hint{B}+down{D}v2-*`) marker. That includes a `hint_v2` or `hint4_v2` record beside
+`hint8`.
 
 ## Accuracy so far
 
@@ -388,7 +408,8 @@ enabling one-pass mixed-width packs such as:
 | `probe` | Rounds a sample of the tensors and reports their Hessian-weighted error against `HINT4L` |
 | `build` | Rounds the scope with GPTQ and writes a pack; every other tensor keeps the bytes of the base pack. With `--emit-as-hint8` it writes the decoded HINT8 weights instead of the packed ones |
 | `expand` | Decodes a pack to HINT8 without loss, to measure its quality on the HINT8 kernels |
-| `check` | Compares a pack with its base, and an expanded pack with its source |
+| `check` | Compares a pack with its base, and an expanded pack with its source; refuses a pack whose records are not true |
+| `restate` | Writes the format records of `config.json` again from the files, for a pack of an older tool or after an edit by hand |
 
 | Test | What it checks |
 |---|---|

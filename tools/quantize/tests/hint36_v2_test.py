@@ -453,7 +453,7 @@ def test_round_tensor_and_hint_v2_e2e() -> None:
         for bits in (2, 3, 4, 5, 6):
             lut = HINT_V2_TABLES[bits].table()
             gs = hv2.group_size_for_bits(bits)
-            ms_blk = hv2.mscales_block_bytes(bits)
+            ms_blk = 20 if bits == 2 else 16
             # RTN 2D (round_tensor returns block-major mscales [ms_blk, N]; hint_v2 stores row-major [N, ms_blk]).
             c_r, m_r, s_r, q_r = round_tensor(rot_q, None, RoundForm(f"hint{bits}", group_size=gs, stacked=False, lut=lut))
             assert c_r.shape == (16, (256 * bits) // 8) and m_r.shape == (ms_blk, 16) and s_r.shape == (1, 16)
@@ -482,7 +482,7 @@ def test_round_tensor_and_hint_v2_e2e() -> None:
             want_fmt = hv2.format_id(bits)
             want_exp_lay = hv2.layout_id(bits)
             want_trunk_lay = hv2.trunk_layout_id(bits)
-            ms_blk = hv2.mscales_block_bytes(bits)
+            ms_blk = 20 if bits == 2 else 16
             pack = root / f"v2-w{bits}-all"
             exp_dir = root / f"v2-w{bits}-all-i8"
             assert hv2.main(["build", "--src", str(src), "--hessians", str(hess), "--base", str(base),
@@ -564,11 +564,10 @@ def test_round_tensor_and_hint_v2_e2e() -> None:
         for k in sorted(R.wm.keys()):
             assert D.read(k) == R.read(k), f"--emit-as-hint8 tensor mismatch on {k}"
         cfg_d = json.loads((direct_i8 / "config.json").read_text())
-        assert cfg_d["hint4l_quant"]["emit_as_hint8"] is True
+        assert cfg_d["hint4l_quant"]["emit_as_hint8"] is False
         assert cfg_d["hint4l_quant"]["expert_format"] == "hint8"
         assert cfg_d["hint4l_quant"]["trunk_format"] == "hint8"
-        assert cfg_d["hint_v2"]["experts"]["emit_as_hint8"] is True
-        assert cfg_d["hint_v2"]["trunk"]["emit_as_hint8"] is True
+        assert "hint_v2" not in cfg_d and set(cfg_d["decoded_from"]) == {"experts", "trunk"}
 
         # 5c (B4 negative): an emit-as-hint8 pack whose listed target kept base's I8 weight bytes must fail check().
         stale_i8 = root / "v2-w5-stale-i8"

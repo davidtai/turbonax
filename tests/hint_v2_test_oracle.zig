@@ -56,7 +56,7 @@ pub fn widthSpec(fmt: HintPromptFormat) WidthSpec {
         .hint4v2_s16d16 => WIDTH_SPECS[0],
         .hint5v2_s16d16 => WIDTH_SPECS[1],
         .hint6v2_s16d16 => WIDTH_SPECS[2],
-        .hint4l => unreachable,
+        .hint4l, .hint3v2_s16d16 => unreachable,
     };
 }
 
@@ -69,7 +69,7 @@ pub fn cpuHintLevelI8(fmt: HintPromptFormat, sel: usize, code: usize) i8 {
         .hint4v2_s16d16 => DECODER_301_HINT4_I8[(sel & 0xFF) * 16 + (code & 0xF)],
         .hint5v2_s16d16 => DECODER_301_HINT5_I8[(sel & 0xFF) * 32 + (code & 0x1F)],
         .hint6v2_s16d16 => DECODER_301_HINT6_I8[(sel & 0xFF) * 64 + (code & 0x3F)],
-        .hint4l => unreachable,
+        .hint4l, .hint3v2_s16d16 => unreachable,
     };
 }
 
@@ -101,6 +101,7 @@ pub fn writePackedCode(fmt: HintPromptFormat, w_row: []u8, k: usize, code: u8) v
         w_row[lo_idx] = (w_row[lo_idx] & 0x0F) | (lo_nib << 4);
     }
     switch (fmt) {
+        .hint3v2_s16d16 => unreachable,
         .hint4l, .hint4v2_s16d16 => {},
         .hint5v2_s16d16 => {
             const hi_idx = blk_off + 128 + (j >> 3);
@@ -131,6 +132,7 @@ pub fn readPackedCode(fmt: HintPromptFormat, w_row: []const u8, k: usize) u8 {
     const lo_byte = w_row[blk_off + (j >> 1)];
     const lo_nib: u8 = if ((j & 1) == 0) (lo_byte & 0xF) else (lo_byte >> 4);
     return switch (fmt) {
+        .hint3v2_s16d16 => unreachable,
         .hint4l, .hint4v2_s16d16 => lo_nib,
         .hint5v2_s16d16 => lo_nib | (((w_row[blk_off + 128 + (j >> 3)] >> @intCast(j & 7)) & 1) << 4),
         .hint6v2_s16d16 => blk6: {
