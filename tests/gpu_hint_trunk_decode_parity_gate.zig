@@ -880,10 +880,10 @@ test "hint trunk decode parity: Q2 LM-head quantizer + Pass-2 rerank 0-ULP vs HI
 
 // =============================================================================
 // 5. MoeUnifiedDecodeS1/S1Router/S2 + Verify (`M = 1..16`) `SharedDecoder`
-//    0-ULP Parity on Served `(H4, H6)` & `(H3, H5)` + `±2^20` Cancel + `ns=512/1024` + Prewarm + Mutant
+//    0-ULP Parity on Served `(H4, H6)`, `(H3, H5)` & `(H2, H4)` + `±2^20` Cancel + `ns=512/1024` + Prewarm + Mutant
 // =============================================================================
 
-test "hint trunk decode parity: MoeUnified SharedDecoder 0-ULP on served (H4, H6) and (H3, H5) (M=1..16, S1/S1Router/S2, ns=512/1024, prewarm, mutant)" {
+test "hint trunk decode parity: MoeUnified SharedDecoder 0-ULP on served (H4, H6), (H3, H5), and (H2, H4) (M=1..16, S1/S1Router/S2, ns=512/1024, prewarm, mutant)" {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
@@ -894,6 +894,7 @@ test "hint trunk decode parity: MoeUnified SharedDecoder 0-ULP on served (H4, H6
     const pairs = [_]Pair{
         .{ .pack = .hint4v2_s16d16, .shared = .hint6v2_s16d16 }, // HINT6-E4-P4
         .{ .pack = .hint3v2_s16d16, .shared = .hint5v2_s16d16 }, // HINT5-E3-P4
+        .{ .pack = .hint2v2_g8m5, .shared = .hint4v2_s16d16 }, // HINT4-E2-P4
     };
 
     const e_dim: u32 = 16;
@@ -1357,6 +1358,7 @@ test "hint trunk decode parity: MoeUnified SharedDecoder 0-ULP on served (H4, H6
                 const mutant: struct { fn_name: []const u8, k_scale: []const u8 } = switch (pr.shared) {
                     .hint6v2_s16d16 => .{ .fn_name = "nax_int8_moe_unified_decode_s2_hint4v2_s16d16_sh_hint6v2_bf16", .k_scale = "0x1.7f7e50p+13f" },
                     .hint5v2_s16d16 => .{ .fn_name = "nax_int8_moe_unified_decode_s2_hint3v2_s16d16_sh_hint5v2_bf16", .k_scale = "0x1.7e9caap+13f" },
+                    .hint4v2_s16d16 => .{ .fn_name = "nax_int8_moe_unified_decode_s2_hint2v2_g8m5_sh_hint4v2_bf16", .k_scale = "0x1.0f06b0p+14f" },
                     else => return error.TestUnexpectedResult,
                 };
                 var needle_buf: [96]u8 = undefined;
