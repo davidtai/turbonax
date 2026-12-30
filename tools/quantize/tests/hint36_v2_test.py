@@ -100,6 +100,28 @@ def test_formula_tables() -> None:
         for r in range(want_rows):
             assert len(np.unique(t[r])) == tbl.n_levels, f"HINT{bits} row {r}: duplicate int8 levels"
 
+        # Exhaustive zero-rint INT8 unpack parity (`uchar(fma(h, s, d + 128.5f)) ^ 0x80`) for G16M8.
+        if bits in (3, 4, 5, 6):
+            h16 = (np.arange(tbl.n_mag, dtype=np.uint16) * tbl.step + tbl.off)
+            h32 = np.concatenate([h16, h16 | np.uint16(0x8000)]).view(np.float16).astype(np.float32)
+            m32 = np.arange(tbl.n_scale, dtype=np.float32)
+            k32 = np.arange(tbl.n_shift, dtype=np.float32)
+            s32 = (m32 + np.float32(tbl.b)) * ks
+            d32 = (
+                k32.astype(np.float64) * np.float64(np.float32(2.0) * kd)
+                + np.float64(np.float32(-(tbl.n_shift - 1)) * kd)
+            ).astype(np.float32)
+            d128 = d32 + np.float32(128.5)
+            v128 = (
+                h32[None, None, :].astype(np.float64) * s32[None, :, None].astype(np.float64)
+                + d128[:, None, None].astype(np.float64)
+            ).astype(np.float32).reshape(tbl.rows, tbl.n_levels)
+            assert float(v128.min()) >= 1.0 and float(v128.max()) < 256.0, (
+                f"HINT{bits}: v128 range [{v128.min()}, {v128.max()}]"
+            )
+            got = (v128.astype(np.uint8) ^ np.uint8(0x80)).view(np.int8)
+            assert np.array_equal(got, t), f"HINT{bits}: norint mismatch count={int(np.sum(got != t))}"
+
     # Strict canonical parse refusals (including -w4, invalid widths, leading zeros).
     for bad in (
         "halfbits-w4-s384-o192-ns16-nd16-b13-d18-abs",

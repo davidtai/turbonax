@@ -1374,93 +1374,187 @@ fn compileOneLevelMutant(
     fmt: hyb.HintPromptFormat,
 ) !qs.Pipeline {
     const src = bundle.msl_source.?;
-    const spec: struct { needle: []const u8, patch: []const u8 } = switch (fmt) {
+    const Patch = struct { needle: []const u8, patch: []const u8 };
+    const spec: struct { raw: Patch, norint: ?Patch } = switch (fmt) {
         .hint2v2_g8m5 => .{
-            .needle =
-            \\        w0 = metal::float4(pick4(t0, v), pick4(t0, v >> 2u), pick4(t0, v >> 4u), pick4(t0, v >> 6u));
-            ,
-            .patch =
-            \\        w0 = metal::float4(pick4(t0, v), pick4(t0, v >> 2u), pick4(t0, v >> 4u), pick4(t0, v >> 6u));
-            \\        if (s0 > 280000.0f && d0 > 35.0f && (p.lo & 3u) == 1u) w0.x -= 1.0f;
-            ,
+            .raw = .{
+                .needle =
+                \\        w0 = metal::float4(pick4(t0, v), pick4(t0, v >> 2u), pick4(t0, v >> 4u), pick4(t0, v >> 6u));
+                ,
+                .patch =
+                \\        w0 = metal::float4(pick4(t0, v), pick4(t0, v >> 2u), pick4(t0, v >> 4u), pick4(t0, v >> 6u));
+                \\        if (s0 > 280000.0f && d0 > 35.0f && (p.lo & 3u) == 1u) w0.x -= 1.0f;
+                ,
+            },
+            .norint = null,
         },
         .hint4v2_s16d16 => .{
-            .needle = "wa = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h))), s, d));",
-            .patch = "wa = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h))), s, d));\n" ++
-                "        if (s > 477000.0f && d > 18.0f && (w & 0xFu) == 7u) wa.x -= 1.0f;",
+            .raw = .{
+                .needle = "wa = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h))), s, d));",
+                .patch = "wa = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h))), s, d));\n" ++
+                    "        if (s > 477000.0f && d > 18.0f && (w & 0xFu) == 7u) wa.x -= 1.0f;",
+            },
+            .norint = .{
+                .needle = "        return pack_h2_i8_norint(h01, h23, s, d);",
+                .patch = "        uint4 res = pack_h2_i8_norint(h01, h23, s, d);\n" ++
+                    "        if (s > 477000.0f && d > 18.0f && (pw.x & 0xFu) == 7u) res.x = (res.x & 0xFFFFFF00u) | ((res.x - 1u) & 0xFFu);\n" ++
+                    "        return res;",
+            },
         },
         .hint5v2_s16d16 => .{
-            .needle =
-            \\        const uint4 t01 = (uint4(p.lo.x) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu;
-            \\        const uint4 t23 = (uint4(p.lo.y) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu;
-            \\        const uint su = uint(p.hi);
-            \\        const uint s01 = su | (su << 12u);
-            \\        const uint s23 = (su >> 8u) | (su << 4u);
-            \\        const uint4 sg01 = (uint4(s01) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
-            \\        const uint4 sg23 = (uint4(s23) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
-            \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
-            \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
-            \\        w0 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01))), s, d));
-            ,
-            .patch =
-            \\        const uint4 t01 = (uint4(p.lo.x) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu;
-            \\        const uint4 t23 = (uint4(p.lo.y) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu;
-            \\        const uint su = uint(p.hi);
-            \\        const uint s01 = su | (su << 12u);
-            \\        const uint s23 = (su >> 8u) | (su << 4u);
-            \\        const uint4 sg01 = (uint4(s01) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
-            \\        const uint4 sg23 = (uint4(s23) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
-            \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
-            \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
-            \\        w0 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01))), s, d));
-            \\        if (s > 385000.0f && d > 12.5f && (p.lo.x & 0xFu) == 15u && (p.hi & 1u) == 0u) w0.x -= 1.0f;
-            ,
+            .raw = .{
+                .needle =
+                \\        const uint4 t01 = (uint4(p.lo.x) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu;
+                \\        const uint4 t23 = (uint4(p.lo.y) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu;
+                \\        const uint su = uint(p.hi);
+                \\        const uint s01 = su | (su << 12u);
+                \\        const uint s23 = (su >> 8u) | (su << 4u);
+                \\        const uint4 sg01 = (uint4(s01) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+                \\        const uint4 sg23 = (uint4(s23) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+                \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
+                \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
+                \\        w0 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01))), s, d));
+                ,
+                .patch =
+                \\        const uint4 t01 = (uint4(p.lo.x) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu;
+                \\        const uint4 t23 = (uint4(p.lo.y) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu;
+                \\        const uint su = uint(p.hi);
+                \\        const uint s01 = su | (su << 12u);
+                \\        const uint s23 = (su >> 8u) | (su << 4u);
+                \\        const uint4 sg01 = (uint4(s01) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+                \\        const uint4 sg23 = (uint4(s23) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+                \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
+                \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
+                \\        w0 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01))), s, d));
+                \\        if (s > 385000.0f && d > 12.5f && (p.lo.x & 0xFu) == 15u && (p.hi & 1u) == 0u) w0.x -= 1.0f;
+                ,
+            },
+            .norint = .{
+                .needle =
+                \\        const uint4 t01 = (uint4(p.lo.x) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu;
+                \\        const uint4 t23 = (uint4(p.lo.y) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu;
+                \\        const uint su = uint(p.hi);
+                \\        const uint s01 = su | (su << 12u);
+                \\        const uint s23 = (su >> 8u) | (su << 4u);
+                \\        const uint4 sg01 = (uint4(s01) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+                \\        const uint4 sg23 = (uint4(s23) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+                \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
+                \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
+                \\        return HalfBitsDecode::pack_h2_i8_norint(h01, h23, s, d);
+                ,
+                .patch =
+                \\        const uint4 t01 = (uint4(p.lo.x) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu;
+                \\        const uint4 t23 = (uint4(p.lo.y) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu;
+                \\        const uint su = uint(p.hi);
+                \\        const uint s01 = su | (su << 12u);
+                \\        const uint s23 = (su >> 8u) | (su << 4u);
+                \\        const uint4 sg01 = (uint4(s01) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+                \\        const uint4 sg23 = (uint4(s23) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+                \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
+                \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
+                \\        uint4 res = HalfBitsDecode::pack_h2_i8_norint(h01, h23, s, d);
+                \\        if (s > 385000.0f && d > 12.5f && (p.lo.x & 0xFu) == 15u && (p.hi & 1u) == 0u) res.x = (res.x & 0xFFFFFF00u) | ((res.x - 1u) & 0xFFu);
+                \\        return res;
+                ,
+            },
         },
         .hint6v2_s16d16 => .{
-            .needle =
-            \\        const uint4 sg23 = (hi23 & 0x00020002u) << 14u;
-            \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
-            \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
-            \\        w0 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01))), s, d));
-            ,
-            .patch =
-            \\        const uint4 sg23 = (hi23 & 0x00020002u) << 14u;
-            \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
-            \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
-            \\        w0 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01))), s, d));
-            \\        if (s > 398000.0f && d > 8.7f && (p.lo.x & 0xFu) == 15u && (p.hi & 3u) == 1u) w0.x -= 1.0f;
-            ,
+            .raw = .{
+                .needle =
+                \\        const uint4 sg23 = (hi23 & 0x00020002u) << 14u;
+                \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
+                \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
+                \\        w0 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01))), s, d));
+                ,
+                .patch =
+                \\        const uint4 sg23 = (hi23 & 0x00020002u) << 14u;
+                \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
+                \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
+                \\        w0 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01))), s, d));
+                \\        if (s > 398000.0f && d > 8.7f && (p.lo.x & 0xFu) == 15u && (p.hi & 3u) == 1u) w0.x -= 1.0f;
+                ,
+            },
+            .norint = .{
+                .needle =
+                \\        const uint4 sg23 = (hi23 & 0x00020002u) << 14u;
+                \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
+                \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
+                \\        return HalfBitsDecode::pack_h2_i8_norint(h01, h23, s, d);
+                ,
+                .patch =
+                \\        const uint4 sg23 = (hi23 & 0x00020002u) << 14u;
+                \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
+                \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
+                \\        uint4 res = HalfBitsDecode::pack_h2_i8_norint(h01, h23, s, d);
+                \\        if (s > 398000.0f && d > 8.7f && (p.lo.x & 0xFu) == 15u && (p.hi & 3u) == 1u) res.x = (res.x & 0xFFFFFF00u) | ((res.x - 1u) & 0xFFu);
+                \\        return res;
+                ,
+            },
         },
         .hint3v2_s16d16 => .{
-            .needle =
-            \\        const uint4 t23 = (uint4(p.lo) >> uint4(8u, 10u, 12u, 14u)) & 0x00030003u;
-            \\        const uint su = uint(p.hi);
-            \\        const uint s01 = su | (su << 12u);
-            \\        const uint s23 = (su >> 8u) | (su << 4u);
-            \\        const uint4 sg01 = (uint4(s01) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
-            \\        const uint4 sg23 = (uint4(s23) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
-            \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
-            \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
-            \\        w0 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01))), s, d));
-            ,
-            .patch =
-            \\        const uint4 t23 = (uint4(p.lo) >> uint4(8u, 10u, 12u, 14u)) & 0x00030003u;
-            \\        const uint su = uint(p.hi);
-            \\        const uint s01 = su | (su << 12u);
-            \\        const uint s23 = (su >> 8u) | (su << 4u);
-            \\        const uint4 sg01 = (uint4(s01) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
-            \\        const uint4 sg23 = (uint4(s23) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
-            \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
-            \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
-            \\        w0 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01))), s, d));
-            \\        if (s > 630000.0f && d > 24.0f && (p.lo & 3u) == 3u && (p.hi & 1u) == 0u) w0.x -= 1.0f;
-            ,
+            .raw = .{
+                .needle =
+                \\        const uint4 t23 = (uint4(p.lo) >> uint4(8u, 10u, 12u, 14u)) & 0x00030003u;
+                \\        const uint su = uint(p.hi);
+                \\        const uint s01 = su | (su << 12u);
+                \\        const uint s23 = (su >> 8u) | (su << 4u);
+                \\        const uint4 sg01 = (uint4(s01) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+                \\        const uint4 sg23 = (uint4(s23) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+                \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
+                \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
+                \\        w0 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01))), s, d));
+                ,
+                .patch =
+                \\        const uint4 t23 = (uint4(p.lo) >> uint4(8u, 10u, 12u, 14u)) & 0x00030003u;
+                \\        const uint su = uint(p.hi);
+                \\        const uint s01 = su | (su << 12u);
+                \\        const uint s23 = (su >> 8u) | (su << 4u);
+                \\        const uint4 sg01 = (uint4(s01) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+                \\        const uint4 sg23 = (uint4(s23) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+                \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
+                \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
+                \\        w0 = metal::rint(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01))), s, d));
+                \\        if (s > 630000.0f && d > 24.0f && (p.lo & 3u) == 3u && (p.hi & 1u) == 0u) w0.x -= 1.0f;
+                ,
+            },
+            .norint = .{
+                .needle =
+                \\        const uint4 t23 = (uint4(p.lo) >> uint4(8u, 10u, 12u, 14u)) & 0x00030003u;
+                \\        const uint su = uint(p.hi);
+                \\        const uint s01 = su | (su << 12u);
+                \\        const uint s23 = (su >> 8u) | (su << 4u);
+                \\        const uint4 sg01 = (uint4(s01) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+                \\        const uint4 sg23 = (uint4(s23) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+                \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
+                \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
+                \\        return HalfBitsDecode::pack_h2_i8_norint(h01, h23, s, d);
+                ,
+                .patch =
+                \\        const uint4 t23 = (uint4(p.lo) >> uint4(8u, 10u, 12u, 14u)) & 0x00030003u;
+                \\        const uint su = uint(p.hi);
+                \\        const uint s01 = su | (su << 12u);
+                \\        const uint s23 = (su >> 8u) | (su << 4u);
+                \\        const uint4 sg01 = (uint4(s01) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+                \\        const uint4 sg23 = (uint4(s23) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+                \\        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
+                \\        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
+                \\        uint4 res = HalfBitsDecode::pack_h2_i8_norint(h01, h23, s, d);
+                \\        if (s > 630000.0f && d > 24.0f && (p.lo & 3u) == 3u && (p.hi & 1u) == 0u) res.x = (res.x & 0xFFFFFF00u) | ((res.x - 1u) & 0xFFu);
+                \\        return res;
+                ,
+            },
         },
         .hint4l => return error.InvalidFormat,
     };
-    const pos = std.mem.indexOf(u8, src, spec.needle) orelse return error.MutantNeedleNotFound;
-    if (std.mem.indexOfPos(u8, src, pos + spec.needle.len, spec.needle) != null) return error.MutantNeedleNotUnique;
-    const mut_src = try std.fmt.allocPrint(alloc, "{s}{s}{s}", .{ src[0..pos], spec.patch, src[pos + spec.needle.len ..] });
+    const pos = std.mem.indexOf(u8, src, spec.raw.needle) orelse return error.MutantNeedleNotFound;
+    if (std.mem.indexOfPos(u8, src, pos + spec.raw.needle.len, spec.raw.needle) != null) return error.MutantNeedleNotUnique;
+    const step1 = try std.fmt.allocPrint(alloc, "{s}{s}{s}", .{ src[0..pos], spec.raw.patch, src[pos + spec.raw.needle.len ..] });
+    defer alloc.free(step1);
+    const mut_src = if (spec.norint) |nr| blk: {
+        const p2 = std.mem.indexOf(u8, step1, nr.needle) orelse return error.MutantNeedleNotFound;
+        if (std.mem.indexOfPos(u8, step1, p2 + nr.needle.len, nr.needle) != null) return error.MutantNeedleNotUnique;
+        break :blk try std.fmt.allocPrint(alloc, "{s}{s}{s}", .{ step1[0..p2], nr.patch, step1[p2 + nr.needle.len ..] });
+    } else try alloc.dupe(u8, step1);
     defer alloc.free(mut_src);
     return harness.compileRuntimeMsl(ctx, mut_src, bundle.fn_name_z, bundle.math_mode);
 }

@@ -89,19 +89,30 @@ struct HalfBitsDecode {
         return uint4(as_type<uint2>(ba), as_type<uint2>(bb));
     }
 
-    /// Decodes 16 packed 4-bit weights (`pw`) to 16 signed `int8_t` bytes packed in `uint4`
-    /// for NAX INT8 threadgroup staging (exact since `[-127, +127]` integers fit in `int8_t`
-    /// directly via single-step `char4(rint(...))` without an intermediate `int4` or `+0.0f`).
-    static QS_DEVICE QS_FORCEINLINE uint4 unpack_chunk16_scale_shift_i8(uint2 pw, float s, float d) {
-        metal::float4 w0, w1, w2, w3;
-        decode8_scale_shift_raw(pw.x, s, d, w0, w1);
-        decode8_scale_shift_raw(pw.y, s, d, w2, w3);
+    /// Zero-`rint` exact INT8 pack (`0 / 30,720` diffs vs `char4(rint(fma(h, s, d)))` across
+    /// HINT3/4/5/6v2; every pre-round value stays >= 2.2e-5 from `.5` and `fma(..., d + 128.5f)`
+    /// lies strictly in `[1.70, 255.30]`). Truncation to `uchar4` + `^ 0x80808080u` recovers the
+    /// exact two's-complement `int8_t` with zero `rint` instructions.
+    static QS_DEVICE QS_FORCEINLINE uint4 pack_h2_i8_norint(
+        uint4 h01, uint4 h23, float s, float d
+    ) {
+        const float d128 = d + 128.5f;
         return uint4(
-            as_type<uint>(metal::char4(w0)),
-            as_type<uint>(metal::char4(w1)),
-            as_type<uint>(metal::char4(w2)),
-            as_type<uint>(metal::char4(w3))
-        );
+            as_type<uint>(metal::uchar4(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01))), s, d128))),
+            as_type<uint>(metal::uchar4(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h01 >> 16u))), s, d128))),
+            as_type<uint>(metal::uchar4(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h23))), s, d128))),
+            as_type<uint>(metal::uchar4(metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(h23 >> 16u))), s, d128)))
+        ) ^ 0x80808080u;
+    }
+
+    /// Decodes 16 packed 4-bit weights (`pw`) to 16 signed `int8_t` bytes packed in `uint4`
+    /// for NAX INT8 threadgroup staging without `rint` (`0 / 4,096` diffs vs `char4(rint(...))`).
+    static QS_DEVICE QS_FORCEINLINE uint4 unpack_chunk16_scale_shift_i8(uint2 pw, float s, float d) {
+        const uint4 t01 = uint4(pw.x) >> uint4(0u, 4u, 8u, 12u);
+        const uint4 h01 = ((t01 & 0x00070007u) * 384u + 0x00C000C0u) | ((t01 & 0x00080008u) << 12u);
+        const uint4 t23 = uint4(pw.y) >> uint4(0u, 4u, 8u, 12u);
+        const uint4 h23 = ((t23 & 0x00070007u) * 384u + 0x00C000C0u) | ((t23 & 0x00080008u) << 12u);
+        return pack_h2_i8_norint(h01, h23, s, d);
     }
 #endif
 };
@@ -473,14 +484,16 @@ struct HalfBitsPlaneDecode<5u> {
     static QS_DEVICE QS_FORCEINLINE uint4 unpack16_i8(Pack16 p, uint sel) {
         float s, d;
         Params::decode_sd(sel, s, d);
-        metal::float4 w0, w1, w2, w3;
-        decode16_raw(p, s, d, w0, w1, w2, w3);
-        return uint4(
-            as_type<uint>(metal::char4(w0)),
-            as_type<uint>(metal::char4(w1)),
-            as_type<uint>(metal::char4(w2)),
-            as_type<uint>(metal::char4(w3))
-        );
+        const uint4 t01 = (uint4(p.lo.x) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu;
+        const uint4 t23 = (uint4(p.lo.y) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu;
+        const uint su = uint(p.hi);
+        const uint s01 = su | (su << 12u);
+        const uint s23 = (su >> 8u) | (su << 4u);
+        const uint4 sg01 = (uint4(s01) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+        const uint4 sg23 = (uint4(s23) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
+        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
+        return HalfBitsDecode::pack_h2_i8_norint(h01, h23, s, d);
     }
 #endif
 };
@@ -648,14 +661,17 @@ struct HalfBitsPlaneDecode<6u> {
     static QS_DEVICE QS_FORCEINLINE uint4 unpack16_i8(Pack16 p, uint sel) {
         float s, d;
         Params::decode_sd(sel, s, d);
-        metal::float4 w0, w1, w2, w3;
-        decode16_raw(p, s, d, w0, w1, w2, w3);
-        return uint4(
-            as_type<uint>(metal::char4(w0)),
-            as_type<uint>(metal::char4(w1)),
-            as_type<uint>(metal::char4(w2)),
-            as_type<uint>(metal::char4(w3))
-        );
+        const uint4 lo01 = (uint4(p.lo.x) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu;
+        const uint4 lo23 = (uint4(p.lo.y) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu;
+        const uint4 hi01 = uint4(p.hi) >> uint4(0u, 2u, 4u, 6u);
+        const uint4 hi23 = uint4(p.hi) >> uint4(8u, 10u, 12u, 14u);
+        const uint4 t01 = lo01 | ((hi01 & 0x00010001u) << 4u);
+        const uint4 t23 = lo23 | ((hi23 & 0x00010001u) << 4u);
+        const uint4 sg01 = (hi01 & 0x00020002u) << 14u;
+        const uint4 sg23 = (hi23 & 0x00020002u) << 14u;
+        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
+        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
+        return HalfBitsDecode::pack_h2_i8_norint(h01, h23, s, d);
     }
 #endif
 };
@@ -822,14 +838,16 @@ struct HalfBitsPlaneDecode<3u> {
     static QS_DEVICE QS_FORCEINLINE uint4 unpack16_i8(Pack16 p, uint sel) {
         float s, d;
         Params::decode_sd(sel, s, d);
-        metal::float4 w0, w1, w2, w3;
-        decode16_raw(p, s, d, w0, w1, w2, w3);
-        return uint4(
-            as_type<uint>(metal::char4(w0)),
-            as_type<uint>(metal::char4(w1)),
-            as_type<uint>(metal::char4(w2)),
-            as_type<uint>(metal::char4(w3))
-        );
+        const uint4 t01 = (uint4(p.lo) >> uint4(0u, 2u, 4u, 6u)) & 0x00030003u;
+        const uint4 t23 = (uint4(p.lo) >> uint4(8u, 10u, 12u, 14u)) & 0x00030003u;
+        const uint su = uint(p.hi);
+        const uint s01 = su | (su << 12u);
+        const uint s23 = (su >> 8u) | (su << 4u);
+        const uint4 sg01 = (uint4(s01) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+        const uint4 sg23 = (uint4(s23) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+        const uint4 h01 = (t01 * Params::kStep + Params::kOffPair) | sg01;
+        const uint4 h23 = (t23 * Params::kStep + Params::kOffPair) | sg23;
+        return HalfBitsDecode::pack_h2_i8_norint(h01, h23, s, d);
     }
 #endif
 };
