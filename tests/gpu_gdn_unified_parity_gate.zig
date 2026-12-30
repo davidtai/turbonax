@@ -2486,8 +2486,8 @@ test "gpu-gdn-unified-parity: gdn_in_inlrot_m1 0-ULP vs served + CPU ref + edge 
         _ = try nax_int8.prewarmGemvFc(ctx.dev, &ctx.pipelines, 1, @intCast(n_edge), @intCast(K_DIM), .bfloat16);
         try gdn.prewarmGdnInInlineRotM1Fc(ctx.dev, &ctx.pipelines, @intCast(n_edge), @intCast(K_DIM));
 
-        const EdgeCase = enum { canceling, fwht_half_cancel, fwht_post_sign_cancel, fwht_dyn_range_20, neg_zero, nonfinite };
-        for ([_]EdgeCase{ .canceling, .fwht_half_cancel, .fwht_post_sign_cancel, .fwht_dyn_range_20, .neg_zero, .nonfinite }) |ec| {
+        const EdgeCase = enum { canceling, fwht_half_cancel, fwht_post_sign_cancel, fwht_dyn_range_20, ab_tree_order, neg_zero, nonfinite };
+        for ([_]EdgeCase{ .canceling, .fwht_half_cancel, .fwht_post_sign_cancel, .fwht_dyn_range_20, .ab_tree_order, .neg_zero, .nonfinite }) |ec| {
             fillI8Rand(w_q.hostSlice(i8).?, @as(u64, 10400) + @backingInt(ec));
             fillF32Scales(w_s.hostSlice(f32).?, @as(u64, 10410) + @backingInt(ec));
             switch (ec) {
@@ -2533,6 +2533,44 @@ test "gpu-gdn-unified-parity: gdn_in_inlrot_m1 0-ULP vs served + CPU ref + edge 
                     // [128..256) from masking the difference in BF16 output (killed by Mutant 3).
                     fillFwhtOrderProbe(x.hostSlice(u16).?, w_q.hostSlice(i8).?, n_edge, K_DIM);
                     fillBf16Rand(w_ab.hostSlice(u16).?, 10425, 0.9);
+                },
+                .ab_tree_order => {
+                    // Wide dynamic range (65536 vs 1/512) separating the exact 128-chunk balanced
+                    // binary tree from linear left-to-right summation in BOTH the 8-subchunk `sub`
+                    // tree (col 0: balanced=1/256, linear=1/512) and the 16-slot `red_ab` tree
+                    // (col 1: balanced=1/128, linear=1/512).
+                    const xu = x.hostSlice(u16).?;
+                    const wu = w_ab.hostSlice(u16).?;
+                    @memset(xu, 0);
+                    @memset(wu, 0);
+                    const one = f32ToBf16Bits(1.0);
+                    const big = f32ToBf16Bits(65536.0);
+                    const nbig = f32ToBf16Bits(-65536.0);
+                    const small = f32ToBf16Bits(1.0 / 512.0);
+                    // Col 0 tests the 8-subchunk tree inside slot 0 (k in [0..128)).
+                    xu[0] = big;
+                    xu[16] = nbig;
+                    xu[32] = small;
+                    xu[48] = small;
+                    xu[64] = big;
+                    xu[80] = small;
+                    xu[96] = nbig;
+                    xu[112] = small;
+                    for (0..128) |k| wu[k * (2 * HV) + 0] = one;
+                    // Col 1 tests the 16-slot `red_ab` tree across slots 2..11 (slot 0 = 0 for col 1):
+                    //   s1 = slot2 + slot3 = 0, u0 = 0
+                    //   s2 = slot4 + slot5 = 1/256, s3 = 0, u1 = 1/256 => u0 + u1 = 1/256
+                    //   s4 = slot8 + slot9 = +65536, s5 = slot10 + slot11 = -65536 => u2 = 0
+                    //   balanced: (u0 + u1) + (u2 + u3) = 1/256; linear left-to-right: 1/512.
+                    xu[2 * 128] = big;
+                    xu[3 * 128] = nbig;
+                    xu[4 * 128] = small;
+                    xu[5 * 128] = small;
+                    xu[8 * 128] = big;
+                    xu[9 * 128] = small;
+                    xu[10 * 128] = nbig;
+                    xu[11 * 128] = small;
+                    for (128..K_DIM) |k| wu[k * (2 * HV) + 1] = one;
                 },
                 .neg_zero => {
                     @memset(x.hostSlice(u16).?, 0x8000); // -0.0 bf16
@@ -2582,7 +2620,7 @@ test "gpu-gdn-unified-parity: gdn_in_inlrot_m1 0-ULP vs served + CPU ref + edge 
             };
             try harness.verifyAllOutputsExact(&pairs, @tagName(ec));
 
-            if (ec == .fwht_half_cancel or ec == .fwht_post_sign_cancel or ec == .fwht_dyn_range_20) {
+            if (ec == .fwht_half_cancel or ec == .fwht_post_sign_cancel or ec == .fwht_dyn_range_20 or ec == .ab_tree_order) {
                 var cpu_q: [n_edge]u16 = undefined;
                 var cpu_a: [HV]u16 = undefined;
                 var cpu_b: [HV]u16 = undefined;
@@ -2590,6 +2628,11 @@ test "gpu-gdn-unified-parity: gdn_in_inlrot_m1 0-ULP vs served + CPU ref + edge 
                 try std.testing.expectEqualSlices(u16, &cpu_q, fc_qkvz.view.hostSlice(u16).?);
                 try std.testing.expectEqualSlices(u16, &cpu_a, fc_a.view.hostSlice(u16).?);
                 try std.testing.expectEqualSlices(u16, &cpu_b, fc_b.view.hostSlice(u16).?);
+                if (ec == .ab_tree_order) {
+                    // Assert col 0 == 1/256 and col 1 == 1/256 (exact balanced binary tree results).
+                    try std.testing.expectEqual(f32ToBf16Bits(1.0 / 256.0), fc_a.view.hostSlice(u16).?[0]);
+                    try std.testing.expectEqual(f32ToBf16Bits(1.0 / 256.0), fc_a.view.hostSlice(u16).?[1]);
+                }
             }
 
             if (ec == .nonfinite) {
@@ -2777,8 +2820,8 @@ test "gpu-gdn-unified-parity: gdn_in_inlrot_m1 0-ULP vs served + CPU ref + edge 
         }
 
         const ab_src = gdn.AB_ONLY_PARITY_BUNDLE.msl_source.?;
-        const ab_needle = "a = metal::fma(float(x_tg[k + 0]), float(w_col[size_t(k + 0) * size_t(w_stride)]), a);";
-        const ab_repl = "a = metal::fma(float(x_tg[k + 0]) + 1.0f, float(w_col[size_t(k + 0) * size_t(w_stride)]), a);";
+        const ab_needle = "a = metal::fma(float(x_ptr[i + 0]), float(w_ptr[0 * w_stride]), a);";
+        const ab_repl = "a = metal::fma(float(x_ptr[i + 0]) + 1.0f, float(w_ptr[0 * w_stride]), a);";
         try std.testing.expect(std.mem.indexOf(u8, ab_src, ab_needle) != null);
         const ab_mut_src = try std.mem.replaceOwned(u8, allocator, ab_src, ab_needle, ab_repl);
         defer allocator.free(ab_mut_src);
@@ -2817,7 +2860,136 @@ test "gpu-gdn-unified-parity: gdn_in_inlrot_m1 0-ULP vs served + CPU ref + edge 
         try std.testing.expect(!std.mem.eql(u16, fc_a.view.hostSlice(u16).?, mut_a.hostSlice(u16).?) or
             !std.mem.eql(u16, fc_b.view.hostSlice(u16).?, mut_b.hostSlice(u16).?));
 
-        std.debug.print("[GDN-UNIFIED] PASS gdn_in_inlrot_m1 (0-ULP vs served + CPU ref + M=4 row-inv + edge cases + 4/4 mutants caught; fwht_dyn_range_20 killed stage_reorder: {d}/{d} elems differ)\n", .{ stage_reorder_diffs, n_edge });
+        // Mutant 5: replace the balanced 8-subchunk carry tree with linear accumulation; must be
+        // caught by the `ab_tree_order` probe on col 0 (balanced 1/256 vs linear 1/512).
+        const ab_tree_needle =
+            \\                    if ((sub & 1) == 0) {
+            \\                        even = a;
+            \\                    } else {
+            \\#pragma clang fp reassociate(off)
+            \\                        const float p = even + a;
+            \\                        if ((sub & 2) == 0) {
+            \\                            q_lo = p;
+            \\                        } else {
+            \\                            const float q = q_lo + p;
+            \\                            if ((sub & 4) == 0) {
+            \\                                r_lo = q;
+            \\                            } else {
+            \\                                r_sum = r_lo + q;
+            \\                            }
+            \\                        }
+            \\                    }
+        ;
+        const ab_tree_repl = "                    r_sum = r_sum + a;";
+        try std.testing.expect(std.mem.indexOf(u8, ab_src, ab_tree_needle) != null);
+        const ab_tree_mut_src = try std.mem.replaceOwned(u8, allocator, ab_src, ab_tree_needle, ab_tree_repl);
+        defer allocator.free(ab_tree_mut_src);
+        var ab_tree_cache = qs.PipelineCache.init(allocator);
+        defer ab_tree_cache.deinit();
+        const ab_tree_pso = try harness.compileRuntimeMslWithCache(
+            ctx.dev,
+            &ab_tree_cache,
+            ab_tree_mut_src,
+            gdn.AB_ONLY_PARITY_BUNDLE.fn_name_z,
+            gdn.AB_ONLY_PARITY_BUNDLE.math_mode,
+            &.none,
+        );
+        {
+            const xu = x.hostSlice(u16).?;
+            const wu = w_ab.hostSlice(u16).?;
+            @memset(xu, 0);
+            @memset(wu, 0);
+            xu[0] = f32ToBf16Bits(65536.0);
+            xu[16] = f32ToBf16Bits(-65536.0);
+            xu[32] = f32ToBf16Bits(1.0 / 512.0);
+            xu[48] = f32ToBf16Bits(1.0 / 512.0);
+            xu[64] = f32ToBf16Bits(65536.0);
+            xu[80] = f32ToBf16Bits(1.0 / 512.0);
+            xu[96] = f32ToBf16Bits(-65536.0);
+            xu[112] = f32ToBf16Bits(1.0 / 512.0);
+            for (0..128) |k| wu[k * (2 * HV) + 0] = f32ToBf16Bits(1.0);
+            var cb_tm = try ctx.beginCommandBuffer(false);
+            var enc_tm = try cb_tm.beginCompute();
+            try enc_tm.bindPipeline(ab_v.ticket(), ab_tree_pso);
+            try enc_tm.setTensorReadOnly(x, comptime gdn.common.bufSlot(ab_root, "x"));
+            try enc_tm.setTensorReadOnly(w_ab, comptime gdn.common.bufSlot(ab_root, "w_ab"));
+            try enc_tm.setTensor(mut_a, comptime gdn.common.bufSlot(ab_root, "a_out"));
+            try enc_tm.setTensor(mut_b, comptime gdn.common.bufSlot(ab_root, "b_out"));
+            try enc_tm.setValue(gdn.graphs.RotAndAbParams, &ab_p, comptime gdn.common.paramsSlot(ab_root));
+            try enc_tm.launchThreadgroups(ab_v.ticket(), .{ 4, 1, 1 }, .{ 256, 1, 1 });
+            enc_tm.end();
+            _ = try cb_tm.commitAndWait();
+            try std.testing.expect(mut_a.hostSlice(u16).?[0] != f32ToBf16Bits(1.0 / 256.0));
+        }
+
+        // Mutant 6: replace the balanced 16-slot `red_ab` carry tree with linear accumulation;
+        // must be caught by the `ab_tree_order` probe on col 1 (balanced 1/256 vs linear 1/512).
+        const ab_red_needle =
+            \\                        if ((g & 1) == 0) {
+            \\                            r0 = val;
+            \\                        } else {
+            \\#pragma clang fp reassociate(off)
+            \\                            const float p = r0 + val;
+            \\                            if ((g & 2) == 0) {
+            \\                                r1 = p;
+            \\                            } else {
+            \\                                const float q = r1 + p;
+            \\                                if ((g & 4) == 0) {
+            \\                                    r2 = q;
+            \\                                } else {
+            \\                                    const float w = r2 + q;
+            \\                                    if ((g & 8) == 0) {
+            \\                                        sum = w;
+            \\                                    } else {
+            \\                                        sum = sum + w;
+            \\                                    }
+            \\                                }
+            \\                            }
+            \\                        }
+        ;
+        const ab_red_repl = "                        sum = sum + val;";
+        try std.testing.expect(std.mem.indexOf(u8, ab_src, ab_red_needle) != null);
+        const ab_red_mut_src = try std.mem.replaceOwned(u8, allocator, ab_src, ab_red_needle, ab_red_repl);
+        defer allocator.free(ab_red_mut_src);
+        var ab_red_cache = qs.PipelineCache.init(allocator);
+        defer ab_red_cache.deinit();
+        const ab_red_pso = try harness.compileRuntimeMslWithCache(
+            ctx.dev,
+            &ab_red_cache,
+            ab_red_mut_src,
+            gdn.AB_ONLY_PARITY_BUNDLE.fn_name_z,
+            gdn.AB_ONLY_PARITY_BUNDLE.math_mode,
+            &.none,
+        );
+        {
+            const xu = x.hostSlice(u16).?;
+            const wu = w_ab.hostSlice(u16).?;
+            @memset(xu, 0);
+            @memset(wu, 0);
+            xu[2 * 128] = f32ToBf16Bits(65536.0);
+            xu[3 * 128] = f32ToBf16Bits(-65536.0);
+            xu[4 * 128] = f32ToBf16Bits(1.0 / 512.0);
+            xu[5 * 128] = f32ToBf16Bits(1.0 / 512.0);
+            xu[8 * 128] = f32ToBf16Bits(65536.0);
+            xu[9 * 128] = f32ToBf16Bits(1.0 / 512.0);
+            xu[10 * 128] = f32ToBf16Bits(-65536.0);
+            xu[11 * 128] = f32ToBf16Bits(1.0 / 512.0);
+            for (128..K_DIM) |k| wu[k * (2 * HV) + 1] = f32ToBf16Bits(1.0);
+            var cb_rm = try ctx.beginCommandBuffer(false);
+            var enc_rm = try cb_rm.beginCompute();
+            try enc_rm.bindPipeline(ab_v.ticket(), ab_red_pso);
+            try enc_rm.setTensorReadOnly(x, comptime gdn.common.bufSlot(ab_root, "x"));
+            try enc_rm.setTensorReadOnly(w_ab, comptime gdn.common.bufSlot(ab_root, "w_ab"));
+            try enc_rm.setTensor(mut_a, comptime gdn.common.bufSlot(ab_root, "a_out"));
+            try enc_rm.setTensor(mut_b, comptime gdn.common.bufSlot(ab_root, "b_out"));
+            try enc_rm.setValue(gdn.graphs.RotAndAbParams, &ab_p, comptime gdn.common.paramsSlot(ab_root));
+            try enc_rm.launchThreadgroups(ab_v.ticket(), .{ 4, 1, 1 }, .{ 256, 1, 1 });
+            enc_rm.end();
+            _ = try cb_rm.commitAndWait();
+            try std.testing.expect(mut_a.hostSlice(u16).?[1] != f32ToBf16Bits(1.0 / 256.0));
+        }
+
+        std.debug.print("[GDN-UNIFIED] PASS gdn_in_inlrot_m1 (0-ULP vs served + CPU ref + M=4 row-inv + edge cases + 6/6 mutants caught; fwht_dyn_range_20 killed stage_reorder: {d}/{d} elems differ)\n", .{ stage_reorder_diffs, n_edge });
     }
 }
 

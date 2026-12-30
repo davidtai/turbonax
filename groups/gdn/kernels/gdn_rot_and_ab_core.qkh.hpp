@@ -322,11 +322,18 @@ struct GdnRotAndAbCore {
                             const float o6 = metal::simd_shuffle_xor(v6, lb); v6 = hi ? (o6 - v6) : (v6 + o6);
                             const float o7 = metal::simd_shuffle_xor(v7, lb); v7 = hi ? (o7 - v7) : (v7 + o7);
                         };
-                        shuf_stage(1u);
-                        shuf_stage(2u);
-                        shuf_stage(4u);
-                        shuf_stage(8u);
-                        shuf_stage(16u);
+                        if constexpr (InLoader::kParityAb) {
+#pragma clang loop unroll(disable)
+                            for (ushort lb = 1u; lb <= 16u; lb <<= 1) {
+                                shuf_stage(lb);
+                            }
+                        } else {
+                            shuf_stage(1u);
+                            shuf_stage(2u);
+                            shuf_stage(4u);
+                            shuf_stage(8u);
+                            shuf_stage(16u);
+                        }
 
                         v0 *= 0.0625f;
                         v1 *= 0.0625f;
@@ -363,53 +370,76 @@ struct GdnRotAndAbCore {
             if constexpr (InLoader::kParityAb) {
                 constexpr int SUB_CHUNK = K_CHUNK / 8; // 16 for K=2048 (128 chunks across K)
                 static_assert((K_CHUNK % 8) == 0 && (SUB_CHUNK % 4) == 0, "GdnRotAb parity loader requires K % 512 == 0");
-                auto run_sub = [&](int base_k) __attribute__((always_inline)) -> float {
+                // Rolled 8-subchunk loop with 3-scalar carry tree computing the exact balanced
+                // binary tree ((c0+c1)+(c2+c3))+((c4+c5)+(c6+c7)) with 0 stack allocas, preserving
+                // 4x global-load MLP per inner step while avoiding 128-FMA straight-line code bloat.
+                float even = 0.0f;
+                float q_lo = 0.0f;
+                float r_lo = 0.0f;
+                float r_sum = 0.0f;
+#pragma clang loop unroll(disable)
+                for (int sub = 0; sub < 8; ++sub) {
+                    const int base_k = k_start + sub * SUB_CHUNK;
+                    const device bfloat* w_ptr = w_col + size_t(base_k) * size_t(w_stride);
+                    const threadgroup bfloat* x_ptr = x_tg + base_k;
                     float a = 0.0f;
-                    for (int k = base_k; k < base_k + SUB_CHUNK; k += 4) {
-                        a = metal::fma(float(x_tg[k + 0]), float(w_col[size_t(k + 0) * size_t(w_stride)]), a);
-                        a = metal::fma(float(x_tg[k + 1]), float(w_col[size_t(k + 1) * size_t(w_stride)]), a);
-                        a = metal::fma(float(x_tg[k + 2]), float(w_col[size_t(k + 2) * size_t(w_stride)]), a);
-                        a = metal::fma(float(x_tg[k + 3]), float(w_col[size_t(k + 3) * size_t(w_stride)]), a);
+#pragma clang loop unroll(disable)
+                    for (int i = 0; i < SUB_CHUNK; i += 4) {
+                        a = metal::fma(float(x_ptr[i + 0]), float(w_ptr[0 * w_stride]), a);
+                        a = metal::fma(float(x_ptr[i + 1]), float(w_ptr[1 * w_stride]), a);
+                        a = metal::fma(float(x_ptr[i + 2]), float(w_ptr[2 * w_stride]), a);
+                        a = metal::fma(float(x_ptr[i + 3]), float(w_ptr[3 * w_stride]), a);
+                        w_ptr += 4 * w_stride;
                     }
-                    return a;
-                };
-                const float c0 = run_sub(k_start + 0 * SUB_CHUNK);
-                const float c1 = run_sub(k_start + 1 * SUB_CHUNK);
-                const float c2 = run_sub(k_start + 2 * SUB_CHUNK);
-                const float c3 = run_sub(k_start + 3 * SUB_CHUNK);
-                const float c4 = run_sub(k_start + 4 * SUB_CHUNK);
-                const float c5 = run_sub(k_start + 5 * SUB_CHUNK);
-                const float c6 = run_sub(k_start + 6 * SUB_CHUNK);
-                const float c7 = run_sub(k_start + 7 * SUB_CHUNK);
-                float r_sum;
-                {
+                    if ((sub & 1) == 0) {
+                        even = a;
+                    } else {
 #pragma clang fp reassociate(off)
-                    const float p0 = c0 + c1;
-                    const float p1 = c2 + c3;
-                    const float p2 = c4 + c5;
-                    const float p3 = c6 + c7;
-                    r_sum = (p0 + p1) + (p2 + p3);
+                        const float p = even + a;
+                        if ((sub & 2) == 0) {
+                            q_lo = p;
+                        } else {
+                            const float q = q_lo + p;
+                            if ((sub & 4) == 0) {
+                                r_lo = q;
+                            } else {
+                                r_sum = r_lo + q;
+                            }
+                        }
+                    }
                 }
                 red_ab[int(slot_k) * 16 + int(col)] = r_sum;
                 metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
                 if (sgid == 0u && lane < 16u) {
-                    float sum;
-                    {
+                    float r0 = 0.0f;
+                    float r1 = 0.0f;
+                    float r2 = 0.0f;
+                    float sum = 0.0f;
+#pragma clang loop unroll(disable)
+                    for (int g = 0; g < 16; ++g) {
+                        const float val = red_ab[g * 16 + int(col)];
+                        if ((g & 1) == 0) {
+                            r0 = val;
+                        } else {
 #pragma clang fp reassociate(off)
-                        const float s0 = red_ab[0 * 16 + int(col)] + red_ab[1 * 16 + int(col)];
-                        const float s1 = red_ab[2 * 16 + int(col)] + red_ab[3 * 16 + int(col)];
-                        const float s2 = red_ab[4 * 16 + int(col)] + red_ab[5 * 16 + int(col)];
-                        const float s3 = red_ab[6 * 16 + int(col)] + red_ab[7 * 16 + int(col)];
-                        const float s4 = red_ab[8 * 16 + int(col)] + red_ab[9 * 16 + int(col)];
-                        const float s5 = red_ab[10 * 16 + int(col)] + red_ab[11 * 16 + int(col)];
-                        const float s6 = red_ab[12 * 16 + int(col)] + red_ab[13 * 16 + int(col)];
-                        const float s7 = red_ab[14 * 16 + int(col)] + red_ab[15 * 16 + int(col)];
-                        const float u0 = s0 + s1;
-                        const float u1 = s2 + s3;
-                        const float u2 = s4 + s5;
-                        const float u3 = s6 + s7;
-                        sum = (u0 + u1) + (u2 + u3);
+                            const float p = r0 + val;
+                            if ((g & 2) == 0) {
+                                r1 = p;
+                            } else {
+                                const float q = r1 + p;
+                                if ((g & 4) == 0) {
+                                    r2 = q;
+                                } else {
+                                    const float w = r2 + q;
+                                    if ((g & 8) == 0) {
+                                        sum = w;
+                                    } else {
+                                        sum = sum + w;
+                                    }
+                                }
+                            }
+                        }
                     }
                     Store::storeAb(b, m, col0 + int(col), HV, sum);
                 }

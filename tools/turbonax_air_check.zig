@@ -6016,23 +6016,25 @@ test "turbonax-air-check: Phase 1d f1d35b94 HC reference SHA-256 pins verify and
 }
 
 // ---------------------------------------------------------------------------
-// Phase 1e: Permanent Base-7c88bba0 GDN Rot+AB Byte-for-Byte AIR Identity Proofs (2 Pipelines)
+// Phase 1e: Permanent Base-7c88bba0 GDN Rot+AB Byte-for-Byte AIR Identity Proof (1 Pipeline)
 // ---------------------------------------------------------------------------
-// Both pre-existing `GdnRotAndAbCore` pipelines (`gdn_rot_and_ab_2048_32_bf16` and
-// `gdn_rot_and_ab_parity_2048_32_bf16`) must compile to byte-for-byte identical normalized LLVM
-// AIR against their pinned base-7c88bba0 generated `.metal` references AND catch live core mutants.
+// The legacy non-parity `GdnRotAndAbCore` pipeline (`gdn_rot_and_ab_2048_32_bf16`) must compile
+// to byte-for-byte identical normalized LLVM AIR against its pinned base-7c88bba0 generated
+// `.metal` reference AND catch a live core mutant. (`gdn_rot_and_ab_parity_2048_32_bf16` was
+// intentionally shrunk in-place from 10,808 B to 2,278 B by rolling its 128-FMA parity tree and
+// 5-stage FWHT shuffle loop.)
 //
 // Exact base-reference capture receipt (`base = 7c88bba0`, batch/34):
 //   1. Checkout `7c88bba0` and run `zig build gpu-gdn-unified-compile -Dprecompile-metal=false`.
-//   2. Strip `base_8bdc9f06_prefix_0.metal.inc` from both `gdn_rot_and_ab_*_metal.metal` files into
-//      `tools/air_refs/base_7c88bba0_<id>.metal.inc` so `sha256(prefix_0 + ref_body) == expected_full_sha256`.
+//   2. Strip `base_8bdc9f06_prefix_0.metal.inc` from `gdn_rot_and_ab_2048_32_bf16_metal.metal` into
+//      `tools/air_refs/base_7c88bba0_gdn_rot_and_ab_2048_32_bf16.metal.inc` so
+//      `sha256(prefix_0 + ref_body) == expected_full_sha256`.
 
 const MUT_GDN_ROTAB_N = "v0 *= 0.0625f;";
 const MUT_GDN_ROTAB_R = "v0 *= 0.125f;";
 
 const GDN_ROT_AB_BASE_7C88BBA0_PROOFS = [_]BaseAirIdentityProof{
     .{ .id = "gdn_rot_and_ab_2048_32_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_7c88bba0_gdn_rot_and_ab_2048_32_bf16.metal.inc"), .expected_full_sha256 = "dca1bb297b3ad60dbc966dea6e168cdfc2d9cb854f95a6658796c3289e902095".*, .mut_needle = MUT_GDN_ROTAB_N, .mut_replacement = MUT_GDN_ROTAB_R },
-    .{ .id = "gdn_rot_and_ab_parity_2048_32_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_7c88bba0_gdn_rot_and_ab_parity_2048_32_bf16.metal.inc"), .expected_full_sha256 = "27bfa5ad46d7d18e044d65665cfa9b22ffb002d1107d422676634a1620af8f5e".*, .mut_needle = MUT_GDN_ROTAB_N, .mut_replacement = MUT_GDN_ROTAB_R },
 };
 
 fn runBase7c88bba0GdnRotAbAirProofs(
@@ -6068,7 +6070,7 @@ fn runBase7c88bba0GdnRotAbAirProofs(
 }
 
 test "turbonax-air-check: Phase 1e 7c88bba0 GDN Rot+AB reference SHA-256 pins verify and catch tamper" {
-    try std.testing.expectEqual(@as(usize, 2), GDN_ROT_AB_BASE_7C88BBA0_PROOFS.len);
+    try std.testing.expectEqual(@as(usize, 1), GDN_ROT_AB_BASE_7C88BBA0_PROOFS.len);
     for (GDN_ROT_AB_BASE_7C88BBA0_PROOFS) |entry| {
         const prefix = BASE_8BDC9F06_PREFIXES[entry.prefix_idx];
         try verifyRefSha256(prefix, entry.ref_body, entry.expected_full_sha256);
