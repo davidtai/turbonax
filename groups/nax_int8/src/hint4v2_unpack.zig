@@ -21,6 +21,11 @@ pub const HintPromptFormat = hint4l_moe_hybrid.HintPromptFormat;
 pub const UNPACK_TG_THREADS: u32 = 256;
 pub const UNPACK_CHUNKS16_PER_THREAD: u32 = 32;
 pub const UNPACK_CHUNKS16_PER_TG: u64 = UNPACK_TG_THREADS * UNPACK_CHUNKS16_PER_THREAD; // 8192
+pub const UNPACK_SMALL_CHUNKS16_PER_THREAD: u32 = 8;
+pub const UNPACK_SMALL_CHUNKS16_PER_TG: u64 = UNPACK_TG_THREADS * UNPACK_SMALL_CHUNKS16_PER_THREAD; // 2048
+/// Rank-2 trunk tensors whose 32-chunk grid has `< 80` threadgroups (`out_proj`/`o_proj` 64,
+/// `hc.down`/`hc.up`/`shared_gu` 16, `shared_dn` 8) use the 8-chunk unpack variant (4x TGs).
+pub const UNPACK_SMALL_N_MAX_C32_BLOCKS: u64 = 79;
 
 pub const UNPACK_S16D16_BUNDLE: qs.KernelBundle = .{
     .fn_name_z = fusion_gen.nax_int8_hint4v2_s16d16_unpack_g16_i8_metal_fn,
@@ -40,6 +45,24 @@ pub const UNPACK_HINT6_S16D16_BUNDLE: qs.KernelBundle = .{
     .math_mode = fusion_gen.nax_int8_hint6v2_s16d16_unpack_g16_i8_metal_math_mode,
 };
 
+pub const UNPACK_S16D16_C8_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint4v2_s16d16_unpack_g16_c8_i8_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint4v2_s16d16_unpack_g16_c8_i8_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint4v2_s16d16_unpack_g16_c8_i8_metal_math_mode,
+};
+
+pub const UNPACK_HINT5_S16D16_C8_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint5v2_s16d16_unpack_g16_c8_i8_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint5v2_s16d16_unpack_g16_c8_i8_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint5v2_s16d16_unpack_g16_c8_i8_metal_math_mode,
+};
+
+pub const UNPACK_HINT6_S16D16_C8_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint6v2_s16d16_unpack_g16_c8_i8_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint6v2_s16d16_unpack_g16_c8_i8_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint6v2_s16d16_unpack_g16_c8_i8_metal_math_mode,
+};
+
 pub fn hint4v2UnpackBundle(fmt: HintPromptFormat) op_contract.Error!qs.KernelBundle {
     return switch (fmt) {
         .hint4l => error.InvalidDType,
@@ -49,18 +72,42 @@ pub fn hint4v2UnpackBundle(fmt: HintPromptFormat) op_contract.Error!qs.KernelBun
     };
 }
 
+pub fn hint4v2UnpackC8Bundle(fmt: HintPromptFormat) op_contract.Error!qs.KernelBundle {
+    return switch (fmt) {
+        .hint4l => error.InvalidDType,
+        .hint4v2_s16d16 => UNPACK_S16D16_C8_BUNDLE,
+        .hint5v2_s16d16 => UNPACK_HINT5_S16D16_C8_BUNDLE,
+        .hint6v2_s16d16 => UNPACK_HINT6_S16D16_C8_BUNDLE,
+    };
+}
+
+/// Single-owner selector for the 8-chunk small-N rank-2 trunk unpack kernel.
+pub fn useSmallTrunkUnpack(total_rows: u32, k_dim: u32) bool {
+    const total_chunks16: u64 = @as(u64, total_rows) * @as(u64, k_dim / 16);
+    const c32_blocks = (total_chunks16 + UNPACK_CHUNKS16_PER_TG - 1) / UNPACK_CHUNKS16_PER_TG;
+    return c32_blocks <= UNPACK_SMALL_N_MAX_C32_BLOCKS;
+}
+
+/// Single-owner bundle lookup for rank-2 2D trunk unpack (`c8` for small-N, `c32` otherwise).
+pub fn hintTrunkUnpackBundleFor(fmt: HintPromptFormat, total_rows: u32, k_dim: u32) op_contract.Error!qs.KernelBundle {
+    return if (useSmallTrunkUnpack(total_rows, k_dim))
+        hint4v2UnpackC8Bundle(fmt)
+    else
+        hint4v2UnpackBundle(fmt);
+}
+
 pub fn prewarmHint4v2Unpack(dev: qs.Device, cache: *qs.PipelineCache, fmt: HintPromptFormat) dispatch.DispatchError!void {
     try hint4l_moe_hybrid.requireServedPromptFormatDispatch(fmt);
     const bundle = try hint4v2UnpackBundle(fmt);
     _ = try cache.getOrCompileBundle(dev, bundle);
 }
 
-/// Prewarm the rank-2 2D trunk G16 -> INT8 unpack PSO for `fmt` (`HINT4/5/6v2`).
-/// Reuses the exact `Hint4v2UnpackG16Core` bundle without unlocking untimed 3D expert prompt widths.
+/// Prewarm both large-N (`c32`) and small-N (`c8`) rank-2 2D trunk G16 -> INT8 unpack PSOs for
+/// `fmt` (`HINT4/5/6v2`) without unlocking untimed 3D expert prompt widths.
 pub fn prewarmHintTrunkUnpack(dev: qs.Device, cache: *qs.PipelineCache, fmt: HintPromptFormat) dispatch.DispatchError!void {
     try hint4l_moe_hybrid.requireServedTrunkDecodeFormat(fmt);
-    const bundle = try hint4v2UnpackBundle(fmt);
-    _ = try cache.getOrCompileBundle(dev, bundle);
+    _ = try cache.getOrCompileBundle(dev, try hint4v2UnpackBundle(fmt));
+    _ = try cache.getOrCompileBundle(dev, try hint4v2UnpackC8Bundle(fmt));
 }
 
 pub const Hint4v2UnpackArg = enum(u8) { w_pack, m_scales, q_out };
@@ -127,6 +174,7 @@ fn validateHint4v2UnpackDimsImpl(
     facts: *const op_contract.Facts(Hint4v2UnpackArg),
     meta: Hint4v2UnpackMeta,
     enforce_served: bool,
+    chunks_per_tg: u64,
 ) op_contract.Error!op_contract.Need(Hint4v2UnpackArg, Hint4v2UnpackDims) {
     if (enforce_served) try hint4l_moe_hybrid.requireServedPromptFormat(meta.format);
     if (meta.format == .hint4l) return error.InvalidDType;
@@ -154,7 +202,7 @@ fn validateHint4v2UnpackDimsImpl(
     const m_need = try op_contract.checkedMulU64(rows, ms_last);
     const q_need = try op_contract.checkedMulU64(rows, k);
     const total_chunks16 = try op_contract.checkedMulU64(rows, k / 16);
-    const total_blocks = std.math.cast(u32, (total_chunks16 + UNPACK_CHUNKS16_PER_TG - 1) / UNPACK_CHUNKS16_PER_TG) orelse
+    const total_blocks = std.math.cast(u32, (total_chunks16 + chunks_per_tg - 1) / chunks_per_tg) orelse
         return error.InvalidShape;
     if (total_blocks == 0) return error.InvalidShape;
 
@@ -172,7 +220,7 @@ fn validateHint4v2UnpackDims(
     facts: *const op_contract.Facts(Hint4v2UnpackArg),
     meta: Hint4v2UnpackMeta,
 ) op_contract.Error!op_contract.Need(Hint4v2UnpackArg, Hint4v2UnpackDims) {
-    return validateHint4v2UnpackDimsImpl(facts, meta, true);
+    return validateHint4v2UnpackDimsImpl(facts, meta, true, UNPACK_CHUNKS16_PER_TG);
 }
 
 fn validateHintTrunkUnpackDims(
@@ -180,7 +228,11 @@ fn validateHintTrunkUnpackDims(
     meta: Hint4v2UnpackMeta,
 ) op_contract.Error!op_contract.Need(Hint4v2UnpackArg, Hint4v2UnpackDims) {
     try hint4l_moe_hybrid.requireServedTrunkDecodeFormat(meta.format);
-    return validateHint4v2UnpackDimsImpl(facts, meta, false);
+    const chunks_per_tg = if (useSmallTrunkUnpack(meta.total_rows, meta.k_dim))
+        UNPACK_SMALL_CHUNKS16_PER_TG
+    else
+        UNPACK_CHUNKS16_PER_TG;
+    return validateHint4v2UnpackDimsImpl(facts, meta, false, chunks_per_tg);
 }
 
 pub const HINT4V2_UNPACK_CONTRACT: op_contract.OpContract(Hint4v2UnpackArg, dispatch.Route, Hint4v2UnpackMeta, Hint4v2UnpackDims) = .{
@@ -210,6 +262,9 @@ pub const HINT_TRUNK_UNPACK_CONTRACT: op_contract.OpContract(Hint4v2UnpackArg, d
         UNPACK_S16D16_BUNDLE.fn_name_z,
         UNPACK_HINT5_S16D16_BUNDLE.fn_name_z,
         UNPACK_HINT6_S16D16_BUNDLE.fn_name_z,
+        UNPACK_S16D16_C8_BUNDLE.fn_name_z,
+        UNPACK_HINT5_S16D16_C8_BUNDLE.fn_name_z,
+        UNPACK_HINT6_S16D16_C8_BUNDLE.fn_name_z,
     } }),
     .dims = validateHintTrunkUnpackDims,
 };
@@ -264,6 +319,9 @@ fn dispatchHintUnpackValidated(
         for ([_]fusion_tree.Root{
             graphs.graph_nax_int8_hint5v2_s16d16_unpack_g16_i8.single,
             graphs.graph_nax_int8_hint6v2_s16d16_unpack_g16_i8.single,
+            graphs.graph_nax_int8_hint4v2_s16d16_unpack_g16_c8_i8.single,
+            graphs.graph_nax_int8_hint5v2_s16d16_unpack_g16_c8_i8.single,
+            graphs.graph_nax_int8_hint6v2_s16d16_unpack_g16_c8_i8.single,
         }) |r| {
             if (paramsSlot(r) != paramsSlot(root_s16)) @compileError("hint unpack params slot mismatch");
             for ([_][]const u8{ "w_pack", "m_scales", "q_out" }) |nm| {
@@ -356,7 +414,7 @@ pub fn encodeHintTrunkUnpackWithPso(
         .total_rows = spec.total_rows,
         .k_dim = spec.k_dim,
     });
-    const bundle = try hint4v2UnpackBundle(spec.format);
+    const bundle = try hintTrunkUnpackBundleFor(spec.format, spec.total_rows, spec.k_dim);
     return dispatchHintUnpackValidated(enc, v.ticket(), pso, bundle, spec, v.dims.total_blocks);
 }
 
@@ -367,7 +425,7 @@ pub fn encodeHintTrunkUnpack(
     spec: Hint4v2UnpackSpec,
 ) dispatch.DispatchError!dispatch.DispatchResult {
     try hint4l_moe_hybrid.requireServedTrunkDecodeFormat(spec.format);
-    const bundle = try hint4v2UnpackBundle(spec.format);
+    const bundle = try hintTrunkUnpackBundleFor(spec.format, spec.total_rows, spec.k_dim);
     const pso = try cache.getOrCompileBundle(dev, bundle);
     return encodeHintTrunkUnpackWithPso(enc, pso, spec);
 }
@@ -482,18 +540,18 @@ test "hint4v2_unpack: s16d16 contract accepts valid shapes and refuses mismatche
             .q_out = fakeFacts(&.{ 256, 1024, k }, .int8, 3, 0),
         });
         try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT4V2_UNPACK_CONTRACT, .metal, &f_ok, .{ .format = fmt, .total_rows = rows, .k_dim = k }));
-        const v_ok = try validateHint4v2UnpackDimsImpl(&f_ok, .{ .format = fmt, .total_rows = rows, .k_dim = k }, false);
+        const v_ok = try validateHint4v2UnpackDimsImpl(&f_ok, .{ .format = fmt, .total_rows = rows, .k_dim = k }, false, UNPACK_CHUNKS16_PER_TG);
         try std.testing.expectEqual(@as(u32, 4096), v_ok.dims.total_blocks);
         try std.testing.expectEqual(@as(u64, rows) * w_cols, v_ok.elems.get(.w_pack));
         var bad_w8 = f_ok;
         bad_w8.set(.w_pack, fakeFacts(&.{ 256, 1024, w_cols }, .uint8, 1, 8));
-        try std.testing.expectError(error.InvalidShape, validateHint4v2UnpackDimsImpl(&bad_w8, .{ .format = fmt, .total_rows = rows, .k_dim = k }, false));
+        try std.testing.expectError(error.InvalidShape, validateHint4v2UnpackDimsImpl(&bad_w8, .{ .format = fmt, .total_rows = rows, .k_dim = k }, false, UNPACK_CHUNKS16_PER_TG));
         var bad_w_width = f_ok;
         bad_w_width.set(.w_pack, fakeFacts(&.{ 256, 1024, k / 2 }, .uint8, 1, 0));
-        try std.testing.expectError(error.InvalidShape, validateHint4v2UnpackDimsImpl(&bad_w_width, .{ .format = fmt, .total_rows = rows, .k_dim = k }, false));
+        try std.testing.expectError(error.InvalidShape, validateHint4v2UnpackDimsImpl(&bad_w_width, .{ .format = fmt, .total_rows = rows, .k_dim = k }, false, UNPACK_CHUNKS16_PER_TG));
         var bad_m8 = f_ok;
         bad_m8.set(.m_scales, fakeFacts(&.{ 256, 1024, k / 16 }, .uint8, 2, 8));
-        try std.testing.expectError(error.InvalidShape, validateHint4v2UnpackDimsImpl(&bad_m8, .{ .format = fmt, .total_rows = rows, .k_dim = k }, false));
+        try std.testing.expectError(error.InvalidShape, validateHint4v2UnpackDimsImpl(&bad_m8, .{ .format = fmt, .total_rows = rows, .k_dim = k }, false, UNPACK_CHUNKS16_PER_TG));
     }
 
     // Rank-2 2D trunk layout: require row-major `m_scales = [N, K/16]` and refuse transposed `[K/16, N]` (`N != K/16`).
@@ -529,38 +587,45 @@ test "hint4v2_unpack: s16d16 contract accepts valid shapes and refuses mismatche
             .m_scales = fakeFacts(&.{ trunk_n, fmt.msLastDim(trunk_k) }, .uint8, 2, 0),
             .q_out = fakeFacts(&.{ trunk_n, trunk_k }, .int8, 3, 0),
         });
-        _ = try validateHint4v2UnpackDimsImpl(&f2d_ok, .{ .format = fmt, .total_rows = trunk_n, .k_dim = trunk_k }, false);
+        _ = try validateHint4v2UnpackDimsImpl(&f2d_ok, .{ .format = fmt, .total_rows = trunk_n, .k_dim = trunk_k }, false, UNPACK_CHUNKS16_PER_TG);
         var f2d_bad_ms = f2d_ok;
         f2d_bad_ms.set(.m_scales, fakeFacts(&.{ fmt.msLastDim(trunk_k), trunk_n }, .uint8, 2, 0));
-        try std.testing.expectError(error.InvalidShape, validateHint4v2UnpackDimsImpl(&f2d_bad_ms, .{ .format = fmt, .total_rows = trunk_n, .k_dim = trunk_k }, false));
+        try std.testing.expectError(error.InvalidShape, validateHint4v2UnpackDimsImpl(&f2d_bad_ms, .{ .format = fmt, .total_rows = trunk_n, .k_dim = trunk_k }, false, UNPACK_CHUNKS16_PER_TG));
     }
 
     // Rank-2 trunk unpack contract (`HINT_TRUNK_UNPACK_CONTRACT`): accepts all served trunk shapes
-    // across HINT4/5/6v2, refuses rank-3 experts, transposed `[K/16, N]`, `.hint4l`, and 8B misalignment.
-    const trunk_shapes = [_][2]usize{
-        .{ 12288, 2048 }, // in_proj_qkvz
-        .{ 9856, 2048 }, // joined_qkvi
-        .{ 10240, 2048 }, // ple.joined_kv
-        .{ 2048, 4096 }, // out_proj / o_proj
-        .{ 256, 8192 }, // hc.down
-        .{ 8192, 256 }, // hc.up
-        .{ 1024, 2048 }, // shared_gate_up
-        .{ 2048, 512 }, // shared_down
+    // across HINT4/5/6v2, selects c8 (4x TGs) when c32 < 80 TGs, refuses rank-3 / transposed / hint4l.
+    const TrunkShapeCase = struct { n: usize, k: usize, want_small: bool, want_tgs: u32 };
+    const trunk_shapes = [_]TrunkShapeCase{
+        .{ .n = 12288, .k = 2048, .want_small = false, .want_tgs = 192 }, // in_proj_qkvz
+        .{ .n = 9856, .k = 2048, .want_small = false, .want_tgs = 154 }, // joined_qkvi
+        .{ .n = 10240, .k = 2048, .want_small = false, .want_tgs = 160 }, // ple.joined_kv
+        .{ .n = 2048, .k = 4096, .want_small = true, .want_tgs = 256 }, // out_proj / o_proj (64 -> 256)
+        .{ .n = 256, .k = 8192, .want_small = true, .want_tgs = 64 }, // hc.down (16 -> 64)
+        .{ .n = 8192, .k = 256, .want_small = true, .want_tgs = 64 }, // hc.up (16 -> 64)
+        .{ .n = 1024, .k = 2048, .want_small = true, .want_tgs = 64 }, // shared_gate_up (16 -> 64)
+        .{ .n = 2048, .k = 512, .want_small = true, .want_tgs = 32 }, // shared_down (8 -> 32)
+        .{ .n = 259, .k = 512, .want_small = true, .want_tgs = 5 }, // odd partial tail (8288 / 2048 = 5)
     };
     for ([_]HintPromptFormat{ .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
         for (trunk_shapes) |sh| {
-            const n = sh[0];
-            const kd = sh[1];
+            const n = sh.n;
+            const kd = sh.k;
+            try std.testing.expectEqual(sh.want_small, useSmallTrunkUnpack(@intCast(n), @intCast(kd)));
+            const picked = try hintTrunkUnpackBundleFor(fmt, @intCast(n), @intCast(kd));
+            const exp_b = if (sh.want_small) try hint4v2UnpackC8Bundle(fmt) else try hint4v2UnpackBundle(fmt);
+            try std.testing.expectEqualStrings(exp_b.fn_name_z, picked.fn_name_z);
             const f_tr = op_contract.Facts(Hint4v2UnpackArg).init(.{
                 .w_pack = fakeFacts(&.{ n, fmt.weightBytesPerRow(@intCast(kd)) }, .uint8, 1, 0),
                 .m_scales = fakeFacts(&.{ n, fmt.msLastDim(@intCast(kd)) }, .uint8, 2, 0),
                 .q_out = fakeFacts(&.{ n, kd }, .int8, 3, 0),
             });
-            _ = try op_contract.validate(&HINT_TRUNK_UNPACK_CONTRACT, .metal, &f_tr, .{
+            const v_tr = try op_contract.validate(&HINT_TRUNK_UNPACK_CONTRACT, .metal, &f_tr, .{
                 .format = fmt,
                 .total_rows = @intCast(n),
                 .k_dim = @intCast(kd),
             });
+            try std.testing.expectEqual(sh.want_tgs, v_tr.dims.total_blocks);
         }
         // Rank-3 expert tensors are refused so trunk unpack cannot bypass served_expert_prompt.
         const f_3d = op_contract.Facts(Hint4v2UnpackArg).init(.{

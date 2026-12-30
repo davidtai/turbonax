@@ -1444,12 +1444,16 @@ test "hint trunk decode parity: rank-2 encodeHintTrunkUnpack 0-ULP across HINT4/
     var arena = try ctx.createArena(64 * 1024 * 1024);
     defer arena.deinit();
 
-    const shapes = [_][2]u32{
-        .{ 12288, 2048 }, // in_proj_qkvz (max single trunk tensor = 24 MiB)
-        .{ 9856, 2048 }, // joined_qkvi
-        .{ 8192, 256 }, // hc.up (standard non-JHS)
-        .{ 2048, 512 }, // shared_down
-        .{ 259, 512 }, // odd partial last threadgroup (8288 chunks = 1 full 8192-chunk TG + 96-chunk tail)
+    const TrunkShape = struct { n: u32, k: u32, want_tgs: u32, want_c8: bool };
+    const shapes = [_]TrunkShape{
+        .{ .n = 12288, .k = 2048, .want_tgs = 192, .want_c8 = false }, // in_proj_qkvz (24 MiB, c32)
+        .{ .n = 9856, .k = 2048, .want_tgs = 154, .want_c8 = false }, // joined_qkvi (c32)
+        .{ .n = 2048, .k = 4096, .want_tgs = 256, .want_c8 = true }, // out_proj / o_proj (c8: 64 -> 256 TGs)
+        .{ .n = 256, .k = 8192, .want_tgs = 64, .want_c8 = true }, // hc.down (c8: 16 -> 64 TGs)
+        .{ .n = 8192, .k = 256, .want_tgs = 64, .want_c8 = true }, // hc.up (c8: 16 -> 64 TGs)
+        .{ .n = 1024, .k = 2048, .want_tgs = 64, .want_c8 = true }, // shared_gate_up (c8: 16 -> 64 TGs)
+        .{ .n = 2048, .k = 512, .want_tgs = 32, .want_c8 = true }, // shared_down (c8: 8 -> 32 TGs)
+        .{ .n = 259, .k = 512, .want_tgs = 5, .want_c8 = true }, // odd partial tail (8288 chunks = 4 full c8 TGs + 96-chunk tail)
     };
 
     for ([_]HintPromptFormat{ .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }, 0..) |fmt, fi| {
@@ -1458,8 +1462,8 @@ test "hint trunk decode parity: rank-2 encodeHintTrunkUnpack 0-ULP across HINT4/
 
         for (shapes, 0..) |sh, si| {
             try arena.reset();
-            const n: u32 = sh[0];
-            const k: u32 = sh[1];
+            const n: u32 = sh.n;
+            const k: u32 = sh.k;
             const w_cols: u32 = fmt.weightBytesPerRow(k);
             const ms_cols: u32 = fmt.msLastDim(k);
 
@@ -1474,7 +1478,7 @@ test "hint trunk decode parity: rank-2 encodeHintTrunkUnpack 0-ULP across HINT4/
 
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            _ = try nax_int8.encodeHintTrunkUnpack(ctx.dev, &ctx.pipelines, &enc, .{
+            const res = try nax_int8.encodeHintTrunkUnpack(ctx.dev, &ctx.pipelines, &enc, .{
                 .format = fmt,
                 .w_pack = t_w,
                 .m_scales = t_ms,
@@ -1485,6 +1489,8 @@ test "hint trunk decode parity: rank-2 encodeHintTrunkUnpack 0-ULP across HINT4/
             enc.end();
             _ = try cb.commitAndWait();
 
+            try std.testing.expectEqual(sh.want_tgs, res.grid[0]);
+            try std.testing.expectEqual(sh.want_c8, std.mem.endsWith(u8, res.graph_name, "_c8_i8"));
             try std.testing.expectEqualSlices(i8, ref_i8, t_out.hostSlice(i8).?);
         }
         try std.testing.expectEqual(compiles_after_prewarm, ctx.dev.runtimeCompileCount());

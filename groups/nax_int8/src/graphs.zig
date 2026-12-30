@@ -5021,6 +5021,21 @@ pub const graph_nax_int8_hint6v2_s16d16_unpack_g16_i8 = makeHint4v2UnpackGraph(
     "Hint6v2S16D16UnpackLoader",
     VT_U8,
 );
+pub const graph_nax_int8_hint4v2_s16d16_unpack_g16_c8_i8 = makeHint4v2UnpackGraph(
+    "nax_int8_hint4v2_s16d16_unpack_g16_c8_i8",
+    "Hint4v2S16D16UnpackC8Loader",
+    VT_U8,
+);
+pub const graph_nax_int8_hint5v2_s16d16_unpack_g16_c8_i8 = makeHint4v2UnpackGraph(
+    "nax_int8_hint5v2_s16d16_unpack_g16_c8_i8",
+    "Hint5v2S16D16UnpackC8Loader",
+    VT_U8,
+);
+pub const graph_nax_int8_hint6v2_s16d16_unpack_g16_c8_i8 = makeHint4v2UnpackGraph(
+    "nax_int8_hint6v2_s16d16_unpack_g16_c8_i8",
+    "Hint6v2S16D16UnpackC8Loader",
+    VT_U8,
+);
 
 pub const Hint4v2UnpackParams = params.HostParamsType(graph_nax_int8_hint4v2_s16d16_unpack_g16_i8.single);
 
@@ -5097,6 +5112,9 @@ const EXTRA_GRAPHS = [_]ExtraGraphSpec{
     .{ .graph = graph_nax_int8_hint4v2_s16d16_unpack_g16_i8 },
     .{ .graph = graph_nax_int8_hint5v2_s16d16_unpack_g16_i8 },
     .{ .graph = graph_nax_int8_hint6v2_s16d16_unpack_g16_i8 },
+    .{ .graph = graph_nax_int8_hint4v2_s16d16_unpack_g16_c8_i8, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_hint5v2_s16d16_unpack_g16_c8_i8, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_hint6v2_s16d16_unpack_g16_c8_i8, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512, .served_base_name = "hint8_moe_dense_stage1_swiglu_quant_b256" },
     .{ .graph = graph_nax_int8_hint8_to_q2_g64, .served_base_name = "tnx_hint8_to_q2_g64" },
     .{ .graph = graph_nax_int8_q2_g64_nax_smallm_lse0_f16, .served_base_name = "tnx_q2_g64_nax_smallm_lse0_k10" },
@@ -5349,7 +5367,10 @@ comptime {
             @sizeOf(f5b_graphs.F5bSoftcapParams)
         else if (std.mem.eql(u8, rid, "nax_int8_hint4v2_s16d16_unpack_g16_i8") or
             std.mem.eql(u8, rid, "nax_int8_hint5v2_s16d16_unpack_g16_i8") or
-            std.mem.eql(u8, rid, "nax_int8_hint6v2_s16d16_unpack_g16_i8"))
+            std.mem.eql(u8, rid, "nax_int8_hint6v2_s16d16_unpack_g16_i8") or
+            std.mem.eql(u8, rid, "nax_int8_hint4v2_s16d16_unpack_g16_c8_i8") or
+            std.mem.eql(u8, rid, "nax_int8_hint5v2_s16d16_unpack_g16_c8_i8") or
+            std.mem.eql(u8, rid, "nax_int8_hint6v2_s16d16_unpack_g16_c8_i8"))
             @sizeOf(Hint4v2UnpackParams)
         else if (std.mem.eql(u8, rid, "nax_int8_moe_coop_stage1_direct_b256_splitw_bf16"))
             @sizeOf(MoeCoopStage1SplitWParams)

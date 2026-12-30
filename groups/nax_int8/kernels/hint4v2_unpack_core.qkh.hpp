@@ -26,6 +26,7 @@ namespace qs_hooks {
 struct Hint4v2S16D16UnpackLoader {
     QS_STATIC_CONSTEXPR bool kMs8Bit = Hint4v2S16D16Params::kMs8Bit;
     QS_STATIC_CONSTEXPR qs_u32 kBits = 4u;
+    QS_STATIC_CONSTEXPR qs_u32 kChunksPerThread = 32u;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_u8 apply(QS_CONST_REF(CtxT) ctx) {
@@ -76,6 +77,7 @@ struct Hint5v2S16D16UnpackLoader {
     typedef Impl::Plane Plane;
     QS_STATIC_CONSTEXPR bool kMs8Bit = Impl::kMs8Bit;
     QS_STATIC_CONSTEXPR qs_u32 kBits = Impl::kBits;
+    QS_STATIC_CONSTEXPR qs_u32 kChunksPerThread = 32u;
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_u8 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
@@ -91,6 +93,64 @@ struct Hint6v2S16D16UnpackLoader {
     typedef Impl::Plane Plane;
     QS_STATIC_CONSTEXPR bool kMs8Bit = Impl::kMs8Bit;
     QS_STATIC_CONSTEXPR qs_u32 kBits = Impl::kBits;
+    QS_STATIC_CONSTEXPR qs_u32 kChunksPerThread = 32u;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_u8 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uchar loadMScaleU8(QS_CONST_REF(Bindings) b, size_t idx16) {
+        return Impl::loadMScaleU8(b, idx16);
+    }
+#endif
+};
+
+/// Small-N 2D trunk unpack loaders (`CHUNKS16_PER_THREAD = 8`, `2048` chunks/TG = `32 KiB` i8/TG):
+/// 4x more threadgroups for small trunk matrices (`out_proj`/`o_proj` 64->256, `hc`/`shared_gu`
+/// 16->64, `shared_dn` 8->32) without touching the 32-chunk expert unpack shaders' AIR.
+struct Hint4v2S16D16UnpackC8Loader {
+    typedef Hint4v2S16D16UnpackLoader Impl;
+    QS_STATIC_CONSTEXPR bool kMs8Bit = Impl::kMs8Bit;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = Impl::kBits;
+    QS_STATIC_CONSTEXPR qs_u32 kChunksPerThread = 8u;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_u8 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uint2 loadPack16(QS_CONST_REF(Bindings) b, size_t idx16) {
+        return Impl::loadPack16(b, idx16);
+    }
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uchar loadMScaleU8(QS_CONST_REF(Bindings) b, size_t idx16) {
+        return Impl::loadMScaleU8(b, idx16);
+    }
+    static QS_DEVICE QS_FORCEINLINE uint4 unpack16(uint2 pw, uint sel) {
+        return Impl::unpack16(pw, sel);
+    }
+#endif
+};
+
+struct Hint5v2S16D16UnpackC8Loader {
+    typedef HintV2PlaneUnpackLoader<5u> Impl;
+    typedef Impl::Plane Plane;
+    QS_STATIC_CONSTEXPR bool kMs8Bit = Impl::kMs8Bit;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = Impl::kBits;
+    QS_STATIC_CONSTEXPR qs_u32 kChunksPerThread = 8u;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_u8 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uchar loadMScaleU8(QS_CONST_REF(Bindings) b, size_t idx16) {
+        return Impl::loadMScaleU8(b, idx16);
+    }
+#endif
+};
+
+struct Hint6v2S16D16UnpackC8Loader {
+    typedef HintV2PlaneUnpackLoader<6u> Impl;
+    typedef Impl::Plane Plane;
+    QS_STATIC_CONSTEXPR bool kMs8Bit = Impl::kMs8Bit;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = Impl::kBits;
+    QS_STATIC_CONSTEXPR qs_u32 kChunksPerThread = 8u;
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_u8 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
@@ -137,7 +197,7 @@ struct Hint4v2UnpackG16Core {
         const uint lane = QS_HW_LANE_ID();
         const uint tid = QS_HW_WARP_ID() * 32u + lane;
         const size_t total_chunks16 = size_t(p.qs__op_total_rows) * (size_t(p.qs__op_k_dim) >> 4);
-        constexpr uint CHUNKS16_PER_THREAD = 32u;
+        constexpr uint CHUNKS16_PER_THREAD = Loader::kChunksPerThread;
         constexpr size_t CHUNKS16_PER_TG = 256u * CHUNKS16_PER_THREAD;
         const size_t total_blocks = (total_chunks16 + CHUNKS16_PER_TG - 1u) / CHUNKS16_PER_TG;
         const size_t grid_stride = (p.qs__op_grid_blocks > 0u) ? size_t(p.qs__op_grid_blocks) : total_blocks;

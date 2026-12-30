@@ -81,6 +81,9 @@ pub const prewarmHybridPrompt = hint4l_moe_hybrid.prewarmHybridPrompt;
 pub const coopPromptBundles = moe_coop_b256.coopPromptBundles;
 pub const prewarmCoopPrompt = moe_coop_b256.prewarmCoopPrompt;
 pub const hint4v2UnpackBundle = hint4v2_unpack.hint4v2UnpackBundle;
+pub const hint4v2UnpackC8Bundle = hint4v2_unpack.hint4v2UnpackC8Bundle;
+pub const useSmallTrunkUnpack = hint4v2_unpack.useSmallTrunkUnpack;
+pub const hintTrunkUnpackBundleFor = hint4v2_unpack.hintTrunkUnpackBundleFor;
 pub const prewarmHint4v2Unpack = hint4v2_unpack.prewarmHint4v2Unpack;
 pub const encodeHint4v2Unpack = hint4v2_unpack.encodeHint4v2Unpack;
 pub const encodeHint4v2UnpackWithPso = hint4v2_unpack.encodeHint4v2UnpackWithPso;
@@ -293,6 +296,7 @@ test "nax_int8: HINTv2 s16d16 exact spec hex literals, safe math mode, format fa
         for (hybridPromptBundles(tc.fmt)) |b| try checkBundle(b, tc.hook_tag, tc.param_spec, tc.kscale, tc.kshift);
         for (coopPromptBundles(tc.fmt)) |b| try checkBundle(b, tc.hook_tag, tc.param_spec, tc.kscale, tc.kshift);
         try checkBundle(try hint4v2UnpackBundle(tc.fmt), tc.hook_tag, tc.param_spec, tc.kscale, tc.kshift);
+        try checkBundle(try hint4v2UnpackC8Bundle(tc.fmt), tc.hook_tag, tc.param_spec, tc.kscale, tc.kshift);
 
         var unified_count: usize = 0;
         for (moeUnifiedAllServedBundles()) |b| {
