@@ -630,6 +630,80 @@ struct MoeHint4G16Decoder {
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename MsS1T>
+    static QS_DEVICE QS_FORCEINLINE void eval_hint4_chunk32(
+        const device bfloat* xp,
+        uint4 pwg,
+        uint4 pwu,
+        MsS1T msg_v,
+        MsS1T msu_v,
+        uint sub0,
+        uint sub1,
+        const threadgroup float* lut_tg,
+        thread float& dg_out,
+        thread float& du_out
+    ) {
+        float dg = 0.0f;
+        float du = 0.0f;
+        #pragma clang loop unroll(disable)
+        for (uint h = 0u; h < 2u; ++h) {
+            metal::float4 x0, x1, x2, x3;
+            ::qs_moeu_detail::CommonMath::load_x16_bf16(xp + (h << 4u), x0, x1, x2, x3);
+            const uint sub_h = (h == 0u) ? sub0 : sub1;
+            #pragma clang loop unroll(disable)
+            for (uint gu = 0u; gu < 2u; ++gu) {
+                const uint4 pw4 = (gu == 0u) ? pwg : pwu;
+                const uint2 pw_h = (h == 0u) ? pw4.xy : pw4.zw;
+                const uint ms_raw = (gu == 0u) ? uint(msg_v) : uint(msu_v);
+                const uint ms_h = (h == 0u) ? (ms_raw & 0xFFu) : (ms_raw >> 8u);
+                const float d_h = LevelsT::dot16_s1(pw_h, ms_h, sub_h, lut_tg, x0, x1, x2, x3);
+                if (gu == 0u) dg = (h == 0u) ? d_h : (dg + d_h);
+                else du = (h == 0u) ? d_h : (du + d_h);
+            }
+        }
+        dg_out = dg;
+        du_out = du;
+    }
+
+    template <typename PlaneT, typename Pack32T, typename Sel32RowT>
+    static QS_DEVICE QS_FORCEINLINE void eval_plane_chunk32(
+        const device bfloat* xp,
+        Pack32T pwg,
+        Pack32T pwu,
+        Sel32RowT msg_v,
+        Sel32RowT msu_v,
+        uint sub0,
+        uint sub1,
+        const threadgroup float* lut_tg,
+        thread float& dg_out,
+        thread float& du_out
+    ) {
+        const auto msg_w = PlaneT::widen_sel32_row(msg_v);
+        const auto msu_w = PlaneT::widen_sel32_row(msu_v);
+        float dg = 0.0f;
+        float du = 0.0f;
+        #pragma clang loop unroll(disable)
+        for (uint h = 0u; h < 2u; ++h) {
+            metal::float4 x0, x1, x2, x3;
+            ::qs_moeu_detail::CommonMath::load_x16_bf16(xp + (h << 4u), x0, x1, x2, x3);
+            const uint sub_h = (h == 0u) ? sub0 : sub1;
+            #pragma clang loop unroll(disable)
+            for (uint gu = 0u; gu < 2u; ++gu) {
+                const typename PlaneT::Pack16 pw_h = (gu == 0u)
+                    ? ((h == 0u) ? PlaneT::sub0_of(pwg) : PlaneT::sub1_of(pwg))
+                    : ((h == 0u) ? PlaneT::sub0_of(pwu) : PlaneT::sub1_of(pwu));
+                const typename PlaneT::Sel16 sel_h = (gu == 0u)
+                    ? ((h == 0u) ? PlaneT::sel0_wide(msg_w) : PlaneT::sel1_wide(msg_w))
+                    : ((h == 0u) ? PlaneT::sel0_wide(msu_w) : PlaneT::sel1_wide(msu_w));
+                const float d_h = LevelsT::dot16_s1(pw_h, sel_h, sub_h, lut_tg, x0, x1, x2, x3);
+                if (gu == 0u) dg = (h == 0u) ? d_h : (dg + d_h);
+                else du = (h == 0u) ? d_h : (du + d_h);
+            }
+        }
+        dg_out = dg;
+        du_out = du;
+    }
+
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void s1_gate_up_1tok(
         QS_CONST_REF(Bindings) b,
@@ -666,44 +740,79 @@ struct MoeHint4G16Decoder {
         const uint sub0 = chunk32 << 1u;
         const uint sub1 = sub0 + 1u;
 
-        if (LevelsT::kMs8Bit && no_prefetch) {
-            // Non-prefetch `g0 += 4` loop for `s16d16` verify (`M = 2..16`, `c4` TG=(32,4,1)):
-            // frees software-prefetch registers across K=2048 while preserving exact 0-ULP order.
-            float acc_g = 0.0f;
-            float acc_u = 0.0f;
-            for (uint g0 = 0u; g0 < nb; g0 += 4u) {
-                const uint g = g0 + blk4;
-                const uint w_off = (g0 << 7u) + w_lane_off;
-                const uint ms_off = (g << 3u) + chunk32;
-                const uint4 pwg_cur = *reinterpret_cast<const device uint4*>(wg_row + w_off);
-                const uint4 pwu_cur = *reinterpret_cast<const device uint4*>(wu_row + w_off);
-                const MsS1T msg_cur = msg[ms_off];
-                const MsS1T msu_cur = msu[ms_off];
-                const float wsg_cur = wsg[g];
-                const float wsu_cur = wsu[g];
+        if constexpr (LevelsT::kMs8Bit) {
+            if (no_prefetch) {
+                float acc_g = 0.0f;
+                float acc_u = 0.0f;
+                #pragma clang loop unroll(disable)
+                for (uint g0 = 0u; g0 < nb; g0 += 4u) {
+                    const uint g = g0 + blk4;
+                    const uint w_off = (g0 << 7u) + w_lane_off;
+                    const uint ms_off = (g << 3u) + chunk32;
+                    const uint4 pwg_cur = *reinterpret_cast<const device uint4*>(wg_row + w_off);
+                    const uint4 pwu_cur = *reinterpret_cast<const device uint4*>(wu_row + w_off);
+                    const MsS1T msg_cur = msg[ms_off];
+                    const MsS1T msu_cur = msu[ms_off];
+                    const float wsg_cur = wsg[g];
+                    const float wsu_cur = wsu[g];
+                    float dg, du;
+                    eval_hint4_chunk32(x_row + (g0 << 8u) + x_lane_off, pwg_cur, pwu_cur, msg_cur, msu_cur, sub0, sub1, lut_tg, dg, du);
+                    acc_g = metal::fma(dg, wsg_cur, acc_g);
+                    acc_u = metal::fma(du, wsu_cur, acc_u);
+                }
+                out_g = metal::simd_sum(acc_g);
+                out_u = metal::simd_sum(acc_u);
+            } else {
+                uint4 pwg_cur = *reinterpret_cast<const device uint4*>(wg_row + w_lane_off);
+                uint4 pwu_cur = *reinterpret_cast<const device uint4*>(wu_row + w_lane_off);
+                const uint ms_init = (blk4 << 3u) + chunk32;
+                MsS1T msg_cur = msg[ms_init];
+                MsS1T msu_cur = msu[ms_init];
+                float wsg_cur = wsg[blk4];
+                float wsu_cur = wsu[blk4];
 
-                const device bfloat* xp = x_row + (g0 << 8u) + x_lane_off;
-                metal::float4 x0, x1, x2, x3;
-                ::qs_moeu_detail::CommonMath::load_x16_bf16(xp, x0, x1, x2, x3);
-                const float dg0 = LevelsT::dot16_s1(pwg_cur.xy, uint(msg_cur & 0xFFu), sub0, lut_tg, x0, x1, x2, x3);
-                const float du0 = LevelsT::dot16_s1(pwu_cur.xy, uint(msu_cur & 0xFFu), sub0, lut_tg, x0, x1, x2, x3);
-
-                ::qs_moeu_detail::CommonMath::load_x16_bf16(xp + 16u, x0, x1, x2, x3);
-                const float dg1 = LevelsT::dot16_s1(pwg_cur.zw, uint(msg_cur >> 8u), sub1, lut_tg, x0, x1, x2, x3);
-                const float du1 = LevelsT::dot16_s1(pwu_cur.zw, uint(msu_cur >> 8u), sub1, lut_tg, x0, x1, x2, x3);
-
-                acc_g = metal::fma(dg0 + dg1, wsg_cur, acc_g);
-                acc_u = metal::fma(du0 + du1, wsu_cur, acc_u);
+                float acc_g = 0.0f;
+                float acc_u = 0.0f;
+                #pragma clang loop unroll(disable)
+                for (uint g0 = 0u; g0 < nb; g0 += 4u) {
+                    uint4 pwg_nxt = uint4(0u);
+                    uint4 pwu_nxt = uint4(0u);
+                    MsS1T msg_nxt = MsS1T(0);
+                    MsS1T msu_nxt = MsS1T(0);
+                    float wsg_nxt = 0.0f;
+                    float wsu_nxt = 0.0f;
+                    const uint g0_nxt = g0 + 4u;
+                    if (g0_nxt < nb) {
+                        const uint g_nxt = g0_nxt + blk4;
+                        const uint w_nxt = (g0_nxt << 7u) + w_lane_off;
+                        const uint ms_nxt = (g_nxt << 3u) + chunk32;
+                        pwg_nxt = *reinterpret_cast<const device uint4*>(wg_row + w_nxt);
+                        pwu_nxt = *reinterpret_cast<const device uint4*>(wu_row + w_nxt);
+                        msg_nxt = msg[ms_nxt];
+                        msu_nxt = msu[ms_nxt];
+                        wsg_nxt = wsg[g_nxt];
+                        wsu_nxt = wsu[g_nxt];
+                    }
+                    float dg, du;
+                    eval_hint4_chunk32(x_row + (g0 << 8u) + x_lane_off, pwg_cur, pwu_cur, msg_cur, msu_cur, sub0, sub1, lut_tg, dg, du);
+                    acc_g = metal::fma(dg, wsg_cur, acc_g);
+                    acc_u = metal::fma(du, wsu_cur, acc_u);
+                    pwg_cur = pwg_nxt;
+                    pwu_cur = pwu_nxt;
+                    msg_cur = msg_nxt;
+                    msu_cur = msu_nxt;
+                    wsg_cur = wsg_nxt;
+                    wsu_cur = wsu_nxt;
+                }
+                out_g = metal::simd_sum(acc_g);
+                out_u = metal::simd_sum(acc_u);
             }
-            out_g = metal::simd_sum(acc_g);
-            out_u = metal::simd_sum(acc_u);
         } else {
-            // Exact software double-buffered prefetch matching `Hint4lMoeDecodeS1SharedFastCore`.
+            // Exact software double-buffered prefetch for HINT4L (`!kMs8Bit`).
             uint4 pwg_cur = *reinterpret_cast<const device uint4*>(wg_row + w_lane_off);
             uint4 pwu_cur = *reinterpret_cast<const device uint4*>(wu_row + w_lane_off);
-            const uint ms_init = LevelsT::kMs8Bit ? ((blk4 << 3u) + chunk32) : blk4;
-            MsS1T msg_cur = msg[ms_init];
-            MsS1T msu_cur = msu[ms_init];
+            MsS1T msg_cur = msg[blk4];
+            MsS1T msu_cur = msu[blk4];
             float wsg_cur = wsg[blk4];
             float wsu_cur = wsu[blk4];
 
@@ -720,11 +829,10 @@ struct MoeHint4G16Decoder {
                 if (g0_nxt < nb) {
                     const uint g_nxt = g0_nxt + blk4;
                     const uint w_nxt = (g0_nxt << 7u) + w_lane_off;
-                    const uint ms_nxt = LevelsT::kMs8Bit ? ((g_nxt << 3u) + chunk32) : g_nxt;
                     pwg_nxt = *reinterpret_cast<const device uint4*>(wg_row + w_nxt);
                     pwu_nxt = *reinterpret_cast<const device uint4*>(wu_row + w_nxt);
-                    msg_nxt = msg[ms_nxt];
-                    msu_nxt = msu[ms_nxt];
+                    msg_nxt = msg[g_nxt];
+                    msu_nxt = msu[g_nxt];
                     wsg_nxt = wsg[g_nxt];
                     wsu_nxt = wsu[g_nxt];
                 }
@@ -732,24 +840,12 @@ struct MoeHint4G16Decoder {
                 const device bfloat* xp = x_row + (g0 << 8u) + x_lane_off;
                 metal::float4 x0, x1, x2, x3;
                 ::qs_moeu_detail::CommonMath::load_x16_bf16(xp, x0, x1, x2, x3);
-                float dg0, du0;
-                if constexpr (LevelsT::kMs8Bit) {
-                    dg0 = LevelsT::dot16_s1(pwg_cur.xy, uint(msg_cur & 0xFFu), sub0, lut_tg, x0, x1, x2, x3);
-                    du0 = LevelsT::dot16_s1(pwu_cur.xy, uint(msu_cur & 0xFFu), sub0, lut_tg, x0, x1, x2, x3);
-                } else {
-                    dg0 = LevelsT::dot16_s1(pwg_cur.xy, msg_cur, sub0, lut_tg, x0, x1, x2, x3);
-                    du0 = LevelsT::dot16_s1(pwu_cur.xy, msu_cur, sub0, lut_tg, x0, x1, x2, x3);
-                }
+                const float dg0 = LevelsT::dot16_s1(pwg_cur.xy, msg_cur, sub0, lut_tg, x0, x1, x2, x3);
+                const float du0 = LevelsT::dot16_s1(pwu_cur.xy, msu_cur, sub0, lut_tg, x0, x1, x2, x3);
 
                 ::qs_moeu_detail::CommonMath::load_x16_bf16(xp + 16u, x0, x1, x2, x3);
-                float dg1, du1;
-                if constexpr (LevelsT::kMs8Bit) {
-                    dg1 = LevelsT::dot16_s1(pwg_cur.zw, uint(msg_cur >> 8u), sub1, lut_tg, x0, x1, x2, x3);
-                    du1 = LevelsT::dot16_s1(pwu_cur.zw, uint(msu_cur >> 8u), sub1, lut_tg, x0, x1, x2, x3);
-                } else {
-                    dg1 = LevelsT::dot16_s1(pwg_cur.zw, msg_cur, sub1, lut_tg, x0, x1, x2, x3);
-                    du1 = LevelsT::dot16_s1(pwu_cur.zw, msu_cur, sub1, lut_tg, x0, x1, x2, x3);
-                }
+                const float dg1 = LevelsT::dot16_s1(pwg_cur.zw, msg_cur, sub1, lut_tg, x0, x1, x2, x3);
+                const float du1 = LevelsT::dot16_s1(pwu_cur.zw, msu_cur, sub1, lut_tg, x0, x1, x2, x3);
 
                 acc_g = metal::fma(dg0 + dg1, wsg_cur, acc_g);
                 acc_u = metal::fma(du0 + du1, wsu_cur, acc_u);
@@ -792,6 +888,7 @@ struct MoeHint4G16Decoder {
             if (no_prefetch) {
                 float acc_g = 0.0f;
                 float acc_u = 0.0f;
+                #pragma clang loop unroll(disable)
                 for (uint g0 = 0u; g0 < nb; g0 += 4u) {
                     const uint g = g0 + blk4;
                     const typename Plane::Sel32Idx ms_off = Plane::make_sel32_idx(g, chunk32);
@@ -801,21 +898,10 @@ struct MoeHint4G16Decoder {
                     const Sel32Row msu_cur = Plane::load_sel32_row(msu_row, ms_off);
                     const float wsg_cur = wsg[g];
                     const float wsu_cur = wsu[g];
-
-                    const device bfloat* xp = x_row + (g0 << 8u) + x_lane_off;
-                    metal::float4 x0, x1, x2, x3;
-                    ::qs_moeu_detail::CommonMath::load_x16_bf16(xp, x0, x1, x2, x3);
-                    const auto msg_w = Plane::widen_sel32_row(msg_cur);
-                    const float dg0 = LevelsT::dot16_s1(Plane::sub0_of(pwg_cur), Plane::sel0_wide(msg_w), sub0, lut_tg, x0, x1, x2, x3);
-                    const auto msu_w = Plane::widen_sel32_row(msu_cur);
-                    const float du0 = LevelsT::dot16_s1(Plane::sub0_of(pwu_cur), Plane::sel0_wide(msu_w), sub0, lut_tg, x0, x1, x2, x3);
-
-                    ::qs_moeu_detail::CommonMath::load_x16_bf16(xp + 16u, x0, x1, x2, x3);
-                    const float dg1 = LevelsT::dot16_s1(Plane::sub1_of(pwg_cur), Plane::sel1_wide(msg_w), sub1, lut_tg, x0, x1, x2, x3);
-                    const float du1 = LevelsT::dot16_s1(Plane::sub1_of(pwu_cur), Plane::sel1_wide(msu_w), sub1, lut_tg, x0, x1, x2, x3);
-
-                    acc_g = metal::fma(dg0 + dg1, wsg_cur, acc_g);
-                    acc_u = metal::fma(du0 + du1, wsu_cur, acc_u);
+                    float dg, du;
+                    eval_plane_chunk32<Plane>(x_row + (g0 << 8u) + x_lane_off, pwg_cur, pwu_cur, msg_cur, msu_cur, sub0, sub1, lut_tg, dg, du);
+                    acc_g = metal::fma(dg, wsg_cur, acc_g);
+                    acc_u = metal::fma(du, wsu_cur, acc_u);
                 }
                 out_g = metal::simd_sum(acc_g);
                 out_u = metal::simd_sum(acc_u);
@@ -830,6 +916,7 @@ struct MoeHint4G16Decoder {
 
                 float acc_g = 0.0f;
                 float acc_u = 0.0f;
+                #pragma clang loop unroll(disable)
                 for (uint g0 = 0u; g0 < nb; g0 += 4u) {
                     Pack32 pwg_nxt = Plane::zero32();
                     Pack32 pwu_nxt = Plane::zero32();
@@ -848,22 +935,10 @@ struct MoeHint4G16Decoder {
                         wsg_nxt = wsg[g_nxt];
                         wsu_nxt = wsu[g_nxt];
                     }
-
-                    const device bfloat* xp = x_row + (g0 << 8u) + x_lane_off;
-                    metal::float4 x0, x1, x2, x3;
-                    ::qs_moeu_detail::CommonMath::load_x16_bf16(xp, x0, x1, x2, x3);
-                    const auto msg_w = Plane::widen_sel32_row(msg_cur);
-                    const float dg0 = LevelsT::dot16_s1(Plane::sub0_of(pwg_cur), Plane::sel0_wide(msg_w), sub0, lut_tg, x0, x1, x2, x3);
-                    const auto msu_w = Plane::widen_sel32_row(msu_cur);
-                    const float du0 = LevelsT::dot16_s1(Plane::sub0_of(pwu_cur), Plane::sel0_wide(msu_w), sub0, lut_tg, x0, x1, x2, x3);
-
-                    ::qs_moeu_detail::CommonMath::load_x16_bf16(xp + 16u, x0, x1, x2, x3);
-                    const float dg1 = LevelsT::dot16_s1(Plane::sub1_of(pwg_cur), Plane::sel1_wide(msg_w), sub1, lut_tg, x0, x1, x2, x3);
-                    const float du1 = LevelsT::dot16_s1(Plane::sub1_of(pwu_cur), Plane::sel1_wide(msu_w), sub1, lut_tg, x0, x1, x2, x3);
-
-                    acc_g = metal::fma(dg0 + dg1, wsg_cur, acc_g);
-                    acc_u = metal::fma(du0 + du1, wsu_cur, acc_u);
-
+                    float dg, du;
+                    eval_plane_chunk32<Plane>(x_row + (g0 << 8u) + x_lane_off, pwg_cur, pwu_cur, msg_cur, msu_cur, sub0, sub1, lut_tg, dg, du);
+                    acc_g = metal::fma(dg, wsg_cur, acc_g);
+                    acc_u = metal::fma(du, wsu_cur, acc_u);
                     pwg_cur = pwg_nxt;
                     pwu_cur = pwu_nxt;
                     msg_cur = msg_nxt;
@@ -1258,6 +1333,7 @@ struct MoeHint4lSharedI8Decoder {
 
         float acc_g = 0.0f;
         float acc_u = 0.0f;
+        #pragma clang loop unroll(disable)
         for (uint g = half_sg; g < nb; g += 2u) {
             uint4 wqg_nxt = uint4(0u);
             uint4 wqu_nxt = uint4(0u);
@@ -1276,21 +1352,22 @@ struct MoeHint4lSharedI8Decoder {
             const uint k0 = (g << 8u) + (sub << 4u);
             const device uint4* xu = reinterpret_cast<const device uint4*>(x_row + k0);
             const uint4 u0 = xu[0];
+            const uint4 u1 = xu[1];
             const metal::float4 x0 = metal::float4(as_type<metal::vec<bfloat, 4>>(u0.xy));
             const metal::float4 x1 = metal::float4(as_type<metal::vec<bfloat, 4>>(u0.zw));
-            float dg = metal::dot(metal::float4(as_type<char4>(wqg_cur.x)), x0) +
-                       metal::dot(metal::float4(as_type<char4>(wqg_cur.y)), x1);
-            float du = metal::dot(metal::float4(as_type<char4>(wqu_cur.x)), x0) +
-                       metal::dot(metal::float4(as_type<char4>(wqu_cur.y)), x1);
-            const uint4 u1 = xu[1];
             const metal::float4 x2 = metal::float4(as_type<metal::vec<bfloat, 4>>(u1.xy));
             const metal::float4 x3 = metal::float4(as_type<metal::vec<bfloat, 4>>(u1.zw));
-            dg += metal::dot(metal::float4(as_type<char4>(wqg_cur.z)), x2) +
-                  metal::dot(metal::float4(as_type<char4>(wqg_cur.w)), x3);
-            du += metal::dot(metal::float4(as_type<char4>(wqu_cur.z)), x2) +
-                  metal::dot(metal::float4(as_type<char4>(wqu_cur.w)), x3);
-            acc_g = metal::fma(dg, wsg_cur, acc_g);
-            acc_u = metal::fma(du, wsu_cur, acc_u);
+
+            #pragma clang loop unroll(disable)
+            for (uint gu = 0u; gu < 2u; ++gu) {
+                const uint4 wq = (gu == 0u) ? wqg_cur : wqu_cur;
+                float d = metal::dot(metal::float4(as_type<char4>(wq.x)), x0) +
+                          metal::dot(metal::float4(as_type<char4>(wq.y)), x1);
+                d += metal::dot(metal::float4(as_type<char4>(wq.z)), x2) +
+                     metal::dot(metal::float4(as_type<char4>(wq.w)), x3);
+                if (gu == 0u) acc_g = metal::fma(d, wsg_cur, acc_g);
+                else acc_u = metal::fma(d, wsu_cur, acc_u);
+            }
 
             wqg_cur = wqg_nxt;
             wqu_cur = wqu_nxt;
@@ -1397,6 +1474,7 @@ struct MoeHintV2SharedDecoderBase {
 
         float acc_g = 0.0f;
         float acc_u = 0.0f;
+        #pragma clang loop unroll(disable)
         for (uint g = half_sg; g < nb; g += 2u) {
             typename Plane::Pack16 wg_nxt = Plane::zero16();
             typename Plane::Pack16 wu_nxt = Plane::zero16();
@@ -1425,16 +1503,17 @@ struct MoeHintV2SharedDecoderBase {
             const metal::float4 x2 = metal::float4(as_type<metal::vec<bfloat, 4>>(u1.xy));
             const metal::float4 x3 = metal::float4(as_type<metal::vec<bfloat, 4>>(u1.zw));
 
-            metal::float4 w0, w1, w2, w3;
-            Plane::decode16_canonical(wg_cur, msg_cur, w0, w1, w2, w3);
-            float dg = metal::dot(w0, x0) + metal::dot(w1, x1);
-            dg += metal::dot(w2, x2) + metal::dot(w3, x3);
-            acc_g = metal::fma(dg, wsg_cur, acc_g);
-
-            Plane::decode16_canonical(wu_cur, msu_cur, w0, w1, w2, w3);
-            float du = metal::dot(w0, x0) + metal::dot(w1, x1);
-            du += metal::dot(w2, x2) + metal::dot(w3, x3);
-            acc_u = metal::fma(du, wsu_cur, acc_u);
+            #pragma clang loop unroll(disable)
+            for (uint gu = 0u; gu < 2u; ++gu) {
+                const typename Plane::Pack16 pw = (gu == 0u) ? wg_cur : wu_cur;
+                const uchar ms_v = (gu == 0u) ? msg_cur : msu_cur;
+                metal::float4 w0, w1, w2, w3;
+                Plane::decode16_canonical(pw, ms_v, w0, w1, w2, w3);
+                float d = metal::dot(w0, x0) + metal::dot(w1, x1);
+                d += metal::dot(w2, x2) + metal::dot(w3, x3);
+                if (gu == 0u) acc_g = metal::fma(d, wsg_cur, acc_g);
+                else acc_u = metal::fma(d, wsu_cur, acc_u);
+            }
 
             wg_cur = wg_nxt;
             wu_cur = wu_nxt;

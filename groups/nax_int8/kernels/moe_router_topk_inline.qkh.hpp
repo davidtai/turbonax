@@ -113,67 +113,53 @@ struct RouterTopkInline {
         const metal::float4 v0 = load4_logits(logits_row, base0, e_dim);
         const metal::float4 v1 = load4_logits(logits_row, base1, e_dim);
 
-        const float mg0 = qs_simd_max_nan_f32(max4_nan(v0));
-        const float mg1 = qs_simd_max_nan_f32(max4_nan(v1));
-        const float smax = qs_max_nan_f32(mg0, mg1);
-
-        metal::float4 e0, e1;
-        float snorm = 0.0f;
         if constexpr (!kAscending) {
-            // Exact HINT8/HINT4L `MoeRouterSoftmaxCore` exp + sum tree (`VT=64, SIMDS=2`).
-            e0 = metal::float4(
-                metal::fast::exp(v0.x - smax),
-                metal::fast::exp(v0.y - smax),
-                metal::fast::exp(v0.z - smax),
-                metal::fast::exp(v0.w - smax));
-            float acc0 = 0.0f;
-            acc0 += e0.x;
-            acc0 += e0.y;
-            acc0 += e0.z;
-            acc0 += e0.w;
-            const float pg0 = metal::simd_sum(acc0);
-
-            e1 = metal::float4(
-                metal::fast::exp(v1.x - smax),
-                metal::fast::exp(v1.y - smax),
-                metal::fast::exp(v1.z - smax),
-                metal::fast::exp(v1.w - smax));
-            float acc1 = 0.0f;
-            acc1 += e1.x;
-            acc1 += e1.y;
-            acc1 += e1.z;
-            acc1 += e1.w;
-            const float pg1 = metal::simd_sum(acc1);
-
+            // Exact HINT8/HINT4L `MoeRouterSoftmaxCore` exp + sum tree (`VT=64, SIMDS=2`),
+            // compact rolled form (single unified Top-8 loop, 0-ULP identical).
+            const float smax = qs_simd_max_nan_f32(qs_max_nan_f32(max4_nan(v0), max4_nan(v1)));
+            metal::float4 e0 = metal::float4(0.0f), e1 = metal::float4(0.0f);
+            float pg0 = 0.0f, pg1 = 0.0f;
+            #pragma clang loop unroll(disable)
+            for (uint h = 0u; h < 2u; ++h) {
+                const metal::float4 vh = (h == 0u) ? v0 : v1;
+                const metal::float4 eh = metal::float4(
+                    metal::fast::exp(vh.x - smax),
+                    metal::fast::exp(vh.y - smax),
+                    metal::fast::exp(vh.z - smax),
+                    metal::fast::exp(vh.w - smax));
+                float acc_h = 0.0f;
+                acc_h += eh.x;
+                acc_h += eh.y;
+                acc_h += eh.z;
+                acc_h += eh.w;
+                const float pgh = metal::simd_sum(acc_h);
+                if (h == 0u) { e0 = eh; pg0 = pgh; } else { e1 = eh; pg1 = pgh; }
+            }
             const float lane_sum = (lane == 0u) ? pg0 : ((lane == 1u) ? pg1 : 0.0f);
-            snorm = 1.0f / metal::simd_sum(lane_sum);
-        } else {
-            // Exact oQ4e `MoeRouterTopkMlxCore` exp + sum tree.
-            e0 = metal::fast::exp(v0 - smax);
-            e1 = metal::fast::exp(v1 - smax);
-            const float pg0 = metal::simd_sum(((e0.x + e0.y) + e0.z) + e0.w);
-            const float pg1 = metal::simd_sum(((e1.x + e1.y) + e1.z) + e1.w);
-            snorm = 1.0f / (pg0 + pg1);
-        }
+            const float snorm = 1.0f / metal::simd_sum(lane_sum);
 
-        uint4 k0 = pack_keys4(e0 * snorm, base0, e_dim);
-        uint4 k1 = pack_keys4(e1 * snorm, base1, e_dim);
+            uint4 k0 = uint4(0u), k1 = uint4(0u);
+            #pragma clang loop unroll(disable)
+            for (uint h = 0u; h < 2u; ++h) {
+                const uint4 kh = pack_keys4(((h == 0u) ? e0 : e1) * snorm, (h == 0u) ? base0 : base1, e_dim);
+                if (h == 0u) k0 = kh; else k1 = kh;
+            }
 
-        if (write_out) {
-            // Single-writer simdgroup (`tile_x == 0 && slot == 0 && sgid == 0`):
-            // compute all 8 slots + exact BF16-rounded normalized scores and write global outputs.
+            const uint n_rounds = write_out ? NK : (slot + 1u);
             uint mykey = 0u;
-            for (uint r = 0u; r < NK; ++r) {
+            uint last_best = 0u;
+            #pragma clang loop unroll(disable)
+            for (uint r = 0u; r < n_rounds; ++r) {
                 const uint4 m = max_u4(k0, k1);
                 const uint best = simd_max_u32(qs_max_u32(qs_max_u32(m.x, m.y), qs_max_u32(m.z, m.w)));
                 k0 = metal::select(k0, uint4(0u), k0 == best);
                 k1 = metal::select(k1, uint4(0u), k1 == best);
-                const uint dst_lane = kAscending ? (NK - 1u - r) : r;
-                if (lane == dst_lane) mykey = best;
+                last_best = best;
+                if (write_out && lane == r) mykey = best;
             }
 
-            if constexpr (!kAscending) {
-                const bool fin_norm = qs_isfinite(snorm);
+            const bool fin_norm = qs_isfinite(snorm);
+            if (write_out) {
                 const uint myidx = fin_norm ? (mykey & 255u) : (e_dim - 1u);
                 float w = 0.0f;
                 if (lane < NK) {
@@ -185,6 +171,7 @@ struct RouterTopkInline {
                     }
                 }
                 float tot = 0.0f;
+                #pragma clang loop unroll(disable)
                 for (uint j = 0u; j < NK; ++j) {
                     tot = float(static_cast<bfloat>(metal::simd_shuffle(w, ushort(j)) + tot));
                 }
@@ -195,7 +182,33 @@ struct RouterTopkInline {
                     reinterpret_cast<device bfloat*>(b.qs__op_scores)[obase] = static_cast<bfloat>(w);
                 }
                 return metal::simd_shuffle(myidx, ushort(0));
-            } else {
+            }
+            return fin_norm ? (last_best & 255u) : (e_dim - 1u);
+        } else {
+            const float mg0 = qs_simd_max_nan_f32(max4_nan(v0));
+            const float mg1 = qs_simd_max_nan_f32(max4_nan(v1));
+            const float smax = qs_max_nan_f32(mg0, mg1);
+
+            // Exact oQ4e `MoeRouterTopkMlxCore` exp + sum tree (preserved byte-exact for oQ4e AIR pin).
+            const metal::float4 e0 = metal::fast::exp(v0 - smax);
+            const metal::float4 e1 = metal::fast::exp(v1 - smax);
+            const float pg0 = metal::simd_sum(((e0.x + e0.y) + e0.z) + e0.w);
+            const float pg1 = metal::simd_sum(((e1.x + e1.y) + e1.z) + e1.w);
+            const float snorm = 1.0f / (pg0 + pg1);
+
+            uint4 k0 = pack_keys4(e0 * snorm, base0, e_dim);
+            uint4 k1 = pack_keys4(e1 * snorm, base1, e_dim);
+
+            if (write_out) {
+                uint mykey = 0u;
+                for (uint r = 0u; r < NK; ++r) {
+                    const uint4 m = max_u4(k0, k1);
+                    const uint best = simd_max_u32(qs_max_u32(qs_max_u32(m.x, m.y), qs_max_u32(m.z, m.w)));
+                    k0 = metal::select(k0, uint4(0u), k0 == best);
+                    k1 = metal::select(k1, uint4(0u), k1 == best);
+                    const uint dst_lane = NK - 1u - r;
+                    if (lane == dst_lane) mykey = best;
+                }
                 const uint myidx = mykey & 255u;
                 const float prob = float(as_type<bfloat>(ushort((mykey >> 8u) - 1u)));
                 float total = 0.0f;
@@ -209,22 +222,16 @@ struct RouterTopkInline {
                 }
                 return metal::simd_shuffle(myidx, ushort(0));
             }
-        }
 
-        // Non-writer fast path (uniform across entire simdgroup):
-        // stop immediately once this TG's `slot` is selected and skip score normalization/stores.
-        const uint n_rounds = kAscending ? (NK - slot) : (slot + 1u);
-        uint last_best = 0u;
-        for (uint r = 0u; r < n_rounds; ++r) {
-            const uint4 m = max_u4(k0, k1);
-            const uint best = simd_max_u32(qs_max_u32(qs_max_u32(m.x, m.y), qs_max_u32(m.z, m.w)));
-            k0 = metal::select(k0, uint4(0u), k0 == best);
-            k1 = metal::select(k1, uint4(0u), k1 == best);
-            last_best = best;
-        }
-        if constexpr (!kAscending) {
-            return qs_isfinite(snorm) ? (last_best & 255u) : (e_dim - 1u);
-        } else {
+            const uint n_rounds = NK - slot;
+            uint last_best = 0u;
+            for (uint r = 0u; r < n_rounds; ++r) {
+                const uint4 m = max_u4(k0, k1);
+                const uint best = simd_max_u32(qs_max_u32(qs_max_u32(m.x, m.y), qs_max_u32(m.z, m.w)));
+                k0 = metal::select(k0, uint4(0u), k0 == best);
+                k1 = metal::select(k1, uint4(0u), k1 == best);
+                last_best = best;
+            }
             return last_best & 255u;
         }
     }
