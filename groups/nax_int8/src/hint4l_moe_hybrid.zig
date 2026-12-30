@@ -488,6 +488,18 @@ pub fn hotS2Bundle(fmt: HintPromptFormat) qs.KernelBundle {
     };
 }
 
+/// The kernel names of one hybrid stage for every format, taken from the switch that picks the
+/// bundle, so a contract cannot miss the kernel of a format that the switch knows.
+fn stageKernelNames(comptime bundleOf: fn (HintPromptFormat) qs.KernelBundle) []const [:0]const u8 {
+    const names = comptime blk: {
+        const fmts = std.enums.values(HintPromptFormat);
+        var out: [fmts.len][:0]const u8 = undefined;
+        for (fmts, &out) |fmt, *name| name.* = bundleOf(fmt).fn_name_z;
+        break :blk out;
+    };
+    return &names;
+}
+
 /// All 4 hybrid prompt bundles (`ColdS1`, `HotS1`, `ColdS2`, `HotS2`) for one format.
 pub fn hybridPromptBundles(fmt: HintPromptFormat) [4]qs.KernelBundle {
     return .{
@@ -689,13 +701,7 @@ pub const HINT4L_COLD_S1_CONTRACT: op_contract.OpContract(Hint4lColdS1Arg, dispa
         .hot_meta = roArg(op_contract.Rank.exact(1), DT_U32),
         .y = woArg(op_contract.Rank.exact(2), DT_BF16),
     }),
-    .kernels = .init(.{ .metal = &.{
-        COLD_S1_BUNDLE.fn_name_z,
-        COLD_S1_S16D16_BUNDLE.fn_name_z,
-        COLD_S1_HINT5_S16D16_BUNDLE.fn_name_z,
-        COLD_S1_HINT6_S16D16_BUNDLE.fn_name_z,
-        COLD_S1_HINT3_S16D16_BUNDLE.fn_name_z,
-    } }),
+    .kernels = .init(.{ .metal = stageKernelNames(coldS1Bundle) }),
     .dims = validateHint4lColdS1Dims,
 };
 
@@ -874,13 +880,7 @@ pub const HINT4L_HOT_S1_CONTRACT: op_contract.OpContract(Hint4lHotS1Arg, dispatc
         .sorted_pair = roArg(op_contract.Rank.exact(1), DT_U32),
         .y = woArg(op_contract.Rank.exact(2), DT_BF16),
     }),
-    .kernels = .init(.{ .metal = &.{
-        HOT_S1_BUNDLE.fn_name_z,
-        HOT_S1_S16D16_BUNDLE.fn_name_z,
-        HOT_S1_HINT5_S16D16_BUNDLE.fn_name_z,
-        HOT_S1_HINT6_S16D16_BUNDLE.fn_name_z,
-        HOT_S1_HINT3_S16D16_BUNDLE.fn_name_z,
-    } }),
+    .kernels = .init(.{ .metal = stageKernelNames(hotS1Bundle) }),
     .dims = validateHint4lHotS1Dims,
 };
 
@@ -1070,13 +1070,7 @@ pub const HINT4L_COLD_S2_CONTRACT: op_contract.OpContract(Hint4lColdS2Arg, dispa
         .hot_meta = roArg(op_contract.Rank.exact(1), DT_U32),
         .y = woArg(op_contract.Rank.exact(2), DT_BF16),
     }),
-    .kernels = .init(.{ .metal = &.{
-        COLD_S2_BUNDLE.fn_name_z,
-        COLD_S2_S16D16_BUNDLE.fn_name_z,
-        COLD_S2_HINT5_S16D16_BUNDLE.fn_name_z,
-        COLD_S2_HINT6_S16D16_BUNDLE.fn_name_z,
-        COLD_S2_HINT3_S16D16_BUNDLE.fn_name_z,
-    } }),
+    .kernels = .init(.{ .metal = stageKernelNames(coldS2Bundle) }),
     .dims = validateHint4lColdS2Dims,
 };
 
@@ -1263,13 +1257,7 @@ pub const HINT4L_HOT_S2_CONTRACT: op_contract.OpContract(Hint4lHotS2Arg, dispatc
         .scores = roArg(op_contract.Rank.range(1, 2), DT_BF16),
         .y = woArg(op_contract.Rank.exact(2), DT_BF16),
     }),
-    .kernels = .init(.{ .metal = &.{
-        HOT_S2_BUNDLE.fn_name_z,
-        HOT_S2_S16D16_BUNDLE.fn_name_z,
-        HOT_S2_HINT5_S16D16_BUNDLE.fn_name_z,
-        HOT_S2_HINT6_S16D16_BUNDLE.fn_name_z,
-        HOT_S2_HINT3_S16D16_BUNDLE.fn_name_z,
-    } }),
+    .kernels = .init(.{ .metal = stageKernelNames(hotS2Bundle) }),
     .dims = validateHint4lHotS2Dims,
 };
 
@@ -1348,6 +1336,28 @@ fn fakeFacts(shape: []const i32, dtype: op_contract.DType, buf_id: usize, byte_o
     var f = dispatch.makeFakeFacts(dims_buf[0..shape.len], dtype, buf_id);
     f.byte_offset = byte_offset;
     return f;
+}
+
+test "nax_int8/hint4l_moe_hybrid: each contract accepts the kernel its bundle switch picks, for every format" {
+    const lists = [4][]const [:0]const u8{
+        HINT4L_COLD_S1_CONTRACT.kernels.get(.metal),
+        HINT4L_HOT_S1_CONTRACT.kernels.get(.metal),
+        HINT4L_COLD_S2_CONTRACT.kernels.get(.metal),
+        HINT4L_HOT_S2_CONTRACT.kernels.get(.metal),
+    };
+    var missing: usize = 0;
+    for (std.enums.values(HintPromptFormat)) |fmt| {
+        for (hybridPromptBundles(fmt), lists) |bundle, list| {
+            const listed = for (list) |name| {
+                if (std.mem.eql(u8, name, bundle.fn_name_z)) break true;
+            } else false;
+            if (!listed) {
+                std.debug.print("not in its contract: {s}\n", .{bundle.fn_name_z});
+                missing += 1;
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), missing);
 }
 
 test "nax_int8/hint4l_moe_hybrid: Cold/Hot S1 & S2 contracts, boundaries, alignment, and aliasing" {

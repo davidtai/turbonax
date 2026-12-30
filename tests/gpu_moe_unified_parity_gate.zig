@@ -2566,56 +2566,7 @@ fn wholeStepTestArenaBytes(packs: []const moe_u.Pack, e_dim: usize, inter: usize
     return std.mem.alignForward(usize, total, 16 * 1024 * 1024);
 }
 
-fn fillCancelingSumHintPlane(comptime bits: u32, w_gu: []u8, w_dn: []u8, seed: u64) void {
-    const blk_bytes: usize = 128 + (bits - 4) * 32;
-    const hi_bytes: usize = blk_bytes - 128;
-    const hi_q: usize = hi_bytes / 4;
-    const hi_half: usize = hi_bytes / 2;
-    var st: u64 = seed;
-    for (0..E_TEST) |e| {
-        for (0..2) |half| {
-            for (0..256) |n| {
-                const idx0 = e * 2 * INTER + half * INTER + n;
-                const idx1 = e * 2 * INTER + half * INTER + 256 + n;
-                const row0 = idx0 * (NB_K * blk_bytes);
-                const row1 = idx1 * (NB_K * blk_bytes);
-                for (0..NB_K) |b| {
-                    const blk0 = row0 + b * blk_bytes;
-                    const blk1 = row1 + b * blk_bytes;
-                    for (0..32) |j| {
-                        const v: u8 = @truncate(splitmix64(&st));
-                        inline for (0..4) |q| {
-                            w_gu[blk0 + q * 32 + j] = v;
-                            w_gu[blk1 + q * 32 + j] = v;
-                        }
-                    }
-                    for (0..hi_q) |j| {
-                        const v: u8 = @truncate(splitmix64(&st));
-                        inline for (0..4) |q| {
-                            w_gu[blk0 + 128 + q * hi_q + j] = v;
-                            w_gu[blk1 + 128 + q * hi_q + j] = v;
-                        }
-                    }
-                }
-            }
-        }
-        for (0..H_DIM) |r| {
-            const row_base = (e * H_DIM + r) * (NB_I * blk_bytes);
-            for (0..128) |j| {
-                const v: u8 = @truncate(splitmix64(&st));
-                w_dn[row_base + j] = v;
-                w_dn[row_base + blk_bytes + j] = if (j < 64) v else @truncate(splitmix64(&st));
-            }
-            for (0..hi_bytes) |j| {
-                const v: u8 = @truncate(splitmix64(&st));
-                w_dn[row_base + 128 + j] = v;
-                w_dn[row_base + blk_bytes + 128 + j] = if (j < hi_half) v else @truncate(splitmix64(&st));
-            }
-        }
-    }
-}
-
-test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HINT4L, HINT4v2, HINT5v2, HINT6v2, oQ4e (N8)" {
+test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HINT4L, HINT3v2, HINT4v2,HINT5v2, HINT6v2, oQ4e (N8)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (!isNaxMetal(&ctx)) return error.SkipZigTest;
@@ -3474,8 +3425,8 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, HINT3v2, HI
         oq_g_b.hostSlice(u16).?,
     );
     fillCancelingSumHint4M8Ms(h4_m8_ms_gu.hostSlice(u8).?, h4_m8_ms_dn.hostSlice(u8).?);
-    fillCancelingSumHintPlane(5, h5_w_gu.hostSlice(u8).?, h5_w_dn.hostSlice(u8).?, 0xB451);
-    fillCancelingSumHintPlane(6, h6_w_gu.hostSlice(u8).?, h6_w_dn.hostSlice(u8).?, 0xB461);
+    fillCancelingSumCodes(.hint5v2_s16d16, h5_w_gu.hostSlice(u8).?, h5_w_dn.hostSlice(u8).?, 0xB451);
+    fillCancelingSumCodes(.hint6v2_s16d16, h6_w_gu.hostSlice(u8).?, h6_w_dn.hostSlice(u8).?, 0xB461);
     fillCancelingSumCodes(.hint3v2_s16d16, h3_w_gu.hostSlice(u8).?, h3_w_dn.hostSlice(u8).?, 0xB431);
 
     const x_one = try arena.allocTensor(&.{ 1, K_DIM }, .bfloat16);
