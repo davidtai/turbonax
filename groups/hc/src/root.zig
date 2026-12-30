@@ -72,6 +72,7 @@ pub const HcL1UnifiedSpec = hc_unified.HcL1UnifiedSpec;
 pub const encodeHcL2Unified = hc_unified.encodeHcL2Unified;
 pub const encodeHcL2UnifiedWithPso = hc_unified.encodeHcL2UnifiedWithPso;
 pub const prewarmHcL2UnifiedFc = hc_unified.prewarmHcL2UnifiedFc;
+pub const prewarmHcUnifiedAll = hc_unified.prewarmHcUnifiedAll;
 pub const HcL2UnifiedSpec = hc_unified.HcL2UnifiedSpec;
 pub const buildHcUnifiedRowsFnConstants = hc_unified.buildRowsFnConstants;
 pub const HcQuant = hc_unified.HcQuant;

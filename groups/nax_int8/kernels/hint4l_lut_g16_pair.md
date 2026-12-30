@@ -74,7 +74,7 @@ No caller outside tests in turbonax main 7ce97898 or qwen4 e7d3741f.
 - No test of the table alone. It is covered by the callers' gates in `tests/gpu_pkg_d_pack_plugin_rows_gate.zig`:
   - `gpu-pkg-d-parity: MoE 6 legacy plugin rows 0-ULP vs verbatim v1 moe metal` runs L277 and L278 at the five served `(M, P, max_tiles)` tuples plus offset views, against v1 kernels compiled with v1's own pair table (`buildH4lPairLutHeader` reads `H4L_PAIR_LUT_HEADER` from v1 `moe.zig`).
   - `gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants across all 18 cores` (cores 17 and 18 are the regdirect cores).
-  - `gpu-pkg-d-abba: standard microbench speed gate across all 29 legacy plugin rows vs verbatim v1` and `gpu-pkg-d-abba-3rows: focused standard microbench speed gate for L283, L277, L278 (15 rounds)`.
+  - `gpu-pkg-d-abba: standard microbench speed gate across all 29 legacy plugin rows vs verbatim v1`.
 - The all-shader AIR lint in `tools/turbonax_air_check.zig` compiles both shaders.
 
 ## Limits

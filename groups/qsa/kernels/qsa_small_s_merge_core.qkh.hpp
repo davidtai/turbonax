@@ -16,6 +16,8 @@
 #include <metal_stdlib>
 #endif
 
+#include "common/split_attn_nonfinite.qkh.hpp"
+
 namespace qs_hooks {
 
 struct QsaSmallSMergeLoader {
@@ -101,18 +103,34 @@ struct QsaSmallSMergeCore {
                 const float w1 = (l1 > 0.0f) ? exp2(m1 - M) : 0.0f;
                 const float w2 = (l2 > 0.0f) ? exp2(m2 - M) : 0.0f;
                 const float w3 = (l3 > 0.0f) ? exp2(m3 - M) : 0.0f;
-                if (j0 < NS) wts[j0] = w0;
-                if (j1 < NS) wts[j1] = w1;
-                if (j2 < NS) wts[j2] = w2;
-                if (j3 < NS) wts[j3] = w3;
+                // Mark empty splits (`l == 0.0f` only, never `w == 0` or `l == NaN`) with `-1.0f`
+                // so stale `pacc` slices on empty splits never poison valid rows while active
+                // splits with underflowed weight still propagate `0 * Inf = NaN` (F4).
+                if (j0 < NS) wts[j0] = (l0 == 0.0f) ? -1.0f : w0;
+                if (j1 < NS) wts[j1] = (l1 == 0.0f) ? -1.0f : w1;
+                if (j2 < NS) wts[j2] = (l2 == 0.0f) ? -1.0f : w2;
+                if (j3 < NS) wts[j3] = (l3 == 0.0f) ? -1.0f : w3;
 
+                const bool m_ok =
+                    ::qs_hooks::QsSplitAttnRule::ml_ok(m0, l0) &
+                    ::qs_hooks::QsSplitAttnRule::ml_ok(m1, l1) &
+                    ::qs_hooks::QsSplitAttnRule::ml_ok(m2, l2) &
+                    ::qs_hooks::QsSplitAttnRule::ml_ok(m3, l3);
                 float Z = 0.0f;
                 Z += w0 * l0;
                 Z += w1 * l1;
                 Z += w2 * l2;
                 Z += w3 * l3;
-                Z = simd_sum(Z);
-                if (lane == 0u) zsum[0] = (fabs(Z) <= 3.402823466e+38f) ? Z : qs_qnan_f32();
+                Z = simd_sum(m_ok ? Z : qs_qnan_f32());
+                const bool any_empty = simd_any(
+                    (j0 < NS && l0 == 0.0f) ||
+                    (j1 < NS && l1 == 0.0f) ||
+                    (j2 < NS && l2 == 0.0f) ||
+                    (j3 < NS && l3 == 0.0f));
+                if (lane == 0u) {
+                    zsum[0] = ::qs_hooks::QsSplitAttnRule::merge_denom(Z, true);
+                    zsum[1] = any_empty ? 1.0f : 0.0f;
+                }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -122,42 +140,58 @@ struct QsaSmallSMergeCore {
             float a2 = 0.0f;
             float a3 = 0.0f;
             int j = 0;
-            for (; j + 3 < NS; j += 4) {
-                a0 = fma(wts[j + 0], pa[(long)(j + 0) * BD], a0);
-                a1 = fma(wts[j + 1], pa[(long)(j + 1) * BD], a1);
-                a2 = fma(wts[j + 2], pa[(long)(j + 2) * BD], a2);
-                a3 = fma(wts[j + 3], pa[(long)(j + 3) * BD], a3);
+            if (zsum[1] == 0.0f) {
+                for (; j + 3 < NS; j += 4) {
+                    a0 = fma(wts[j + 0], pa[(long)(j + 0) * BD], a0);
+                    a1 = fma(wts[j + 1], pa[(long)(j + 1) * BD], a1);
+                    a2 = fma(wts[j + 2], pa[(long)(j + 2) * BD], a2);
+                    a3 = fma(wts[j + 3], pa[(long)(j + 3) * BD], a3);
+                }
+                if (j < NS) { a0 = fma(wts[j], pa[(long)j * BD], a0); ++j; }
+                if (j < NS) { a1 = fma(wts[j], pa[(long)j * BD], a1); ++j; }
+                if (j < NS) { a2 = fma(wts[j], pa[(long)j * BD], a2); }
+            } else {
+                for (; j + 3 < NS; j += 4) {
+                    const float w0 = wts[j + 0];
+                    const float w1 = wts[j + 1];
+                    const float w2 = wts[j + 2];
+                    const float w3 = wts[j + 3];
+                    if (w0 >= 0.0f) a0 = fma(w0, pa[(long)(j + 0) * BD], a0);
+                    if (w1 >= 0.0f) a1 = fma(w1, pa[(long)(j + 1) * BD], a1);
+                    if (w2 >= 0.0f) a2 = fma(w2, pa[(long)(j + 2) * BD], a2);
+                    if (w3 >= 0.0f) a3 = fma(w3, pa[(long)(j + 3) * BD], a3);
+                }
+                if (j < NS) { const float w = wts[j]; if (w >= 0.0f) a0 = fma(w, pa[(long)j * BD], a0); ++j; }
+                if (j < NS) { const float w = wts[j]; if (w >= 0.0f) a1 = fma(w, pa[(long)j * BD], a1); ++j; }
+                if (j < NS) { const float w = wts[j]; if (w >= 0.0f) a2 = fma(w, pa[(long)j * BD], a2); }
             }
-            if (j < NS) { a0 = fma(wts[j], pa[(long)j * BD], a0); ++j; }
-            if (j < NS) { a1 = fma(wts[j], pa[(long)j * BD], a1); ++j; }
-            if (j < NS) { a2 = fma(wts[j], pa[(long)j * BD], a2); }
             const float denom = zsum[0];
             out[((long)hq * (long)qL + (long)s) * BD + d] =
-                (denom == 0.0f) ? bfloat(0.0f) : bfloat(((a0 + a1) + (a2 + a3)) / denom);
+                bfloat(::qs_hooks::QsSplitAttnRule::finish((a0 + a1) + (a2 + a3), denom));
             return;
         }
 
         float M = -INFINITY;
-        bool bad = false;
+        bool all_ok = true;
         for (int j = 0; j < NS; ++j) {
             const float mj = pml[(pbase + j) * 2];
             const float lj = pml[(pbase + j) * 2 + 1];
-            bad |= qs_is_nonfinite_f32(lj) | qs_isnan_f32(mj) | ((lj > 0.0f) & qs_is_nonfinite_f32(mj));
+            all_ok &= ::qs_hooks::QsSplitAttnRule::ml_ok(mj, lj);
             if (lj > 0.0f && mj > M) M = mj;
         }
         float Z = 0.0f;
         float acc = 0.0f;
         for (int j = 0; j < NS; ++j) {
             const float lj = pml[(pbase + j) * 2 + 1];
-            if (lj <= 0.0f) continue;
-            const float w = exp2(pml[(pbase + j) * 2] - M);
+            const float w = (lj > 0.0f) ? exp2(pml[(pbase + j) * 2] - M) : 0.0f;
             Z += w * lj;
-            acc += w * pacc[(pbase + j) * BD + d];
+            if (lj != 0.0f) {
+                acc += w * pacc[(pbase + j) * BD + d];
+            }
         }
-        out[((long)hq * (long)qL + (long)s) * BD + d] = bfloat(
-            (bad || qs_is_nonfinite_f32(Z))
-                ? qs_qnan_f32()
-                : qs_safe_div_or_zero_f32(acc, (Z > 0.0f) ? Z : 0.0f));
+        const float denom = ::qs_hooks::QsSplitAttnRule::merge_denom(Z, all_ok);
+        out[((long)hq * (long)qL + (long)s) * BD + d] =
+            bfloat(::qs_hooks::QsSplitAttnRule::finish(acc, denom));
 #else
         (void)b;
         (void)p;

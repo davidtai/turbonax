@@ -237,6 +237,7 @@ struct Dflash2AttnPartCore {
 #undef DF2_PV_MMA
         }
 
+        // Drafter attention keeps this minimal check instead of QsSplitAttnRule: a NaN here only costs a rejected draft, never a wrong token.
         if (simd_any(row_ok && row_sum == 0.0f)) {
             uint q_nf = 0u;
             if (row_ok && row_sum == 0.0f) {

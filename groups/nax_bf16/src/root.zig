@@ -95,13 +95,6 @@ const OQ4E_BUNDLES = [_]qs.KernelBundle{
     .{ .fn_name_z = gen.nax_bf16_sigtab_strided_sigmoid_gate_mul_bf16_metal_fn, .msl_source = gen.nax_bf16_sigtab_strided_sigmoid_gate_mul_bf16_metal_msl, .math_mode = gen.nax_bf16_sigtab_strided_sigmoid_gate_mul_bf16_metal_math_mode },
     .{ .fn_name_z = gen.nax_bf16_sigtab_swiglu_bf16_metal_fn, .msl_source = gen.nax_bf16_sigtab_swiglu_bf16_metal_msl, .math_mode = gen.nax_bf16_sigtab_swiglu_bf16_metal_math_mode },
     .{ .fn_name_z = gen.nax_bf16_sigtab_swiglu_joined_bf16_metal_fn, .msl_source = gen.nax_bf16_sigtab_swiglu_joined_bf16_metal_msl, .math_mode = gen.nax_bf16_sigtab_swiglu_joined_bf16_metal_math_mode },
-    .{ .fn_name_z = gen.nax_bf16_moe_prefill_route_hist_metal_fn, .msl_source = gen.nax_bf16_moe_prefill_route_hist_metal_msl, .math_mode = gen.nax_bf16_moe_prefill_route_hist_metal_math_mode },
-    .{ .fn_name_z = gen.nax_bf16_moe_prefill_route_scan_tiles_metal_fn, .msl_source = gen.nax_bf16_moe_prefill_route_scan_tiles_metal_msl, .math_mode = gen.nax_bf16_moe_prefill_route_scan_tiles_metal_math_mode },
-    .{ .fn_name_z = gen.nax_bf16_moe_prefill_route_scatter_metal_fn, .msl_source = gen.nax_bf16_moe_prefill_route_scatter_metal_msl, .math_mode = gen.nax_bf16_moe_prefill_route_scatter_metal_math_mode },
-    .{ .fn_name_z = gen.nax_bf16_moe_compact_q4_g64_gateup_swiglu_metal_fn, .msl_source = gen.nax_bf16_moe_compact_q4_g64_gateup_swiglu_metal_msl, .math_mode = gen.nax_bf16_moe_compact_q4_g64_gateup_swiglu_metal_math_mode },
-    .{ .fn_name_z = gen.nax_bf16_moe_compact_q4_g64_down_metal_fn, .msl_source = gen.nax_bf16_moe_compact_q4_g64_down_metal_msl, .math_mode = gen.nax_bf16_moe_compact_q4_g64_down_metal_math_mode },
-    .{ .fn_name_z = gen.nax_bf16_moe_gather_reduce_plain_bf16_metal_fn, .msl_source = gen.nax_bf16_moe_gather_reduce_plain_bf16_metal_msl, .math_mode = gen.nax_bf16_moe_gather_reduce_plain_bf16_metal_math_mode },
-    .{ .fn_name_z = gen.nax_bf16_moe_gather_reduce_shared_bf16_metal_fn, .msl_source = gen.nax_bf16_moe_gather_reduce_shared_bf16_metal_msl, .math_mode = gen.nax_bf16_moe_gather_reduce_shared_bf16_metal_math_mode },
 };
 
 /// Complete list of AOT-precompiled bundles in `turbonax_nax_bf16` (zero runtime JIT).
@@ -111,17 +104,19 @@ pub fn allServedBundles() []const qs.KernelBundle {
         const dq = affine_dequant.allServedBundles();
         const emb = embed_gather.allServedBundles();
         const md = moe_decode.allServedBundles();
+        const mp = moe_prefill_dispatch.allServedBundles();
         const rq = row_exact_qmv.allServedBundles();
         const rb = row_exact_bf16_gemv.allServedBundles();
         const combined = blk: {
-            var arr: [mm.len + dq.len + emb.len + md.len + OQ4E_BUNDLES.len + rq.len + rb.len]qs.KernelBundle = undefined;
+            var arr: [mm.len + dq.len + emb.len + md.len + mp.len + OQ4E_BUNDLES.len + rq.len + rb.len]qs.KernelBundle = undefined;
             @memcpy(arr[0..mm.len], mm);
             @memcpy(arr[mm.len .. mm.len + dq.len], dq);
             @memcpy(arr[mm.len + dq.len .. mm.len + dq.len + emb.len], emb);
             @memcpy(arr[mm.len + dq.len + emb.len .. mm.len + dq.len + emb.len + md.len], md);
-            @memcpy(arr[mm.len + dq.len + emb.len + md.len .. mm.len + dq.len + emb.len + md.len + OQ4E_BUNDLES.len], &OQ4E_BUNDLES);
-            @memcpy(arr[mm.len + dq.len + emb.len + md.len + OQ4E_BUNDLES.len .. mm.len + dq.len + emb.len + md.len + OQ4E_BUNDLES.len + rq.len], rq);
-            @memcpy(arr[mm.len + dq.len + emb.len + md.len + OQ4E_BUNDLES.len + rq.len ..], rb);
+            @memcpy(arr[mm.len + dq.len + emb.len + md.len .. mm.len + dq.len + emb.len + md.len + mp.len], mp);
+            @memcpy(arr[mm.len + dq.len + emb.len + md.len + mp.len .. mm.len + dq.len + emb.len + md.len + mp.len + OQ4E_BUNDLES.len], &OQ4E_BUNDLES);
+            @memcpy(arr[mm.len + dq.len + emb.len + md.len + mp.len + OQ4E_BUNDLES.len .. mm.len + dq.len + emb.len + md.len + mp.len + OQ4E_BUNDLES.len + rq.len], rq);
+            @memcpy(arr[mm.len + dq.len + emb.len + md.len + mp.len + OQ4E_BUNDLES.len + rq.len ..], rb);
             break :blk arr;
         };
     };

@@ -16,6 +16,7 @@
 #include <metal_stdlib>
 #include <metal_simdgroup>
 #endif
+#include "nax_int8/hint4v2_halfbits_decode.qkh.hpp"
 
 #ifndef TNX_H4_DECODE_S1_K
 #error "TNX_H4_DECODE_S1_K must be defined by turbonax-fusion-gen from graphs.H4_DECODE_S1_K"
@@ -31,7 +32,7 @@ static_assert(TNX_H4_DECODE_S1_K == 2048 && TNX_H4_DECODE_S1_N == 1024 && TNX_H4
               "Hint4lMoeHotS1WsBf16Core expects K=2048, N=1024, K_TOP=8");
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-constant bfloat TNX_H4_HOT_S1_LUT_G16_BF16[256] = {
+QS_UNUSED constant bfloat TNX_H4_HOT_S1_LUT_G16_BF16[256] = {
      bfloat(-36),  bfloat(-27),  bfloat(-21),  bfloat(-16),  bfloat(-12),   bfloat(-9),   bfloat(-5),   bfloat(-2),    bfloat(2),    bfloat(5),    bfloat(9),   bfloat(12),   bfloat(16),   bfloat(21),   bfloat(27),   bfloat(36),
      bfloat(-42),  bfloat(-32),  bfloat(-25),  bfloat(-19),  bfloat(-14),  bfloat(-10),   bfloat(-6),   bfloat(-2),    bfloat(2),    bfloat(6),   bfloat(10),   bfloat(14),   bfloat(19),   bfloat(25),   bfloat(32),   bfloat(42),
      bfloat(-48),  bfloat(-36),  bfloat(-28),  bfloat(-22),  bfloat(-16),  bfloat(-11),   bfloat(-7),   bfloat(-2),    bfloat(2),    bfloat(7),   bfloat(11),   bfloat(16),   bfloat(22),   bfloat(28),   bfloat(36),   bfloat(48),
@@ -56,6 +57,68 @@ namespace qs_hooks {
 struct Hint4lHotS1Bf16Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 0u;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = 4u;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_rot[(size_t)ctx.row_idx * (size_t)TNX_H4_DECODE_S1_K + (size_t)ctx.col_idx];
+    }
+};
+
+struct Hint4v2S16D16HotS1Bf16Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 2u;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = 4u;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_rot[(size_t)ctx.row_idx * (size_t)TNX_H4_DECODE_S1_K + (size_t)ctx.col_idx];
+    }
+};
+
+struct Hint2v2G8M5HotS1Bf16Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 2u;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = 2u;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_rot[(size_t)ctx.row_idx * (size_t)TNX_H4_DECODE_S1_K + (size_t)ctx.col_idx];
+    }
+};
+
+struct Hint5v2S16D16HotS1Bf16Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 2u;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = 5u;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_rot[(size_t)ctx.row_idx * (size_t)TNX_H4_DECODE_S1_K + (size_t)ctx.col_idx];
+    }
+};
+
+struct Hint6v2S16D16HotS1Bf16Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 2u;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = 6u;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_rot[(size_t)ctx.row_idx * (size_t)TNX_H4_DECODE_S1_K + (size_t)ctx.col_idx];
+    }
+};
+
+struct Hint3v2S16D16HotS1Bf16Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 2u;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = 3u;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
@@ -115,6 +178,7 @@ struct Hint4lMoeHotS1WsBf16Core {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         using namespace metal;
         using namespace mpp::tensor_ops;
+        typedef typename Binding::in_t Loader;
         constexpr int K = TNX_H4_DECODE_S1_K;         // 2048
         constexpr int N = TNX_H4_DECODE_S1_N;         // 1024
         constexpr int K_TOP = TNX_H4_DECODE_S1_TOPK;  // 8
@@ -157,7 +221,6 @@ struct Hint4lMoeHotS1WsBf16Core {
 
         const device bfloat* X_ROT = reinterpret_cast<const device bfloat*>(b.qs__op_x_rot);
         const device uchar* W = b.qs__op_w;
-        const device ulong* MS = b.qs__op_ms;
         const device float* WS = b.qs__op_ws;
         const device uint* SORTED_PAIR = b.qs__op_sorted_pair;
         device bfloat* y_out = reinterpret_cast<device bfloat*>(b.qs__op_y);
@@ -178,7 +241,8 @@ struct Hint4lMoeHotS1WsBf16Core {
 
         const uint r_w = tid >> 1;          // 0..63
         const uint h_w = tid & 1u;          // 0..1
-        const device uchar* w_row_ptr = W + (size_t(ex) * size_t(N) + size_t(n0 + int(r_w))) * size_t(K / 2);
+        constexpr size_t W_ROW_BYTES = (Loader::kBits == 4u) ? size_t(K / 2) : (size_t(KG) * size_t(32u * Loader::kBits));
+        const device uchar* w_row_ptr = W + (size_t(ex) * size_t(N) + size_t(n0 + int(r_w))) * W_ROW_BYTES;
         const size_t ms_row_base = (size_t(ex) * size_t(N) + size_t(n0 + int(r_w))) * size_t(KG);
         const size_t ws_tile_base = (size_t(ex) * size_t(N) + size_t(n0)) * size_t(KG);
         threadgroup uint4* wdst = reinterpret_cast<threadgroup uint4*>(smem.comp.w_tg + r_w * uint(BK) + h_w * 32u);
@@ -207,18 +271,43 @@ struct Hint4lMoeHotS1WsBf16Core {
         for (int sl = 0; sl < NSL; ++sl) {
             const int g = sl >> 2;
             const uint hk = uint(sl & 3);
-            if (hk == 0u) {
-                m64_reg = ulong(MS[ms_row_base + size_t(g)]);
+            if constexpr (Loader::kHint4Format != 2u) {
+                if (hk == 0u) {
+                    m64_reg = ulong(b.qs__op_ms[ms_row_base + size_t(g)]);
+                }
             }
-            const uint4 pw = *reinterpret_cast<const device uint4*>(w_row_ptr + size_t(sl) * 32u + size_t(h_w) * 16u);
+            uint4 pw = uint4(0u);
+            if constexpr (Loader::kBits == 4u) {
+                pw = *reinterpret_cast<const device uint4*>(w_row_ptr + size_t(sl) * 32u + size_t(h_w) * 16u);
+            }
             const uint chunk32 = (hk << 1) | h_w;
-            const uint m_byte = uint((m64_reg >> (chunk32 * 8u)) & 0xFFul);
-            constant bfloat* r0 = TNX_H4_HOT_S1_LUT_G16_BF16 + ((m_byte & 0xFu) << 4);
-            constant bfloat* r1 = TNX_H4_HOT_S1_LUT_G16_BF16 + ((m_byte >> 4) << 4);
-            wdst[0] = decode8_bf16_u4(r0, pw.x);
-            wdst[1] = decode8_bf16_u4(r0, pw.y);
-            wdst[2] = decode8_bf16_u4(r1, pw.z);
-            wdst[3] = decode8_bf16_u4(r1, pw.w);
+            if constexpr (Loader::kBits == 4u) {
+                if constexpr (Loader::kHint4Format == 0u) {
+                    const uint m_byte = uint((m64_reg >> (chunk32 * 8u)) & 0xFFul);
+                    constant bfloat* r0 = TNX_H4_HOT_S1_LUT_G16_BF16 + ((m_byte & 0xFu) << 4);
+                    constant bfloat* r1 = TNX_H4_HOT_S1_LUT_G16_BF16 + ((m_byte >> 4) << 4);
+                    wdst[0] = decode8_bf16_u4(r0, pw.x);
+                    wdst[1] = decode8_bf16_u4(r0, pw.y);
+                    wdst[2] = decode8_bf16_u4(r1, pw.z);
+                    wdst[3] = decode8_bf16_u4(r1, pw.w);
+                } else {
+                    const ushort ms16 = reinterpret_cast<const device ushort*>(b.qs__op_ms)[(ms_row_base + size_t(g)) * 8u + size_t(chunk32)];
+                    float s0, d0, s1, d1;
+                    ::qs_hooks::Hint4v2S16D16Params::decode_sd(uint(ms16 & 0xFFu), s0, d0);
+                    ::qs_hooks::Hint4v2S16D16Params::decode_sd(uint(ms16 >> 8u), s1, d1);
+                    wdst[0] = ::qs_hooks::HalfBitsDecode::decode8_scale_shift_bf16_u4(pw.x, s0, d0);
+                    wdst[1] = ::qs_hooks::HalfBitsDecode::decode8_scale_shift_bf16_u4(pw.y, s0, d0);
+                    wdst[2] = ::qs_hooks::HalfBitsDecode::decode8_scale_shift_bf16_u4(pw.z, s1, d1);
+                    wdst[3] = ::qs_hooks::HalfBitsDecode::decode8_scale_shift_bf16_u4(pw.w, s1, d1);
+                }
+            } else {
+                typedef ::qs_hooks::HalfBitsPlaneDecode<Loader::kBits> Plane;
+                const typename Plane::Pack32 pw_p = Plane::load32(w_row_ptr, uint(g), chunk32);
+                const typename Plane::Sel32 sel = Plane::load_sel32_blk(
+                    reinterpret_cast<const device uchar*>(b.qs__op_ms), ms_row_base + size_t(g), chunk32
+                );
+                Plane::decode32_bf16_u4(pw_p, sel, wdst);
+            }
 
             const size_t k_off = size_t(sl) * size_t(BK) + size_t(x_c0);
             *reinterpret_cast<threadgroup uint4*>(smem.comp.x_tg + size_t(0 * BM_STEP + int(x_r0)) * size_t(BK) + size_t(x_c0)) =

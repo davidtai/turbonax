@@ -237,24 +237,214 @@ def _ldlq_factor(H_p: np.ndarray, d_mean: float, damp: float, where: str = "a He
 HINT8_GPTQ_CHUNK = 16  # GPTQ's lazy batch: columns rounded one by one, the error passed on to later columns per chunk
 
 
+# --- Width-parameterized b256-plane bit-packing (HINT2–HINT6 v2, turbonax #292) ---
+
+
+def b256_plane_block_bytes(bits: int) -> int:
+    """Packed byte count per 256-weight block for b256-plane format (bits in {2, 3, 4, 5, 6})."""
+    if bits not in (2, 3, 4, 5, 6):
+        raise ValueError(f"b256-plane packing supports bits in {{2, 3, 4, 5, 6}}, got {bits}")
+    return 32 * bits
+
+
+def _pack_2b_pair_interleaved_np(v: np.ndarray) -> np.ndarray:
+    """Pack [..., 16, 16] uint8 values in 0..3 -> [..., 64] uint8 (16 groups x 4 bytes, pair-interleaved word order):
+      Byte 0 = w0  | (w1<<2)  | (w2<<4)  | (w3<<6)
+      Byte 1 = w8  | (w9<<2)  | (w10<<4) | (w11<<6)
+      Byte 2 = w4  | (w5<<2)  | (w6<<4)  | (w7<<6)
+      Byte 3 = w12 | (w13<<2) | (w14<<4) | (w15<<6)
+    """
+    b0 = v[..., 0] | (v[..., 1] << 2) | (v[..., 2] << 4) | (v[..., 3] << 6)
+    b1 = v[..., 8] | (v[..., 9] << 2) | (v[..., 10] << 4) | (v[..., 11] << 6)
+    b2 = v[..., 4] | (v[..., 5] << 2) | (v[..., 6] << 4) | (v[..., 7] << 6)
+    b3 = v[..., 12] | (v[..., 13] << 2) | (v[..., 14] << 4) | (v[..., 15] << 6)
+    return np.stack((b0, b1, b2, b3), axis=-1).astype(np.uint8).reshape(*v.shape[:-2], 64)
+
+
+def _unpack_2b_pair_interleaved_np(p: np.ndarray) -> np.ndarray:
+    """Inverse of _pack_2b_pair_interleaved_np: [..., 64] uint8 -> [..., 16, 16] uint8 in 0..3."""
+    b = p.reshape(*p.shape[:-1], 16, 4)
+    out = np.empty((*p.shape[:-1], 16, 16), dtype=np.uint8)
+    for k, sh in enumerate((0, 2, 4, 6)):
+        out[..., k] = (b[..., 0] >> sh) & 3
+        out[..., 4 + k] = (b[..., 2] >> sh) & 3
+        out[..., 8 + k] = (b[..., 1] >> sh) & 3
+        out[..., 12 + k] = (b[..., 3] >> sh) & 3
+    return out
+
+
+def _pack_1b_sign_np(s: np.ndarray) -> np.ndarray:
+    """Pack [..., 16, 16] uint8 1-bit flags -> [..., 32] uint8 (16 groups x 2 bytes uint16 LE, bit j = w_j)."""
+    sh = np.arange(8, dtype=np.uint8)
+    lo = np.bitwise_or.reduce(s[..., :8] << sh, axis=-1)
+    hi = np.bitwise_or.reduce(s[..., 8:] << sh, axis=-1)
+    return np.stack((lo, hi), axis=-1).astype(np.uint8).reshape(*s.shape[:-2], 32)
+
+
+def _unpack_1b_sign_np(p: np.ndarray) -> np.ndarray:
+    """Inverse of _pack_1b_sign_np: [..., 32] uint8 -> [..., 16, 16] uint8 in 0..1."""
+    b = p.reshape(*p.shape[:-1], 16, 2)
+    sh = np.arange(8, dtype=np.uint8)
+    lo = (b[..., 0:1] >> sh) & np.uint8(1)
+    hi = (b[..., 1:2] >> sh) & np.uint8(1)
+    return np.concatenate((lo, hi), axis=-1).astype(np.uint8)
+
+
+def _pack_4b_nibble_np(lo4: np.ndarray) -> np.ndarray:
+    """Pack [..., 16, 16] uint8 4-bit nibbles -> [..., 128] uint8 (even low nibble, odd high nibble)."""
+    pairs = lo4.reshape(*lo4.shape[:-2], 128, 2)
+    return (pairs[..., 0] | (pairs[..., 1] << np.uint8(4))).astype(np.uint8)
+
+
+def _unpack_4b_nibble_np(p: np.ndarray) -> np.ndarray:
+    """Inverse of _pack_4b_nibble_np: [..., 128] uint8 -> [..., 16, 16] uint8 in 0..15."""
+    out = np.empty((*p.shape[:-1], 256), dtype=np.uint8)
+    out[..., 0::2] = p & np.uint8(0x0F)
+    out[..., 1::2] = (p >> np.uint8(4)) & np.uint8(0x0F)
+    return out.reshape(*p.shape[:-1], 16, 16)
+
+
+def pack_codes_b256_plane(codes_i: np.ndarray, bits: int) -> np.ndarray:
+    """Pack integer codes `[..., K]` (`K % 256 == 0`, values in `0..(2^bits - 1)`) into single-tensor `b256-plane`
+    `uint8 [..., (K * bits) // 8]`, matching the Metal/Zig HINT3–HINT6 v2 decoders bit-for-bit.
+
+    Per 256-weight block (`16` groups of `16` weights): `[lo_plane || hi_plane]`:
+      - bits == 2 (64 B):  lo[0..64) pair-interleaved 2b `code & 3`;  hi empty (single 2-bit plane)
+      - bits == 3 (96 B):  lo[0..64) pair-interleaved 2b `code & 3`;  hi[64..96)  1b `(code >> 2) & 1` u16 LE
+      - bits == 4 (128 B): lo[0..128) even-lo/odd-hi 4b nibbles;      hi empty (byte-identical to HINT4 v2)
+      - bits == 5 (160 B): lo[0..128) even-lo/odd-hi 4b `code & 15`;  hi[128..160) 1b `(code >> 4) & 1` u16 LE
+      - bits == 6 (192 B): lo[0..128) even-lo/odd-hi 4b `code & 15`;  hi[128..192) pair-interleaved 2b `(code >> 4) & 3`
+    """
+    blk_bytes = b256_plane_block_bytes(bits)
+    arr = np.asarray(codes_i)
+    if arr.ndim < 1 or arr.shape[-1] % 256 != 0:
+        raise ValueError(f"pack_codes_b256_plane: last axis of shape {list(arr.shape)} must be a multiple of 256")
+    if arr.size > 0:
+        max_code = (1 << bits) - 1
+        if int(arr.min()) < 0 or int(arr.max()) > max_code:
+            raise ValueError(f"pack_codes_b256_plane(bits={bits}): codes outside [0, {max_code}]")
+    lead = arr.shape[:-1]
+    n_blk = arr.shape[-1] // 256
+    c = arr.astype(np.uint8, copy=False).reshape(*lead, n_blk, 16, 16)
+    if bits == 2:
+        out = _pack_2b_pair_interleaved_np(c & np.uint8(0x03))
+    elif bits == 4:
+        out = _pack_4b_nibble_np(c & np.uint8(0x0F))
+    elif bits == 3:
+        lo = _pack_2b_pair_interleaved_np(c & np.uint8(0x03))
+        hi = _pack_1b_sign_np((c >> np.uint8(2)) & np.uint8(0x01))
+        out = np.concatenate((lo, hi), axis=-1)
+    elif bits == 5:
+        lo = _pack_4b_nibble_np(c & np.uint8(0x0F))
+        hi = _pack_1b_sign_np((c >> np.uint8(4)) & np.uint8(0x01))
+        out = np.concatenate((lo, hi), axis=-1)
+    else:  # bits == 6
+        lo = _pack_4b_nibble_np(c & np.uint8(0x0F))
+        hi = _pack_2b_pair_interleaved_np((c >> np.uint8(4)) & np.uint8(0x03))
+        out = np.concatenate((lo, hi), axis=-1)
+    return np.ascontiguousarray(out.reshape(*lead, n_blk * blk_bytes), dtype=np.uint8)
+
+
+def unpack_codes_b256_plane(packed_u8: np.ndarray, bits: int) -> np.ndarray:
+    """Inverse of `pack_codes_b256_plane`: `uint8 [..., (K * bits) // 8]` -> `uint8 [..., K]`."""
+    blk_bytes = b256_plane_block_bytes(bits)
+    arr = np.asarray(packed_u8, dtype=np.uint8)
+    if arr.ndim < 1 or arr.shape[-1] % blk_bytes != 0:
+        raise ValueError(
+            f"unpack_codes_b256_plane(bits={bits}): last axis of shape {list(arr.shape)} must be a multiple of {blk_bytes}"
+        )
+    lead = arr.shape[:-1]
+    n_blk = arr.shape[-1] // blk_bytes
+    blk = arr.reshape(*lead, n_blk, blk_bytes)
+    if bits == 2:
+        codes = _unpack_2b_pair_interleaved_np(blk)
+    elif bits == 4:
+        codes = _unpack_4b_nibble_np(blk)
+    elif bits == 3:
+        lo = _unpack_2b_pair_interleaved_np(blk[..., :64])
+        hi = _unpack_1b_sign_np(blk[..., 64:96])
+        codes = lo | (hi << np.uint8(2))
+    elif bits == 5:
+        lo = _unpack_4b_nibble_np(blk[..., :128])
+        hi = _unpack_1b_sign_np(blk[..., 128:160])
+        codes = lo | (hi << np.uint8(4))
+    else:  # bits == 6
+        lo = _unpack_4b_nibble_np(blk[..., :128])
+        hi = _unpack_2b_pair_interleaved_np(blk[..., 128:192])
+        codes = lo | (hi << np.uint8(4))
+    return np.ascontiguousarray(codes.reshape(*lead, n_blk * 256), dtype=np.uint8)
+
+
+def pack_mscales_g8_m5(sel_u8: np.ndarray) -> np.ndarray:
+    """Pack 5-bit G8 selectors `[..., K//8]` (`K % 256 == 0`, values in `0..31`) into split-plane `20 B / 256w`
+    `uint8 [..., (K // 256) * 20]`, SSD-streaming aligned (80 KiB / 160 KiB exact 16 KiB pages per Qwen4 expert):
+      - bytes [0..16):  32 x 4-bit nibbles `sel & 0xF` (even G8 group low nibble, odd G8 group high nibble)
+      - bytes [16..20): 32 x 1-bit top shift bit `(sel >> 4) & 1`, little-endian uint32 bitmask (bit g = group g)
+    """
+    arr = np.asarray(sel_u8, dtype=np.uint8)
+    if arr.ndim < 1 or arr.shape[-1] % 32 != 0:
+        raise ValueError(f"pack_mscales_g8_m5: last axis of shape {list(arr.shape)} must be a multiple of 32")
+    if arr.size > 0 and int(arr.max()) > 31:
+        raise ValueError(f"pack_mscales_g8_m5: selector value {int(arr.max())} > 31")
+    lead = arr.shape[:-1]
+    n_blk = arr.shape[-1] // 32
+    s = arr.reshape(*lead, n_blk, 32)
+    lo_pairs = (s & np.uint8(0x0F)).reshape(*lead, n_blk, 16, 2)
+    lo = (lo_pairs[..., 0] | (lo_pairs[..., 1] << np.uint8(4))).astype(np.uint8)  # [..., n_blk, 16]
+    hi_bits = ((s >> np.uint8(4)) & np.uint8(1)).reshape(*lead, n_blk, 4, 8)
+    sh = np.arange(8, dtype=np.uint8)
+    hi = np.bitwise_or.reduce(hi_bits << sh, axis=-1).astype(np.uint8)  # [..., n_blk, 4]
+    return np.ascontiguousarray(np.concatenate((lo, hi), axis=-1).reshape(*lead, n_blk * 20), dtype=np.uint8)
+
+
+def unpack_mscales_g8_m5(packed_u8: np.ndarray) -> np.ndarray:
+    """Inverse of `pack_mscales_g8_m5`: `uint8 [..., (K // 256) * 20]` -> `uint8 [..., K // 8]` in `0..31`."""
+    arr = np.asarray(packed_u8, dtype=np.uint8)
+    if arr.ndim < 1 or arr.shape[-1] % 20 != 0:
+        raise ValueError(f"unpack_mscales_g8_m5: last axis of shape {list(arr.shape)} must be a multiple of 20")
+    lead = arr.shape[:-1]
+    n_blk = arr.shape[-1] // 20
+    blk = arr.reshape(*lead, n_blk, 20)
+    lo_b = blk[..., :16]
+    hi_b = blk[..., 16:20]
+    lo = np.empty((*lead, n_blk, 32), dtype=np.uint8)
+    lo[..., 0::2] = lo_b & np.uint8(0x0F)
+    lo[..., 1::2] = (lo_b >> np.uint8(4)) & np.uint8(0x0F)
+    sh = np.arange(8, dtype=np.uint8)
+    hi = ((hi_b[..., :, None] >> sh) & np.uint8(1)).reshape(*lead, n_blk, 32)
+    return np.ascontiguousarray((lo | (hi << np.uint8(4))).reshape(*lead, n_blk * 32), dtype=np.uint8)
+
+
 def unpack_lut_moe(
     codes: np.ndarray,
     mscales: np.ndarray,
     scales: np.ndarray,
     group_size: int = 16,
     lut: Optional[np.ndarray] = None,
+    bits: Optional[int] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Decode stacked 3D MoE HINT4 weights -> (q_i8 [E, N, K], deq_f64 [E, N, K])."""
-    E, N, half_K = codes.shape
-    K = half_K * 2
+    """Decode stacked 3D MoE HINT2–HINT6 weights -> (q_i8 [E, N, K], deq_f64 [E, N, K])."""
+    lut_i8 = default_lut_for_group(group_size) if lut is None else np.asarray(lut, dtype=np.int8)
+    if bits is None:
+        bits = {4: 2, 8: 3, 16: 4, 32: 5, 64: 6}.get(int(lut_i8.shape[1]), 4)
+    E, N, packed_k = codes.shape
+    if (packed_k * 8) % bits != 0:
+        raise ValueError(f"unpack_lut_moe(bits={bits}): packed_k={packed_k} not divisible by bits/8")
+    K = (packed_k * 8) // bits
     n_blk = K // 256
-    n_ms = K // 128 if group_size == 8 else n_blk
+    if int(lut_i8.shape[0]) == 32 and group_size == 8:
+        n_ms = n_blk * 20
+    elif int(lut_i8.shape[0]) > 16:
+        n_ms = K // group_size
+    else:
+        n_ms = K // 128 if group_size == 8 else n_blk
     q2d, deq2d = unpack_lut_to_int8(
-        codes.reshape(E * N, half_K),
+        codes.reshape(E * N, packed_k),
         np.ascontiguousarray(mscales.reshape(E * N, n_ms).T),
         np.ascontiguousarray(scales.reshape(E * N, n_blk).T),
         group_size=group_size,
-        lut=lut,
+        lut=lut_i8,
+        bits=bits,
     )
     return q2d.reshape(E, N, K), deq2d.reshape(E, N, K)
 
@@ -265,22 +455,32 @@ def unpack_lut_to_int8(
     scales: np.ndarray,
     group_size: int = 16,
     lut: Optional[np.ndarray] = None,
+    bits: Optional[int] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Bit-exact decode of L4G{8,16,32}-H256-B256F -> (q_i8 [N, K], deq_f64 [N, K])."""
-    rows, half_K = codes.shape
-    K = half_K * 2
+    """Bit-exact decode of L{2,3,4,5,6}G{8,16,32}-H256-B256F -> (q_i8 [N, K], deq_f64 [N, K])."""
     if group_size not in (8, 16, 32):
         raise ValueError(f"group_size={group_size} must be 8, 16, or 32")
 
     lut_i8 = default_lut_for_group(group_size) if lut is None else np.asarray(lut, dtype=np.int8)
+    if bits is None:
+        bits = {4: 2, 8: 3, 16: 4, 32: 5, 64: 6}.get(int(lut_i8.shape[1]), 4)
+    if int(lut_i8.shape[1]) != (1 << bits):
+        raise ValueError(f"unpack_lut_to_int8: bits={bits} requires lut with {1 << bits} columns, got {lut_i8.shape}")
 
-    # Unpack weight nibbles -> [N, K // group_size, group_size]
-    w_nibs = np.empty((rows, K), dtype=np.int32)
-    w_nibs[:, 0::2] = codes & 0x0F
-    w_nibs[:, 1::2] = (codes >> 4) & 0x0F
+    rows, packed_k = codes.shape
+    if bits == 4:
+        K = packed_k * 2
+        w_nibs = np.empty((rows, K), dtype=np.int32)
+        w_nibs[:, 0::2] = codes & 0x0F
+        w_nibs[:, 1::2] = (codes >> 4) & 0x0F
+    else:
+        w_nibs = unpack_codes_b256_plane(codes, bits).astype(np.int32)
+        K = w_nibs.shape[1]
     w_sub = w_nibs.reshape(rows, K // group_size, group_size)
 
-    if int(lut_i8.shape[0]) > 16:
+    if int(lut_i8.shape[0]) == 32 and group_size == 8:
+        m_nibs = unpack_mscales_g8_m5(np.ascontiguousarray(mscales.T, dtype=np.uint8)).astype(np.int32)
+    elif int(lut_i8.shape[0]) > 16:
         m_nibs = np.ascontiguousarray(mscales.T, dtype=np.int32).reshape(rows, K // group_size)
     else:
         # Unpack micro-scale nibbles from block-major mscales:

@@ -149,6 +149,38 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_gemv_i8_b256f_m12_bf16", 1 },
     .{ "nax_int8_gemv_i8_b256f_m7_f32", 1 },
     .{ "nax_int8_gemv_i8_b256f_m8_f32", 1 },
+    // HINT4/5/6v2 2D trunk GEMV (`NaxInt8GemvCore`, `BM=5..12`): same single rolled `[BM x float]`
+    // accumulator alloca as HINT8 (promoted by AGX); `BM=1..4` and all `fast1` stay strictly 0 allocas.
+    .{ "nax_int8_gemv_hint4v2_b256f_m5_bf16", 1 },
+    .{ "nax_int8_gemv_hint4v2_b256f_m6_bf16", 1 },
+    .{ "nax_int8_gemv_hint4v2_b256f_m7_bf16", 1 },
+    .{ "nax_int8_gemv_hint4v2_b256f_m8_bf16", 1 },
+    .{ "nax_int8_gemv_hint4v2_b256f_m9_bf16", 1 },
+    .{ "nax_int8_gemv_hint4v2_b256f_m10_bf16", 1 },
+    .{ "nax_int8_gemv_hint4v2_b256f_m11_bf16", 1 },
+    .{ "nax_int8_gemv_hint4v2_b256f_m12_bf16", 1 },
+    .{ "nax_int8_gemv_hint4v2_b256f_m7_f32", 1 },
+    .{ "nax_int8_gemv_hint4v2_b256f_m8_f32", 1 },
+    .{ "nax_int8_gemv_hint5v2_b256f_m5_bf16", 1 },
+    .{ "nax_int8_gemv_hint5v2_b256f_m6_bf16", 1 },
+    .{ "nax_int8_gemv_hint5v2_b256f_m7_bf16", 1 },
+    .{ "nax_int8_gemv_hint5v2_b256f_m8_bf16", 1 },
+    .{ "nax_int8_gemv_hint5v2_b256f_m9_bf16", 1 },
+    .{ "nax_int8_gemv_hint5v2_b256f_m10_bf16", 1 },
+    .{ "nax_int8_gemv_hint5v2_b256f_m11_bf16", 1 },
+    .{ "nax_int8_gemv_hint5v2_b256f_m12_bf16", 1 },
+    .{ "nax_int8_gemv_hint5v2_b256f_m7_f32", 1 },
+    .{ "nax_int8_gemv_hint5v2_b256f_m8_f32", 1 },
+    .{ "nax_int8_gemv_hint6v2_b256f_m5_bf16", 1 },
+    .{ "nax_int8_gemv_hint6v2_b256f_m6_bf16", 1 },
+    .{ "nax_int8_gemv_hint6v2_b256f_m7_bf16", 1 },
+    .{ "nax_int8_gemv_hint6v2_b256f_m8_bf16", 1 },
+    .{ "nax_int8_gemv_hint6v2_b256f_m9_bf16", 1 },
+    .{ "nax_int8_gemv_hint6v2_b256f_m10_bf16", 1 },
+    .{ "nax_int8_gemv_hint6v2_b256f_m11_bf16", 1 },
+    .{ "nax_int8_gemv_hint6v2_b256f_m12_bf16", 1 },
+    .{ "nax_int8_gemv_hint6v2_b256f_m7_f32", 1 },
+    .{ "nax_int8_gemv_hint6v2_b256f_m8_f32", 1 },
     // F5b STEP 15 DeepSeek SIMT GEMV `bm2..bm8` & `wide` (`nolse`, `M=2..1024`): verbatim-v1-matched
     // rolled `[BM x float]` accumulators with `#pragma clang loop unroll(full)` promoted by the AGX
     // backend into registers (`bm1_nolse` and `s17_rerank_f16_greedy_k32` stay 0 allocas; dead
@@ -190,22 +222,57 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_moe_coop_stage1_direct_b256_splitw_bf16", 2 },
     .{ "nax_int8_moe_coop_stage1_hint4l_ko32_f2_b256_bf16", 4 },
     .{ "nax_int8_moe_coop_stage1_hint4l_ko64_f1_b256_bf16", 2 },
+    .{ "nax_int8_moe_coop_stage1_hint4v2_s16d16_ko32_f2_b256_bf16", 4 },
+    .{ "nax_int8_moe_coop_stage1_hint4v2_s16d16_ko64_f1_b256_bf16", 2 },
+    .{ "nax_int8_moe_coop_stage1_hint2v2_g8m5_ko32_f2_b256_bf16", 4 },
+    .{ "nax_int8_moe_coop_stage1_hint2v2_g8m5_ko64_f1_b256_bf16", 2 },
+    .{ "nax_int8_moe_coop_stage1_hint5v2_s16d16_ko32_f2_b256_bf16", 4 },
+    .{ "nax_int8_moe_coop_stage1_hint5v2_s16d16_ko64_f1_b256_bf16", 2 },
+    .{ "nax_int8_moe_coop_stage1_hint6v2_s16d16_ko32_f2_b256_bf16", 4 },
+    .{ "nax_int8_moe_coop_stage1_hint6v2_s16d16_ko64_f1_b256_bf16", 2 },
+    .{ "nax_int8_moe_coop_stage1_hint3v2_s16d16_ko32_f2_b256_bf16", 4 },
+    .{ "nax_int8_moe_coop_stage1_hint3v2_s16d16_ko64_f1_b256_bf16", 2 },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm32", 1 },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm64", 1 },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32", 1 },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64", 1 },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm32", 1 },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm64", 1 },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint2v2_g8m5_bm32", 1 },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint2v2_g8m5_bm64", 1 },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint5v2_s16d16_bm32", 1 },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint5v2_s16d16_bm64", 1 },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint6v2_s16d16_bm32", 1 },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint6v2_s16d16_bm64", 1 },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint3v2_s16d16_bm32", 1 },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint3v2_s16d16_bm64", 1 },
     // Prefill Dense Stage-1 SwiGLU+Quant (`L129`, `FUSED_MOE_MODE==18`) & Pre-allocated Coop
     // Stage-1 (`L367`, `FUSED_MOE_MODE==20`): verbatim-v1-matched MPP accumulators
     // (`BM=32, BN=256, NSG=8 -> CAP=32`).
     .{ "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512", 2 },
     .{ "nax_int8_moe_coop_stage1_pre_b256", 1 },
-    // Cold HINT4L MoE Stage-1 (`L167`, `HINT4_MOE_MODE==17`): verbatim-v1-matched
+    // Cold HINT4L / HINTv2 MoE Stage-1 (`L167`, `HINT4_MOE_MODE==17`): verbatim-v1-matched
     // lane-0 store arrays (`ids_o[8]`, `v0_o[8]`, `v1_o[8]`, `src/hint4l/moe.metal:6699-6701`).
     .{ "nax_int8_hint4l_moe_s1_sorted_out_cold_bf16", 3 },
+    .{ "nax_int8_hint4v2_s16d16_moe_s1_sorted_out_cold_bf16", 3 },
+    .{ "nax_int8_hint2v2_g8m5_moe_s1_sorted_out_cold_bf16", 3 },
+    .{ "nax_int8_hint5v2_s16d16_moe_s1_sorted_out_cold_bf16", 3 },
+    .{ "nax_int8_hint6v2_s16d16_moe_s1_sorted_out_cold_bf16", 3 },
+    .{ "nax_int8_hint3v2_s16d16_moe_s1_sorted_out_cold_bf16", 3 },
     // Wave 11 Hot BF16 NAX MoE Stage-1 (`MODE 24`) & Stage-2 (`MODE 25`): verbatim-v1-matched
     // MPP accumulators (`acc0..acc3[8]`, `BM_STEP=16, BN=64, NSG=4 -> CAP=8`; `tok_r0..3` scalarized to 0 allocas).
     .{ "nax_int8_hint4l_moe_hot_s1_ws_bf16", 4 },
+    .{ "nax_int8_hint4v2_s16d16_moe_hot_s1_ws_bf16", 4 },
+    .{ "nax_int8_hint2v2_g8m5_moe_hot_s1_ws_bf16", 4 },
+    .{ "nax_int8_hint5v2_s16d16_moe_hot_s1_ws_bf16", 4 },
+    .{ "nax_int8_hint6v2_s16d16_moe_hot_s1_ws_bf16", 4 },
+    .{ "nax_int8_hint3v2_s16d16_moe_hot_s1_ws_bf16", 4 },
     .{ "nax_int8_hint4l_moe_hot_s2_ws_bf16", 4 },
+    .{ "nax_int8_hint4v2_s16d16_moe_hot_s2_ws_bf16", 4 },
+    .{ "nax_int8_hint2v2_g8m5_moe_hot_s2_ws_bf16", 4 },
+    .{ "nax_int8_hint5v2_s16d16_moe_hot_s2_ws_bf16", 4 },
+    .{ "nax_int8_hint6v2_s16d16_moe_hot_s2_ws_bf16", 4 },
+    .{ "nax_int8_hint3v2_s16d16_moe_hot_s2_ws_bf16", 4 },
     // L278 (`HINT4_MOE_MODE == 37`, `hint4l_moe_regdirect_s2_sorted`): verbatim v1 kernel body
     // (`acc[8]`, `acc0[8]`, `acc1[8]`) kept untouched for identical AIR/speed; KGDAG refactor in #189.
     .{ "nax_int8_hint4l_moe_regdirect_s2_sorted_bf16", 3 },
@@ -302,16 +369,46 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "nax_int8_moe_det5_build_table", " = alloca i32," },
     .{ "nax_int8_moe_det5_hash_build", " = alloca i32," },
     .{ "nax_int8_hint4l_moe_hot_s1_ws_bf16", " = alloca [8 x float]," },
+    .{ "nax_int8_hint4v2_s16d16_moe_hot_s1_ws_bf16", " = alloca [8 x float]," },
+    .{ "nax_int8_hint2v2_g8m5_moe_hot_s1_ws_bf16", " = alloca [8 x float]," },
+    .{ "nax_int8_hint5v2_s16d16_moe_hot_s1_ws_bf16", " = alloca [8 x float]," },
+    .{ "nax_int8_hint6v2_s16d16_moe_hot_s1_ws_bf16", " = alloca [8 x float]," },
+    .{ "nax_int8_hint3v2_s16d16_moe_hot_s1_ws_bf16", " = alloca [8 x float]," },
     .{ "nax_int8_hint4l_moe_hot_s2_ws_bf16", " = alloca [8 x float]," },
+    .{ "nax_int8_hint4v2_s16d16_moe_hot_s2_ws_bf16", " = alloca [8 x float]," },
+    .{ "nax_int8_hint2v2_g8m5_moe_hot_s2_ws_bf16", " = alloca [8 x float]," },
+    .{ "nax_int8_hint5v2_s16d16_moe_hot_s2_ws_bf16", " = alloca [8 x float]," },
+    .{ "nax_int8_hint6v2_s16d16_moe_hot_s2_ws_bf16", " = alloca [8 x float]," },
+    .{ "nax_int8_hint3v2_s16d16_moe_hot_s2_ws_bf16", " = alloca [8 x float]," },
     .{ "nax_int8_hint4l_moe_regdirect_s2_sorted_bf16", " = alloca [8 x float]," },
     .{ "nax_int8_moe_coop_stage1_direct_b256_bf16", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage1_direct_b256_splitw_bf16", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage1_hint4l_ko32_f2_b256_bf16", " = alloca [8 x float]," },
     .{ "nax_int8_moe_coop_stage1_hint4l_ko64_f1_b256_bf16", " = alloca [16 x float]," },
+    .{ "nax_int8_moe_coop_stage1_hint4v2_s16d16_ko32_f2_b256_bf16", " = alloca [8 x float]," },
+    .{ "nax_int8_moe_coop_stage1_hint4v2_s16d16_ko64_f1_b256_bf16", " = alloca [16 x float]," },
+    .{ "nax_int8_moe_coop_stage1_hint2v2_g8m5_ko32_f2_b256_bf16", " = alloca [8 x float]," },
+    .{ "nax_int8_moe_coop_stage1_hint2v2_g8m5_ko64_f1_b256_bf16", " = alloca [16 x float]," },
+    .{ "nax_int8_moe_coop_stage1_hint5v2_s16d16_ko32_f2_b256_bf16", " = alloca [8 x float]," },
+    .{ "nax_int8_moe_coop_stage1_hint5v2_s16d16_ko64_f1_b256_bf16", " = alloca [16 x float]," },
+    .{ "nax_int8_moe_coop_stage1_hint6v2_s16d16_ko32_f2_b256_bf16", " = alloca [8 x float]," },
+    .{ "nax_int8_moe_coop_stage1_hint6v2_s16d16_ko64_f1_b256_bf16", " = alloca [16 x float]," },
+    .{ "nax_int8_moe_coop_stage1_hint3v2_s16d16_ko32_f2_b256_bf16", " = alloca [8 x float]," },
+    .{ "nax_int8_moe_coop_stage1_hint3v2_s16d16_ko64_f1_b256_bf16", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm32", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm64", " = alloca [32 x float]," },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64", " = alloca [32 x float]," },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm32", " = alloca [16 x float]," },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm64", " = alloca [32 x float]," },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint2v2_g8m5_bm32", " = alloca [16 x float]," },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint2v2_g8m5_bm64", " = alloca [32 x float]," },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint5v2_s16d16_bm32", " = alloca [16 x float]," },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint5v2_s16d16_bm64", " = alloca [32 x float]," },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint6v2_s16d16_bm32", " = alloca [16 x float]," },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint6v2_s16d16_bm64", " = alloca [32 x float]," },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint3v2_s16d16_bm32", " = alloca [16 x float]," },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint3v2_s16d16_bm64", " = alloca [32 x float]," },
     .{ "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512", " = alloca [32 x float]," },
     .{ "hc_prefill_down_split_inj_f16", " = alloca [32 x float]," },
     .{ "hc_prefill_down_split_noinj_f16", " = alloca [32 x float]," },
@@ -599,6 +696,39 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_gen = "air_moe_rot_router_gate_gen.metal",
         .file_dir = "air_moe_rot_router_gate_dir.metal",
         .file_mut = "air_moe_rot_router_gate_mut.metal",
+    },
+    // Proof 7b: Fused MoE Prologue on the stored `[E, K]` router matrix (`MoeRotRouterGateEkCore`).
+    .{
+        .name = "nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16",
+        .filename = "nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16(",
+        .gen_fn = "qs_fus__nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16",
+        .dir_fn = "qs_direct__nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16",
+        .direct_tail =
+        \\struct QsDirectMoeRotRouterGateEkBinding {
+        \\    typedef ::QsChain<::QsIdentityHook, ::qs_hooks::RotRouterGateEkInputLoader, ::qs_hooks::Fwht256TransformHook> in_t;
+        \\    typedef ::QsChain<::qs_hooks::RouterGateLogitsStoreHook, ::qs_hooks::XRotBf16Vec8Store, ::QsIdentityHook> store_t;
+        \\};
+        \\constant constexpr ::qs_gen__nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16__metal::Params qs__direct_empty_params__rot_router_gate_ek = { 0u };
+        \\QS_KERNEL qs_direct__nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_x_in, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_w_r, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_w_sg, 2),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_r_logits, 3),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_sg_logit, 4),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_x_rot, 5)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16__metal::Bindings qs__b = { qs__op_x_in, qs__op_w_r, qs__op_w_sg, qs__op_r_logits, qs__op_sg_logit, qs__op_x_rot };
+        \\    ::qs_cores::MoeRotRouterGateEkCore::template run<QsDirectMoeRotRouterGateEkBinding>(qs__b, qs__direct_empty_params__rot_router_gate_ek QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "sum += metal::simd_broadcast(acc, g);",
+        .mut_replacement = "sum += metal::simd_broadcast(acc, g) + 1.0f;",
+        .file_gen = "air_moe_rot_router_gate_ek_gen.metal",
+        .file_dir = "air_moe_rot_router_gate_ek_dir.metal",
+        .file_mut = "air_moe_rot_router_gate_ek_mut.metal",
     },
     // Proof 8: QSA Prep Indexer Q (`QsaPrepIdxQCore` + chained `QsaIdxQSliceLoader` -> `QsaRmsNormRope64Hook`).
     .{
@@ -1967,7 +2097,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_hc_affine_q8g64_pf_upmix_dir.metal",
         .file_mut = "air_hc_affine_q8g64_pf_upmix_mut.metal",
     },
-    // Proof 44: MoE Prefill Route Scan + Active-Tile Builder (`NaxBf16MoePrefillRouteScanTilesCore`).
+    // Proof 44: MoE Prefill Route Scan + Active-Tile Builder BM=64 (`NaxBf16MoePrefillRouteScanTilesCore`, verbatim main).
     .{
         .name = "nax_bf16_moe_prefill_route_scan_tiles",
         .filename = "nax_bf16_moe_prefill_route_scan_tiles_metal.metal",
@@ -2000,7 +2130,40 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_moe_pf_scan_dir.metal",
         .file_mut = "air_moe_pf_scan_mut.metal",
     },
-    // Proof 41: MoE Compact Active-Tile Q4-G64 Gate+Up SwiGLU (`NaxBf16MoeCompactQ4G64Core`).
+    // Proof 44b: MoE Prefill Route Scan + Active-Tile Builder BM=128 (`NaxBf16MoePrefillRouteScanTilesCore`).
+    .{
+        .name = "nax_bf16_moe_prefill_route_scan_tiles_bm128",
+        .filename = "nax_bf16_moe_prefill_route_scan_tiles_bm128_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_bf16_moe_prefill_route_scan_tiles_bm128(",
+        .gen_fn = "qs_fus__nax_bf16_moe_prefill_route_scan_tiles_bm128",
+        .dir_fn = "qs_direct__nax_bf16_moe_prefill_route_scan_tiles_bm128",
+        .direct_tail =
+        \\struct QsDirectMoeRouteScanTilesBm128Binding {
+        \\    typedef ::qs_hooks::NaxBf16MoeRouteScanTilesBm128Loader in_t;
+        \\    typedef ::qs_hooks::NaxBf16MoeRouteScanTilesStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_bf16_moe_prefill_route_scan_tiles_bm128(
+        \\    QS_BUF_IN(qs_u32, qs__op_counts, 0),
+        \\    QS_BUF_OUT(qs_u32, qs__op_offsets, 1),
+        \\    QS_BUF_OUT(qs_u32, qs__op_tiles, 2),
+        \\    QS_BUF_OUT(qs_u32, qs__op_tile_count, 3),
+        \\    QS_PARAM(::qs_gen__nax_bf16_moe_prefill_route_scan_tiles_bm128__metal::Params, qs__params, 4)
+        \\    QS_METAL_MIN_TIDX_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_bf16_moe_prefill_route_scan_tiles_bm128__metal::Bindings qs__b = { qs__op_counts, qs__op_offsets, qs__op_tiles, qs__op_tile_count };
+        \\    QS_SHARED(qs_u32, qs__tg_totals, 256u) __attribute__((aligned(16)));
+        \\    QS_SHARED(qs_u32, qs__tg_ntiles, 256u) __attribute__((aligned(16)));
+        \\    ::qs_cores::NaxBf16MoePrefillRouteScanTilesCore::template run<QsDirectMoeRouteScanTilesBm128Binding>(qs__b, qs__params, qs__tg_totals, qs__tg_ntiles QS_METAL_MIN_TIDX_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "Store::storeTileCount(b, total_tiles);",
+        .mut_replacement = "Store::storeTileCount(b, total_tiles + 1u);",
+        .file_gen = "air_moe_pf_scan128_gen.metal",
+        .file_dir = "air_moe_pf_scan128_dir.metal",
+        .file_mut = "air_moe_pf_scan128_mut.metal",
+    },
+    // Proof 41: MoE Compact Active-Tile Q4-G64 Gate+Up SwiGLU BM=64 (`NaxBf16MoeCompactQ4G64Core`, verbatim main).
     .{
         .name = "nax_bf16_moe_compact_q4_g64_gateup_swiglu",
         .filename = "nax_bf16_moe_compact_q4_g64_gateup_swiglu_metal.metal",
@@ -2037,7 +2200,44 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_moe_pf_gu_dir.metal",
         .file_mut = "air_moe_pf_gu_mut.metal",
     },
-    // Proof 42: MoE Compact Active-Tile Q4-G64 Down (`NaxBf16MoeCompactQ4G64Core`).
+    // Proof 41b: MoE Compact Active-Tile Q4-G64 Gate+Up SwiGLU BM=128 (`NaxBf16MoeCompactQ4G64Core`).
+    .{
+        .name = "nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128",
+        .filename = "nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128(",
+        .gen_fn = "qs_fus__nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128",
+        .dir_fn = "qs_direct__nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128",
+        .direct_tail =
+        \\struct QsDirectMoeCompactQ4GateUpBm128Binding {
+        \\    typedef ::qs_hooks::NaxBf16MoeCompactQ4GateUpSwigluBm128Loader in_t;
+        \\    typedef ::qs_hooks::NaxBf16MoeCompactQ4GateUpSwigluStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128(
+        \\    QS_BUF_IN(qs_bf16, qs__op_x, 0),
+        \\    QS_BUF_IN(qs_u32, qs__op_w_q, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_w_s, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_w_b, 3),
+        \\    QS_BUF_IN(qs_u32, qs__op_tiles, 4),
+        \\    QS_BUF_IN(qs_u32, qs__op_tile_count, 5),
+        \\    QS_BUF_IN(qs_u32, qs__op_row_map, 6),
+        \\    QS_BUF_IN(qs_bf16, qs__op_sigtab, 7),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_y, 8),
+        \\    QS_PARAM(::qs_gen__nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128__metal::Params, qs__params, 9)
+        \\    QS_METAL_MIN_TIDX_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128__metal::Bindings qs__b = { qs__op_x, qs__op_w_q, qs__op_w_s, qs__op_w_b, qs__op_tiles, qs__op_tile_count, qs__op_row_map, qs__op_sigtab, qs__op_y };
+        \\    QS_SHARED(qs_native_bf16, qs__tg_ws, 9216u) __attribute__((aligned(16)));
+        \\    ::qs_cores::NaxBf16MoeCompactQ4G64Core::template run<QsDirectMoeCompactQ4GateUpBm128Binding>(qs__b, qs__params, qs__tg_ws QS_METAL_MIN_TIDX_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "bfloat(a0 * bfloat(u4[0]))",
+        .mut_replacement = "bfloat(a0 * bfloat(u4[0]) + bfloat(1.0f))",
+        .file_gen = "air_moe_pf_gu128_gen.metal",
+        .file_dir = "air_moe_pf_gu128_dir.metal",
+        .file_mut = "air_moe_pf_gu128_mut.metal",
+    },
+    // Proof 42: MoE Compact Active-Tile Q4-G64 Down BM=64 (`NaxBf16MoeCompactQ4G64Core`, verbatim main).
     .{
         .name = "nax_bf16_moe_compact_q4_g64_down",
         .filename = "nax_bf16_moe_compact_q4_g64_down_metal.metal",
@@ -2071,6 +2271,41 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_gen = "air_moe_pf_dn_gen.metal",
         .file_dir = "air_moe_pf_dn_dir.metal",
         .file_mut = "air_moe_pf_dn_mut.metal",
+    },
+    // Proof 42b: MoE Compact Active-Tile Q4-G64 Down BM=128 (`NaxBf16MoeCompactQ4G64Core`).
+    .{
+        .name = "nax_bf16_moe_compact_q4_g64_down_bm128",
+        .filename = "nax_bf16_moe_compact_q4_g64_down_bm128_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_bf16_moe_compact_q4_g64_down_bm128(",
+        .gen_fn = "qs_fus__nax_bf16_moe_compact_q4_g64_down_bm128",
+        .dir_fn = "qs_direct__nax_bf16_moe_compact_q4_g64_down_bm128",
+        .direct_tail =
+        \\struct QsDirectMoeCompactQ4DownBm128Binding {
+        \\    typedef ::qs_hooks::NaxBf16MoeCompactQ4DownBm128Loader in_t;
+        \\    typedef ::qs_hooks::NaxBf16MoeCompactQ4DownStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_bf16_moe_compact_q4_g64_down_bm128(
+        \\    QS_BUF_IN(qs_bf16, qs__op_x, 0),
+        \\    QS_BUF_IN(qs_u32, qs__op_w_q, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_w_s, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_w_b, 3),
+        \\    QS_BUF_IN(qs_u32, qs__op_tiles, 4),
+        \\    QS_BUF_IN(qs_u32, qs__op_tile_count, 5),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_y, 6),
+        \\    QS_PARAM(::qs_gen__nax_bf16_moe_compact_q4_g64_down_bm128__metal::Params, qs__params, 7)
+        \\    QS_METAL_MIN_TIDX_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_bf16_moe_compact_q4_g64_down_bm128__metal::Bindings qs__b = { qs__op_x, qs__op_w_q, qs__op_w_s, qs__op_w_b, qs__op_tiles, qs__op_tile_count, qs__op_y };
+        \\    QS_SHARED(qs_native_bf16, qs__tg_ws, 9216u) __attribute__((aligned(16)));
+        \\    ::qs_cores::NaxBf16MoeCompactQ4G64Core::template run<QsDirectMoeCompactQ4DownBm128Binding>(qs__b, qs__params, qs__tg_ws QS_METAL_MIN_TIDX_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "bfloat(v0[0])",
+        .mut_replacement = "bfloat(v0[0] + 1.0f)",
+        .file_gen = "air_moe_pf_dn128_gen.metal",
+        .file_dir = "air_moe_pf_dn128_dir.metal",
+        .file_mut = "air_moe_pf_dn128_mut.metal",
     },
     // Proof 43: MoE Deterministic Gather-Reduce + Shared Gate (`NaxBf16MoeGatherReduceCore`).
     .{
@@ -2364,6 +2599,99 @@ fn extractNormalizedFnAndAttrsIr(
 
     try out.appendSlice(allocator, norm_fn);
     try out.appendSlice(allocator, attr_lines.items);
+    return out.toOwnedSlice(allocator);
+}
+
+/// Resolve a named LLVM metadata list (`!<name> = !{!A, !B, ...}`) to each referenced node's
+/// `= !{...}` payload in order, stripping volatile metadata slot numbers (`!A`, `!B`).
+fn appendResolvedNamedMetadata(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    ir_text: []const u8,
+    md_name: []const u8,
+) !void {
+    const prefix = try std.fmt.allocPrint(allocator, "!{s} = !{{", .{md_name});
+    defer allocator.free(prefix);
+    const pos = std.mem.indexOf(u8, ir_text, prefix) orelse return;
+    const line_end = std.mem.indexOfScalarPos(u8, ir_text, pos, '\n') orelse ir_text.len;
+    const list_body = ir_text[pos + prefix.len .. line_end];
+
+    var scan: usize = 0;
+    var idx: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, list_body, scan, '!')) |npos| {
+        var j = npos + 1;
+        while (j < list_body.len and isAsciiDigit(list_body[j])) : (j += 1) {}
+        if (j > npos + 1) {
+            const node_id = list_body[npos..j];
+            const node_hdr = try std.fmt.allocPrint(allocator, "\n{s} = ", .{node_id});
+            defer allocator.free(node_hdr);
+            if (std.mem.indexOf(u8, ir_text, node_hdr)) |dpos| {
+                const body_start = dpos + node_hdr.len;
+                const body_end = std.mem.indexOfScalarPos(u8, ir_text, body_start, '\n') orelse ir_text.len;
+                const hdr_line = try std.fmt.allocPrint(allocator, "!{s}[{d}] = ", .{ md_name, idx });
+                defer allocator.free(hdr_line);
+                try out.appendSlice(allocator, hdr_line);
+                try out.appendSlice(allocator, ir_text[body_start..body_end]);
+                try out.append(allocator, '\n');
+                idx += 1;
+            }
+        }
+        scan = j;
+    }
+}
+
+/// Extract normalized function body + attribute groups PLUS every module global (`@... = ...`)
+/// referenced by the function or carrying `section "air.fc_initializer"` (constant LUTs,
+/// matmul2d descriptors, TG statics, FC globals; excluding `@llvm.global_ctors` which embeds temp
+/// filenames) PLUS resolved `!air.function_constants` and `!air.compile_options` metadata.
+fn extractNormalizedKernelModuleIr(
+    allocator: std.mem.Allocator,
+    ir_text: []const u8,
+    fn_name: []const u8,
+) ![]u8 {
+    const fn_and_attrs = try extractNormalizedFnAndAttrsIr(allocator, ir_text, fn_name);
+    defer allocator.free(fn_and_attrs);
+
+    const local_pat = try std.fmt.allocPrint(allocator, "@_ZZ{d}{s}", .{ fn_name.len, fn_name });
+    defer allocator.free(local_pat);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    // 1. Referenced module globals & function-constant initializer globals.
+    var line_it = std.mem.splitScalar(u8, ir_text, '\n');
+    while (line_it.next()) |line| {
+        if (line.len < 4 or line[0] != '@') continue;
+        if (std.mem.startsWith(u8, line, "@llvm.global_ctors")) continue;
+        const eq_pos = std.mem.indexOf(u8, line, " = ") orelse continue;
+        const sym = line[0..eq_pos];
+        const norm_sym = if (std.mem.indexOf(u8, sym, local_pat) != null)
+            try std.mem.replaceOwned(u8, allocator, sym, local_pat, "@_ZZ__NORM_FN__")
+        else
+            null;
+        defer if (norm_sym) |ns| allocator.free(ns);
+
+        const lookup = norm_sym orelse sym;
+        const is_fc_init = std.mem.indexOf(u8, line, "section \"air.fc_initializer\"") != null;
+        if (is_fc_init or std.mem.indexOf(u8, fn_and_attrs, lookup) != null) {
+            if (std.mem.indexOf(u8, line, local_pat) != null) {
+                const norm_line = try std.mem.replaceOwned(u8, allocator, line, local_pat, "@_ZZ__NORM_FN__");
+                defer allocator.free(norm_line);
+                try out.appendSlice(allocator, norm_line);
+            } else {
+                try out.appendSlice(allocator, line);
+            }
+            try out.append(allocator, '\n');
+        }
+    }
+
+    // 2. Normalized function body + attribute groups.
+    try out.appendSlice(allocator, fn_and_attrs);
+
+    // 3. Resolved function-constant bindings & compile options metadata.
+    try appendResolvedNamedMetadata(allocator, &out, ir_text, "air.function_constants");
+    try appendResolvedNamedMetadata(allocator, &out, ir_text, "air.compile_options");
+
     return out.toOwnedSlice(allocator);
 }
 
@@ -2757,7 +3085,7 @@ fn analyzeCoopTensorsInEntry(
                 const tgt = trimmed[start..end];
                 for (bb_labels[0..bb_count], 0..) |bl, bi| {
                     if (bi <= cur_bb and std.mem.eql(u8, bl, tgt)) {
-                        for (bi .. cur_bb + 1) |k| bb_in_loop[k] = true;
+                        for (bi..cur_bb + 1) |k| bb_in_loop[k] = true;
                         break;
                     }
                 }
@@ -3439,6 +3767,195 @@ fn runProof(
 }
 
 // ---------------------------------------------------------------------------
+// Phase 1b: 0-Byte Verbatim-Main Metal 4.0 AIR Proofs for MoE Prefill (>1024)
+// ---------------------------------------------------------------------------
+// Compares all 5 served kernels above 1,024 rows (hist, scan_tiles, scatter,
+// gateup_swiglu, down) directly against verbatim `main` (9dbc4e5b) generated
+// `.metal` sources — covering core, hooks, graph definitions, SMEM, signatures,
+// and codegen wrappers — plus a live mutant per kernel.
+
+const VerbatimMainAirProof = struct {
+    name: []const u8,
+    filename: []const u8,
+    fn_name: []const u8,
+    ref_body: []const u8,
+    expected_full_sha256: [64]u8,
+    mut_needle: []const u8,
+    mut_replacement: []const u8,
+    file_gen: []const u8,
+    file_ref: []const u8,
+    file_mut: []const u8,
+};
+
+const MAIN_9DBC4E5B_QS_KERNEL_PREFIX = @embedFile("air_refs/main_9dbc4e5b_qs_kernel_prefix.h");
+// Reuses `base_8bdc9f06_prefix_0.metal.inc` because the Metal 4.0 generated prelude on `main`
+// `e0f2f941` is byte-identical to `base_8bdc9f06_prefix_0.metal.inc` (verified by SHA-256 test).
+const MAIN_E0F2F941_GDN_PREFIX = @embedFile("air_refs/base_8bdc9f06_prefix_0.metal.inc") ++ "\n";
+
+const MOE_BM64_VERBATIM_MAIN_PROOFS = [_]VerbatimMainAirProof{
+    .{
+        .name = "main_9dbc4e5b_verbatim_moe_route_hist",
+        .filename = "nax_bf16_moe_prefill_route_hist_metal.metal",
+        .fn_name = "qs_fus__nax_bf16_moe_prefill_route_hist",
+        .ref_body = @embedFile("air_refs/main_9dbc4e5b_nax_bf16_moe_prefill_route_hist.metal.inc"),
+        .expected_full_sha256 = "48bde0883c47e8ceabd738c6a9d974c77b502f6cfc8bafd289564d42f854aca6".*,
+        .mut_needle = "Store::storeCount(b, block * E + lane, c);",
+        .mut_replacement = "Store::storeCount(b, block * E + lane, c + 1u);",
+        .file_gen = "air_moe_main_hist_gen.metal",
+        .file_ref = "air_moe_main_hist_ref.metal",
+        .file_mut = "air_moe_main_hist_mut.metal",
+    },
+    .{
+        .name = "main_9dbc4e5b_verbatim_moe_route_scan_tiles_bm64",
+        .filename = "nax_bf16_moe_prefill_route_scan_tiles_metal.metal",
+        .fn_name = "qs_fus__nax_bf16_moe_prefill_route_scan_tiles",
+        .ref_body = @embedFile("air_refs/main_9dbc4e5b_nax_bf16_moe_prefill_route_scan_tiles.metal.inc"),
+        .expected_full_sha256 = "8b364984427eafbce0e2866c4fecebcbf4028f5fe8a2ce6e9d4c4b5b5b5d753c".*,
+        .mut_needle = "Store::storeTileCount(b, total_tiles);",
+        .mut_replacement = "Store::storeTileCount(b, total_tiles + 1u);",
+        .file_gen = "air_moe_main_scan64_gen.metal",
+        .file_ref = "air_moe_main_scan64_ref.metal",
+        .file_mut = "air_moe_main_scan64_mut.metal",
+    },
+    .{
+        .name = "main_9dbc4e5b_verbatim_moe_route_scatter",
+        .filename = "nax_bf16_moe_prefill_route_scatter_metal.metal",
+        .fn_name = "qs_fus__nax_bf16_moe_prefill_route_scatter",
+        .ref_body = @embedFile("air_refs/main_9dbc4e5b_nax_bf16_moe_prefill_route_scatter.metal.inc"),
+        .expected_full_sha256 = "1ff6be76dcc0143771c52dd230a0b0bcb5590e33a19ccadc97575c9d5a05aab9".*,
+        .mut_needle = "Store::storePair(b, i, pos, i / topk);",
+        .mut_replacement = "Store::storePair(b, i, pos + 1u, i / topk);",
+        .file_gen = "air_moe_main_scat_gen.metal",
+        .file_ref = "air_moe_main_scat_ref.metal",
+        .file_mut = "air_moe_main_scat_mut.metal",
+    },
+    .{
+        .name = "main_9dbc4e5b_verbatim_moe_compact_gateup_swiglu_bm64",
+        .filename = "nax_bf16_moe_compact_q4_g64_gateup_swiglu_metal.metal",
+        .fn_name = "qs_fus__nax_bf16_moe_compact_q4_g64_gateup_swiglu",
+        .ref_body = @embedFile("air_refs/main_9dbc4e5b_nax_bf16_moe_compact_q4_g64_gateup_swiglu.metal.inc"),
+        .expected_full_sha256 = "89041d4cde342fc6af009ed9a8b8ed5681848e38f4fc3a79d88a348aa5c6105f".*,
+        .mut_needle = "bfloat(a0 * bfloat(u4[0]))",
+        .mut_replacement = "bfloat(a0 * bfloat(u4[0]) + bfloat(1.0f))",
+        .file_gen = "air_moe_main_gu64_gen.metal",
+        .file_ref = "air_moe_main_gu64_ref.metal",
+        .file_mut = "air_moe_main_gu64_mut.metal",
+    },
+    .{
+        .name = "main_9dbc4e5b_verbatim_moe_compact_down_bm64",
+        .filename = "nax_bf16_moe_compact_q4_g64_down_metal.metal",
+        .fn_name = "qs_fus__nax_bf16_moe_compact_q4_g64_down",
+        .ref_body = @embedFile("air_refs/main_9dbc4e5b_nax_bf16_moe_compact_q4_g64_down.metal.inc"),
+        .expected_full_sha256 = "5cbd230fa4c08a9b284e1012f8051423a16869c5746e4af188e6d5c956d91c58".*,
+        .mut_needle = "bfloat(v0[0])",
+        .mut_replacement = "bfloat(v0[0] + 1.0f)",
+        .file_gen = "air_moe_main_dn64_gen.metal",
+        .file_ref = "air_moe_main_dn64_ref.metal",
+        .file_mut = "air_moe_main_dn64_mut.metal",
+    },
+};
+
+fn buildVerbatimMainMetal(allocator: std.mem.Allocator, prefix: []const u8, ref_body: []const u8) ![]u8 {
+    return std.mem.concat(allocator, u8, &.{ prefix, ref_body });
+}
+
+// Permanent 0-byte verbatim-main (e0f2f941) Metal 4.0 AIR identity guards (one per served GDN core
+// header included by `gdn_decode_1disp_core.qkh.hpp`: `gdn_norm_gate_unified_core.qkh.hpp` and
+// `gdn_step_unified_core.qkh.hpp`; neither served header is edited by this PR). Captured from
+// unmodified origin/main e0f2f941 via `zig build gpu-gdn-unified-compile -Dprecompile-metal=false`.
+const GDN_UNIFIED_VERBATIM_MAIN_PROOFS = [_]VerbatimMainAirProof{
+    .{
+        .name = "main_e0f2f941_verbatim_gdn_norm_gate_unified_fwht256_rot_bf16",
+        .filename = "gdn_norm_gate_unified_fwht256_rot_bf16_metal.metal",
+        .fn_name = "qs_fus__gdn_norm_gate_unified_fwht256_rot_bf16",
+        .ref_body = @embedFile("air_refs/main_e0f2f941_gdn_norm_gate_unified_fwht256_rot_bf16.metal.inc"),
+        .expected_full_sha256 = "6308a39bfe7f79befcf4f839f6c43bf5e775ec92c682610754722855466af844".*,
+        .mut_needle = "Store::storeFwhtOut8(b, p, m, 0u, blk, hv, col_off, lane, v0, v1, v2, v3, v4, v5, v6, v7);",
+        .mut_replacement = "Store::storeFwhtOut8(b, p, m, 0u, blk, hv, col_off, lane, v0 + 1.0f, v1, v2, v3, v4, v5, v6, v7);",
+        .file_gen = "air_gdn_gdn_norm_gate_unified_fwht256_rot_bf16_gen.metal",
+        .file_ref = "air_gdn_gdn_norm_gate_unified_fwht256_rot_bf16_ref.metal",
+        .file_mut = "air_gdn_gdn_norm_gate_unified_fwht256_rot_bf16_mut.metal",
+    },
+    .{
+        .name = "main_e0f2f941_verbatim_gdn_step_split4_dec_bf16_tl1",
+        .filename = "gdn_step_split4_dec_bf16_tl1_metal.metal",
+        .fn_name = "qs_fus__gdn_step_split4_dec_bf16_tl1",
+        .ref_body = @embedFile("air_refs/main_e0f2f941_gdn_step_split4_dec_bf16_tl1.metal.inc"),
+        .expected_full_sha256 = "7f0f8e574a5d233755d9bb6f3f70e7cdb48d2535186d78757e000181b0183cff".*,
+        .mut_needle = "const float delta = (vt_r - kv_mem) * beta;",
+        .mut_replacement = "const float delta = (vt_r - kv_mem) * beta * 0.5f;",
+        .file_gen = "air_gdn_gdn_step_split4_dec_bf16_tl1_gen.metal",
+        .file_ref = "air_gdn_gdn_step_split4_dec_bf16_tl1_ref.metal",
+        .file_mut = "air_gdn_gdn_step_split4_dec_bf16_tl1_mut.metal",
+    },
+};
+
+fn runVerbatimMainAirProof(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cwd: std.Io.Dir,
+    tc: MetalToolchain,
+    generated_dir: []const u8,
+    work_dir: []const u8,
+    prefix: []const u8,
+    proof: VerbatimMainAirProof,
+) !void {
+    const src_path = try std.fs.path.join(allocator, &.{ generated_dir, proof.filename });
+    defer allocator.free(src_path);
+
+    const src = cwd.readFileAlloc(io, src_path, allocator, .limited(MAX_SRC_BYTES)) catch |err| {
+        std.debug.print(
+            "[turbonax-air-check] FAIL ({s}): cannot read generated shader '{s}': {s}\n",
+            .{ proof.name, src_path, @errorName(err) },
+        );
+        return err;
+    };
+    defer allocator.free(src);
+
+    const ref_src = try buildVerbatimMainMetal(allocator, prefix, proof.ref_body);
+    defer allocator.free(ref_src);
+
+    if (std.mem.indexOf(u8, proof.ref_body, proof.mut_needle) == null) {
+        std.debug.print(
+            "[turbonax-air-check] FAIL ({s}): missing mutant anchor '{s}' in embedded main generated .metal\n",
+            .{ proof.name, proof.mut_needle },
+        );
+        return error.MissingMutantAnchor;
+    }
+    const mut_body = try std.mem.replaceOwned(u8, allocator, proof.ref_body, proof.mut_needle, proof.mut_replacement);
+    defer allocator.free(mut_body);
+    const mut_src = try buildVerbatimMainMetal(allocator, prefix, mut_body);
+    defer allocator.free(mut_src);
+
+    const p_gen = try std.fs.path.join(allocator, &.{ work_dir, proof.file_gen });
+    defer allocator.free(p_gen);
+    const p_ref = try std.fs.path.join(allocator, &.{ work_dir, proof.file_ref });
+    defer allocator.free(p_ref);
+    const p_mut = try std.fs.path.join(allocator, &.{ work_dir, proof.file_mut });
+    defer allocator.free(p_mut);
+
+    try cwd.writeFile(io, .{ .sub_path = p_gen, .data = src });
+    try cwd.writeFile(io, .{ .sub_path = p_ref, .data = ref_src });
+    try cwd.writeFile(io, .{ .sub_path = p_mut, .data = mut_src });
+
+    var out_g = try compileMetal4TextAirStdout(allocator, io, tc, p_gen, .mlx_safe, false, false, false);
+    defer out_g.deinit(allocator);
+    var out_r = try compileMetal4TextAirStdout(allocator, io, tc, p_ref, .mlx_safe, false, false, false);
+    defer out_r.deinit(allocator);
+    var out_m = try compileMetal4TextAirStdout(allocator, io, tc, p_mut, .mlx_safe, false, false, false);
+    defer out_m.deinit(allocator);
+
+    const ng = try extractNormalizedFnAndAttrsIr(allocator, out_g.stdout, proof.fn_name);
+    defer allocator.free(ng);
+    const nr = try extractNormalizedFnAndAttrsIr(allocator, out_r.stdout, proof.fn_name);
+    defer allocator.free(nr);
+    const nm = try extractNormalizedFnAndAttrsIr(allocator, out_m.stdout, proof.fn_name);
+    defer allocator.free(nm);
+
+    try checkPairAndMutant(proof.name, ng, nr, nm);
+}
+
+// ---------------------------------------------------------------------------
 // Phase 2: Parallel All-Shader Metal 4.0 AIR Lint
 // ---------------------------------------------------------------------------
 
@@ -3563,6 +4080,11 @@ fn lintWorkerCaptured(ctx: *ParallelLintCtx) void {
         defer ctx.allocator.free(ir_stdout);
 
         _ = lintShaderAir(spec.id, spec.fn_name, spec.math_mode, ir_stdout, &outcome.diag) catch |err| {
+            outcome.err = err;
+            ctx.outcomes[idx] = outcome;
+            continue;
+        };
+        checkDecodeScaleShiftSafeMathFile(ctx.allocator, ctx.io, src_path, spec.math_mode, ir_stdout) catch |err| {
             outcome.err = err;
             ctx.outcomes[idx] = outcome;
             continue;
@@ -3692,6 +4214,14 @@ fn runAllShaderAirLint(
                     "[turbonax-air-check] FAIL ({s}, {s}): fast-math op leaked into precise/safe shader (fp_fast={d}, first: {s})\n",
                     .{ spec.id, spec.math_mode.name(), outcome.diag.metrics.fp_fast, outcome.diag.detail() },
                 ),
+                error.DecodeScaleShiftRequiresSafeMath => std.debug.print(
+                    "[turbonax-air-check] FAIL ({s}, {s}): shader calling decode8_scale_shift/decode16_scale_shift/decode8_scale_shift_bf16_u4 must compile without fast math (.mlx_safe or .precise)\n",
+                    .{ spec.id, spec.math_mode.name() },
+                ),
+                error.DecodeScaleShiftZeroAddEliminated => std.debug.print(
+                    "[turbonax-air-check] FAIL ({s}, {s}): active Hint4v2 decode8_scale_shift shader lost its +0.0f canonicalization (fadd <4 x float> ..., zeroinitializer) in LLVM AIR\n",
+                    .{ spec.id, spec.math_mode.name() },
+                ),
                 error.FastMathMissingInFastShader => std.debug.print(
                     "[turbonax-air-check] FAIL ({s}, {s}): .fast shader emitted fp_fast=0 with fp_nonfast={d}\n",
                     .{ spec.id, spec.math_mode.name(), outcome.diag.metrics.fp_nonfast },
@@ -3761,10 +4291,10 @@ fn ensureDirExists(cwd: std.Io.Dir, io: std.Io, path: []const u8) !void {
 /// with `check_stale = true` so migrating any family strictly shrinks or deletes its entry.
 pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/attn/kernels/attn_dense_nax_256q8_core.qkh.hpp", .max_calls = 9, .reason = "existing integer/float min/max/clamp; migrate per kernel-nonfinite" },
-    .{ .rel_path = "groups/attn/kernels/attn_dense_nax_core.qkh.hpp", .max_calls = 9, .reason = "existing integer/float min/max/clamp; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/attn/kernels/attn_dense_nax_core.qkh.hpp", .max_calls = 9, .reason = "Family 4 fixed (QsSplitAttnRule): integer/float min/max in online softmax + canonical_ml/merge_denom/finish_rcp" },
     .{ .rel_path = "groups/attn/kernels/attn_flash_int8_d128_core.qkh.hpp", .max_calls = 8, .reason = "6 integer max + 2 softmax max that lose a NaN of the q/k scales; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/attn/kernels/attn_int8_quant_core.qkh.hpp", .max_calls = 5, .reason = "Family 6 fixed: 1 integer min + 4 clamps of the int8 codes" },
-    .{ .rel_path = "groups/attn/kernels/attn_lane_bf16_core.qkh.hpp", .max_calls = 24, .reason = "existing integer/float min/max/clamp; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/attn/kernels/attn_lane_bf16_core.qkh.hpp", .max_calls = 24, .reason = "Family 4 fixed (QsSplitAttnRule): integer/float min/max in online softmax; unconditional l/m update closes F3; canonical_ml/ml_ok/merge_denom/finish" },
     .{ .rel_path = "groups/attn/kernels/attn_qkv_mpp_core.qkh.hpp", .max_calls = 5, .reason = "existing integer min/max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/attn/kernels/attn_tiles.qkh.hpp", .max_calls = 1, .reason = "existing float max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/dense_int8/kernels/dense_int8_fold_core.qkh.hpp", .max_calls = 4, .reason = "existing integer min/max; migrate per kernel-nonfinite" },
@@ -3811,8 +4341,8 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/qsa/kernels/qsa_attn_gate_mul_quant_core.qkh.hpp", .max_calls = 8, .reason = "Family 6 fixed: 8 clamps of the int8 codes" },
     .{ .rel_path = "groups/qsa/kernels/qsa_attn_prefill_qkv_prep_core.qkh.hpp", .max_calls = 2, .reason = "Family 6 fixed: 2 clamps of the int8 codes" },
     .{ .rel_path = "groups/qsa/kernels/qsa_bf16_core.qkh.hpp", .max_calls = 4, .reason = "Family 4 fixed (exp propagates NaN/+Inf into l; 1 softmax max kept in loop); Family 5 fixed (ReLU -> qs_relu_nan_f32); 3 int min remaining" },
-    .{ .rel_path = "groups/qsa/kernels/qsa_bf16_decode_select_core.qkh.hpp", .max_calls = 14, .reason = "Family 4 fixed: 8 int min/clamp + 4 partial softmax max + 2 merge max/simd_max guarded by Z/m_ok" },
-    .{ .rel_path = "groups/qsa/kernels/qsa_decode_core.qkh.hpp", .max_calls = 30, .reason = "Family 4 fixed: 12 int min/clamp + 16 partial softmax max + 2 merge max/simd_max guarded by Z/m_ok" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_bf16_decode_select_core.qkh.hpp", .max_calls = 14, .reason = "Family 4 fixed: 8 int min/clamp + 4 partial softmax max + 2 merge max/simd_max guarded by canonical_ml + Z" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_decode_core.qkh.hpp", .max_calls = 30, .reason = "Family 4 fixed: 12 int min/clamp + 16 partial softmax max + 2 merge max/simd_max guarded by canonical_ml + Z" },
     .{ .rel_path = "groups/qsa/kernels/qsa_dense_causal_nax_i8_paired_core.qkh.hpp", .max_calls = 36, .reason = "Package D v1-exact port (integer min/max + Family 4 softmax); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_dense_sdpa_unified_core.qkh.hpp", .max_calls = 1, .reason = "online softmax max in K-loop (exp(score - new_max) propagates NaN into sum_e and o)" },
     .{ .rel_path = "groups/qsa/kernels/qsa_int8_row_quant_core.qkh.hpp", .max_calls = 3, .reason = "Family 6 fixed: 3 clamps of the int8 codes" },
@@ -3822,13 +4352,70 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/qsa/kernels/qsa_select_packed_core.qkh.hpp", .max_calls = 6, .reason = "existing select isnan/min/max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_select_split_core.qkh.hpp", .max_calls = 7, .reason = "existing select isnan/min/max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_small_s_merge_core.qkh.hpp", .max_calls = 5, .reason = "Family 4 fixed: 4 merge max + 1 simd_max in NS<=128 fast path guarded by Z/m_ok" },
-    .{ .rel_path = "groups/qsa/kernels/qsa_small_s_parts_core.qkh.hpp", .max_calls = 10, .reason = "Package D v1-exact port (integer min/max + Family 4 softmax); migrate per kernel-nonfinite" },
-    .{ .rel_path = "groups/qsa/kernels/qsa_tree_dec_solo_multiq_core.qkh.hpp", .max_calls = 15, .reason = "existing integer/float min/max; migrate per kernel-nonfinite" },
-    .{ .rel_path = "groups/qsa/kernels/qsa_tree_decode_parts_core.qkh.hpp", .max_calls = 8, .reason = "Package D v1-exact port (integer min/max + Family 4 softmax); migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_small_s_parts_core.qkh.hpp", .max_calls = 10, .reason = "Family 4 fixed (QsSplitAttnRule): integer min/max + -INFINITY online softmax + canonical_ml" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_tree_dec_solo_multiq_core.qkh.hpp", .max_calls = 15, .reason = "Family 4 fixed (QsSplitAttnRule): integer min/max + -INFINITY online softmax + canonical_ml" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_tree_decode_parts_core.qkh.hpp", .max_calls = 8, .reason = "Family 4 fixed (QsSplitAttnRule): integer min/max + -INFINITY online softmax + canonical_ml" },
     .{ .rel_path = "groups/quant/kernels/fwht_butterfly.qkh.hpp", .max_calls = 8, .reason = "Family 6 fixed: 7 float max after the rotation, where one NaN makes every value NaN, + the clamp of the int8 codes" },
     .{ .rel_path = "groups/quant/kernels/hint8_convert_core.qkh.hpp", .max_calls = 18, .reason = "Family 6 fixed: 7 float max inside one rotated block + 6 uint max over the bits of |x| between blocks + 5 clamps of the int8 codes" },
     .{ .rel_path = "groups/quant/kernels/quant_b256_core.qkh.hpp", .max_calls = 3, .reason = "Family 6 fixed: 1 integer min + 1 uint max over the bits of |x| + 1 float max after the rotation" },
 };
+
+const SPLIT_ATTN_OWNER_REL = "groups/common/kernels/split_attn_nonfinite.qkh.hpp";
+const SPLIT_ATTN_INCLUDE = "common/split_attn_nonfinite.qkh.hpp";
+
+/// Returns the 1-based line number of the first non-comment `qs_is_nonfinite_f32(` call
+/// in a `QsSplitAttnRule` consumer (any kernel file including `common/split_attn_nonfinite.qkh.hpp`
+/// other than the owner header itself), or `null` if clean.
+fn findHandWrittenSplitAttnNonfiniteLine(rel: []const u8, bytes: []const u8) ?usize {
+    if (std.mem.eql(u8, rel, SPLIT_ATTN_OWNER_REL)) return null;
+    if (std.mem.indexOf(u8, bytes, SPLIT_ATTN_INCLUDE) == null) return null;
+
+    var i: usize = 0;
+    var line: usize = 1;
+    var in_block_comment = false;
+    var in_line_comment = false;
+    const needle = "qs_is_nonfinite_f32";
+    while (i < bytes.len) {
+        const c = bytes[i];
+        if (c == '\n') {
+            line += 1;
+            in_line_comment = false;
+            i += 1;
+            continue;
+        }
+        if (in_line_comment) {
+            i += 1;
+            continue;
+        }
+        if (in_block_comment) {
+            if (c == '*' and i + 1 < bytes.len and bytes[i + 1] == '/') {
+                in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if (c == '/' and i + 1 < bytes.len and bytes[i + 1] == '/') {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if (c == '/' and i + 1 < bytes.len and bytes[i + 1] == '*') {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if (std.mem.startsWith(u8, bytes[i..], needle)) {
+            const prev_ok = (i == 0) or !(std.ascii.isAlphanumeric(bytes[i - 1]) or bytes[i - 1] == '_');
+            const end_idx = i + needle.len;
+            const next_ok = (end_idx < bytes.len) and (bytes[end_idx] == '(' or bytes[end_idx] == ' ');
+            if (prev_ok and next_ok) return line;
+        }
+        i += 1;
+    }
+    return null;
+}
 
 const NonFiniteLintSummary = struct {
     files_scanned: usize = 0,
@@ -3880,6 +4467,16 @@ fn runNonFiniteSourceLint(
         const bytes = try dir.readFileAlloc(io, sub, allocator, .limited(MAX_SRC_BYTES));
         defer allocator.free(bytes);
         summary.files_scanned += 1;
+
+        if (findHandWrittenSplitAttnNonfiniteLine(rel, bytes)) |bad_line| {
+            if (!quiet) {
+                std.debug.print(
+                    "[turbonax-air-check] NONFINITE FAIL {s}:{d}: hand-written qs_is_nonfinite_f32 in split-attention kernel; route through QsSplitAttnRule\n",
+                    .{ rel, bad_line },
+                );
+            }
+            if (first_err == null) first_err = error.HandWrittenSplitAttnNonfiniteCheck;
+        }
 
         const verdict = try nonfinite_lint.checkFile(allocator, rel, bytes, allowlist, check_stale);
         switch (verdict) {
@@ -4077,10 +4674,26 @@ pub fn main(init: std.process.Init) !void {
     defer maybe_tc.?.deinit(allocator);
     const tc = maybe_tc.?;
 
-    // Phase 1: 3 byte-for-byte DAG == direct + +1.0f mutant proofs.
+    // Phase 1: byte-for-byte DAG == direct + mutant proofs.
     for (TURBONAX_AIR_PROOFS) |proof| {
         try runProof(allocator, io, cwd, tc, gen_dir, work_dir, proof);
     }
+
+    // Phase 1b: 0-byte verbatim-main (9dbc4e5b) Metal 4.0 AIR proofs for MoE prefill BM=64 (>1024 rows)
+    // and verbatim-main (e0f2f941) Metal 4.0 AIR proofs for all 19 pre-existing unified GDN graphs.
+    for (MOE_BM64_VERBATIM_MAIN_PROOFS) |vproof| {
+        try runVerbatimMainAirProof(allocator, io, cwd, tc, gen_dir, work_dir, MAIN_9DBC4E5B_QS_KERNEL_PREFIX, vproof);
+    }
+    for (GDN_UNIFIED_VERBATIM_MAIN_PROOFS) |vproof| {
+        try runVerbatimMainAirProof(allocator, io, cwd, tc, gen_dir, work_dir, MAIN_E0F2F941_GDN_PREFIX, vproof);
+    }
+
+    // Phase 1c: permanent byte-for-byte AIR identity proof for all pre-existing pipelines of
+    // the extended cores against pinned generated .metal references + live mutants.
+    try runBase8bdc9f06AirProofs(allocator, io, cwd, tc, gen_dir, work_dir);
+    try runBase9b7f0490AirProofs(allocator, io, cwd, tc, gen_dir, work_dir);
+    try runBaseF1d35b94HcAirProofs(allocator, io, cwd, tc, gen_dir, work_dir);
+    try runBase7c88bba0GdnRotAbAirProofs(allocator, io, cwd, tc, gen_dir, work_dir);
 
     // Phase 2: Parallel all-shader Metal 4.0 AIR lint across every shader in turbonax_fusion_generated.zig.
     try runAllShaderAirLint(allocator, io, cwd, tc, gen_dir);
@@ -4735,4 +5348,971 @@ test "turbonax-air-check: NONFINITE_ALLOWLIST is sorted, unique, and enforces re
         error.StaleNonfiniteAllowlist,
         runNonFiniteSourceLint(a, io, cwd, tmp_path, &stale_missing, true, true),
     );
+}
+
+test "turbonax-air-check: refuses hand-written qs_is_nonfinite_f32 in QsSplitAttnRule producers" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+
+    try tmp.dir.createDirPath(io, "common/kernels");
+    try tmp.dir.createDirPath(io, "qsa/kernels");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "common/kernels/split_attn_nonfinite.qkh.hpp",
+        .data = "bool ok(float x) { return !qs_is_nonfinite_f32(x); }\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "qsa/kernels/clean_producer.qkh.hpp",
+        .data =
+        \\#include "common/split_attn_nonfinite.qkh.hpp"
+        \\// comment mentioning qs_is_nonfinite_f32(x) is ignored
+        \\auto ml = QsSplitAttnRule::canonical_ml_simd(r, vis, fn);
+        \\
+        ,
+    });
+
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_path);
+    const cwd = std.Io.Dir.cwd();
+    const empty_allow = [_]nonfinite_lint.AllowlistEntry{};
+
+    const clean_sum = try runNonFiniteSourceLint(a, io, cwd, tmp_path, &empty_allow, true, true);
+    try std.testing.expectEqual(@as(usize, 2), clean_sum.files_scanned);
+
+    // Negative check: planting a hand-written qs_is_nonfinite_f32 query scan in a producer must fail closed.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "qsa/kernels/planted_producer.qkh.hpp",
+        .data =
+        \\#include "common/split_attn_nonfinite.qkh.hpp"
+        \\bool q_nf = qs_is_nonfinite_f32(qf.lo.x);
+        \\
+        ,
+    });
+    try std.testing.expectError(
+        error.HandWrittenSplitAttnNonfiniteCheck,
+        runNonFiniteSourceLint(a, io, cwd, tmp_path, &empty_allow, true, true),
+    );
+}
+
+const DECODE_SCALE_SHIFT_HDR_BEGIN = "#ifndef TNX_HINT4V2_HALFBITS_DECODE_QKH_HPP";
+const DECODE_SCALE_SHIFT_HDR_END = "#endif // TNX_HINT4V2_HALFBITS_DECODE_QKH_HPP";
+const DECODE_SCALE_SHIFT_CALLS_4B = [_][]const u8{
+    "decode8_scale_shift(",
+    "decode16_scale_shift(",
+    "decode8_scale_shift_bf16_u4(",
+};
+const DECODE_SCALE_SHIFT_CALLS_PLANE = [_][]const u8{
+    "decode16_canonical(",
+    "decode32_bf16_u4(",
+};
+const DECODE_SCALE_SHIFT_CALLS_RAW = [_][]const u8{
+    "decode8_scale_shift_raw(",
+    "decode16_raw(",
+    "unpack16_i8(",
+};
+
+fn sliceContainsAny(haystack: []const u8, needles: []const []const u8) bool {
+    for (needles) |needle| {
+        if (std.mem.indexOf(u8, haystack, needle) != null) return true;
+    }
+    return false;
+}
+
+fn mslCallsOutsideHeader(msl: []const u8, needles: []const []const u8) bool {
+    if (std.mem.indexOf(u8, msl, DECODE_SCALE_SHIFT_HDR_BEGIN)) |hdr_start| {
+        if (std.mem.indexOfPos(u8, msl, hdr_start, DECODE_SCALE_SHIFT_HDR_END)) |hdr_end| {
+            const after = hdr_end + DECODE_SCALE_SHIFT_HDR_END.len;
+            return sliceContainsAny(msl[0..hdr_start], needles) or
+                sliceContainsAny(msl[after..], needles);
+        }
+    }
+    return sliceContainsAny(msl, needles);
+}
+
+const CANONICAL_PLANE_HOOK_TAGS = [_][]const u8{
+    "Hint3v2",
+    "Hint5v2S16D16Cold",
+    "Hint6v2S16D16Cold",
+    "Hint5v2S16D16Hot",
+    "Hint6v2S16D16Hot",
+    "Hint4v2GemvWeightLoader",
+    "Hint5v2GemvWeightLoader",
+    "Hint6v2GemvWeightLoader",
+    "Q2Top32RerankBlkHint4v2",
+    "Q2Top32RerankBlkHint5v2",
+    "Q2Top32RerankBlkHint6v2",
+    "MoeHint4v2S16D16SharedDecoder",
+    "MoeHint5v2S16D16SharedDecoder",
+    "MoeHint6v2S16D16SharedDecoder",
+};
+
+/// True when the generated `namespace qs_gen__` binding block instantiates an active
+/// Hint3v2 / Hint4v2 / Hint5v2 / Hint6v2 hook whose canonical `+0.0f` decode helper is referenced.
+fn mslActiveCanonicalDecode(msl: []const u8, calls_4b: bool, calls_plane: bool) bool {
+    const gen_idx = std.mem.indexOf(u8, msl, "namespace qs_gen__") orelse return false;
+    const tail = msl[gen_idx..];
+    if (calls_4b and std.mem.indexOf(u8, tail, "Hint4v2") != null) return true;
+    if (calls_plane and sliceContainsAny(tail, &CANONICAL_PLANE_HOOK_TAGS)) return true;
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1b: Permanent Base-8bdc9f06 Byte-for-Byte AIR Identity Proofs (34 Pipelines)
+// ---------------------------------------------------------------------------
+// Every pre-existing pipeline across the 10 expert cores reused for HINT5/HINT6 must compile to
+// byte-for-byte identical normalized LLVM AIR (function body + attributes + referenced module
+// globals / constant LUTs + `!air.function_constants` + `!air.compile_options`) against its pinned
+// base-8bdc9f06 generated `.metal` reference (`tools/air_refs/base_8bdc9f06_*.metal.inc`, SHA-256
+// verified before compilation) AND catch live core, constant-LUT, and function-constant mutants.
+//
+// Exact base-reference capture receipt (`base = 8bdc9f067a177fa551872da5641c785de1a89dbd`):
+//   1. Checkout `8bdc9f067a177fa551872da5641c785de1a89dbd` and run
+//      `zig build -Dprecompile-metal=false` (materializing `turbonax_fusion_generated` `.metal`
+//      files under `.zig-cache/o/*/turbonax_fusion_generated/`).
+//   2. Split each of the 34 pre-existing expert `*_metal.metal` files at its common prelude into
+//      `tools/air_refs/base_8bdc9f06_prefix_{0,1}.metal.inc` + `base_8bdc9f06_<id>.metal.inc`
+//      such that `sha256(prefix + ref_body) == expected_full_sha256` matches the exact generated
+//      `.metal` file from `8bdc9f06` byte for byte.
+
+const BASE_8BDC9F06_PREFIXES = [2][]const u8{
+    @embedFile("air_refs/base_8bdc9f06_prefix_0.metal.inc"),
+    @embedFile("air_refs/base_8bdc9f06_prefix_1.metal.inc"),
+};
+
+const BaseAirIdentityProof = struct {
+    id: []const u8,
+    prefix_idx: u1,
+    math_mode: MathMode,
+    ref_body: []const u8,
+    expected_full_sha256: [64]u8,
+    mut_needle: []const u8,
+    mut_replacement: []const u8,
+};
+
+const MUT_HOT_S1_N = "bfloat(src[0]), bfloat(src[1])";
+const MUT_HOT_S1_R = "bfloat(src[0] + 1.0f), bfloat(src[1])";
+const MUT_HOT_S2_N = "bfloat(src[0] * sc), bfloat(src[1] * sc)";
+const MUT_HOT_S2_R = "bfloat(src[0] * sc + 1.0f), bfloat(src[1] * sc)";
+const MUT_COLD_S1_N = "Y[y0] = bfloat(t00);";
+const MUT_COLD_S1_R = "Y[y0] = bfloat(t00 + 1.0f);";
+const MUT_COLD_S2_N = "bfloat(o0), bfloat(o1)";
+const MUT_COLD_S2_R = "bfloat(o0 + 1.0f), bfloat(o1)";
+const MUT_UNPACK_N = "const uint ms_bsh = (lane & 3u) << 3u;";
+const MUT_UNPACK_R = "const uint ms_bsh = ((lane & 3u) << 3u) ^ 1u;";
+const MUT_COOP_S1_DIR_N = "bfloat(qs_coop_s1_silu_exact(gv) * acc_u[i])";
+const MUT_COOP_S1_DIR_R = "bfloat(qs_coop_s1_silu_exact(gv) * acc_u[i] + 1.0f)";
+const MUT_COOP_S1_H4_N = "qs_coop_s1_silu_exact(gv) * (ACC_U)[i]";
+const MUT_COOP_S1_H4_R = "qs_coop_s1_silu_exact(gv) * (ACC_U)[i] + 1.0f";
+const MUT_COOP_S2_N = "int(metal::rint(v0 * 4194304.0f))";
+const MUT_COOP_S2_R = "int(metal::rint(v0 * 4194304.0f)) + 1";
+const MUT_COOP_S2_H4_N = "int(metal::rint(vh0 * 4194304.0f))";
+const MUT_COOP_S2_H4_R = "int(metal::rint(vh0 * 4194304.0f)) + 1";
+const MUT_UNIFIED_S1_N = "float acc_g = 0.0f;";
+const MUT_UNIFIED_S1_R = "float acc_g = 1.0f;";
+const MUT_UNIFIED_S1_OQ4E_N = "float rg0 = 0.0f, rg1 = 0.0f, ru0 = 0.0f, ru1 = 0.0f;";
+const MUT_UNIFIED_S1_OQ4E_R = "float rg0 = 1.0f, rg1 = 0.0f, ru0 = 0.0f, ru1 = 0.0f;";
+const MUT_UNIFIED_S2_N = "float acc = 0.0f;";
+const MUT_UNIFIED_S2_R = "float acc = 1.0f;";
+const MUT_UNIFIED_S2_H4_N = "bfloat(metal::fma(float(bfloat(sh_tot)), sg_w, total));";
+const MUT_UNIFIED_S2_H4_R = "bfloat(metal::fma(float(bfloat(sh_tot)), sg_w, total + 1.0f));";
+const MUT_UNIFIED_S2_OQ4E_N = "out[out_row + lane] = bfloat(float(acc) + float(sh));";
+const MUT_UNIFIED_S2_OQ4E_R = "out[out_row + lane] = bfloat(float(acc) + float(sh) + 1.0f);";
+const MUT_UNIFIED_MID_N = "a0.x, a0.y, a0.z, a0.w,";
+const MUT_UNIFIED_MID_R = "a0.x + 1.0f, a0.y, a0.z, a0.w,";
+const MUT_GEMV_N = "const int n_tg = (int)QS_BLOCK_IDX_X() * (int)BN;";
+const MUT_GEMV_R = "const int n_tg = (int)QS_BLOCK_IDX_X() * (int)BN + 1;";
+const MUT_Q2_QUANT_N = "const half qs_h = half((span > 0.0f) ? (span / 3.0f) : 0.0f);";
+const MUT_Q2_QUANT_R = "const half qs_h = half((span > 0.0f) ? (span / 4.0f) : 0.0f);";
+const MUT_Q2_RERANK_N = "const float4 w0 = float4(float(c0.x), float(c0.y), float(c0.z), float(c0.w));";
+const MUT_Q2_RERANK_R = "const float4 w0 = float4(float(c0.x) + 1.0f, float(c0.y), float(c0.z), float(c0.w));";
+const MUT_F5B_S15_N = "acc[ml] = fma(d, qs_f, fma(sx, qb_f, acc[ml]));";
+const MUT_F5B_S15_R = "acc[ml] = fma(d, qs_f, fma(sx, qb_f, acc[ml])) + 1.0f;";
+const MUT_HC_L1_N = "down_part[(((m_idx << 2u) + s_idx) << 8u) + n] = val;";
+const MUT_HC_L1_R = "down_part[(((m_idx << 2u) + s_idx) << 8u) + n] = val + 1.0f;";
+const MUT_HC_L1_Q8_N = "pp[idx] = val;";
+const MUT_HC_L1_Q8_R = "pp[idx] = val + 1.0f;";
+const MUT_HC_L2_N = "mixed[(m_row << 11u) + j] = val;";
+const MUT_HC_L2_R = "mixed[(m_row << 11u) + j] = bfloat(float(val) + 1.0f);";
+
+const HINT_EXPERT_BASE_8BDC9F06_PROOFS = [_]BaseAirIdentityProof{
+    .{ .id = "nax_int8_hint4l_moe_hot_s1_ws_bf16", .prefix_idx = 1, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_hint4l_moe_hot_s1_ws_bf16.metal.inc"), .expected_full_sha256 = "9b887ac9a9de4360ff51a7e7047072608a2f071e7dda86bcc5a6bd7632d93a22".*, .mut_needle = MUT_HOT_S1_N, .mut_replacement = MUT_HOT_S1_R },
+    .{ .id = "nax_int8_hint4l_moe_hot_s2_ws_bf16", .prefix_idx = 1, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_hint4l_moe_hot_s2_ws_bf16.metal.inc"), .expected_full_sha256 = "a4cfb047d82ccfd22685ba05bb66d6c26e37ddeaf07eb39ef4708fff5ac20b35".*, .mut_needle = MUT_HOT_S2_N, .mut_replacement = MUT_HOT_S2_R },
+    .{ .id = "nax_int8_hint4l_moe_s1_sorted_out_cold_bf16", .prefix_idx = 1, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_hint4l_moe_s1_sorted_out_cold_bf16.metal.inc"), .expected_full_sha256 = "5cf2d6661df03402cc33d6bcc715a377882015c9feddc91ab5918898f7f9afcc".*, .mut_needle = MUT_COLD_S1_N, .mut_replacement = MUT_COLD_S1_R },
+    .{ .id = "nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16", .prefix_idx = 1, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16.metal.inc"), .expected_full_sha256 = "9c931b87e3ebecdca8db801ee37efb57fe6a9087c37e05579271fd107288b9bf".*, .mut_needle = MUT_COLD_S2_N, .mut_replacement = MUT_COLD_S2_R },
+    .{ .id = "nax_int8_hint4v2_s16d16_moe_hot_s1_ws_bf16", .prefix_idx = 1, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_hint4v2_s16d16_moe_hot_s1_ws_bf16.metal.inc"), .expected_full_sha256 = "6633775d357344c0d9986747d9711f3c98a834aed0ba6d779301cbed8d19d547".*, .mut_needle = MUT_HOT_S1_N, .mut_replacement = MUT_HOT_S1_R },
+    .{ .id = "nax_int8_hint4v2_s16d16_moe_hot_s2_ws_bf16", .prefix_idx = 1, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_hint4v2_s16d16_moe_hot_s2_ws_bf16.metal.inc"), .expected_full_sha256 = "0d69a81d36f0ced5e88020f38fd74baea4575bad796c5a2f953c6d4c976f13be".*, .mut_needle = MUT_HOT_S2_N, .mut_replacement = MUT_HOT_S2_R },
+    .{ .id = "nax_int8_hint4v2_s16d16_moe_s1_sorted_out_cold_bf16", .prefix_idx = 1, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_hint4v2_s16d16_moe_s1_sorted_out_cold_bf16.metal.inc"), .expected_full_sha256 = "940e8be6d8aefb72e2d97c4bca47e2a0262325dcdee54ee98d8c2cebecff1abc".*, .mut_needle = MUT_COLD_S1_N, .mut_replacement = MUT_COLD_S1_R },
+    .{ .id = "nax_int8_hint4v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16", .prefix_idx = 1, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_hint4v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16.metal.inc"), .expected_full_sha256 = "f902343b78d70b92446f4891c115e14eab3fbd030252f5b2ae6a369a40c0f266".*, .mut_needle = MUT_COLD_S2_N, .mut_replacement = MUT_COLD_S2_R },
+    .{ .id = "nax_int8_hint4v2_s16d16_unpack_g16_i8", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_hint4v2_s16d16_unpack_g16_i8.metal.inc"), .expected_full_sha256 = "3462b8a5e7375f10297509b5b7398ff8a7658eb80f3c43271a876248de6912cf".*, .mut_needle = MUT_UNPACK_N, .mut_replacement = MUT_UNPACK_R },
+    .{ .id = "nax_int8_moe_coop_stage1_direct_b256_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_coop_stage1_direct_b256_bf16.metal.inc"), .expected_full_sha256 = "eb7408919db05a26fc5b0795b8fd52e9756e86985607a241b5a8c06f68e2d2e9".*, .mut_needle = MUT_COOP_S1_DIR_N, .mut_replacement = MUT_COOP_S1_DIR_R },
+    .{ .id = "nax_int8_moe_coop_stage1_direct_b256_splitw_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_coop_stage1_direct_b256_splitw_bf16.metal.inc"), .expected_full_sha256 = "50ffa0a4a6a33d307568bca740f81f3a59fccc0c50ba859f9e301b1c75652413".*, .mut_needle = MUT_COOP_S1_DIR_N, .mut_replacement = MUT_COOP_S1_DIR_R },
+    .{ .id = "nax_int8_moe_coop_stage1_hint4l_ko32_f2_b256_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_coop_stage1_hint4l_ko32_f2_b256_bf16.metal.inc"), .expected_full_sha256 = "722fc357526b77c2200b9e1d3650d1ddd4c0d897ac65b9253ea3ff69c8a291e5".*, .mut_needle = MUT_COOP_S1_H4_N, .mut_replacement = MUT_COOP_S1_H4_R },
+    .{ .id = "nax_int8_moe_coop_stage1_hint4l_ko64_f1_b256_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_coop_stage1_hint4l_ko64_f1_b256_bf16.metal.inc"), .expected_full_sha256 = "04355962e5e29f8b85471d96c561c514220d32ae3f198815b837b1635f710315".*, .mut_needle = MUT_COOP_S1_H4_N, .mut_replacement = MUT_COOP_S1_H4_R },
+    .{ .id = "nax_int8_moe_coop_stage1_hint4v2_s16d16_ko32_f2_b256_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_coop_stage1_hint4v2_s16d16_ko32_f2_b256_bf16.metal.inc"), .expected_full_sha256 = "9b2b057ee2b2165b678c4bcb0d80f351ca46067bfb93037886573c9815eb48da".*, .mut_needle = MUT_COOP_S1_H4_N, .mut_replacement = MUT_COOP_S1_H4_R },
+    .{ .id = "nax_int8_moe_coop_stage1_hint4v2_s16d16_ko64_f1_b256_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_coop_stage1_hint4v2_s16d16_ko64_f1_b256_bf16.metal.inc"), .expected_full_sha256 = "4b5a9b5e5a9ec65f9a7b6f71a54b36859c019018059ee15080e33b77e0bc67f0".*, .mut_needle = MUT_COOP_S1_H4_N, .mut_replacement = MUT_COOP_S1_H4_R },
+    .{ .id = "nax_int8_moe_coop_stage2_det5_rc_b256_bm32", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_coop_stage2_det5_rc_b256_bm32.metal.inc"), .expected_full_sha256 = "5b5e555243d7662404842c23eca8165a54f0becb44b86590d9aab2b6165bf83d".*, .mut_needle = MUT_COOP_S2_N, .mut_replacement = MUT_COOP_S2_R },
+    .{ .id = "nax_int8_moe_coop_stage2_det5_rc_b256_bm64", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_coop_stage2_det5_rc_b256_bm64.metal.inc"), .expected_full_sha256 = "ddb9a48f6c193db31ffe2ae9c0940ef78a1f2d8f3b153c666016fbb798d00487".*, .mut_needle = MUT_COOP_S2_N, .mut_replacement = MUT_COOP_S2_R },
+    .{ .id = "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32.metal.inc"), .expected_full_sha256 = "e54e9d6d8a6c460b4148e04141de0fa8f39d3625fea808b07a21b05de79aebab".*, .mut_needle = MUT_COOP_S2_H4_N, .mut_replacement = MUT_COOP_S2_H4_R },
+    .{ .id = "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64.metal.inc"), .expected_full_sha256 = "634e35674a0e69f6d0a859b1b5d9b78bb39fefec91e00920eac73c60aca99461".*, .mut_needle = MUT_COOP_S2_H4_N, .mut_replacement = MUT_COOP_S2_H4_R },
+    .{ .id = "nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm32", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm32.metal.inc"), .expected_full_sha256 = "b16b317b614c26e6c02b44415f736bf6a8ea178a40ff0ca5d02e39ba894fd6d2".*, .mut_needle = MUT_COOP_S2_H4_N, .mut_replacement = MUT_COOP_S2_H4_R },
+    .{ .id = "nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm64", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_coop_stage2_det5_rc_b256_hint4v2_s16d16_bm64.metal.inc"), .expected_full_sha256 = "c9f2308dd1bcbed78b757dc3fb13a7e3487c0609b92179069411b019791ddd72".*, .mut_needle = MUT_COOP_S2_H4_N, .mut_replacement = MUT_COOP_S2_H4_R },
+    .{ .id = "nax_int8_moe_unified_decode_s1_hint4l_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_unified_decode_s1_hint4l_bf16.metal.inc"), .expected_full_sha256 = "20f947a94c17a8e422c1383dead3e437e6774bec0021f9d25a578fc660cfb824".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
+    .{ .id = "nax_int8_moe_unified_decode_s1_hint4v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_unified_decode_s1_hint4v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "8925a1f06596231ef20c6c1379513451068c6858314e43fa0b13d16cbce235b3".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
+    .{ .id = "nax_int8_moe_unified_decode_s1_hint8_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_unified_decode_s1_hint8_bf16.metal.inc"), .expected_full_sha256 = "d82eab02744ebe4d817e823b5f8214848200ecc4c2613fe53b9236fd769e8f5b".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
+    .{ .id = "nax_int8_moe_unified_decode_s1_oq4e_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_unified_decode_s1_oq4e_bf16.metal.inc"), .expected_full_sha256 = "c233894073568936448b40741e5c73782310c971af3a9cb2e533f20166a9c545".*, .mut_needle = MUT_UNIFIED_S1_OQ4E_N, .mut_replacement = MUT_UNIFIED_S1_OQ4E_R },
+    .{ .id = "nax_int8_moe_unified_decode_s1_router_hint4l_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_unified_decode_s1_router_hint4l_bf16.metal.inc"), .expected_full_sha256 = "14e013dab51fd841c8a17dabaabf8624d7618b60d37fc8dd993119f1a8b8709f".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
+    .{ .id = "nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "a37f81c5250ba3871fb2166ee4a92546f51a05692200fd706ac5769b6c55a264".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
+    .{ .id = "nax_int8_moe_unified_decode_s1_router_hint8_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_unified_decode_s1_router_hint8_bf16.metal.inc"), .expected_full_sha256 = "3c458526939870f1d7d0887f70f40d57470a60296930bd7ea931e2c3c7bd5c99".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
+    .{ .id = "nax_int8_moe_unified_decode_s1_router_oq4e_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_unified_decode_s1_router_oq4e_bf16.metal.inc"), .expected_full_sha256 = "b2e7d7736b934c08e5a05645e692cebf311e543146c5887fc45de7e6f6e8a5e2".*, .mut_needle = MUT_UNIFIED_S1_OQ4E_N, .mut_replacement = MUT_UNIFIED_S1_OQ4E_R },
+    .{ .id = "nax_int8_moe_unified_decode_s2_hint4l_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_unified_decode_s2_hint4l_bf16.metal.inc"), .expected_full_sha256 = "bccb8d2efd69e570ad363cf4948d71e4e21bcc89cf80f19d98088e4bfc3fbe28".*, .mut_needle = MUT_UNIFIED_S2_H4_N, .mut_replacement = MUT_UNIFIED_S2_H4_R },
+    .{ .id = "nax_int8_moe_unified_decode_s2_hint4v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_unified_decode_s2_hint4v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "d650442c5df35ac92d43e685ab35fc7e994c728e424750f8aad81be886d5da1c".*, .mut_needle = MUT_UNIFIED_S2_H4_N, .mut_replacement = MUT_UNIFIED_S2_H4_R },
+    .{ .id = "nax_int8_moe_unified_decode_s2_hint8_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_unified_decode_s2_hint8_bf16.metal.inc"), .expected_full_sha256 = "603236f61ee6f3ef3990a2a2bbbb0c4ef45d0031f4645209f7d11d9171c50ea0".*, .mut_needle = MUT_UNIFIED_S2_N, .mut_replacement = MUT_UNIFIED_S2_R },
+    .{ .id = "nax_int8_moe_unified_decode_s2_oq4e_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_unified_decode_s2_oq4e_bf16.metal.inc"), .expected_full_sha256 = "cdba1880d964c6dc7c72b8c47086a96680f464004e136e505005d5f16b999d95".*, .mut_needle = MUT_UNIFIED_S2_OQ4E_N, .mut_replacement = MUT_UNIFIED_S2_OQ4E_R },
+    .{ .id = "nax_int8_moe_unified_mid_fwht256_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_8bdc9f06_nax_int8_moe_unified_mid_fwht256_bf16.metal.inc"), .expected_full_sha256 = "b3dff60cc31a30be48a159316f4ea1c06f02554168844e72ac5a3ffab7e6efce".*, .mut_needle = MUT_UNIFIED_MID_N, .mut_replacement = MUT_UNIFIED_MID_R },
+    // Pinned HINT5v2 & HINT6v2 expert pipelines from #310 (`9b7f0490fe4c8c210e0f0d1beb02113c41efd5fe`),
+    // captured via the same `zig build -Dprecompile-metal=false` + prefix split receipt:
+    .{ .id = "nax_int8_hint5v2_s16d16_moe_hot_s1_ws_bf16", .prefix_idx = 1, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_hint5v2_s16d16_moe_hot_s1_ws_bf16.metal.inc"), .expected_full_sha256 = "bfbc0ce379f829b905f3308e5730cbe7d1ef36a089eb050e5c78abd342bd710d".*, .mut_needle = MUT_HOT_S1_N, .mut_replacement = MUT_HOT_S1_R },
+    .{ .id = "nax_int8_hint5v2_s16d16_moe_hot_s2_ws_bf16", .prefix_idx = 1, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_hint5v2_s16d16_moe_hot_s2_ws_bf16.metal.inc"), .expected_full_sha256 = "faf11d9c6e060fe0832f80d08b7249b1befb2eb75dd38bc6612a8add047e0ab4".*, .mut_needle = MUT_HOT_S2_N, .mut_replacement = MUT_HOT_S2_R },
+    .{ .id = "nax_int8_hint5v2_s16d16_moe_s1_sorted_out_cold_bf16", .prefix_idx = 1, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_hint5v2_s16d16_moe_s1_sorted_out_cold_bf16.metal.inc"), .expected_full_sha256 = "8d5980304c2c7f97d6c365aa922705d1d847268092538c13de24def698ca5d8e".*, .mut_needle = MUT_COLD_S1_N, .mut_replacement = MUT_COLD_S1_R },
+    .{ .id = "nax_int8_hint5v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16", .prefix_idx = 1, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_hint5v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16.metal.inc"), .expected_full_sha256 = "ccde7cf83937433f01f414533e62b86390bf86535d96a67669af56a1318e17d2".*, .mut_needle = MUT_COLD_S2_N, .mut_replacement = MUT_COLD_S2_R },
+    .{ .id = "nax_int8_hint5v2_s16d16_unpack_g16_i8", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_hint5v2_s16d16_unpack_g16_i8.metal.inc"), .expected_full_sha256 = "c5bcd620c7e959c617910e3ca1cab26d71a301c61748a15d114115db05b9cce8".*, .mut_needle = MUT_UNPACK_N, .mut_replacement = MUT_UNPACK_R },
+    .{ .id = "nax_int8_hint6v2_s16d16_moe_hot_s1_ws_bf16", .prefix_idx = 1, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_hint6v2_s16d16_moe_hot_s1_ws_bf16.metal.inc"), .expected_full_sha256 = "5df76c7dec071573f1e26490a05b0635aa5407c8f25167bbb01d7ea77e23c2c7".*, .mut_needle = MUT_HOT_S1_N, .mut_replacement = MUT_HOT_S1_R },
+    .{ .id = "nax_int8_hint6v2_s16d16_moe_hot_s2_ws_bf16", .prefix_idx = 1, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_hint6v2_s16d16_moe_hot_s2_ws_bf16.metal.inc"), .expected_full_sha256 = "fbbb795efddba1054ce7f6c72b2550458dab40237d22b55dba57ca3718cb8cb9".*, .mut_needle = MUT_HOT_S2_N, .mut_replacement = MUT_HOT_S2_R },
+    .{ .id = "nax_int8_hint6v2_s16d16_moe_s1_sorted_out_cold_bf16", .prefix_idx = 1, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_hint6v2_s16d16_moe_s1_sorted_out_cold_bf16.metal.inc"), .expected_full_sha256 = "ccaeb4e78ec5017c65de6adffccab284117bc2cfb6060290d17e8a729b99ce64".*, .mut_needle = MUT_COLD_S1_N, .mut_replacement = MUT_COLD_S1_R },
+    .{ .id = "nax_int8_hint6v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16", .prefix_idx = 1, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_hint6v2_s16d16_moe_s2_reuse2_sorted_io_cold_bf16.metal.inc"), .expected_full_sha256 = "bf8ec7c5f6d08e3fa2e7b8e33d07880fbcc7a2446a37d3cc01ecf404a1350825".*, .mut_needle = MUT_COLD_S2_N, .mut_replacement = MUT_COLD_S2_R },
+    .{ .id = "nax_int8_hint6v2_s16d16_unpack_g16_i8", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_hint6v2_s16d16_unpack_g16_i8.metal.inc"), .expected_full_sha256 = "54aa95cb6c0aae7bf93f37aa29306406c7f9d591ee3a37cb5fccbd6112993c62".*, .mut_needle = MUT_UNPACK_N, .mut_replacement = MUT_UNPACK_R },
+    .{ .id = "nax_int8_moe_coop_stage1_hint5v2_s16d16_ko32_f2_b256_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_coop_stage1_hint5v2_s16d16_ko32_f2_b256_bf16.metal.inc"), .expected_full_sha256 = "ffd36114ea1c248fb59fb92d316daba5fab143407c459d3b43234c2c0d1b1c2b".*, .mut_needle = MUT_COOP_S1_H4_N, .mut_replacement = MUT_COOP_S1_H4_R },
+    .{ .id = "nax_int8_moe_coop_stage1_hint5v2_s16d16_ko64_f1_b256_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_coop_stage1_hint5v2_s16d16_ko64_f1_b256_bf16.metal.inc"), .expected_full_sha256 = "ca8dcd1e6a68258af9d8bc1417ae3bd423abbeab23acf5bda06be921c72dddb3".*, .mut_needle = MUT_COOP_S1_H4_N, .mut_replacement = MUT_COOP_S1_H4_R },
+    .{ .id = "nax_int8_moe_coop_stage1_hint6v2_s16d16_ko32_f2_b256_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_coop_stage1_hint6v2_s16d16_ko32_f2_b256_bf16.metal.inc"), .expected_full_sha256 = "39e1208268dbaee5073c83e0400b9be248c2d3c6f9e235d9a8fa3eef315607ad".*, .mut_needle = MUT_COOP_S1_H4_N, .mut_replacement = MUT_COOP_S1_H4_R },
+    .{ .id = "nax_int8_moe_coop_stage1_hint6v2_s16d16_ko64_f1_b256_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_coop_stage1_hint6v2_s16d16_ko64_f1_b256_bf16.metal.inc"), .expected_full_sha256 = "be6165e5705e7c85559f9823009b21831a0192359bcf0957959c7bb5e20c8601".*, .mut_needle = MUT_COOP_S1_H4_N, .mut_replacement = MUT_COOP_S1_H4_R },
+    .{ .id = "nax_int8_moe_coop_stage2_det5_rc_b256_hint5v2_s16d16_bm32", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_coop_stage2_det5_rc_b256_hint5v2_s16d16_bm32.metal.inc"), .expected_full_sha256 = "bf750e46b31b09ff42a322ed5a354baebeb42ac17a4f67096f2a9f8b04e6189e".*, .mut_needle = MUT_COOP_S2_H4_N, .mut_replacement = MUT_COOP_S2_H4_R },
+    .{ .id = "nax_int8_moe_coop_stage2_det5_rc_b256_hint5v2_s16d16_bm64", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_coop_stage2_det5_rc_b256_hint5v2_s16d16_bm64.metal.inc"), .expected_full_sha256 = "ea7245de0faf4801e0897892600385af95afa2004ae5d45de6e2c40416a6826c".*, .mut_needle = MUT_COOP_S2_H4_N, .mut_replacement = MUT_COOP_S2_H4_R },
+    .{ .id = "nax_int8_moe_coop_stage2_det5_rc_b256_hint6v2_s16d16_bm32", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_coop_stage2_det5_rc_b256_hint6v2_s16d16_bm32.metal.inc"), .expected_full_sha256 = "2f9e874a2e699921642d200e2a91f28d6cc5e8bf82cafb99b4c08f43297cc093".*, .mut_needle = MUT_COOP_S2_H4_N, .mut_replacement = MUT_COOP_S2_H4_R },
+    .{ .id = "nax_int8_moe_coop_stage2_det5_rc_b256_hint6v2_s16d16_bm64", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_coop_stage2_det5_rc_b256_hint6v2_s16d16_bm64.metal.inc"), .expected_full_sha256 = "f47e59d4e2ff1852d431fbc4589437d63f2cd6004527d526ffb52b45850cb811".*, .mut_needle = MUT_COOP_S2_H4_N, .mut_replacement = MUT_COOP_S2_H4_R },
+    .{ .id = "nax_int8_moe_unified_decode_s1_hint5v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s1_hint5v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "54698deffd4528b3ffff9067e2c4cf24e4b42470eabc9acca69ac7eb0cb59410".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
+    .{ .id = "nax_int8_moe_unified_decode_s1_hint6v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s1_hint6v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "0a766797811a1b2d225d180a253c8441b36faef38c99a2c25b306107ddef3f6c".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
+    .{ .id = "nax_int8_moe_unified_decode_s1_router_hint5v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s1_router_hint5v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "c0ab2f8a9354cdb05612bbb60badeab7bc24a7519bfe75ed3b58e68773de1460".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
+    .{ .id = "nax_int8_moe_unified_decode_s1_router_hint6v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s1_router_hint6v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "5ef15b60f9c2c6547cac8255fa5e69324d4a0a92f8a45bc9de5f800f9f77e810".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
+    .{ .id = "nax_int8_moe_unified_decode_s2_hint5v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s2_hint5v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "b45414fb5dc4769bf570ab562b268091f04fd0271cf74b4bb5f67d08e01b983b".*, .mut_needle = MUT_UNIFIED_S2_H4_N, .mut_replacement = MUT_UNIFIED_S2_H4_R },
+    .{ .id = "nax_int8_moe_unified_decode_s2_hint6v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s2_hint6v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "64f4ca542eb56ac61c720399c3d28717caeb709a28b68e289ce9779501030d6e".*, .mut_needle = MUT_UNIFIED_S2_H4_N, .mut_replacement = MUT_UNIFIED_S2_H4_R },
+};
+
+fn verifyRefSha256(prefix: []const u8, body: []const u8, expected_hex: [64]u8) !void {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(prefix);
+    hasher.update(body);
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    const got_hex = std.fmt.bytesToHex(digest, .lower);
+    if (!std.mem.eql(u8, &got_hex, &expected_hex)) return error.AirRefShaMismatch;
+}
+
+const BaseAirProofCtx = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cwd: std.Io.Dir,
+    tc: MetalToolchain,
+    gen_dir: []const u8,
+    work_dir: []const u8,
+    label: []const u8,
+    tmp_prefix: []const u8,
+    proofs: []const BaseAirIdentityProof,
+    outcomes: []?anyerror,
+    next_idx: std.atomic.Value(usize),
+};
+
+fn baseAirProofWorker(ctx: *BaseAirProofCtx) void {
+    while (true) {
+        const idx = ctx.next_idx.fetchAdd(1, .monotonic);
+        if (idx >= ctx.proofs.len) break;
+        const entry = ctx.proofs[idx];
+        ctx.outcomes[idx] = runOneBaseAirProof(
+            ctx.allocator,
+            ctx.io,
+            ctx.cwd,
+            ctx.tc,
+            ctx.gen_dir,
+            ctx.work_dir,
+            ctx.label,
+            ctx.tmp_prefix,
+            idx,
+            entry,
+        ) catch |err| err;
+    }
+}
+
+fn runOneBaseAirProof(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cwd: std.Io.Dir,
+    tc: MetalToolchain,
+    gen_dir: []const u8,
+    work_dir: []const u8,
+    label: []const u8,
+    tmp_prefix: []const u8,
+    idx: usize,
+    entry: BaseAirIdentityProof,
+) !?anyerror {
+    const prefix = BASE_8BDC9F06_PREFIXES[entry.prefix_idx];
+    try verifyRefSha256(prefix, entry.ref_body, entry.expected_full_sha256);
+
+    const ref_src = try std.mem.concat(allocator, u8, &.{ prefix, entry.ref_body });
+    defer allocator.free(ref_src);
+
+    const cur_file = try std.fmt.allocPrint(allocator, "{s}_metal.metal", .{entry.id});
+    defer allocator.free(cur_file);
+    const cur_path = try std.fs.path.join(allocator, &.{ gen_dir, cur_file });
+    defer allocator.free(cur_path);
+
+    const cur_src = try cwd.readFileAlloc(io, cur_path, allocator, .limited(MAX_SRC_BYTES));
+    defer allocator.free(cur_src);
+
+    if (std.mem.indexOf(u8, cur_src, entry.mut_needle) == null) {
+        std.debug.print("[turbonax-air-check] FAIL ({s} {s}): missing mutant anchor '{s}'\n", .{ label, entry.id, entry.mut_needle });
+        return error.MissingMutantAnchor;
+    }
+    const mut_src = try std.mem.replaceOwned(u8, allocator, cur_src, entry.mut_needle, entry.mut_replacement);
+    defer allocator.free(mut_src);
+
+    const ref_name = try std.fmt.allocPrint(allocator, "{s}_{d}_ref.metal", .{ tmp_prefix, idx });
+    defer allocator.free(ref_name);
+    const mut_name = try std.fmt.allocPrint(allocator, "{s}_{d}_mut.metal", .{ tmp_prefix, idx });
+    defer allocator.free(mut_name);
+    const ref_path = try std.fs.path.join(allocator, &.{ work_dir, ref_name });
+    defer allocator.free(ref_path);
+    const mut_path = try std.fs.path.join(allocator, &.{ work_dir, mut_name });
+    defer allocator.free(mut_path);
+
+    try cwd.writeFile(io, .{ .sub_path = ref_path, .data = ref_src });
+    try cwd.writeFile(io, .{ .sub_path = mut_path, .data = mut_src });
+
+    var out_ref = try compileMetal4TextAirStdout(allocator, io, tc, ref_path, entry.math_mode, true, false, false);
+    defer out_ref.deinit(allocator);
+    var out_cur = try compileMetal4TextAirStdout(allocator, io, tc, cur_path, entry.math_mode, true, false, false);
+    defer out_cur.deinit(allocator);
+    var out_mut = try compileMetal4TextAirStdout(allocator, io, tc, mut_path, entry.math_mode, true, false, false);
+    defer out_mut.deinit(allocator);
+
+    const fn_name = try std.fmt.allocPrint(allocator, "qs_fus__{s}", .{entry.id});
+    defer allocator.free(fn_name);
+
+    const norm_ref = try extractNormalizedKernelModuleIr(allocator, out_ref.stdout, fn_name);
+    defer allocator.free(norm_ref);
+    const norm_cur = try extractNormalizedKernelModuleIr(allocator, out_cur.stdout, fn_name);
+    defer allocator.free(norm_cur);
+    const norm_mut = try extractNormalizedKernelModuleIr(allocator, out_mut.stdout, fn_name);
+    defer allocator.free(norm_mut);
+
+    if (!std.mem.eql(u8, norm_ref, norm_cur)) {
+        std.debug.print(
+            "[turbonax-air-check] FAIL ({s} {s}): normalized LLVM AIR drifted vs pinned reference (ref={d} B, cur={d} B)\n",
+            .{ label, entry.id, norm_ref.len, norm_cur.len },
+        );
+        return error.DagOverheadDetected;
+    }
+    try checkMutantDiffers(entry.id, norm_cur, norm_mut);
+    return null;
+}
+
+fn runBaseAirProofSuite(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cwd: std.Io.Dir,
+    tc: MetalToolchain,
+    gen_dir: []const u8,
+    work_dir: []const u8,
+    label: []const u8,
+    tmp_prefix: []const u8,
+    proofs: []const BaseAirIdentityProof,
+) !struct { num_workers: usize, elapsed_ms: f64 } {
+    const t0 = std.Io.Clock.awake.now(io);
+    const outcomes = try allocator.alloc(?anyerror, proofs.len);
+    defer allocator.free(outcomes);
+    @memset(outcomes, null);
+
+    const cpu_count = std.Thread.getCpuCount() catch MAX_WORKERS;
+    const num_workers = @min(MAX_WORKERS, @max(@as(usize, 1), @min(proofs.len, cpu_count)));
+
+    var ctx: BaseAirProofCtx = .{
+        .allocator = allocator,
+        .io = io,
+        .cwd = cwd,
+        .tc = tc,
+        .gen_dir = gen_dir,
+        .work_dir = work_dir,
+        .label = label,
+        .tmp_prefix = tmp_prefix,
+        .proofs = proofs,
+        .outcomes = outcomes,
+        .next_idx = std.atomic.Value(usize).init(0),
+    };
+
+    var threads: [MAX_WORKERS]?std.Thread = @splat(null);
+    var spawned: usize = 0;
+    for (0..num_workers) |w| {
+        threads[w] = std.Thread.spawn(.{}, baseAirProofWorker, .{&ctx}) catch {
+            if (w == 0) {
+                baseAirProofWorker(&ctx);
+                break;
+            }
+            break;
+        };
+        spawned += 1;
+    }
+    for (threads[0..spawned]) |maybe_t| {
+        if (maybe_t) |t| t.join();
+    }
+
+    const t1 = std.Io.Clock.awake.now(io);
+    const elapsed_ms: f64 = @as(f64, @floatFromInt(t0.durationTo(t1).toNanoseconds())) / 1_000_000.0;
+
+    var failed: usize = 0;
+    var first_err: ?anyerror = null;
+    for (proofs, outcomes) |entry, err_opt| {
+        if (err_opt) |err| {
+            failed += 1;
+            if (first_err == null) first_err = err;
+            std.debug.print("[turbonax-air-check] FAIL ({s} {s}): {s}\n", .{ label, entry.id, @errorName(err) });
+        }
+    }
+    if (failed > 0) return first_err.?;
+    return .{ .num_workers = num_workers, .elapsed_ms = elapsed_ms };
+}
+
+fn runBase8bdc9f06AirProofs(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cwd: std.Io.Dir,
+    tc: MetalToolchain,
+    gen_dir: []const u8,
+    work_dir: []const u8,
+) !void {
+    const stats = try runBaseAirProofSuite(
+        allocator,
+        io,
+        cwd,
+        tc,
+        gen_dir,
+        work_dir,
+        "base-8bdc9f06",
+        "air_base8bdc",
+        &HINT_EXPERT_BASE_8BDC9F06_PROOFS,
+    );
+
+    // Live module-level mutant proofs on `nax_int8_moe_unified_decode_s1_hint4l_bf16`:
+    // 1. Constant LUT global mutation (`TNX_MOEU_HINT4_LUT_G16_F32` first entry `-36.0f` -> `-37.0f`)
+    // 2. Function-constant index mutation (`tnx_fc_moeu_s1_k` `function_constant(0)` -> `function_constant(99)`)
+    {
+        const s1_id = "nax_int8_moe_unified_decode_s1_hint4l_bf16";
+        const s1_fn = "qs_fus__nax_int8_moe_unified_decode_s1_hint4l_bf16";
+        const cur_path = try std.fs.path.join(allocator, &.{ gen_dir, s1_id ++ "_metal.metal" });
+        defer allocator.free(cur_path);
+        const cur_src = try cwd.readFileAlloc(io, cur_path, allocator, .limited(MAX_SRC_BYTES));
+        defer allocator.free(cur_src);
+
+        var out_cur = try compileMetal4TextAirStdout(allocator, io, tc, cur_path, .mlx_safe, true, false, false);
+        defer out_cur.deinit(allocator);
+        const norm_cur = try extractNormalizedKernelModuleIr(allocator, out_cur.stdout, s1_fn);
+        defer allocator.free(norm_cur);
+
+        const lut_needle = "TNX_MOEU_HINT4_LUT_G16_F32[256] = {\n  -36.0f,";
+        const lut_repl = "TNX_MOEU_HINT4_LUT_G16_F32[256] = {\n  -37.0f,";
+        if (std.mem.indexOf(u8, cur_src, lut_needle) == null) return error.MissingMutantAnchor;
+        const lut_mut_src = try std.mem.replaceOwned(u8, allocator, cur_src, lut_needle, lut_repl);
+        defer allocator.free(lut_mut_src);
+        const lut_mut_path = try std.fs.path.join(allocator, &.{ work_dir, "air_base8bdc_lut_mut.metal" });
+        defer allocator.free(lut_mut_path);
+        try cwd.writeFile(io, .{ .sub_path = lut_mut_path, .data = lut_mut_src });
+        var out_lut = try compileMetal4TextAirStdout(allocator, io, tc, lut_mut_path, .mlx_safe, true, false, false);
+        defer out_lut.deinit(allocator);
+        const norm_lut = try extractNormalizedKernelModuleIr(allocator, out_lut.stdout, s1_fn);
+        defer allocator.free(norm_lut);
+        try checkMutantDiffers("base-8bdc9f06-lut-global-mutant", norm_cur, norm_lut);
+
+        const fc_needle = "tnx_fc_moeu_s1_k       [[function_constant(0)]]";
+        const fc_repl = "tnx_fc_moeu_s1_k       [[function_constant(99)]]";
+        if (std.mem.indexOf(u8, cur_src, fc_needle) == null) return error.MissingMutantAnchor;
+        const fc_mut_src = try std.mem.replaceOwned(u8, allocator, cur_src, fc_needle, fc_repl);
+        defer allocator.free(fc_mut_src);
+        const fc_mut_path = try std.fs.path.join(allocator, &.{ work_dir, "air_base8bdc_fc_mut.metal" });
+        defer allocator.free(fc_mut_path);
+        try cwd.writeFile(io, .{ .sub_path = fc_mut_path, .data = fc_mut_src });
+        var out_fc = try compileMetal4TextAirStdout(allocator, io, tc, fc_mut_path, .mlx_safe, true, false, false);
+        defer out_fc.deinit(allocator);
+        const norm_fc = try extractNormalizedKernelModuleIr(allocator, out_fc.stdout, s1_fn);
+        defer allocator.free(norm_fc);
+        try checkMutantDiffers("base-8bdc9f06-fc-metadata-mutant", norm_cur, norm_fc);
+    }
+
+    std.debug.print(
+        "[turbonax-air-check] PASS (base-8bdc9f06-air-identity): {d}/{d} pre-existing expert pipelines byte-for-byte identical (body+attrs+globals+FC metadata) + {d}/{d} core & 2/2 LUT/FC mutants caught ({d} workers, {d:.1} ms)\n",
+        .{
+            HINT_EXPERT_BASE_8BDC9F06_PROOFS.len,
+            HINT_EXPERT_BASE_8BDC9F06_PROOFS.len,
+            HINT_EXPERT_BASE_8BDC9F06_PROOFS.len,
+            HINT_EXPERT_BASE_8BDC9F06_PROOFS.len,
+            stats.num_workers,
+            stats.elapsed_ms,
+        },
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1c: Permanent Base-9b7f0490 Byte-for-Byte AIR Identity Proofs (45 Pipelines)
+// ---------------------------------------------------------------------------
+// Every pre-existing pipeline across the cores extended for 2D HINT4/5/6v2 trunk decode
+// (`NaxInt8GemvCore` x24, `Hint8ToQ2G64Core` x1, `Q2Top32RerankBlkCore` x4,
+// `MoeUnifiedDecodeS1/S2` HINT5/6 x6, and F5b Q2 LM-head pass-1 + rerank x10) must compile to
+// byte-for-byte identical normalized LLVM AIR against its pinned base-9b7f0490 generated `.metal`
+// reference (`tools/air_refs/base_9b7f0490_*.metal.inc`, sharing `base_8bdc9f06_prefix_0.metal.inc`)
+// AND catch live core mutants.
+//
+// Exact base-reference capture receipt (`base = 9b7f0490fe4c8c210e0f0d1beb02113c41efd5fe`):
+//   1. Checkout `9b7f0490fe4c8c210e0f0d1beb02113c41efd5fe` (`davidtai/turbonax#310` fix head) and run
+//      `zig build gpu-generic-gemv-compile -Dprecompile-metal=false` (materializing `turbonax_fusion_generated/*_metal.metal`).
+//   2. Strip `base_8bdc9f06_prefix_0.metal.inc` from each of the 45 `*_metal.metal` files into
+//      `tools/air_refs/base_9b7f0490_<id>.metal.inc` such that `sha256(prefix_0 + ref_body) == expected_full_sha256`.
+
+const HINT_TRUNK_BASE_9B7F0490_PROOFS = [_]BaseAirIdentityProof{
+    .{ .id = "nax_int8_gemv_i8_b256f_fast1_m1_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_fast1_m1_bf16.metal.inc"), .expected_full_sha256 = "9160db5be8eb92f21745c0a06913ddf9ab5889c1ebb861abc69ca2f512c549b3".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
+    .{ .id = "nax_int8_gemv_i8_b256f_fast1_m1_f32", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_fast1_m1_f32.metal.inc"), .expected_full_sha256 = "d6f215eba760614cdfebe48977d1cabfafa2895e2209ffd72e7cdf3a741c6303".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
+    .{ .id = "nax_int8_gemv_i8_b256f_fast1_m2_f32", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_fast1_m2_f32.metal.inc"), .expected_full_sha256 = "bfec563fa60c0c14aeca3147a442187eeb1b780f180389ef96d0cafdccfbcaf1".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
+    .{ .id = "nax_int8_gemv_i8_b256f_fast1_m3_f32", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_fast1_m3_f32.metal.inc"), .expected_full_sha256 = "325d09483d225b49f0950f721c8515c024f44ef5d4951031701dac0a7070c7cb".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
+    .{ .id = "nax_int8_gemv_i8_b256f_fast1_m4_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_fast1_m4_bf16.metal.inc"), .expected_full_sha256 = "b400dc355d221f58eb0d388c4cb93ec873c81d5bd743ec72d30e1be6793ef436".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
+    .{ .id = "nax_int8_gemv_i8_b256f_fast1_m4_f32", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_fast1_m4_f32.metal.inc"), .expected_full_sha256 = "05ca89dc20e75621478abbbb873af170d1db85abbaaf4f35490cc4dce6710bc0".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
+    .{ .id = "nax_int8_gemv_i8_b256f_fast1_m5_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_fast1_m5_bf16.metal.inc"), .expected_full_sha256 = "1321502f81ba4de358bee034cf12e3b76c70318a7ffe26aa3b22738c74cb15e6".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
+    .{ .id = "nax_int8_gemv_i8_b256f_fast1_m5_f32", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_fast1_m5_f32.metal.inc"), .expected_full_sha256 = "4dd0f8ea239883204fb1e9f9f5c4ee97dbe58c487f03d0784fa349d917d27b4d".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
+    .{ .id = "nax_int8_gemv_i8_b256f_fast1_m6_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_fast1_m6_bf16.metal.inc"), .expected_full_sha256 = "f0cccdd2c465fe1f45d627cec90a8045ee44f609d26c8169049230f67ff9b8d9".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
+    .{ .id = "nax_int8_gemv_i8_b256f_fast1_m6_f32", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_fast1_m6_f32.metal.inc"), .expected_full_sha256 = "0806a089ab15a853c95d4a60f1f935c9cacf301a6eeec9614d414cea5d4e81a4".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
+    .{ .id = "nax_int8_gemv_i8_b256f_m10_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_m10_bf16.metal.inc"), .expected_full_sha256 = "b9e9b7855b70d173037de7597b6f9fb3ebc37ddddcfb75a544e9f6bfa9b6cfee".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
+    .{ .id = "nax_int8_gemv_i8_b256f_m11_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_m11_bf16.metal.inc"), .expected_full_sha256 = "b3bcec811892ea7ec00dfa7dc795c9aaf6e7694f89b6a520a0e6419c56f76a23".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
+    .{ .id = "nax_int8_gemv_i8_b256f_m12_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_m12_bf16.metal.inc"), .expected_full_sha256 = "a05f4e6cab829ef83322fac89aee7df8fbbd5e97cbbbec1afc791adf0697410d".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
+    .{ .id = "nax_int8_gemv_i8_b256f_m1_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_m1_bf16.metal.inc"), .expected_full_sha256 = "e2cfc0839e6cf64ba9a4003a42fbcd1e24bba587dafd85d93cfb3766bbb979ea".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
+    .{ .id = "nax_int8_gemv_i8_b256f_m2_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_m2_bf16.metal.inc"), .expected_full_sha256 = "d40e7fcd8984f0270fb59133b5277442c493267faf7aabb58ecdff0dbf73ff00".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
+    .{ .id = "nax_int8_gemv_i8_b256f_m3_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_m3_bf16.metal.inc"), .expected_full_sha256 = "e404e56af2bd9f454de2c1d1f7f3e96499279b16a0baadbd522c24e13028610c".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
+    .{ .id = "nax_int8_gemv_i8_b256f_m4_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_m4_bf16.metal.inc"), .expected_full_sha256 = "246627026d9d9e7110468c5037c8a763e1d9a994260bfc30b189df43e1910549".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
+    .{ .id = "nax_int8_gemv_i8_b256f_m5_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_m5_bf16.metal.inc"), .expected_full_sha256 = "97f51c0efa807e22691bace12a1d20622dc3a6ec46f3f4da87db502fd95508fa".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
+    .{ .id = "nax_int8_gemv_i8_b256f_m6_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_m6_bf16.metal.inc"), .expected_full_sha256 = "fff53b8575bb36ef6c169b98ba55a15f44e9c63b064599a69d9f6e7c051cad85".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
+    .{ .id = "nax_int8_gemv_i8_b256f_m7_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_m7_bf16.metal.inc"), .expected_full_sha256 = "4b72ecd708ec043c72121eec7765eb701086aab31215798b62a8925fa5c4a063".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
+    .{ .id = "nax_int8_gemv_i8_b256f_m7_f32", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_m7_f32.metal.inc"), .expected_full_sha256 = "e56dd8c4624ba20064ce4187a2e15e3deee27fa8b36fae628300b5c50e65efe9".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
+    .{ .id = "nax_int8_gemv_i8_b256f_m8_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_m8_bf16.metal.inc"), .expected_full_sha256 = "d7ab71d927180f2c4694fc2e6258ce09a4e69db925762be4a4a5276f35a1d6b4".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
+    .{ .id = "nax_int8_gemv_i8_b256f_m8_f32", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_m8_f32.metal.inc"), .expected_full_sha256 = "6483305a66c0c45dd0dec60f5ecaab8af307debc6c2727deee07e8c06478a08a".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
+    .{ .id = "nax_int8_gemv_i8_b256f_m9_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_gemv_i8_b256f_m9_bf16.metal.inc"), .expected_full_sha256 = "44bd959aa88b907aa97a936ee6e17d17a2ede0867498effa091f857dd49a0cd3".*, .mut_needle = MUT_GEMV_N, .mut_replacement = MUT_GEMV_R },
+    .{ .id = "nax_int8_hint8_to_q2_g64", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_hint8_to_q2_g64.metal.inc"), .expected_full_sha256 = "fa8c95ec580b4e5bbc9fe492627c518d95c4b1c8277dbbd82abcc31f731095db".*, .mut_needle = MUT_Q2_QUANT_N, .mut_replacement = MUT_Q2_QUANT_R },
+    .{ .id = "nax_int8_moe_unified_decode_s1_hint5v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s1_hint5v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "54698deffd4528b3ffff9067e2c4cf24e4b42470eabc9acca69ac7eb0cb59410".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
+    .{ .id = "nax_int8_moe_unified_decode_s1_hint6v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s1_hint6v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "0a766797811a1b2d225d180a253c8441b36faef38c99a2c25b306107ddef3f6c".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
+    .{ .id = "nax_int8_moe_unified_decode_s1_router_hint5v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s1_router_hint5v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "c0ab2f8a9354cdb05612bbb60badeab7bc24a7519bfe75ed3b58e68773de1460".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
+    .{ .id = "nax_int8_moe_unified_decode_s1_router_hint6v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s1_router_hint6v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "5ef15b60f9c2c6547cac8255fa5e69324d4a0a92f8a45bc9de5f800f9f77e810".*, .mut_needle = MUT_UNIFIED_S1_N, .mut_replacement = MUT_UNIFIED_S1_R },
+    .{ .id = "nax_int8_moe_unified_decode_s2_hint5v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s2_hint5v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "b45414fb5dc4769bf570ab562b268091f04fd0271cf74b4bb5f67d08e01b983b".*, .mut_needle = MUT_UNIFIED_S2_H4_N, .mut_replacement = MUT_UNIFIED_S2_H4_R },
+    .{ .id = "nax_int8_moe_unified_decode_s2_hint6v2_s16d16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_moe_unified_decode_s2_hint6v2_s16d16_bf16.metal.inc"), .expected_full_sha256 = "64f4ca542eb56ac61c720399c3d28717caeb709a28b68e289ce9779501030d6e".*, .mut_needle = MUT_UNIFIED_S2_H4_N, .mut_replacement = MUT_UNIFIED_S2_H4_R },
+    .{ .id = "nax_int8_q2_top32_rerank_blk_lse_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_q2_top32_rerank_blk_lse_bf16.metal.inc"), .expected_full_sha256 = "a386e7a74741ed4aab410a31de8afa1186dd1483eb3fac191aa6d01f0a0a6059".*, .mut_needle = MUT_Q2_RERANK_N, .mut_replacement = MUT_Q2_RERANK_R },
+    .{ .id = "nax_int8_q2_top32_rerank_blk_lse_f16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_q2_top32_rerank_blk_lse_f16.metal.inc"), .expected_full_sha256 = "911194340284c16c050e1df27ded2cc62b08df223162d7df445973821f27da57".*, .mut_needle = MUT_Q2_RERANK_N, .mut_replacement = MUT_Q2_RERANK_R },
+    .{ .id = "nax_int8_q2_top32_rerank_blk_nolse_k16_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_q2_top32_rerank_blk_nolse_k16_bf16.metal.inc"), .expected_full_sha256 = "6b36bb5b2a032d1a45c3aecbcc83cbd147739a3ab275bb4c091dbaa2e7b6ea5a".*, .mut_needle = MUT_Q2_RERANK_N, .mut_replacement = MUT_Q2_RERANK_R },
+    .{ .id = "nax_int8_q2_top32_rerank_blk_nolse_k16_f16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_q2_top32_rerank_blk_nolse_k16_f16.metal.inc"), .expected_full_sha256 = "bf31ee2460afcb74b6cabe5d71cb9ae512c549fcdd38b62b60892ad825b49d2b".*, .mut_needle = MUT_Q2_RERANK_N, .mut_replacement = MUT_Q2_RERANK_R },
+    .{ .id = "nax_int8_f5b_s15_gemv_bm1_nolse", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_f5b_s15_gemv_bm1_nolse.metal.inc"), .expected_full_sha256 = "f4137ed8fe193fa3e31634787741920a557099629d46352e8badcefb74f136d3".*, .mut_needle = MUT_F5B_S15_N, .mut_replacement = MUT_F5B_S15_R },
+    .{ .id = "nax_int8_f5b_s15_gemv_bm2_nolse", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_f5b_s15_gemv_bm2_nolse.metal.inc"), .expected_full_sha256 = "fea1dba989a46eb10f6852f659d7b9e68faacafde7d3282edbe8b0d0d347a6ea".*, .mut_needle = MUT_F5B_S15_N, .mut_replacement = MUT_F5B_S15_R },
+    .{ .id = "nax_int8_f5b_s15_gemv_bm3_nolse", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_f5b_s15_gemv_bm3_nolse.metal.inc"), .expected_full_sha256 = "d3eaea33d606bf060d9c094a3da2c30db387b46a39262cd384f50020789a9a8d".*, .mut_needle = MUT_F5B_S15_N, .mut_replacement = MUT_F5B_S15_R },
+    .{ .id = "nax_int8_f5b_s15_gemv_bm4_nolse", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_f5b_s15_gemv_bm4_nolse.metal.inc"), .expected_full_sha256 = "b756a5eaf508e94246a1a4e87c53277d0015cf7f73c5aef401e6c1db5d10ea3f".*, .mut_needle = MUT_F5B_S15_N, .mut_replacement = MUT_F5B_S15_R },
+    .{ .id = "nax_int8_f5b_s15_gemv_bm5_nolse", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_f5b_s15_gemv_bm5_nolse.metal.inc"), .expected_full_sha256 = "6a81cc569e46ee8af5c17f062ee8c6033ad17282e5403a7de7b5446e90056ae2".*, .mut_needle = MUT_F5B_S15_N, .mut_replacement = MUT_F5B_S15_R },
+    .{ .id = "nax_int8_f5b_s15_gemv_bm6_nolse", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_f5b_s15_gemv_bm6_nolse.metal.inc"), .expected_full_sha256 = "fc7c112b58b6437f21fcd3ab9781623d391888a49d6693ae345344ba2e86134b".*, .mut_needle = MUT_F5B_S15_N, .mut_replacement = MUT_F5B_S15_R },
+    .{ .id = "nax_int8_f5b_s15_gemv_bm7_nolse", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_f5b_s15_gemv_bm7_nolse.metal.inc"), .expected_full_sha256 = "f659ac427ffa218a5521c9d6439b9a10754ac59812fb5b6670238a93cee1400e".*, .mut_needle = MUT_F5B_S15_N, .mut_replacement = MUT_F5B_S15_R },
+    .{ .id = "nax_int8_f5b_s15_gemv_bm8_nolse", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_f5b_s15_gemv_bm8_nolse.metal.inc"), .expected_full_sha256 = "a7e1be235cd40e282cb3ded3c53689d24a24102a76dde9becf5589b93d5cd990".*, .mut_needle = MUT_F5B_S15_N, .mut_replacement = MUT_F5B_S15_R },
+    .{ .id = "nax_int8_f5b_s15_gemv_wide_nolse", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_f5b_s15_gemv_wide_nolse.metal.inc"), .expected_full_sha256 = "14df23f1f114df1ca91ace51c1a710cfb97fce5e9f6b68a4a849e9c0f341a553".*, .mut_needle = MUT_F5B_S15_N, .mut_replacement = MUT_F5B_S15_R },
+    .{ .id = "nax_int8_f5b_s17_rerank_f16_greedy_k32", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_9b7f0490_nax_int8_f5b_s17_rerank_f16_greedy_k32.metal.inc"), .expected_full_sha256 = "98ba40ef9148c4ae62f1d48eb7c4b163ee2a44f7325038d48e82fd826880dc7c".*, .mut_needle = MUT_Q2_RERANK_N, .mut_replacement = MUT_Q2_RERANK_R },
+};
+
+fn runBase9b7f0490AirProofs(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cwd: std.Io.Dir,
+    tc: MetalToolchain,
+    gen_dir: []const u8,
+    work_dir: []const u8,
+) !void {
+    const stats = try runBaseAirProofSuite(
+        allocator,
+        io,
+        cwd,
+        tc,
+        gen_dir,
+        work_dir,
+        "base-9b7f0490",
+        "air_base9b7f",
+        &HINT_TRUNK_BASE_9B7F0490_PROOFS,
+    );
+    std.debug.print(
+        "[turbonax-air-check] PASS (base-9b7f0490-air-identity): {d}/{d} pre-existing trunk/Q2/unified56 pipelines byte-for-byte identical (body+attrs+globals+FC metadata) + {d}/{d} core mutants caught ({d} workers, {d:.1} ms)\n",
+        .{
+            HINT_TRUNK_BASE_9B7F0490_PROOFS.len,
+            HINT_TRUNK_BASE_9B7F0490_PROOFS.len,
+            HINT_TRUNK_BASE_9B7F0490_PROOFS.len,
+            HINT_TRUNK_BASE_9B7F0490_PROOFS.len,
+            stats.num_workers,
+            stats.elapsed_ms,
+        },
+    );
+}
+
+test "turbonax-air-check: Phase 1c 9b7f0490 reference SHA-256 pins verify and catch tamper" {
+    try std.testing.expectEqual(@as(usize, 45), HINT_TRUNK_BASE_9B7F0490_PROOFS.len);
+    for (HINT_TRUNK_BASE_9B7F0490_PROOFS) |entry| {
+        const prefix = BASE_8BDC9F06_PREFIXES[entry.prefix_idx];
+        try verifyRefSha256(prefix, entry.ref_body, entry.expected_full_sha256);
+    }
+    var bad_sha = HINT_TRUNK_BASE_9B7F0490_PROOFS[0].expected_full_sha256;
+    bad_sha[0] = if (bad_sha[0] == '0') '1' else '0';
+    try std.testing.expectError(
+        error.AirRefShaMismatch,
+        verifyRefSha256(
+            BASE_8BDC9F06_PREFIXES[HINT_TRUNK_BASE_9B7F0490_PROOFS[0].prefix_idx],
+            HINT_TRUNK_BASE_9B7F0490_PROOFS[0].ref_body,
+            bad_sha,
+        ),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1d: Permanent Base-f1d35b94 HC Unified Byte-for-Byte AIR Identity Proofs (14 Pipelines)
+// ---------------------------------------------------------------------------
+// Every pre-existing pipeline of `HcL1UnifiedCore` (8) and `HcL2UnifiedCore` (6) must compile to
+// byte-for-byte identical normalized LLVM AIR against its pinned base-f1d35b94 generated `.metal`
+// reference (`tools/air_refs/base_f1d35b94_hc_unified_*.metal.inc`, sharing `prefix_0`) AND catch
+// live core store mutants.
+//
+// Exact base-reference capture receipt (`base = f1d35b9430ba326413e3d8425b5f30ab3d6ee371`):
+//   1. Checkout `f1d35b9430ba326413e3d8425b5f30ab3d6ee371` (`davidtai/turbonax#320` head) and run
+//      `zig build gpu-hc-unified-compile -Dprecompile-metal=false` (materializing `hc_unified_*_metal.metal`).
+//   2. Strip `base_8bdc9f06_prefix_0.metal.inc` from each of the 14 `hc_unified_*_metal.metal` files into
+//      `tools/air_refs/base_f1d35b94_<id>.metal.inc` such that `sha256(prefix_0 + ref_body) == expected_full_sha256`.
+
+const HC_UNIFIED_BASE_F1D35B94_PROOFS = [_]BaseAirIdentityProof{
+    .{ .id = "hc_unified_l1_hint8_noinj", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_f1d35b94_hc_unified_l1_hint8_noinj.metal.inc"), .expected_full_sha256 = "19f15b06cde83b103b8fa627d20d0d3cd6251293b756c0557e946ac63755e357".*, .mut_needle = MUT_HC_L1_N, .mut_replacement = MUT_HC_L1_R },
+    .{ .id = "hc_unified_l1_hint8_inj", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_f1d35b94_hc_unified_l1_hint8_inj.metal.inc"), .expected_full_sha256 = "e52de781a33facbeeeddf5b89fc141e6b6abcda651ec89701815f6dbea24ab36".*, .mut_needle = MUT_HC_L1_N, .mut_replacement = MUT_HC_L1_R },
+    .{ .id = "hc_unified_l1_hint8_write_noinj", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_f1d35b94_hc_unified_l1_hint8_write_noinj.metal.inc"), .expected_full_sha256 = "e105abf77d52e9663df044777efa5f728c6f5d97de017d732a50836ccdfa4f54".*, .mut_needle = MUT_HC_L1_N, .mut_replacement = MUT_HC_L1_R },
+    .{ .id = "hc_unified_l1_hint8_write_inj", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_f1d35b94_hc_unified_l1_hint8_write_inj.metal.inc"), .expected_full_sha256 = "49b3ffb638601563b6e7cd342f193ba285d984fc8a97f53d9253c06f9a4178f5".*, .mut_needle = MUT_HC_L1_N, .mut_replacement = MUT_HC_L1_R },
+    .{ .id = "hc_unified_l1_q8g64_noinj", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_f1d35b94_hc_unified_l1_q8g64_noinj.metal.inc"), .expected_full_sha256 = "478b0e2b478f21d23ea175a40f4fbabe7b8748621dec2ac1b3aa8511d56b55a1".*, .mut_needle = MUT_HC_L1_Q8_N, .mut_replacement = MUT_HC_L1_Q8_R },
+    .{ .id = "hc_unified_l1_q8g64_inj", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_f1d35b94_hc_unified_l1_q8g64_inj.metal.inc"), .expected_full_sha256 = "abc17e69a328e0603c074c9e37618db6613dc22687feef402cd1a19ddc1ee2b6".*, .mut_needle = MUT_HC_L1_Q8_N, .mut_replacement = MUT_HC_L1_Q8_R },
+    .{ .id = "hc_unified_l1_q8g64_write_noinj", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_f1d35b94_hc_unified_l1_q8g64_write_noinj.metal.inc"), .expected_full_sha256 = "822455e307fea929685fae6885b9c97a800061763ba174e8ba0c5b5295c1461b".*, .mut_needle = MUT_HC_L1_Q8_N, .mut_replacement = MUT_HC_L1_Q8_R },
+    .{ .id = "hc_unified_l1_q8g64_write_inj", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_f1d35b94_hc_unified_l1_q8g64_write_inj.metal.inc"), .expected_full_sha256 = "7e5ee69044ffac9cf93da156ee159d4085477558b44a94272868cde13409b137".*, .mut_needle = MUT_HC_L1_Q8_N, .mut_replacement = MUT_HC_L1_Q8_R },
+    .{ .id = "hc_unified_l2_hint8_noinj", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_f1d35b94_hc_unified_l2_hint8_noinj.metal.inc"), .expected_full_sha256 = "23d44491bf948ae9a3d64343ffcf1c04996409f48fc057292d030a8fcf79d932".*, .mut_needle = MUT_HC_L2_N, .mut_replacement = MUT_HC_L2_R },
+    .{ .id = "hc_unified_l2_hint8_inj", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_f1d35b94_hc_unified_l2_hint8_inj.metal.inc"), .expected_full_sha256 = "f746e48097ee42cbf68eb6ba50a112799aa577d003193d2650711ed7434d925a".*, .mut_needle = MUT_HC_L2_N, .mut_replacement = MUT_HC_L2_R },
+    .{ .id = "hc_unified_l2_q8g64_noinj", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_f1d35b94_hc_unified_l2_q8g64_noinj.metal.inc"), .expected_full_sha256 = "311d90ee6010815ad7a623ba4c7422b9e9603b5c2efa5662614861e6fe0672b6".*, .mut_needle = MUT_HC_L2_N, .mut_replacement = MUT_HC_L2_R },
+    .{ .id = "hc_unified_l2_q8g64_inj", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_f1d35b94_hc_unified_l2_q8g64_inj.metal.inc"), .expected_full_sha256 = "386ce33a8d7b73d859ab9c06e0054ccc5f31dadab685b682e7d4c51705fdc575".*, .mut_needle = MUT_HC_L2_N, .mut_replacement = MUT_HC_L2_R },
+    .{ .id = "hc_unified_l2_q8g64_pre243_noinj", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_f1d35b94_hc_unified_l2_q8g64_pre243_noinj.metal.inc"), .expected_full_sha256 = "f5c573fbe1a9fef4e2889e17e2feee7b1641bc22ea75ec4fe6e9cee0abfed05d".*, .mut_needle = MUT_HC_L2_N, .mut_replacement = MUT_HC_L2_R },
+    .{ .id = "hc_unified_l2_q8g64_pre243_inj", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_f1d35b94_hc_unified_l2_q8g64_pre243_inj.metal.inc"), .expected_full_sha256 = "7a3ce80b6cb5e028ebe931200ebf920e3e571963be80be68736e4e3d6740f215".*, .mut_needle = MUT_HC_L2_N, .mut_replacement = MUT_HC_L2_R },
+};
+
+fn runBaseF1d35b94HcAirProofs(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cwd: std.Io.Dir,
+    tc: MetalToolchain,
+    gen_dir: []const u8,
+    work_dir: []const u8,
+) !void {
+    const stats = try runBaseAirProofSuite(
+        allocator,
+        io,
+        cwd,
+        tc,
+        gen_dir,
+        work_dir,
+        "base-f1d35b94-hc",
+        "air_basef1d3hc",
+        &HC_UNIFIED_BASE_F1D35B94_PROOFS,
+    );
+    std.debug.print(
+        "[turbonax-air-check] PASS (base-f1d35b94-hc-air-identity): {d}/{d} pre-existing HC unified pipelines byte-for-byte identical (body+attrs+globals+FC metadata) + {d}/{d} core mutants caught ({d} workers, {d:.1} ms)\n",
+        .{
+            HC_UNIFIED_BASE_F1D35B94_PROOFS.len,
+            HC_UNIFIED_BASE_F1D35B94_PROOFS.len,
+            HC_UNIFIED_BASE_F1D35B94_PROOFS.len,
+            HC_UNIFIED_BASE_F1D35B94_PROOFS.len,
+            stats.num_workers,
+            stats.elapsed_ms,
+        },
+    );
+}
+
+test "turbonax-air-check: Phase 1d f1d35b94 HC reference SHA-256 pins verify and catch tamper" {
+    try std.testing.expectEqual(@as(usize, 14), HC_UNIFIED_BASE_F1D35B94_PROOFS.len);
+    for (HC_UNIFIED_BASE_F1D35B94_PROOFS) |entry| {
+        const prefix = BASE_8BDC9F06_PREFIXES[entry.prefix_idx];
+        try verifyRefSha256(prefix, entry.ref_body, entry.expected_full_sha256);
+    }
+    var bad_sha = HC_UNIFIED_BASE_F1D35B94_PROOFS[0].expected_full_sha256;
+    bad_sha[0] = if (bad_sha[0] == '0') '1' else '0';
+    try std.testing.expectError(
+        error.AirRefShaMismatch,
+        verifyRefSha256(
+            BASE_8BDC9F06_PREFIXES[HC_UNIFIED_BASE_F1D35B94_PROOFS[0].prefix_idx],
+            HC_UNIFIED_BASE_F1D35B94_PROOFS[0].ref_body,
+            bad_sha,
+        ),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1e: Permanent Base-7c88bba0 GDN Rot+AB Byte-for-Byte AIR Identity Proofs (2 Pipelines)
+// ---------------------------------------------------------------------------
+// Both pre-existing `GdnRotAndAbCore` pipelines (`gdn_rot_and_ab_2048_32_bf16` and
+// `gdn_rot_and_ab_parity_2048_32_bf16`) must compile to byte-for-byte identical normalized LLVM
+// AIR against their pinned base-7c88bba0 generated `.metal` references AND catch live core mutants.
+//
+// Exact base-reference capture receipt (`base = 7c88bba0`, batch/34):
+//   1. Checkout `7c88bba0` and run `zig build gpu-gdn-unified-compile -Dprecompile-metal=false`.
+//   2. Strip `base_8bdc9f06_prefix_0.metal.inc` from both `gdn_rot_and_ab_*_metal.metal` files into
+//      `tools/air_refs/base_7c88bba0_<id>.metal.inc` so `sha256(prefix_0 + ref_body) == expected_full_sha256`.
+
+const MUT_GDN_ROTAB_N = "v0 *= 0.0625f;";
+const MUT_GDN_ROTAB_R = "v0 *= 0.125f;";
+
+const GDN_ROT_AB_BASE_7C88BBA0_PROOFS = [_]BaseAirIdentityProof{
+    .{ .id = "gdn_rot_and_ab_2048_32_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_7c88bba0_gdn_rot_and_ab_2048_32_bf16.metal.inc"), .expected_full_sha256 = "dca1bb297b3ad60dbc966dea6e168cdfc2d9cb854f95a6658796c3289e902095".*, .mut_needle = MUT_GDN_ROTAB_N, .mut_replacement = MUT_GDN_ROTAB_R },
+    .{ .id = "gdn_rot_and_ab_parity_2048_32_bf16", .prefix_idx = 0, .math_mode = .mlx_safe, .ref_body = @embedFile("air_refs/base_7c88bba0_gdn_rot_and_ab_parity_2048_32_bf16.metal.inc"), .expected_full_sha256 = "27bfa5ad46d7d18e044d65665cfa9b22ffb002d1107d422676634a1620af8f5e".*, .mut_needle = MUT_GDN_ROTAB_N, .mut_replacement = MUT_GDN_ROTAB_R },
+};
+
+fn runBase7c88bba0GdnRotAbAirProofs(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cwd: std.Io.Dir,
+    tc: MetalToolchain,
+    gen_dir: []const u8,
+    work_dir: []const u8,
+) !void {
+    const stats = try runBaseAirProofSuite(
+        allocator,
+        io,
+        cwd,
+        tc,
+        gen_dir,
+        work_dir,
+        "base-7c88bba0-gdn-rotab",
+        "air_base7c88gdn",
+        &GDN_ROT_AB_BASE_7C88BBA0_PROOFS,
+    );
+    std.debug.print(
+        "[turbonax-air-check] PASS (base-7c88bba0-gdn-rotab-air-identity): {d}/{d} pre-existing GDN Rot+AB pipelines byte-for-byte identical (body+attrs+globals+FC metadata) + {d}/{d} core mutants caught ({d} workers, {d:.1} ms)\n",
+        .{
+            GDN_ROT_AB_BASE_7C88BBA0_PROOFS.len,
+            GDN_ROT_AB_BASE_7C88BBA0_PROOFS.len,
+            GDN_ROT_AB_BASE_7C88BBA0_PROOFS.len,
+            GDN_ROT_AB_BASE_7C88BBA0_PROOFS.len,
+            stats.num_workers,
+            stats.elapsed_ms,
+        },
+    );
+}
+
+test "turbonax-air-check: Phase 1e 7c88bba0 GDN Rot+AB reference SHA-256 pins verify and catch tamper" {
+    try std.testing.expectEqual(@as(usize, 2), GDN_ROT_AB_BASE_7C88BBA0_PROOFS.len);
+    for (GDN_ROT_AB_BASE_7C88BBA0_PROOFS) |entry| {
+        const prefix = BASE_8BDC9F06_PREFIXES[entry.prefix_idx];
+        try verifyRefSha256(prefix, entry.ref_body, entry.expected_full_sha256);
+    }
+    var bad_sha = GDN_ROT_AB_BASE_7C88BBA0_PROOFS[0].expected_full_sha256;
+    bad_sha[0] = if (bad_sha[0] == '0') '1' else '0';
+    try std.testing.expectError(
+        error.AirRefShaMismatch,
+        verifyRefSha256(
+            BASE_8BDC9F06_PREFIXES[GDN_ROT_AB_BASE_7C88BBA0_PROOFS[0].prefix_idx],
+            GDN_ROT_AB_BASE_7C88BBA0_PROOFS[0].ref_body,
+            bad_sha,
+        ),
+    );
+}
+
+test "turbonax-air-check: Phase 1b 8bdc9f06 + 9b7f0490 reference SHA-256 pins verify and catch tamper" {
+    try std.testing.expectEqual(@as(usize, 58), HINT_EXPERT_BASE_8BDC9F06_PROOFS.len);
+    for (HINT_EXPERT_BASE_8BDC9F06_PROOFS) |entry| {
+        const prefix = BASE_8BDC9F06_PREFIXES[entry.prefix_idx];
+        try verifyRefSha256(prefix, entry.ref_body, entry.expected_full_sha256);
+    }
+    var bad_sha = HINT_EXPERT_BASE_8BDC9F06_PROOFS[0].expected_full_sha256;
+    bad_sha[0] = if (bad_sha[0] == '0') '1' else '0';
+    try std.testing.expectError(
+        error.AirRefShaMismatch,
+        verifyRefSha256(
+            BASE_8BDC9F06_PREFIXES[HINT_EXPERT_BASE_8BDC9F06_PROOFS[0].prefix_idx],
+            HINT_EXPERT_BASE_8BDC9F06_PROOFS[0].ref_body,
+            bad_sha,
+        ),
+    );
+}
+
+fn irHasZeroCanonicalFadd(ir: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, ir, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, "fadd <4 x float> ") != null and
+            std.mem.indexOf(u8, line, ", zeroinitializer") != null)
+            return true;
+    }
+    return false;
+}
+
+/// Enforces that every shader referencing any HINTv2 formula decode (`decode8_scale_shift`,
+/// `decode16_canonical`, `decode32_bf16_u4`, `decode8_scale_shift_raw`, `decode16_raw`,
+/// `unpack16_i8`) compiles without fast math (`.mlx_safe` or `.precise`), and that every active
+/// canonical `+0.0f` caller preserves `fadd <4 x float> ..., zeroinitializer` in AIR.
+fn checkDecodeScaleShiftSafeMath(msl: []const u8, math_mode: MathMode, ir: []const u8) !void {
+    const calls_4b = mslCallsOutsideHeader(msl, &DECODE_SCALE_SHIFT_CALLS_4B);
+    const calls_plane = mslCallsOutsideHeader(msl, &DECODE_SCALE_SHIFT_CALLS_PLANE);
+    const calls_raw = mslCallsOutsideHeader(msl, &DECODE_SCALE_SHIFT_CALLS_RAW);
+    if (!calls_4b and !calls_plane and !calls_raw) return;
+    if (math_mode != .mlx_safe and math_mode != .precise) {
+        return error.DecodeScaleShiftRequiresSafeMath;
+    }
+    if (mslActiveCanonicalDecode(msl, calls_4b, calls_plane) and !irHasZeroCanonicalFadd(ir)) {
+        return error.DecodeScaleShiftZeroAddEliminated;
+    }
+}
+
+fn checkDecodeScaleShiftSafeMathFile(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    src_path: []const u8,
+    math_mode: MathMode,
+    ir: []const u8,
+) !void {
+    const msl = try std.Io.Dir.cwd().readFileAlloc(io, src_path, allocator, .limited(MAX_SRC_BYTES));
+    defer allocator.free(msl);
+    try checkDecodeScaleShiftSafeMath(msl, math_mode, ir);
+}
+
+test "turbonax-air-check: decode8_scale_shift requires safe math mode and preserves +0.0f fadd" {
+    const hdr_only_msl =
+        \\#ifndef TNX_HINT4V2_HALFBITS_DECODE_QKH_HPP
+        \\static void decode8_scale_shift(uint w, float s, float d, float4& wa, float4& wb) { wa += 0.0f; }
+        \\#endif // TNX_HINT4V2_HALFBITS_DECODE_QKH_HPP
+        \\void other_kernel() { }
+        \\namespace qs_gen__demo { using L = OtherCore; }
+    ;
+    // Header definition alone with no outside call is allowed in any math mode.
+    try checkDecodeScaleShiftSafeMath(hdr_only_msl, .fast, "define void @k() { ret void }");
+
+    // `_raw` and `unpack16_i8` callers (Coop / Unpack for HINT4/5/6v2) MUST compile with safe math,
+    // without requiring a `+0.0f` canonical fadd (their output is converted directly to int8).
+    const raw_unpack_msl =
+        \\#ifndef TNX_HINT4V2_HALFBITS_DECODE_QKH_HPP
+        \\static void unpack16_i8(uint w, float s, float d) {}
+        \\#endif // TNX_HINT4V2_HALFBITS_DECODE_QKH_HPP
+        \\void unpack_kernel() { HalfBitsPlaneDecode<5u>::unpack16_i8(p, s, d); }
+        \\namespace qs_gen__demo { using L = Hint5v2UnpackG16Core; }
+    ;
+    try checkDecodeScaleShiftSafeMath(raw_unpack_msl, .mlx_safe, "define void @k() { ret void }");
+    try std.testing.expectError(error.DecodeScaleShiftRequiresSafeMath, checkDecodeScaleShiftSafeMath(raw_unpack_msl, .fast, "define void @k() { ret void }"));
+    try std.testing.expectError(error.DecodeScaleShiftRequiresSafeMath, checkDecodeScaleShiftSafeMath(raw_unpack_msl, .relaxed, "define void @k() { ret void }"));
+
+    const active_msl =
+        \\#ifndef TNX_HINT4V2_HALFBITS_DECODE_QKH_HPP
+        \\static void decode8_scale_shift(uint w, float s, float d, float4& wa, float4& wb) { wa += 0.0f; }
+        \\#endif // TNX_HINT4V2_HALFBITS_DECODE_QKH_HPP
+        \\void loader() { HalfBitsDecode::decode16_scale_shift(pw, s, d, w0, w1, w2, w3); }
+        \\namespace qs_gen__demo { using L = Hint4v2ColdS1Loader; }
+    ;
+    const good_ir = "  %12 = fadd <4 x float> %11, zeroinitializer\n";
+    const bad_ir = "  %12 = fmul <4 x float> %11, %10\n";
+
+    // Safe math mode + preserved fadd passes.
+    try checkDecodeScaleShiftSafeMath(active_msl, .mlx_safe, good_ir);
+    try checkDecodeScaleShiftSafeMath(active_msl, .precise, good_ir);
+
+    // Fast/relaxed math modes fail closed even if IR contains fadd.
+    try std.testing.expectError(error.DecodeScaleShiftRequiresSafeMath, checkDecodeScaleShiftSafeMath(active_msl, .fast, good_ir));
+    try std.testing.expectError(error.DecodeScaleShiftRequiresSafeMath, checkDecodeScaleShiftSafeMath(active_msl, .relaxed, good_ir));
+
+    // Eliminated +0.0f fadd in active Hint4v2 caller fails closed.
+    try std.testing.expectError(error.DecodeScaleShiftZeroAddEliminated, checkDecodeScaleShiftSafeMath(active_msl, .mlx_safe, bad_ir));
+
+    // Active 2D trunk canonical callers (GEMV, Q2 Rerank, Unified SharedDecoder) enforce +0.0f fadd,
+    // while raw int8 unpackers (`Hint4v2ToQ2G64Loader`) require safe math without dead +0.0f fadd.
+    const trunk_gemv_msl =
+        \\void loader() { HalfBitsPlaneDecode<4u>::decode16_canonical(pw, sel, w0, w1, w2, w3); }
+        \\namespace qs_gen__demo { using W = Hint4v2GemvWeightLoader; }
+    ;
+    try checkDecodeScaleShiftSafeMath(trunk_gemv_msl, .mlx_safe, good_ir);
+    try std.testing.expectError(error.DecodeScaleShiftZeroAddEliminated, checkDecodeScaleShiftSafeMath(trunk_gemv_msl, .mlx_safe, bad_ir));
+    const trunk_shared_msl =
+        \\void loader() { HalfBitsPlaneDecode<6u>::decode16_canonical(pw, sel, w0, w1, w2, w3); }
+        \\namespace qs_gen__demo { using S = MoeHint6v2S16D16SharedDecoder; }
+    ;
+    try checkDecodeScaleShiftSafeMath(trunk_shared_msl, .mlx_safe, good_ir);
+    try std.testing.expectError(error.DecodeScaleShiftZeroAddEliminated, checkDecodeScaleShiftSafeMath(trunk_shared_msl, .mlx_safe, bad_ir));
+    const q2_unpack_msl =
+        \\void rerank_unused() { HalfBitsPlaneDecode<4u>::decode16_canonical(pw, sel, w0, w1, w2, w3); }
+        \\void quant_active() { HalfBitsPlaneDecode<4u>::unpack16_i8(pw, sel); }
+        \\namespace qs_gen__demo { using L = Hint4v2ToQ2G64Loader; }
+    ;
+    try checkDecodeScaleShiftSafeMath(q2_unpack_msl, .mlx_safe, bad_ir);
+    try std.testing.expectError(error.DecodeScaleShiftRequiresSafeMath, checkDecodeScaleShiftSafeMath(q2_unpack_msl, .fast, bad_ir));
+
+    // Sibling non-Hint4v2 graph that includes the same header still requires safe math mode,
+    // without requiring a dead +0.0f fadd in its AIR.
+    const sibling_msl =
+        \\void loader() { HalfBitsDecode::decode8_scale_shift_bf16_u4(w, s, d); }
+        \\namespace qs_gen__demo { using L = Hint4lHotS1Loader; }
+    ;
+    try checkDecodeScaleShiftSafeMath(sibling_msl, .mlx_safe, bad_ir);
+    try std.testing.expectError(error.DecodeScaleShiftRequiresSafeMath, checkDecodeScaleShiftSafeMath(sibling_msl, .fast, bad_ir));
+}
+
+test "turbonax-air-check: extractNormalizedKernelModuleIr catches LUT global and FC metadata mutations" {
+    const a = std.testing.allocator;
+    const base_ir =
+        \\@_ZL26TNX_MOEU_HINT4_LUT_G16_F32 = internal addrspace(2) constant [2 x float] [float -3.600000e+01, float -2.700000e+01]
+        \\@_Z16tnx_fc_moeu_s1_k.MTL_FC_INIT_0_j = constant i32 undef, section "air.fc_initializer", align 4
+        \\@llvm.global_ctors = appending global [1 x { i32, void ()*, i8* }] [{ i32, void ()*, i8* } { i32 65535, void ()* @_GLOBAL__sub_I_a.metal, i8* null }]
+        \\define void @qs_fus__demo() #0 {
+        \\  %p = getelementptr [2 x float], [2 x float] addrspace(2)* @_ZL26TNX_MOEU_HINT4_LUT_G16_F32, i32 0, i32 0
+        \\  ret void
+        \\}
+        \\attributes #0 = { nounwind }
+        \\!air.compile_options = !{!1}
+        \\!air.function_constants = !{!2}
+        \\!1 = !{!"air.compile.fast_math_disable"}
+        \\!2 = !{i32 addrspace(2)* @_Z16tnx_fc_moeu_s1_k.MTL_FC_INIT_0_j, !"uint", !"tnx_fc_moeu_s1_k", i32 0}
+        \\
+    ;
+    const same_diff_tmp = try std.mem.replaceOwned(u8, a, base_ir, "_GLOBAL__sub_I_a.metal", "_GLOBAL__sub_I_b.metal");
+    defer a.free(same_diff_tmp);
+    const lut_mut = try std.mem.replaceOwned(u8, a, base_ir, "-3.600000e+01", "-3.700000e+01");
+    defer a.free(lut_mut);
+    const fc_mut = try std.mem.replaceOwned(u8, a, base_ir, "i32 0}", "i32 99}");
+    defer a.free(fc_mut);
+
+    const n0 = try extractNormalizedKernelModuleIr(a, base_ir, "qs_fus__demo");
+    defer a.free(n0);
+    const n_same = try extractNormalizedKernelModuleIr(a, same_diff_tmp, "qs_fus__demo");
+    defer a.free(n_same);
+    const n_lut = try extractNormalizedKernelModuleIr(a, lut_mut, "qs_fus__demo");
+    defer a.free(n_lut);
+    const n_fc = try extractNormalizedKernelModuleIr(a, fc_mut, "qs_fus__demo");
+    defer a.free(n_fc);
+
+    try std.testing.expectEqualStrings(n0, n_same);
+    try std.testing.expect(!std.mem.eql(u8, n0, n_lut));
+    try std.testing.expect(!std.mem.eql(u8, n0, n_fc));
+}
+
+test "turbonax-air-check: verbatim main 9dbc4e5b and e0f2f941 generated .metal references match pinned SHA-256s" {
+    const a = std.testing.allocator;
+    for (MOE_BM64_VERBATIM_MAIN_PROOFS) |proof| {
+        const full = try buildVerbatimMainMetal(a, MAIN_9DBC4E5B_QS_KERNEL_PREFIX, proof.ref_body);
+        defer a.free(full);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(full, &digest, .{});
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        try std.testing.expectEqualStrings(&proof.expected_full_sha256, &hex);
+        try std.testing.expect(std.mem.indexOf(u8, proof.ref_body, proof.mut_needle) != null);
+    }
+    for (GDN_UNIFIED_VERBATIM_MAIN_PROOFS) |proof| {
+        const full = try buildVerbatimMainMetal(a, MAIN_E0F2F941_GDN_PREFIX, proof.ref_body);
+        defer a.free(full);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(full, &digest, .{});
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        try std.testing.expectEqualStrings(&proof.expected_full_sha256, &hex);
+        try std.testing.expect(std.mem.indexOf(u8, proof.ref_body, proof.mut_needle) != null);
+    }
 }

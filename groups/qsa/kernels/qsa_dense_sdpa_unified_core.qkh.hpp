@@ -41,6 +41,7 @@
 
 // Requires SIGN_LUT_HEADER (tnx_sign_mask8_lut) via qsa/qsa_merge_gate_unified_core.qkh.hpp.
 #include "qsa/qsa_merge_gate_unified_core.qkh.hpp"
+#include "common/split_attn_nonfinite.qkh.hpp"
 
 namespace qs_hooks {
 
@@ -483,6 +484,18 @@ struct AttnDenseSdpaUnifiedChainsCore {
             }
         }
 
+        const bool any_visible = (first < n_vis) || ((kHasSepCand || kHasTreeMask) && cand_vis);
+        sum0 = ::qs_hooks::QsSplitAttnRule::poison_zero_sum_simd(
+            sum0, any_visible, [&]() __attribute__((always_inline)) {
+                return ::qs_hooks::QsSplitAttnRule::q_nonfinite_f32x8(q0.lo, q0.hi);
+            });
+        if constexpr (kHpt == 2) {
+            sum1 = ::qs_hooks::QsSplitAttnRule::poison_zero_sum_simd(
+                sum1, any_visible, [&]() __attribute__((always_inline)) {
+                    return ::qs_hooks::QsSplitAttnRule::q_nonfinite_f32x8(q1.lo, q1.hi);
+                });
+        }
+
         device float* maxs = reinterpret_cast<device float*>(b.qs__op_maxs);
         device float* sums = reinterpret_cast<device float*>(b.qs__op_sums);
         if constexpr (kPlan == 1) {
@@ -546,20 +559,20 @@ struct AttnDenseSdpaUnifiedCombineCore {
         uint d_local,
         uint simd_lid,
         float factor,
-        float sum_exp
+        float denom
     ) {
         const float v = metal::simd_sum(smem[d_local * 32u + p1_swz_bank(d_local, simd_lid)] * factor);
-        return (sum_exp == 0.0f) ? v : (v / sum_exp);
+        return ::qs_hooks::QsSplitAttnRule::finish(v, denom);
     }
 
     static QS_DEVICE QS_FORCEINLINE float combine_p2_smem(
         const threadgroup float* smem,
         uint d_local,
         uint simd_lid,
-        float sum_exp
+        float denom
     ) {
         const float v = metal::simd_sum(smem[d_local * 32u + p2_swz_bank(d_local, simd_lid)]);
-        return (sum_exp == 0.0f) ? v : (v / sum_exp);
+        return ::qs_hooks::QsSplitAttnRule::finish(v, denom);
     }
 #endif
 
@@ -623,6 +636,7 @@ struct AttnDenseSdpaUnifiedCombineCore {
                 const float sum_lane = sums[c0 + simd_lid];
                 const float new_max = qs_simd_max_nan_f32(max_score);
                 const float factor = metal::fast::exp(max_score - new_max);
+                // `sum_exp` is bounded by `n_keys <= 16384` (never overflows); `0` returns `0` and `NaN` propagates via `finish`.
                 const float sum_exp = metal::simd_sum(sum_lane * factor);
 
                 const uint dl0 = d4 * 4u;
@@ -749,6 +763,7 @@ struct AttnDenseSdpaUnifiedCombineCore {
                 const float sum_lane = sums[c0 + simd_lid];
                 const float new_max = qs_simd_max_nan_f32(max_score);
                 const float factor = metal::fast::exp(max_score - new_max);
+                // `sum_exp` is bounded by `n_keys <= 16384` (never overflows); `0` returns `0` and `NaN` propagates via `finish`.
                 const float sum_exp = metal::simd_sum(sum_lane * factor);
 
                 const uint lane_hi = simd_lid >> 4;

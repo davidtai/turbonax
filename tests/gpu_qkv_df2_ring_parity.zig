@@ -6,8 +6,10 @@
 //!     against `q_q`/`q_s`) and independent CPU `f64` oracle across `S = 64, 65, 127, 2048`
 //!     (joined `qkvi` and separate `q/k/v` projections, compact and direct KV cache writes with
 //!     unwritten sentinel verification) + 3 live GPU mutants (`oq`, `ok`, `ov`).
-//!     `ok` and `ov` are also compared bit for bit with stock MLX 0.33.0 (`rms_norm.metal`, `rope.metal`).
-//!     `oq` is not: it keeps `x * inv` in f32 where MLX rounds it to bf16, so about 26 % of its values differ by 1 ULP.
+//!     `ok` and `ov` are also compared bit for bit with the kernels of MLX 0.33.0: `rms_norm.metal` with a bf16
+//!     weight, and `rope.metal`. `oq` is not: it keeps `x * inv` in f32 where that norm rounds it to bf16, so about
+//!     26 % of its values differ by 1 ULP. The stock model computes neither: it gives the norm its scale `1 + w`
+//!     in f32 and rounds once, at the end.
 //!   - Part B (`#70` item 2a): `turbonax_dflash2.encodeKvNormRopeRingWithPso`
 //!     (`Dflash2KvNormRopeCore` + `Dflash2KvNormRopeRingStore`) vs untouched contiguous sibling
 //!     `turbonax_dflash2.encodeKvNormRopeWithPso` + circular ring scatter (0-ULP across non-wrap,
@@ -201,7 +203,7 @@ fn verifyQkvPrepOracleCpuF64(
     }
 }
 
-test "gpu-qkv-df2-ring-parity: AttnPrefillQkvPrepKvBf16 K and V == stock MLX 0.33.0 bit for bit" {
+test "gpu-qkv-df2-ring-parity: AttnPrefillQkvPrepKvBf16 K and V == MLX 0.33.0 kernels with a bf16 norm weight" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     var arena = try ctx.createArena(256 * 1024 * 1024);

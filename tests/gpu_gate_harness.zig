@@ -284,6 +284,19 @@ pub fn doneSpeedGate() !void {
     }
 }
 
+/// The case of a paired gate whose `label` is in `TNX_PAIRED_CASE`. A process times one case, because
+/// `PairedGate.build` makes every program of the process before the first row is timed. Run it with
+/// `TNX_PAIRED_CASE=<label> python3 <microbench>/paired.py --suites 1 --logs <new dir> -- <gate program>`.
+pub fn pairedCase(comptime Case: type, cases: []const Case) !Case {
+    const wanted: []const u8 = if (std.c.getenv("TNX_PAIRED_CASE")) |w| std.mem.span(w) else "";
+    for (cases) |c| {
+        if (std.mem.eql(u8, c.label, wanted)) return c;
+    }
+    std.debug.print("TNX_PAIRED_CASE is \"{s}\"; the cases are:\n", .{wanted});
+    for (cases) |c| std.debug.print("  {s}\n", .{c.label});
+    return error.UnknownPairedCase;
+}
+
 /// Runs one per-row speed check where both arms encode onto a `*qs.Encoder`. Automatically batches
 /// `batch` dispatches into one Metal command buffer (with buffer memory barriers between dispatches)
 /// until CB GPU busy time reaches `cfg.min_cb_ns`, verifies optional same-buffer 0-ULP parity,
@@ -1838,7 +1851,7 @@ fn makeHostGuardedU32(buf: []u32, logical_elems: usize, is_v2: bool) GuardedTens
     };
 }
 
-test "host: applyUniqueMutation enforces overlapping count == 1 and rejects empty or no-op patches" {
+test "harness: applyUniqueMutation enforces overlapping count == 1 and rejects empty or no-op patches" {
     const allocator = std.testing.allocator;
     const src = "const uint a = x + 1u + 1u + 1u;\nconst uint c = z * 2u;\n";
 
@@ -1895,7 +1908,7 @@ test "host: applyUniqueMutation enforces overlapping count == 1 and rejects empt
     }));
 }
 
-test "host: compileMutatedV2PsoWithFc and runGpuMutantSuiteWithFc content-hash heap sources across reused addresses" {
+test "harness: compileMutatedV2PsoWithFc and runGpuMutantSuiteWithFc content-hash heap sources across reused addresses" {
     // Regression test for address-based `getOrCompileStaticFc` aliasing on freed heap buffers:
     // two equal-length mutants allocated at the exact same address MUST compile distinct PSOs,
     // and two distinct heap-allocated control sources at the same address MUST also compile
@@ -2048,7 +2061,7 @@ test "host: compileMutatedV2PsoWithFc and runGpuMutantSuiteWithFc content-hash h
     try std.testing.expect(rec2.psos[0].? != rec1.psos[0].?);
 }
 
-test "host: evaluateMutantOutputs and control checks refuse MutantSurvived, mismatches, guards, duplicates, and ambiguous specs" {
+test "harness: evaluateMutantOutputs and control checks refuse MutantSurvived, mismatches, guards, duplicates, and ambiguous specs" {
     var v1_a = [_]u32{ 10, 20, 30, 40, SENTINEL_U32_V1, SENTINEL_U32_V1 };
     var v2_a = [_]u32{ 10, 20, 30, 40, SENTINEL_U32_V2, SENTINEL_U32_V2 };
     var v1_b = [_]u32{ 1, 2, SENTINEL_U32_V1, SENTINEL_U32_V1, SENTINEL_U32_V1, SENTINEL_U32_V1 };
@@ -2141,7 +2154,7 @@ test "host: evaluateMutantOutputs and control checks refuse MutantSurvived, mism
     v2_b[5] = SENTINEL_U32_V2;
 }
 
-test "host: zero_init_prefix outputs enforce zero unwritten slots, guard tails, and reject no-write mutants" {
+test "harness: zero_init_prefix outputs enforce zero unwritten slots, guard tails, and reject no-write mutants" {
     var v1_ht = [_]u32{ 0, 17, 0, 99, SENTINEL_U32_V1, SENTINEL_U32_V1 };
     var v2_ht = [_]u32{ 0, 17, 0, 99, SENTINEL_U32_V2, SENTINEL_U32_V2 };
     const mask = [_]bool{ false, true, false, true };
@@ -2184,7 +2197,7 @@ test "host: zero_init_prefix outputs enforce zero unwritten slots, guard tails, 
     }));
 }
 
-test "host: prefix and masked unwritten-slot checks catch unwritten writes and guard corruption" {
+test "harness: prefix and masked unwritten-slot checks catch unwritten writes and guard corruption" {
     var v1: [4 + 4]u32 = .{ 1, 2, SENTINEL_U32_V1, SENTINEL_U32_V1, SENTINEL_U32_V1, SENTINEL_U32_V1, SENTINEL_U32_V1, SENTINEL_U32_V1 };
     var v2: [4 + 4]u32 = .{ 1, 2, SENTINEL_U32_V2, SENTINEL_U32_V2, SENTINEL_U32_V2, SENTINEL_U32_V2, SENTINEL_U32_V2, SENTINEL_U32_V2 };
 
@@ -2215,7 +2228,7 @@ test "host: prefix and masked unwritten-slot checks catch unwritten writes and g
     );
 }
 
-test "host: strict buffer auditors refuse missing branches and generators reach all branches cleanly in Debug" {
+test "harness: strict buffer auditors refuse missing branches and generators reach all branches cleanly in Debug" {
     // 1. Router auditor negative tests: all-equal -50 row must NOT fire boundary_expert_zero
     //    (rank 255 >= 8) or exact_tie_top_k (uniform row), so assertAllReached fails!
     var neg_r: BranchTracker(RouterLogitBranch) = .{};
@@ -2308,7 +2321,7 @@ fn makeHostGuardedU16(buf: []u16, logical_elems: usize, dtype: qs.DType, is_v2: 
     };
 }
 
-test "host: float16 GuardedTensor checks exactness, mismatches, guard tails, and mutant kills" {
+test "harness: float16 GuardedTensor checks exactness, mismatches, guard tails, and mutant kills" {
     var v1_f16 = [_]u16{ 0x3C00, 0x4000, 0xBC00, 0x0000, SENTINEL_BF16_V1, SENTINEL_BF16_V1 };
     var v2_f16 = [_]u16{ 0x3C00, 0x4000, 0xBC00, 0x0000, SENTINEL_BF16_V2, SENTINEL_BF16_V2 };
     const g1 = makeHostGuardedU16(&v1_f16, 4, .float16, false);
@@ -2331,7 +2344,7 @@ test "host: float16 GuardedTensor checks exactness, mismatches, guard tails, and
     try std.testing.expectError(error.GuardTailCorrupted, verifyAllOutputsControlWith(&outs, .alt, "f16_alt_guard"));
 }
 
-test "host: standard speed gate interface fails closed without -Dmicrobench and enforces per-row rules with it" {
+test "harness: standard speed gate interface fails closed without -Dmicrobench and enforces per-row rules with it" {
     // Structural compile-time contract: SpeedGate.finish's expected_rows parameter MUST be comptime
     // so finish(rows_recorded) / finish(timed_rows) cannot compile. In Zig 0.17.1, a function with
     // all concrete param_types is generic iff at least one parameter is comptime.
@@ -2407,7 +2420,7 @@ test "host: standard speed gate interface fails closed without -Dmicrobench and 
     try std.testing.expectError(error.IncompleteGateRowCount, g_ok.finish(1, "extra_row"));
 }
 
-test "host: single TSV-generated MATH_MODE reader positive and negative cases" {
+test "harness: single TSV-generated MATH_MODE reader positive and negative cases" {
     // Positive: v2_graph, base_name, pipeline prefix (>255-char GDN), record_line, kernel name.
     try std.testing.expectEqual(qs.MathMode.mlx_safe, try servedMathModeForV2Graph("hc_prefill_write_down_split_inj_f16"));
     try std.testing.expectEqual(qs.MathMode.mlx_safe, try servedMathModeForBaseName("hint4l_moe_hot_s1_ws_bf16"));
@@ -2752,7 +2765,7 @@ fn expectMslBufferSlot(msl_src: []const u8, fn_name: []const u8, expected: RefAr
     if (!std.mem.startsWith(u8, decl, want)) return error.MslBufferSlotTypeMismatch;
 }
 
-test "host: QsrvUnpack matches its MSL signature and refuses wrong dtype, kernel or launch dims" {
+test "harness: QsrvUnpack matches its MSL signature and refuses wrong dtype, kernel or launch dims" {
     try QsrvUnpack.expectMslSignature(QSRV_UNPACK_MSL);
 
     var arena: HostArena = .{};
@@ -3121,7 +3134,7 @@ fn auditTestSourceForAddressKeyedCompile(allocator: std.mem.Allocator, rel: []co
     }
 }
 
-test "host: audit tests/**/*.zig forbid getOrCompileStatic* and runtime-source getOrCompileBundle*" {
+test "harness: audit tests/**/*.zig forbid getOrCompileStatic* and runtime-source getOrCompileBundle*" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const cwd = std.Io.Dir.cwd();
@@ -3146,7 +3159,7 @@ test "host: audit tests/**/*.zig forbid getOrCompileStatic* and runtime-source g
     try std.testing.expect(checked >= 25);
 }
 
-test "host: audit self-tests catch getOrCompileStatic* and runtime-source getOrCompileBundle* patterns" {
+test "harness: audit self-tests catch getOrCompileStatic* and runtime-source getOrCompileBundle* patterns" {
     const allocator = std.testing.allocator;
 
     // 1. Direct getOrCompileStatic / getOrCompileStaticFc in tests/ is forbidden.

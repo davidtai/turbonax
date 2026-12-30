@@ -58,6 +58,7 @@ const mlx_classification_table = [_]MlxClassEntry{
     .{ .path = "groups/attn/kernels/attn_qkv_mpp_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/common/kernels/stock_rounding.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/dense_int8/kernels/dense_splitk_reduce_core.qkh.hpp", .class = .original_matches_order },
+    .{ .path = "groups/gdn/kernels/gdn_decode_1disp_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/gdn/kernels/gdn_norm_gate_unified_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/gdn/kernels/gdn_oq4e_decode_step_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/gdn/kernels/gdn_step_unified_core.qkh.hpp", .class = .original_matches_order },
