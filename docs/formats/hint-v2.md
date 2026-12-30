@@ -195,7 +195,8 @@ that was expanded. No engine reads `decoded_from`. `decoded_from.ple_ngram` is t
 
 **Older packs.** Tools before `format_records.py` kept `hint_v2.<scope>` or `hint4_v2` beside HINT8 weights and marked them
 with `emit_as_hint8: true`, `expanded_from`, `expanded_scopes` or `ple_ngram_expanded_from`. `hint_v2.py restate` writes
-such a `config.json` again and leaves the weights alone; `restate --check` only says what is not true.
+such a `config.json` again and leaves the weights alone; `restate --check` only says what is not true. A record beside HINT8
+weights without one of these marks is refused: nothing says where the weights came from.
 
 **What the files cannot show.** `hint4v2-g16-m8`, `hint4l-g16-m8` (HINT4XL) and `hint4l-g16-m6` store an expert bank with
 the same dtypes and shapes, and so do the n-gram rows of HINT4 v2 and HINT4XL. Every code is valid in each of their tables.

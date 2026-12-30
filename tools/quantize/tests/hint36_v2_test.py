@@ -453,7 +453,7 @@ def test_round_tensor_and_hint_v2_e2e() -> None:
         for bits in (2, 3, 4, 5, 6):
             lut = HINT_V2_TABLES[bits].table()
             gs = hv2.group_size_for_bits(bits)
-            ms_blk = hv2.mscales_block_bytes(bits)
+            ms_blk = 20 if bits == 2 else 16
             # RTN 2D (round_tensor returns block-major mscales [ms_blk, N]; hint_v2 stores row-major [N, ms_blk]).
             c_r, m_r, s_r, q_r = round_tensor(rot_q, None, RoundForm(f"hint{bits}", group_size=gs, stacked=False, lut=lut))
             assert c_r.shape == (16, (256 * bits) // 8) and m_r.shape == (ms_blk, 16) and s_r.shape == (1, 16)
@@ -482,7 +482,7 @@ def test_round_tensor_and_hint_v2_e2e() -> None:
             want_fmt = hv2.format_id(bits)
             want_exp_lay = hv2.layout_id(bits)
             want_trunk_lay = hv2.trunk_layout_id(bits)
-            ms_blk = hv2.mscales_block_bytes(bits)
+            ms_blk = 20 if bits == 2 else 16
             pack = root / f"v2-w{bits}-all"
             exp_dir = root / f"v2-w{bits}-all-i8"
             assert hv2.main(["build", "--src", str(src), "--hessians", str(hess), "--base", str(base),

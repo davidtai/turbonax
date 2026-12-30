@@ -148,8 +148,100 @@ def only_hint4_v2():
     refusal(lambda: fr.write_format_records(wrong, h), fx.SPEC[5][0])
 
 
+def record_without_a_mark():
+    """A HINT v2 record beside HINT8 weights is an origin only if an old tool marked it as one."""
+    h = headers(**{b: "hint8" for b in BANKS})
+    rec = record("hint5v2-g16-m8", "experts", BANKS)
+    unmarked = {"hint4l_quant": {"expert_format": "hint8"}, "hint_v2": {"experts": rec}}
+    refusal(lambda: fr.write_format_records(unmarked, h), "hint8", "hint5v2-g16-m8")
+    alone = {"hint4l_quant": {"expert_format": "hint8"}, "hint4_v2": {k: fx.record(4)[k] for k in ("table", "levels")}}
+    refusal(lambda: fr.write_format_records(alone, h), "hint8", "hint4v2-g16-m8")
+    for marked in (
+        {**unmarked, "hint4l_quant": {"expert_format": "hint8", "emit_as_hint8": True}},
+        {**unmarked, "hint_v2": {"experts": {**rec, "emit_as_hint8": True}}},
+        {**unmarked, "hint_v2": {"experts": {**rec, "expanded_from": "p"}}},
+        {**unmarked, "hint_v2": {"experts": rec, "expanded_from": "p", "expanded_scopes": ["experts"]}},
+    ):
+        got, _ = fr.write_format_records(marked, h)
+        origin = got["decoded_from"]["experts"]
+        assert "hint_v2" not in got and {k: v for k, v in origin.items() if k != "pack"} == rec
+        assert origin.get("pack") == ("p" if "expanded_from" in json.dumps(marked) else None)
+
+
+def old_hint4l_records():
+    """quantize_hint4l.py --emit-as-hint8 kept the HINT4L format beside a flag; expand of HINT4L kept only the pack's name."""
+    cfg = {"hint4l_quant": {"expert_format": "hint4l-g16", "expert_layout": "L4G16-H256-B256F", "emit_as_hint8": True}}
+    got, _ = fr.write_format_records(cfg, headers(**{b: "hint8" for b in BANKS}))
+    assert (got["hint4l_quant"]["expert_format"], got["hint4l_quant"]["expert_layout"]) == ("hint8", "I8-H256-B256F")
+    assert got["decoded_from"] == {"experts": {"format": "hint4l-g16", "layout": "L4G16-H256-B256F"}}
+    got, _ = fr.write_format_records(cfg, headers(**{b: "hint4l-g16" for b in BANKS}))  # packed again: a stale flag
+    assert got["hint4l_quant"]["expert_format"] == "hint4l-g16" and "decoded_from" not in got
+    assert got["hint4l_quant"]["emit_as_hint8"] is False
+    cfg = {"hint4l_quant": {"expert_format": "hint8"}, "hint_v2": {"expanded_from": "p", "expanded_scopes": ["experts"]}}
+    got, _ = fr.write_format_records(cfg, headers(**{b: "hint8" for b in BANKS}))
+    assert got["decoded_from"] == {"experts": {"pack": "p"}} and "hint_v2" not in got
+
+
+def two_widths():
+    """gate_up_proj at 3 bits beside down_proj at 5, and every rule of that record."""
+    fmt = "hint3+down5v2-g16-m8"
+    h = headers(**{b: "hint5v2-g16-m8" if b.endswith("down_proj") else "hint3v2-g16-m8" for b in BANKS})
+    down = [b for b in BANKS if b.endswith("down_proj")]
+    rec = {**record("hint3v2-g16-m8", "experts", BANKS), "down_proj": record("hint5v2-g16-m8", "experts", down)}
+    cfg = {"hint4l_quant": {"expert_format": fmt, "expert_layout": "L3+D5G16M8-H256-B256F-V2"}, "hint_v2": {"experts": rec}}
+    got, _ = fr.write_format_records(cfg, h)
+    assert got["hint_v2"] == cfg["hint_v2"] and "hint4_v2" not in got
+    assert hv2.resolve_pack_specs(cfg, ("experts",))["experts"][0] == 3
+
+    def bad_down(**change):
+        return {**cfg, "hint_v2": {"experts": {**rec, "down_proj": {**rec["down_proj"], **change}}}}
+
+    uniform = {"hint4l_quant": {"expert_format": "hint3v2-g16-m8"},
+               "hint_v2": {"experts": {**rec, "down_proj": record("hint3v2-g16-m8", "experts", down)}}}
+    h3 = headers(**{b: "hint3v2-g16-m8" for b in BANKS})
+    for what, bad, files, words in (
+        ("a down_proj bank that the record does not list", bad_down(tensors=down[:1]), h, ["down_proj"]),
+        ("a gate_up_proj bank in down_proj", bad_down(tensors=BANKS), h, ["down_proj"]),
+        ("the same width twice", uniform, h3, ["duplicates"]),
+        ("the uniform format's name", {**cfg, "hint4l_quant": {"expert_format": "hint3v2-g16-m8"}}, h, [fmt]),
+        ("uniform files", cfg, h3, [down[0]]),
+    ):
+        refusal(lambda: fr.write_format_records(bad, files), *words)
+        if files is h or what == "the same width twice":
+            refusal(lambda: hv2.resolve_pack_specs(bad, ("experts",)), *words)
+
+    alone = {"hint4l_quant": {"expert_format": "hint4+down3v2-g16-m8"}, "hint4_v2": {k: fx.record(4)[k] for k in ("table", "levels")}}
+    h43 = headers(**{b: "hint3v2-g16-m8" if b.endswith("down_proj") else "hint4v2-g16-m8" for b in BANKS})
+    refusal(lambda: fr.write_format_records(alone, h43), "hint4+down3v2-g16-m8", "hint4v2-g16-m8")
+    never = {"hint4l_quant": {"expert_format": "hint2+down3v2-g16-m8"}}
+    refusal(lambda: fr.write_format_records(never, h), "hint2+down3v2-g16-m8")
+    trunk = config(trunk=("hint5v2-g16-m8", [fx.SHARED]))
+    trunk["hint_v2"]["trunk"]["down_proj"] = record("hint6v2-g16-m8", "experts", [fx.SHARED])
+    refusal(lambda: fr.write_format_records(trunk, headers(**{fx.SHARED: "hint5v2-g16-m8"})), "unexpected down_proj")
+
+
+def contradictions():
+    """Records that disagree with each other, beside files that fit one of them."""
+    fmt = "hint5v2-g16-m8"
+    h, good = headers(**{b: fmt for b in BANKS}), config(experts=(fmt, BANKS))
+    rec = good["hint_v2"]["experts"]
+    got, _ = fr.write_format_records({**good, "hint_v2": {"experts": {**rec, "emit_as_hint8": False}}}, h)
+    assert "emit_as_hint8" not in got["hint_v2"]["experts"]
+    for bad, words in (
+        ({"hint4l_quant": {"expert_format": fmt, "expert_layout": "L4G16M8-H256-B256F-V2"}}, ["L4G16M8-H256-B256F-V2"]),
+        ({"decoded_from": {"experts": rec}}, ["decoded_from"]),
+        ({"hint_v2": {"experts": {**rec, "emit_as_hint8": True}}}, ["emit_as_hint8"]),
+        ({"hint_v2": {"experts": {**rec, "k_scale_hex": fx.SPEC[4][6]}}}, ["k_scale_hex"]),
+        ({"hint_v2": {"experts": {**rec, "tensors": BANKS[:3]}}}, [BANKS[3]]),
+        ({"hint_v2": {}}, ["hint_v2.experts is missing"]),
+        ({"hint_v2": {"experts": "x"}}, ["must be an object"]),
+        ({"hint_v2": "x"}, ["must be an object"]),
+    ):
+        refusal(lambda: fr.write_format_records({**good, **bad}, h), *words)
+
+
 def mixed_layers():
-    h = headers(**{b: "hint8" if ".0." in b else "hint4v2-g16-m8" for b in BANKS})
+    h =headers(**{b: "hint8" if ".0." in b else "hint4v2-g16-m8" for b in BANKS})
     cfg = config(experts=("hint4v2-g16-m8", BANKS))
     refusal(lambda: fr.write_format_records(cfg, h), BANKS[0])
     refusal(lambda: fr.write_format_records(cfg, h, {"mixed_layers": {1: "hint8"}}), BANKS[0], BANKS[2])
@@ -172,9 +264,9 @@ def mixed_layers():
 
 
 def ngram_marker(key):
-    sha = {"hint4l": None, "hint4v2": fx.SPEC[4][10]}[key]
-    fmt, row_bytes = {"hint4l": ("L4G16-B128F", 72), "hint4v2": ("L4G16M8-B128F-V2", 76)}[key]
-    return {"format": fmt, "row_bytes": row_bytes, **({"lut_sha256": sha} if sha else {})}
+    if key == "hint4l":
+        return {"format": "L4G16-B128F", "row_bytes": 72}
+    return {"format": "L4G16M8-B128F-V2", "row_bytes": 76, "lut": fx.SPEC[4][0], "lut_sha256": fx.SPEC[4][10]}
 
 
 def ngram_rows(row_bytes):
@@ -194,6 +286,9 @@ def ngram_inside():
         ({}, ngram_rows(76), [NGRAM, "ple_ngram_quant"]),
         ({"ple_ngram_quant": {**good, "row_bytes": 72}}, ngram_rows(72), ["72"]),
         ({"ple_ngram_quant": {**good, "lut_sha256": "0" * 64}}, ngram_rows(76), ["lut_sha256"]),
+        ({"ple_ngram_quant": {k: v for k, v in good.items() if k != "lut_sha256"}}, ngram_rows(76), ["lut_sha256"]),
+        ({"ple_ngram_quant": {**good, "lut": fx.SPEC[5][0]}}, ngram_rows(76), [fx.SPEC[5][0]]),
+        ({"ple_ngram_quant": {**good, "format": "x"}}, ngram_rows(76), ["'x'"]),
         ({"ple_ngram_quant": good, "ple_ngram_table": ext}, ngram_rows(76), ["ple_ngram_table"]),
         ({"ple_ngram_quant": good}, {}, ["ple_ngram_table"]),
         ({"ple_ngram_table": ext}, {}, ["ple_ngram_quant"]),
@@ -355,6 +450,13 @@ def commands():
             if name != "half":
                 assert hv2.main(["check", "--base", str(root / "base"), "--pack", str(root / name)]) == 0, name
 
+        # counts of a base: restate names them, check only notes them, because no loader reads them
+        stale = copy.deepcopy(packed)
+        stale["hint4l_quant"]["counts"] = {"expert_hint4l": 1, "trunk_hint8": 2, "trunk_hint4l": 0, "skipped": 0}
+        (root / "packed" / "config.json").write_text(json.dumps(stale))
+        assert hv2.main(["restate", "--pack", str(root / "packed"), "--check"]) == 1
+        assert hv2.main(["check", "--base", str(root / "base"), "--pack", str(root / "packed")]) == 0
+
         # a base with a false record stops a build before it rounds or writes anything
         bad = copy.deepcopy(packed)
         bad["hint4l_quant"]["expert_format"] = "hint8"
@@ -369,6 +471,10 @@ if __name__ == "__main__":
     alike_formats()
     mtp_head()
     only_hint4_v2()
+    record_without_a_mark()
+    old_hint4l_records()
+    two_widths()
+    contradictions()
     mixed_layers()
     ngram_inside()
     ngram_beside()

@@ -19,8 +19,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
-import hint_spec
-from formats.block_lut import HINT4_LUT_G16
+from formats.block_lut import b256_plane_block_bytes
 from formats.formula_lut import HINT_V2_CONSTANTS_HEX, HINT_V2_TABLES, HalfBitsShiftLut, parse
 from formats.job_memory import read_safetensors_header
 
@@ -94,7 +93,7 @@ FORMATS: Dict[str, Stored] = {
     "hint4l-g16-m8": Stored("L4G16M8-H256-B256F", "U8", 128, "U8", 16),
     "hint4l-g16-m6": Stored(None, "U8", 128, "U8", 16),
     "hint4l-g16b": Stored(None, "U8", 128, "U64", 1, biases=True),
-    **{format_id(b): Stored(layout_id(b), "U8", 32 * b, "U8", 20 if b == 2 else 16) for b in VALID_BITS},
+    **{format_id(b): Stored(layout_id(b), "U8", b256_plane_block_bytes(b), "U8", 20 if b == 2 else 16) for b in VALID_BITS},
 }
 
 _V2_RE = re.compile(r"^hint([2-6])(?:\+down([2-6]))?v2-")
@@ -106,6 +105,8 @@ def v2_bits(fmt: Optional[str]) -> Optional[Tuple[int, Optional[int]]]:
     if not m:
         return None
     bits, down = int(m.group(1)), int(m.group(2)) if m.group(2) else None
+    if down is not None and (bits == 2) != (down == 2):
+        return None
     return (bits, down) if fmt == expert_format_id(bits, down) else None
 
 
@@ -165,10 +166,52 @@ def table_record_validate(
         tensors = rec.get("tensors")
         if not isinstance(tensors, list) or not tensors or not all(isinstance(x, str) and x for x in tensors):
             raise SystemExit(f"config.json: hint_v2 scope record missing non-empty 'tensors' list")
+    for key, hex_ in zip(("k_scale_hex", "k_shift_hex"), HINT_V2_CONSTANTS_HEX[f.bits]):
+        if rec.get(key, hex_) != hex_:
+            raise SystemExit(f"config.json: {key} is {rec[key]!r}, want {hex_!r} for table {name!r}")
     t = f.table()
     if "levels" not in rec or t.tolist() != rec["levels"]:
         raise SystemExit(f"config.json: recorded levels do not match canonical table {name!r}")
     return f.bits, f, t
+
+
+def v2_record_bits(
+    rec: Any, scope: str, expect_bits: Optional[int] = None, expect_down_bits: Optional[int] = None,
+) -> Tuple[int, Optional[int]]:
+    """(bits, bits of down_proj or None) of a `hint_v2` record or the origin of an unpacked scope, or a refusal."""
+    if not isinstance(rec, dict):
+        raise SystemExit(f"config.json: hint_v2.{scope} must be an object")
+    bits, _, _ = table_record_validate(rec, expect_bits=expect_bits, strict_v2=True, scope=scope)
+    if "down_proj" not in rec:
+        if expect_down_bits is not None and expect_down_bits != bits:
+            raise SystemExit(f"config.json: hint_v2.{scope} is uniform {bits}-bit, requested --down-bits {expect_down_bits}")
+        return bits, None
+    down = rec["down_proj"]
+    if scope != "experts":
+        raise SystemExit(f"config.json: unexpected down_proj record in hint_v2.{scope}")
+    if not isinstance(down, dict):
+        raise SystemExit("config.json: hint_v2.experts.down_proj must be an object")
+    down_bits, _, _ = table_record_validate(down, expect_bits=expect_down_bits, strict_v2=True)
+    if down_bits == bits:
+        raise SystemExit(f"config.json: hint_v2.experts.down_proj bits={down_bits} duplicates experts bits={bits}")
+    if (bits == 2) != (down_bits == 2):
+        raise SystemExit("config.json: hint_v2.experts cannot mix 2-bit (G8M5) with 3..6-bit (G16M8) in down_proj")
+    tensors = set(rec["tensors"])
+    if set(down["tensors"]) != {b for b in tensors if is_down_expert_bank(b)} or tensors == set(down["tensors"]):
+        raise SystemExit("config.json: hint_v2.experts.down_proj tensors must match all and only *.down_proj expert banks")
+    return bits, down_bits
+
+
+SCOPE_KEYS = {"experts": ("expert_format", "expert_layout"), "trunk": ("trunk_format", "trunk_layout")}
+
+
+def name_problem(q: Dict[str, Any], scope: str, fmt: str) -> Optional[str]:
+    """What is wrong with the names in `hint4l_quant` for a scope whose record says fmt, or None."""
+    fk, lk = SCOPE_KEYS[scope]
+    for key, want in ((fk, fmt), (lk, format_layout(fmt, scope))):
+        if q.get(key) != want and (key == fk or q.get(key) is not None):
+            return f"hint4l_quant.{key} is {q.get(key)!r}, want {want!r} for {scope}"
+    return None
 
 
 def table_record(bits: int, scope: str, tensors: Sequence[str]) -> Dict[str, Any]:
@@ -197,7 +240,7 @@ def stored_record(cfg: Dict[str, Any], scope: str, tensors: Sequence[str]) -> Di
         rec = {**cfg["hint4_v2"], **table_record(4, scope, tensors)}
         table_record_validate(cfg["hint4_v2"], expect_bits=4)
     if rec is None:
-        fmt = cfg["hint4l_quant"][f"{scope.rstrip('s')}_format"]
+        fmt = cfg["hint4l_quant"][SCOPE_KEYS[scope][0]]
         rec = {"format": fmt, "layout": format_layout(fmt, scope)}
     return {k: copy.deepcopy(v) for k, v in rec.items() if k != "emit_as_hint8"}
 
@@ -275,23 +318,22 @@ def _bank_problem(headers: Headers, base: str, fmt: str) -> Optional[str]:
 # The records
 
 
-_SCOPES = {"experts": ("expert_format", "expert_layout"), "trunk": ("trunk_format", "trunk_layout")}
-
-
 def _move_old_records(cfg: Dict[str, Any], headers: Headers, banks: Dict[str, List[str]]) -> None:
-    """Records of tools before `decoded_from`: a flag beside the format an unpacked scope came from."""
+    """Records of tools before `decoded_from`: a mark (emit_as_hint8 or expanded_from) beside the record that an unpacked
+    scope came from. A record beside HINT8 weights without a mark says nothing about their origin, and is refused."""
     q, v2 = cfg["hint4l_quant"], cfg.get("hint_v2") or {}
     flagged = bool(q.get("emit_as_hint8"))
     q["emit_as_hint8"] = False
     source, sources = v2.pop("expanded_from", None), v2.pop("expanded_scopes", [])
-    for scope, (fk, lk) in _SCOPES.items():
+    for scope, (fk, lk) in SCOPE_KEYS.items():
         fmt = q.get(fk)
-        rec = v2.get(scope) or (cfg.get("hint4_v2") if scope == "experts" else None)
+        recs = [r for r in (v2.get(scope), cfg.get("hint4_v2") if scope == "experts" else None) if isinstance(r, dict)]
+        marked = flagged or scope in sources or any(r.get("emit_as_hint8") or r.get("expanded_from") for r in recs)
         unpacked = banks[scope] and all(headers[f"{b}.weight"]["dtype"] == "I8" for b in banks[scope] if f"{b}.weight" in headers)
         if flagged and unpacked and str(fmt).startswith("hint4l"):
             origin = stored_record(cfg, scope, banks[scope])
             q[fk], q[lk] = "hint8", format_layout("hint8", scope)
-        elif fmt == "hint8" and rec:
+        elif fmt == "hint8" and recs and marked:
             origin = stored_record(cfg, scope, banks[scope])
         elif fmt == "hint8" and scope in sources:
             origin = {}
@@ -345,7 +387,7 @@ def _write_mixed(cfg: Dict[str, Any], headers: Headers, new: Dict[int, str], bad
 
 def _take_built(cfg: Dict[str, Any], banks: List[str], scope: str, new: Dict[str, Any], bad: List[str]) -> None:
     """Replace the records of a scope that was rewritten."""
-    fk, lk = _SCOPES[scope]
+    fk, lk = SCOPE_KEYS[scope]
     q = cfg["hint4l_quant"]
     kept = sorted(set(banks) - set(new.get("tensors", banks)))
     if kept and q.get(fk) != new["format"]:
@@ -362,49 +404,40 @@ def _take_built(cfg: Dict[str, Any], banks: List[str], scope: str, new: Dict[str
 
 def _write_scope(cfg: Dict[str, Any], headers: Headers, banks: List[str], scope: str, mixed: Dict[int, str],
                  bad: List[str]) -> None:
-    fk, lk = _SCOPES[scope]
+    fk, lk = SCOPE_KEYS[scope]
     q, v2, decoded = cfg["hint4l_quant"], cfg["hint_v2"], cfg["decoded_from"]
     fmt = q.get(fk)
     if fmt is None:
         if banks:
             bad.append(f"{banks[0]} is quantized and hint4l_quant has no {fk}")
         return
-    layout = format_layout(fmt, scope)
-    if q.get(lk) not in (None, layout):
-        bad.append(f"hint4l_quant.{lk} is {q[lk]!r}, want {layout!r} for {fmt}")
-    q[lk] = layout
-    bad += [p for b in banks if (p := _bank_problem(headers, b, mixed.get(layer_index(b), fmt)))]
+    rec, said = v2.get(scope), fmt
+    alone = rec is None and scope == "experts" and "hint4_v2" in cfg
+    if rec is not None:
+        said = expert_format_id(*v2_record_bits(rec, scope))
+    elif alone:
+        table_record_validate(cfg["hint4_v2"], expect_bits=4)
+        said = format_id(4)
+    problem = name_problem(q, scope, said)
+    bad += [p for p in (problem, *(_bank_problem(headers, b, mixed.get(layer_index(b), fmt)) for b in banks)) if p]
     if fmt != "hint8" and scope in decoded:
         bad.append(f"decoded_from has {scope}, which are stored as {fmt}")
-
+    q[lk] = format_layout(fmt, scope)
+    if problem or v2_bits(fmt) is None or (alone and not mixed):
+        return  # packs from before `hint_v2` have `hint4_v2` only, and it is enough
     mine = [b for b in banks if layer_index(b) not in mixed]
-    rec, bits = v2.get(scope), v2_bits(fmt)
-    if bits is None:
-        if rec or (scope == "experts" and "hint4_v2" in cfg):
-            bad.append(f"a HINT v2 record of {scope}, which are stored as {fmt}")
-        return
-    alone = rec is None and scope == "experts" and "hint4_v2" in cfg
     if alone:
-        table_record_validate(cfg["hint4_v2"], expect_bits=bits[0])
-        if not mixed:
-            return  # packs from before `hint_v2` have only this record, and it is enough
-        rec = _only(stored_record(cfg, scope, banks), mine)
+        rec = stored_record(cfg, scope, banks)
     if rec is None:
         bad.append(f"{scope} are {fmt} and hint_v2.{scope} is missing")
         return
-    down = rec.get("down_proj") or {}
-    table_record_validate(rec, expect_bits=bits[0], strict_v2=True, scope=scope)
-    if down:
-        table_record_validate(down, expect_bits=bits[1], strict_v2=True)
-    if fmt != expert_format_id(rec["bits"], down.get("bits")):
-        bad.append(f"hint4l_quant.{fk} is {fmt!r}, hint_v2.{scope} is {expert_format_id(rec['bits'], down.get('bits'))!r}")
     if rec.get("emit_as_hint8"):
         bad.append(f"hint_v2.{scope}.emit_as_hint8 is true and the weights are {fmt}")
     if mixed:
         rec = _only(rec, mine)
     if set(rec["tensors"]) != set(mine):
         bad.append(f"hint_v2.{scope}.tensors is not the list of {fmt} tensors: {sorted(set(rec['tensors']) ^ set(mine))[:5]}")
-    v2[scope] = rec
+    v2[scope] = {k: v for k, v in rec.items() if k != "emit_as_hint8"}
     if scope == "experts":
         if fmt != format_id(4) or mixed:
             cfg.pop("hint4_v2", None)
@@ -429,14 +462,13 @@ def _counts(headers: Headers, banks: Dict[str, List[str]]) -> Dict[str, int]:
 
 
 NGRAM_TABLE_MANIFEST = "ple_ngram_table.json"
-NGRAM_ROW_BYTES = {"L4G16-B128F": 72, "L4G16M8-B128F": 76, "L4G16M8-B128F-V2": 76}
 
 
-def _ngram_lut_sha256(fmt: str) -> str:
-    if fmt == "L4G16M8-B128F":
-        return hint_spec.LUT_TABLE_SHA256
-    lut = HINT4_LUT_G16 if fmt == "L4G16-B128F" else HINT_V2_TABLES[4].table()
-    return hashlib.sha256(lut.tobytes()).hexdigest()
+def _ngram_marker(fmt: Any) -> Optional[Dict[str, Any]]:
+    """What the owner of the n-gram row formats says about fmt, or None if it does not know it."""
+    import quantize_ple_ngram as qn  # it imports this module
+
+    return next((f.marker() for f in map(qn.fmt_of, qn.FORMAT_KEYS) if f.name == fmt), None)
 
 
 def _ngram_rows_problem(headers: Headers, row_bytes: Optional[int]) -> Optional[str]:
@@ -482,11 +514,12 @@ def _write_ngram(cfg: Dict[str, Any], headers: Headers, new: Dict[str, Any], tab
     quant, ext = cfg.get("ple_ngram_quant"), cfg.get("ple_ngram_table")
     inside = any(NGRAM_SHARD_MARK in k for k in headers)
     if quant is not None:
-        fmt = quant.get("format")
-        if fmt not in NGRAM_ROW_BYTES or quant.get("row_bytes") != NGRAM_ROW_BYTES[fmt]:
-            bad.append(f"ple_ngram_quant: {fmt!r} with rows of {quant.get('row_bytes')} bytes is not a known row format")
-        elif quant.get("lut_sha256", _ngram_lut_sha256(fmt)) != _ngram_lut_sha256(fmt):
-            bad.append(f"ple_ngram_quant.lut_sha256 is not the sha256 of the {fmt} table")
+        known = _ngram_marker(quant.get("format"))
+        if known is None:
+            bad.append(f"ple_ngram_quant.format {quant.get('format')!r} is not a known row format")
+        for k in ("row_bytes", "lut", "lut_sha256"):
+            if known is not None and quant.get(k) != known[k]:
+                bad.append(f"ple_ngram_quant.{k} is {quant.get(k)!r}, want {known[k]!r} for {quant['format']}")
         if "ple_ngram" in decoded:
             bad.append("decoded_from has ple_ngram beside ple_ngram_quant")
     if inside:
@@ -524,6 +557,9 @@ def write_format_records(config: Dict[str, Any], headers: Headers, built: Option
     banks = quantized_banks(headers)
     bad: List[str] = []
     notes: List[str] = []
+    for key in ("hint4l_quant", "hint_v2", "hint4_v2", "decoded_from", "ple_ngram_quant", "ple_ngram_table"):
+        if not isinstance(cfg.get(key, {}), dict):
+            raise SystemExit(f"config.json: {key} must be an object")
     q = cfg.get("hint4l_quant")
     if q is None and any(banks.values()):
         raise SystemExit("config.json: missing 'hint4l_quant' metadata object")
@@ -532,7 +568,7 @@ def write_format_records(config: Dict[str, Any], headers: Headers, built: Option
     for key in ("hint_v2", "decoded_from"):
         cfg[key] = cfg.get(key) or {}
     if q is not None:
-        for scope in _SCOPES:
+        for scope in SCOPE_KEYS:
             if scope in built:
                 _take_built(cfg, banks[scope], scope, built[scope], bad)
         mixed = _write_mixed(cfg, headers, built.get("mixed_layers") or {}, bad)

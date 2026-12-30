@@ -55,7 +55,7 @@ sys.path.insert(0, str(HERE))
 
 import hint_spec  # noqa: E402
 import quantize_hint4l as qh  # noqa: E402
-from format_records import pack_headers, read_records, write_format_records  # noqa: E402
+from format_records import is_mtp_tensor, pack_headers, read_records, write_format_records  # noqa: E402
 from formats.gpu_lut import RoundForm, round_tensor  # noqa: E402
 from formats.job_memory import admit, read_range, tensor_bill  # noqa: E402
 from formats.job_memory import sha256_file as sha256_nocache  # noqa: E402
@@ -304,7 +304,7 @@ def donor_bases(wm: Dict[str, str], layers: set) -> List[str]:
     """The routed expert banks (not the MTP head's) of the named trunk layers, by base name."""
     out = set()
     for k in wm:
-        if k.startswith("mtp."):
+        if is_mtp_tensor(k):
             continue
         for bank in EXPERT_BANKS:
             i = k.find(bank)
@@ -533,7 +533,7 @@ def layers_splice(a: argparse.Namespace) -> int:
         raise SystemExit(f"the base and the donors were rounded from different Hessians: {src_of} (refused: a per-layer "
                          "pack takes every layer from the same Hessians)")
     idx = json.loads((a.base / "model.safetensors.index.json").read_text())
-    layers = {qh._layer_idx_of(k) for k in idx["weight_map"] if ".mlp.experts." in k and not k.startswith("mtp.")}
+    layers = {qh._layer_idx_of(k) for k in idx["weight_map"] if ".mlp.experts." in k and not is_mtp_tensor(k)}
     bases = donor_bases(idx["weight_map"], layers)
     donors = layer_donors(plan, packs, a.base, bases)
     cfg, _changes, _notes = read_records(a.base)
@@ -592,7 +592,7 @@ def layers_check(a: argparse.Namespace) -> int:
     """A layers splice against its sources: each layer's banks are its format's pack's bytes, the rest the base's."""
     rec = json.loads((a.dst / "config.json").read_text())["hint_layer_splice"]
     idx = json.loads((a.base / "model.safetensors.index.json").read_text())
-    layers = {qh._layer_idx_of(k) for k in idx["weight_map"] if ".mlp.experts." in k and not k.startswith("mtp.")}
+    layers = {qh._layer_idx_of(k) for k in idx["weight_map"] if ".mlp.experts." in k and not is_mtp_tensor(k)}
     donors = layer_donors(rec["layers"], {k: Path(v["dir"]) for k, v in rec["packs"].items()}, a.base,
                           donor_bases(idx["weight_map"], layers))
     if {b: str(r) for b, r in donors.items()} != rec["donors"]:

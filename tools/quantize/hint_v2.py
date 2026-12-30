@@ -54,13 +54,16 @@ from format_records import (  # noqa: E402
     expert_layout_id,
     format_id,
     is_down_expert_bank,
+    is_mtp_tensor,
     layout_id,
+    name_problem,
     pack_headers,
     read_records,
     stored_record,
     table_record,
     table_record_validate,
     trunk_layout_id,
+    v2_record_bits,
     write_format_records,
 )
 import quantize_ple_ngram as qn  # noqa: E402
@@ -88,12 +91,6 @@ def group_size_for_bits(bits: int) -> int:
     if bits not in HINT_V2_TABLES:
         raise ValueError(f"unsupported bits={bits}; expected one of {VALID_BITS}")
     return HINT_V2_TABLES[bits].group_size
-
-
-def mscales_block_bytes(bits: int) -> int:
-    if bits not in HINT_V2_TABLES:
-        raise ValueError(f"unsupported bits={bits}; expected one of {VALID_BITS}")
-    return 20 if bits == 2 else 16
 
 
 def scope_parts(scope: str) -> Tuple[str, ...]:
@@ -140,7 +137,7 @@ def src_trunk_bases(src: st.Source, layers: Optional[set[int]] = None) -> List[s
     """2D dense trunk / shared-expert linear base names in a 16-bit source (excluding mtp.*)."""
     out: List[str] = []
     for k in sorted(src.wm):
-        if k.startswith("mtp.") or not k.endswith(".weight"):
+        if is_mtp_tensor(k) or not k.endswith(".weight"):
             continue
         sh = _src_shape(src, k)
         if qh.classify_tensor(k, sh) != "trunk_2d":
@@ -187,7 +184,7 @@ def pack_scope_targets(
                 if k == "__metadata__" or not k.endswith(".weight"):
                     continue
                 b = k[: -len(".weight")]
-                if b.startswith("mtp.") or b in expert_set:
+                if is_mtp_tensor(k) or b in expert_set:
                     continue
                 if f"{b}.scales" not in hdr:
                     continue
@@ -505,49 +502,12 @@ def resolve_pack_specs(
         rec, is_i8 = scope_record(cfg, sc)
         if rec is None:
             continue
-        if not isinstance(rec, dict):
-            raise SystemExit(f"config.json: hint_v2.{sc} must be an object")
         want_sc_bits = expect_trunk_bits if (sc == "trunk" and expect_trunk_bits is not None) else expect_bits
-        bits, f, t = table_record_validate(rec, expect_bits=want_sc_bits, strict_v2=True, scope=sc)
-        fmt_key = "expert_format" if sc == "experts" else "trunk_format"
-        down_bits_val: Optional[int] = None
-        if sc == "experts" and "down_proj" in rec:
-            down_rec = rec["down_proj"]
-            if not isinstance(down_rec, dict):
-                raise SystemExit("config.json: hint_v2.experts.down_proj must be an object")
-            d_bits, _, _ = table_record_validate(down_rec, expect_bits=expect_down_bits, strict_v2=True)
-            if d_bits == bits:
-                raise SystemExit(f"config.json: hint_v2.experts.down_proj bits={d_bits} duplicates experts bits={bits}")
-            if (bits == 2) != (d_bits == 2):
-                raise SystemExit("config.json: hint_v2.experts cannot mix 2-bit (G8M5) with 3..6-bit (G16M8) in down_proj")
-            all_t = set(rec["tensors"])
-            d_t = set(down_rec["tensors"])
-            want_d = {x for x in all_t if is_down_expert_bank(x)}
-            if not d_t or d_t != want_d or not (all_t - d_t):
-                raise SystemExit(
-                    "config.json: hint_v2.experts.down_proj tensors must match all and only *.down_proj expert banks"
-                )
-            down_bits_val = d_bits
-        elif sc == "experts" and expect_down_bits is not None and expect_down_bits != bits:
-            raise SystemExit(
-                f"config.json: hint_v2.experts is uniform {bits}-bit, requested --down-bits {expect_down_bits}"
-            )
-        elif sc != "experts" and "down_proj" in rec:
-            raise SystemExit(f"config.json: unexpected down_proj record in hint_v2.{sc}")
-        want_marker = "hint8" if is_i8 else (
-            expert_format_id(bits, down_bits_val) if sc == "experts" else format_id(bits)
-        )
-        if h4q.get(fmt_key) != want_marker:
-            raise SystemExit(
-                f"config.json: hint4l_quant.{fmt_key} is {h4q.get(fmt_key)!r}, want {want_marker!r} for scope={sc}"
-            )
-        if sc == "trunk":
-            want_lay = "I8-H256-B256F" if is_i8 else trunk_layout_id(bits)
-            if "trunk_layout" in h4q and h4q.get("trunk_layout") != want_lay:
-                raise SystemExit(
-                    f"config.json: hint4l_quant.trunk_layout is {h4q.get('trunk_layout')!r}, want {want_lay!r}"
-                )
-        out[sc] = (bits, t, f)
+        bits, down_bits = v2_record_bits(rec, sc, want_sc_bits, expect_down_bits if sc == "experts" else None)
+        problem = name_problem(h4q, sc, "hint8" if is_i8 else expert_format_id(bits, down_bits))
+        if problem:
+            raise SystemExit(f"config.json: {problem}")
+        out[sc] = (bits, HINT_V2_TABLES[bits].table(), HINT_V2_TABLES[bits])
 
     # Fall through to legacy hint4_v2 or HINT4L experts when hint_v2 did not provide an experts record.
     if "experts" in req_scopes and "experts" not in out:
@@ -555,11 +515,9 @@ def resolve_pack_specs(
             bits, f, t = table_record_validate(cfg["hint4_v2"], expect_bits=expect_bits, strict_v2=False)
             if expect_down_bits is not None and expect_down_bits != bits:
                 raise SystemExit(f"config.json: hint4_v2 pack is uniform {bits}-bit, requested --down-bits {expect_down_bits}")
-            want_ef = format_id(bits)
-            if h4q.get("expert_format") != want_ef:
-                raise SystemExit(
-                    f"config.json: hint4l_quant.expert_format is {h4q.get('expert_format')!r}, want {want_ef!r}"
-                )
+            problem = name_problem(h4q, "experts", format_id(bits))
+            if problem:
+                raise SystemExit(f"config.json: {problem}")
             out["experts"] = (bits, t, f)
         elif h4q.get("expert_format") == "hint4l-g16":
             if expect_bits is not None and expect_bits != 4:
@@ -936,7 +894,9 @@ def check(a: argparse.Namespace) -> int:
     cfg_p = json.loads((a.pack / "config.json").read_text(), parse_constant=_reject_nonfinite_json)
     try:
         cfg_p, false_records, notes = read_records(a.pack)
-        bad += [f"config.json: {k} is not what is stored (hint_v2.py restate writes it again)" for k in false_records]
+        for k in false_records:  # no loader reads the counts: a pack that has only old ones is usable as it is
+            said = f"config.json: {k} is not what is stored (hint_v2.py restate writes it again)"
+            (notes if k.startswith("hint4l_quant.counts.") else bad).append(said)
         print("\n".join(f"NOTE {n}" for n in notes), end="\n" if notes else "")
     except SystemExit as exc:
         bad.append(str(exc))
@@ -1018,10 +978,10 @@ def check(a: argparse.Namespace) -> int:
             if B.read(k) != P.read(k):
                 bad.append(f"{k}: differs from the base")
 
-    # Verify target dtypes & shapes in pack (and in emit-as-hint8 mode, verify listed targets were actually rewritten).
+    # The targets have the base's logical shapes, and the levels of an unpacked one are the table's. read_records above has
+    # checked the stored shapes.
     base_hdrs: Dict[str, Dict[str, Any]] = {}
     for b, kind in sorted(targets.items()):
-        stacked = kind == "experts"
         bits, lut, _ = _spec_for_target(specs, down_spec, kind, b)
         b_shard = wb.get(f"{b}.weight")
         base_logical: Optional[List[int]] = None
@@ -1032,51 +992,14 @@ def check(a: argparse.Namespace) -> int:
             if b_err is not None:
                 bad.append(b_err)
         w_dt, w_sh, w_raw = P.read(f"{b}.weight")
-        s_dt, s_sh, _ = P.read(f"{b}.scales")
-        if is_emitted_i8:
-            if w_dt != "I8" or s_dt != "F32":
-                bad.append(f"{b}: bad emit-as-hint8 dtypes weight={w_dt} scales={s_dt}")
-                continue
-            K = w_sh[-1]
-            if K % 256 != 0:
-                bad.append(f"{b}.weight: I8 width {K} not divisible by 256")
-                continue
-            if base_logical is not None and list(w_sh) != base_logical:
-                bad.append(f"{b}.weight: shape {list(w_sh)} != base logical shape {base_logical}")
-            if stacked:
-                want_s = [w_sh[0], w_sh[1], K // 256]
-            else:
-                want_s = [w_sh[0]] if K == 256 else [K // 256, w_sh[0]]
-            if s_sh != want_s:
-                bad.append(f"{b}: bad emit-as-hint8 scales shape {s_sh} (want {want_s})")
+        K = w_sh[-1] if is_emitted_i8 else w_sh[-1] * 256 // b256_plane_block_bytes(bits)
+        if base_logical is not None and [*w_sh[:-1], K] != base_logical:
+            bad.append(f"{b}.weight: logical shape {[*w_sh[:-1], K]} != base logical shape {base_logical}")
+        if w_dt == "I8" and K % 256 == 0:
             gs = group_size_for_bits(bits)
             off = groups_off_table(np.frombuffer(w_raw, np.int8), lut, group_size=gs)
             if off:
                 bad.append(f"{b}.weight: {off} of {len(w_raw) // gs} groups are not levels of the {bits}-bit table")
-            continue
-        m_dt, m_sh, _ = P.read(f"{b}.mscales")
-        want_m_dt = "U8" if lut.shape[0] > 16 else "U64"
-        if w_dt != "U8" or m_dt != want_m_dt or s_dt != "F32":
-            bad.append(f"{b}: bad dtypes weight={w_dt} mscales={m_dt} scales={s_dt}")
-            continue
-        blk_bytes = b256_plane_block_bytes(bits)
-        if w_sh[-1] % blk_bytes != 0:
-            bad.append(f"{b}.weight: packed width {w_sh[-1]} not divisible by {blk_bytes}")
-            continue
-        K = (w_sh[-1] // blk_bytes) * 256
-        if base_logical is not None and (list(w_sh[:-1]) + [K]) != base_logical:
-            bad.append(f"{b}.weight: logical shape {list(w_sh[:-1]) + [K]} != base logical shape {base_logical}")
-        ms_blk = mscales_block_bytes(bits)
-        if stacked:
-            E, N = w_sh[0], w_sh[1]
-            want_m = [E, N, (K // 256) * ms_blk] if lut.shape[0] > 16 else [E, N, K // 256]
-            want_s = [E, N, K // 256]
-        else:
-            N = w_sh[0]
-            want_m = [N, (K // 256) * ms_blk] if lut.shape[0] > 16 else [K // 256, N]
-            want_s = [K // 256, N]
-        if m_sh != want_m or s_sh != want_s:
-            bad.append(f"{b}: bad shapes mscales={m_sh} (want {want_m}), scales={s_sh} (want {want_s})")
 
     print(f"check: {len(targets)} targets ({', '.join(active_scopes)}), {n_cmp} other tensors in rewritten shards compared")
 
