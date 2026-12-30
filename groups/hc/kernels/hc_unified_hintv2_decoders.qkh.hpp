@@ -30,15 +30,16 @@ struct HcHintV2L1DecoderImpl {
     typedef HcHintL1DecoderImpl<QS_HC_L1_HINT8, WithWrite, WithInj> Base;
     typedef HalfBitsPlaneDecode<Bits> Plane;
 
-    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
-    QS_STATIC_CONSTEXPR bool uses_tgp_staging = true;
-    QS_STATIC_CONSTEXPR HcL1QuantTag kQuant = QS_HC_L1_HINT8;
-    QS_STATIC_CONSTEXPR bool kIsAffine = false;
-    QS_STATIC_CONSTEXPR bool kWithWrite = WithWrite;
-    QS_STATIC_CONSTEXPR bool kWithInj = WithInj;
-    QS_STATIC_CONSTEXPR qs_u32 kTotalTgs = 132u;
-    QS_STATIC_CONSTEXPR QsReductionOrder kBm1ReductionOrder = QsReductionOrder::kHcHintL1B256Simd32;
-    QS_STATIC_CONSTEXPR QsReductionOrder kBm2To8ReductionOrder = QsReductionOrder::kHcHintL1B256Simd32;
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = Base::is_direct_tensor;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = Base::uses_tgp_staging;
+    // Reuse `HcL1UnifiedCore`'s HINT8 non-affine FWHT256 path (dispatch tag lives in `Base`).
+    QS_STATIC_CONSTEXPR HcL1QuantTag kQuant = Base::kQuant;
+    QS_STATIC_CONSTEXPR bool kIsAffine = Base::kIsAffine;
+    QS_STATIC_CONSTEXPR bool kWithWrite = Base::kWithWrite;
+    QS_STATIC_CONSTEXPR bool kWithInj = Base::kWithInj;
+    QS_STATIC_CONSTEXPR qs_u32 kTotalTgs = Base::kTotalTgs;
+    QS_STATIC_CONSTEXPR QsReductionOrder kBm1ReductionOrder = Base::kBm1ReductionOrder;
+    QS_STATIC_CONSTEXPR QsReductionOrder kBm2To8ReductionOrder = Base::kBm2To8ReductionOrder;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
@@ -61,10 +62,13 @@ struct HcHintV2L1DecoderImpl {
         const device float* down_s = reinterpret_cast<const device float*>(b.qs__op_down_s);
         const device uchar* down_q = reinterpret_cast<const device uchar*>(b.qs__op_down_q);
         const device uchar* down_ms = reinterpret_cast<const device uchar*>(b.qs__op_down_ms);
+        constexpr uint kK = uint(TNX_HC_COUNT) * uint(TNX_HC_HIDDEN);
+        constexpr uint kNb = kK / 256u;
+        constexpr uint kMsCols = kK / 16u;
         const uint ds_base = s_idx << 3u;
-        const size_t row_bytes = 32u * size_t(Plane::kBlockBytes);
+        const size_t row_bytes = size_t(kNb) * size_t(Plane::kBlockBytes);
         const device uchar* w_row = down_q + size_t(n) * row_bytes;
-        const device uchar* ms_row = down_ms + (size_t(n) << 9u); // K/16 = 512
+        const device uchar* ms_row = down_ms + size_t(n) * size_t(kMsCols);
 
         {
             const uint blk = ds_base + 0u + half_sg;
@@ -140,12 +144,13 @@ struct HcHintV2L2DecoderImpl {
     typedef HcHintL2DecoderImpl<QS_HC_L2_HINT8, WithInj> Base;
     typedef HalfBitsPlaneDecode<Bits> Plane;
 
-    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
-    QS_STATIC_CONSTEXPR bool uses_tgp_staging = true;
-    QS_STATIC_CONSTEXPR HcL2QuantTag kQuant = QS_HC_L2_HINT8;
-    QS_STATIC_CONSTEXPR bool kWithInj = WithInj;
-    QS_STATIC_CONSTEXPR QsReductionOrder kBm1ReductionOrder = QsReductionOrder::kHcHintL2U2vXor12Xor48;
-    QS_STATIC_CONSTEXPR QsReductionOrder kBm2To8ReductionOrder = QsReductionOrder::kHcHintL2U2vXor12Xor48;
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = Base::is_direct_tensor;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = Base::uses_tgp_staging;
+    // Reuse `HcL2UnifiedCore`'s HINT8 u2v non-affine path (dispatch tag lives in `Base`).
+    QS_STATIC_CONSTEXPR HcL2QuantTag kQuant = Base::kQuant;
+    QS_STATIC_CONSTEXPR bool kWithInj = Base::kWithInj;
+    QS_STATIC_CONSTEXPR QsReductionOrder kBm1ReductionOrder = Base::kBm1ReductionOrder;
+    QS_STATIC_CONSTEXPR QsReductionOrder kBm2To8ReductionOrder = Base::kBm2To8ReductionOrder;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
@@ -166,14 +171,15 @@ struct HcHintV2L2DecoderImpl {
         thread float& sc,
         thread float& bi
     ) {
-        const uint wrow = (h << 11u) + j; // Standard on-disk [4, 2048, ...] = [8192, ...]
+        constexpr uint kMsCols = uint(TNX_HC_N_DOWN) / 16u;
+        const uint wrow = h * uint(TNX_HC_HIDDEN) + j; // Standard on-disk [HC, HIDDEN, ...] = [K, ...]
         const device float* up_s = reinterpret_cast<const device float*>(b.qs__op_up_s);
         sc = (part == 0u) ? float(up_s[wrow]) : 0.0f;
         bi = 0.0f;
         const device uchar* up_q = reinterpret_cast<const device uchar*>(b.qs__op_up_q);
         const device uchar* up_ms = reinterpret_cast<const device uchar*>(b.qs__op_up_ms);
         const device uchar* blk_ptr = up_q + size_t(wrow) * size_t(Plane::kBlockBytes);
-        const device uchar* ms_row = up_ms + (size_t(wrow) << 4u); // K/16 = 16
+        const device uchar* ms_row = up_ms + size_t(wrow) * size_t(kMsCols);
         const uint sub0 = part << 2u;
         wv0 = Plane::unpack16_i8(Plane::load16_at_blk(blk_ptr, sub0 + 0u), uint(ms_row[sub0 + 0u]));
         wv1 = Plane::unpack16_i8(Plane::load16_at_blk(blk_ptr, sub0 + 1u), uint(ms_row[sub0 + 1u]));

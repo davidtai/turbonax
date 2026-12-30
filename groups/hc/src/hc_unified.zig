@@ -38,7 +38,7 @@ pub const DispatchError = common.DispatchError;
 pub const DispatchResult = common.DispatchResult;
 pub const HcQuant = ugraphs.HcQuant;
 
-fn hintFormatFor(quant: HcQuant) ?HintPromptFormat {
+pub fn hintFormatFor(quant: HcQuant) ?HintPromptFormat {
     return switch (quant) {
         .hint4v2 => .hint4v2_s16d16,
         .hint5v2 => .hint5v2_s16d16,
@@ -798,6 +798,7 @@ pub fn prewarmHcL1UnifiedFc(
     with_inj: bool,
     m_rows: u32,
 ) DispatchError!qs.Pipeline {
+    if (hintFormatFor(quant)) |fmt| try nax_int8.requireServedTrunkDecodeFormat(fmt);
     const fc = try buildL1FnConstants(quant, m_rows);
     const sched = l1Schedule(quant, with_inj, m_rows);
     const row = L1_TABLE[findL1Row(quant, with_write, with_inj)];
@@ -1245,12 +1246,43 @@ pub fn prewarmHcL2UnifiedFc(
     with_inj: bool,
     m_rows: u32,
 ) DispatchError!qs.Pipeline {
+    if (hintFormatFor(quant)) |fmt| try nax_int8.requireServedTrunkDecodeFormat(fmt);
     const tidx = findL2Row(quant, with_inj, m_rows) orelse return error.InvalidShape;
     const sched = l2Schedule(quant, m_rows);
     const fc = try buildL2FnConstants(quant, m_rows);
     const pso = try fc_pipeline.compileStaticFc(dev, cache, L2_TABLE[tidx].bundle, &fc);
     if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < sched.tg[0]) return error.OccupancyFloorFailed;
     return pso;
+}
+
+/// Single-owner prewarm of the full served Unified HC pipeline set for `quant` across every
+/// `(with_write, with_inj, m_rows in 1..MAX_KERNEL_M_ROWS)` specialization (`L1` + `L2`), so
+/// downstream engines (`qwen4`) and parity gates cover `M = 1..16` with `rt_jit == 0` without
+/// duplicating the M-to-function-constant map.
+pub fn prewarmHcUnifiedAll(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    quant: HcQuant,
+) DispatchError!usize {
+    if (hintFormatFor(quant)) |fmt| try nax_int8.requireServedTrunkDecodeFormat(fmt);
+    var count: usize = 0;
+    for ([_]bool{ false, true }) |with_write| {
+        for ([_]bool{ false, true }) |with_inj| {
+            var m: u32 = 1;
+            while (m <= MAX_KERNEL_M_ROWS) : (m += 1) {
+                _ = try prewarmHcL1UnifiedFc(dev, cache, quant, with_write, with_inj, m);
+                count += 1;
+            }
+        }
+    }
+    for ([_]bool{ false, true }) |with_inj| {
+        var m: u32 = 1;
+        while (m <= MAX_KERNEL_M_ROWS) : (m += 1) {
+            _ = try prewarmHcL2UnifiedFc(dev, cache, quant, with_inj, m);
+            count += 1;
+        }
+    }
+    return count;
 }
 
 pub fn encodeHcL2UnifiedWithPso(
