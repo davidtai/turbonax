@@ -561,6 +561,23 @@ pub fn prewarmGemvInlineRotM1Fc(
     return pso;
 }
 
+/// Fail-closed prewarm check for `(n_dim, k_dim)`-specialized `nax_int8_gemv_inlrot_i8_b256f_fast1_m1_bf16`
+/// without mutating an encoder (used by composite launchers to fail atomically before launch 1).
+pub fn requirePreparedGemvInlineRotM1Fc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    n_dim: u32,
+    k_dim: u32,
+) DispatchError!qs.Pipeline {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const fc = try buildGemvInlineRotM1FnConstants(n_dim, k_dim);
+    const pso = try cache.requireBundleFc(dev, GEMV_INLROT_FAST1_M1_BF16_BUNDLE, &fc);
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < SIMD_WIDTH * GEMV_NSG) {
+        return error.OccupancyFloorFailed;
+    }
+    return pso;
+}
+
 fn encodeGemvInlineRotM1Impl(
     comptime require_fc: bool,
     dev: qs.Device,
