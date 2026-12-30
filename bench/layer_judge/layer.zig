@@ -1670,18 +1670,22 @@ const Bench = struct {
         all,
         role: Role,
         ab_order_only,
+        ab_order_plus_ab,
+        ab_order_plus_in,
 
         fn usesCandRole(self: SwapMask, r: Role) bool {
             return switch (self) {
                 .all => true,
                 .role => |tr| tr == r,
                 .ab_order_only => false,
+                .ab_order_plus_ab => r == .gdn_ab,
+                .ab_order_plus_in => r == .gdn_in,
             };
         }
 
         fn usesCandAbOrder(self: SwapMask) bool {
             return switch (self) {
-                .all, .ab_order_only => true,
+                .all, .ab_order_only, .ab_order_plus_ab, .ab_order_plus_in => true,
                 .role => false,
             };
         }
@@ -1960,6 +1964,22 @@ const Bench = struct {
 
     fn oneLayerAbOrderOnly(p: *Bench) anyerror!void {
         try p.runLayerBatchSwap(.cand, .ab_order_only, 1);
+    }
+
+    fn subLayerAbOrderPlusAb(p: *Bench, n: usize) anyerror!void {
+        try p.runLayerBatchSwap(.cand, .ab_order_plus_ab, n);
+    }
+
+    fn oneLayerAbOrderPlusAb(p: *Bench) anyerror!void {
+        try p.runLayerBatchSwap(.cand, .ab_order_plus_ab, 1);
+    }
+
+    fn subLayerAbOrderPlusIn(p: *Bench, n: usize) anyerror!void {
+        try p.runLayerBatchSwap(.cand, .ab_order_plus_in, n);
+    }
+
+    fn oneLayerAbOrderPlusIn(p: *Bench) anyerror!void {
+        try p.runLayerBatchSwap(.cand, .ab_order_plus_in, 1);
     }
 
     const ExpectedLaunch = struct {
@@ -2624,6 +2644,12 @@ pub fn runPaired() !void {
             }
             if (b.base_ab_first != b.cand_ab_first) {
                 try mb.verifySameBufferParitySubmit(allocator, &b, Sub.oneBase, Bench.oneLayerAbOrderOnly, &p_outs, "build_only_role_ab_order", .{});
+                if (b.perRoleEligible(.gdn_ab)) {
+                    try mb.verifySameBufferParitySubmit(allocator, &b, Sub.oneBase, Bench.oneLayerAbOrderPlusAb, &p_outs, "build_only_role_ab_order_plus_ab", .{});
+                }
+                if (b.perRoleEligible(.gdn_in)) {
+                    try mb.verifySameBufferParitySubmit(allocator, &b, Sub.oneBase, Bench.oneLayerAbOrderPlusIn, &p_outs, "build_only_role_ab_order_plus_in", .{});
+                }
             }
         }
         if (cfg.run_solo) {
@@ -2693,6 +2719,18 @@ pub fn runPaired() !void {
             const rl_label = try std.fmt.bufPrint(&rl_buf, "role_ab_order_{s}_cand_vs_base", .{cfg.pack.name()});
             _ = try gate.time(allocator, .pair, rl_label, &b, Bench.subLayerBase, Bench.subLayerAbOrderOnly, &p_outs, layer_cfg);
             per_role_pairs += 1;
+            if (b.perRoleEligible(.gdn_ab)) {
+                var rl2_buf: [64]u8 = undefined;
+                const rl2_label = try std.fmt.bufPrint(&rl2_buf, "role_ab_order_plus_ab_{s}_cand_vs_base", .{cfg.pack.name()});
+                _ = try gate.time(allocator, .pair, rl2_label, &b, Bench.subLayerBase, Bench.subLayerAbOrderPlusAb, &p_outs, layer_cfg);
+                per_role_pairs += 1;
+            }
+            if (b.perRoleEligible(.gdn_in)) {
+                var rl3_buf: [64]u8 = undefined;
+                const rl3_label = try std.fmt.bufPrint(&rl3_buf, "role_ab_order_plus_in_{s}_cand_vs_base", .{cfg.pack.name()});
+                _ = try gate.time(allocator, .pair, rl3_label, &b, Bench.subLayerBase, Bench.subLayerAbOrderPlusIn, &p_outs, layer_cfg);
+                per_role_pairs += 1;
+            }
         }
     }
     if (cfg.run_solo) {
