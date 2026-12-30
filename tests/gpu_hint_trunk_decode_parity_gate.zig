@@ -879,7 +879,7 @@ test "hint trunk decode parity: Q2 LM-head quantizer + Pass-2 rerank 0-ULP vs HI
 //    0-ULP Parity Across All 5 Pairs + `±2^20` Cancel + `ns=1024` Loop + Prewarm + Mutant
 // =============================================================================
 
-test "hint trunk decode parity: MoeUnified SharedDecoder 0-ULP across all 5 pairs (M=1..16, S1/S1Router/S2, ns=512/1024, prewarm, mutant)" {
+test "hint trunk decode parity: MoeUnified SharedDecoder 0-ULP on served (H4, H6) (M=1..16, S1/S1Router/S2, ns=512/1024, prewarm, mutant)" {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
@@ -888,11 +888,7 @@ test "hint trunk decode parity: MoeUnified SharedDecoder 0-ULP across all 5 pair
 
     const Pair = struct { pack: moe_u.Pack, shared: HintPromptFormat };
     const pairs = [_]Pair{
-        .{ .pack = .hint4v2_s16d16, .shared = .hint4v2_s16d16 },
-        .{ .pack = .hint4v2_s16d16, .shared = .hint5v2_s16d16 },
         .{ .pack = .hint4v2_s16d16, .shared = .hint6v2_s16d16 }, // HINT6-E4-P4
-        .{ .pack = .hint5v2_s16d16, .shared = .hint5v2_s16d16 },
-        .{ .pack = .hint6v2_s16d16, .shared = .hint6v2_s16d16 },
     };
 
     const e_dim: u32 = 16;
@@ -903,7 +899,7 @@ test "hint trunk decode parity: MoeUnified SharedDecoder 0-ULP across all 5 pair
     for (pairs, 0..) |pr, pi| {
         const routed_fmt = moe_u.packHintFormat(pr.pack).?;
         // Test both `ns = 512` (`nb == 2` fast path in S2) and `ns = 1024` (general loop in S2 on HINT6-E4-P4).
-        const ns_list: []const u32 = if (pi == 2) &.{ 512, 1024 } else &.{512};
+        const ns_list: []const u32 = &.{ 512, 1024 };
         for (ns_list) |ns| {
             try arena.reset();
             const r_gu_b = routed_fmt.weightBytesPerRow(k_dim);
@@ -975,7 +971,7 @@ test "hint trunk decode parity: MoeUnified SharedDecoder 0-ULP across all 5 pair
             fillF32Signed(ws_sdn.hostSlice(f32).?, seed + 11, 0.02);
 
             // On `HINT6-E4-P4` (`ns == 512`), also test prewarm `rt_jit == 0` across `M = 1..4`!
-            const test_prewarm = (pi == 2 and ns == 512);
+            const test_prewarm = (pi == 0 and ns == 512);
             if (test_prewarm) {
                 const cnt = try moe_u.prewarmMoeUnifiedPack(ctx.dev, &ctx.pipelines, pr.pack, .{
                     .k_dim = k_dim,
@@ -1253,7 +1249,7 @@ test "hint trunk decode parity: MoeUnified SharedDecoder 0-ULP across all 5 pair
             _ = compiles_after_prewarm;
 
             // C. Order-sensitive `±2^20` cancelling-sum test on shared S1 & shared S2 + live mutant on `HINT6-E4-P4`!
-            if (pi == 2 and ns == 512) {
+            if (pi == 0 and ns == 512) {
                 const x1 = try x_all.sliceDim0(0, 1);
                 const x1_sl = x1.hostSlice(u16).?;
                 for (0..k_dim) |k| {
@@ -1423,5 +1419,63 @@ test "hint trunk decode parity: MoeUnified SharedDecoder 0-ULP across all 5 pair
                 try std.testing.expect(diffs > 0);
             }
         }
+    }
+}
+
+// =============================================================================
+// 6. Rank-2 2D Trunk Unpack (`encodeHintTrunkUnpack`): 0-ULP Bit-Exact Across
+//    HINT4/5/6v2 & Joined/HC/Shared Shapes, Prewarm rt_jit == 0, Rank-3 Refusal
+// =============================================================================
+
+test "hint trunk decode parity: rank-2 encodeHintTrunkUnpack 0-ULP across HINT4/5/6v2 trunk shapes & rt_jit=0" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const shapes = [_][2]u32{
+        .{ 12288, 2048 }, // in_proj_qkvz (max single trunk tensor = 24 MiB)
+        .{ 9856, 2048 }, // joined_qkvi
+        .{ 8192, 256 }, // hc.up (standard non-JHS)
+        .{ 2048, 512 }, // shared_down
+    };
+
+    for ([_]HintPromptFormat{ .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }, 0..) |fmt, fi| {
+        try nax_int8.prewarmHintTrunkUnpack(ctx.dev, &ctx.pipelines, fmt);
+        const compiles_after_prewarm = ctx.dev.runtimeCompileCount();
+
+        for (shapes, 0..) |sh, si| {
+            try arena.reset();
+            const n: u32 = sh[0];
+            const k: u32 = sh[1];
+            const w_cols: u32 = fmt.weightBytesPerRow(k);
+            const ms_cols: u32 = fmt.msLastDim(k);
+
+            const t_w = try arena.allocTensor(&.{ @intCast(n), @intCast(w_cols) }, .uint8);
+            const t_ms = try arena.allocTensor(&.{ @intCast(n), @intCast(ms_cols) }, .uint8);
+            const t_out = try arena.allocTensor(&.{ @intCast(n), @intCast(k) }, .int8);
+            const ref_i8 = try allocator.alloc(i8, @as(usize, n) * k);
+            defer allocator.free(ref_i8);
+
+            oracle.fillAndDecodeRowMajor(fmt, t_w.hostSlice(u8).?, t_ms.hostSlice(u8).?, n, k, ref_i8, 0xD500_0001 + fi * 100 + si);
+            @memset(t_out.hostSlice(u8).?, 0x5A);
+
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try nax_int8.encodeHintTrunkUnpack(ctx.dev, &ctx.pipelines, &enc, .{
+                .format = fmt,
+                .w_pack = t_w,
+                .m_scales = t_ms,
+                .q_out = t_out,
+                .total_rows = n,
+                .k_dim = k,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            try std.testing.expectEqualSlices(i8, ref_i8, t_out.hostSlice(i8).?);
+        }
+        try std.testing.expectEqual(compiles_after_prewarm, ctx.dev.runtimeCompileCount());
     }
 }

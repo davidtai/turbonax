@@ -84,6 +84,9 @@ pub const hint4v2UnpackBundle = hint4v2_unpack.hint4v2UnpackBundle;
 pub const prewarmHint4v2Unpack = hint4v2_unpack.prewarmHint4v2Unpack;
 pub const encodeHint4v2Unpack = hint4v2_unpack.encodeHint4v2Unpack;
 pub const encodeHint4v2UnpackWithPso = hint4v2_unpack.encodeHint4v2UnpackWithPso;
+pub const prewarmHintTrunkUnpack = hint4v2_unpack.prewarmHintTrunkUnpack;
+pub const encodeHintTrunkUnpack = hint4v2_unpack.encodeHintTrunkUnpack;
+pub const encodeHintTrunkUnpackWithPso = hint4v2_unpack.encodeHintTrunkUnpackWithPso;
 pub const Hint4v2UnpackSpec = hint4v2_unpack.Hint4v2UnpackSpec;
 
 /// All 8 served prompt expert PSO bundles (4 Hybrid M=17..511 + 4 Inline Coop B256) for `fmt`.
@@ -300,9 +303,9 @@ test "nax_int8: HINTv2 s16d16 exact spec hex literals, safe math mode, format fa
             }
         }
         const expected_unified: usize = switch (tc.fmt) {
-            .hint4v2_s16d16 => 12, // 3 (HINT8 shared) + 9 (sh_hint4v2 / sh_hint5v2 / sh_hint6v2)
-            .hint5v2_s16d16 => 6, // 3 (HINT8 shared) + 3 (sh_hint5v2)
-            .hint6v2_s16d16 => 6, // 3 (HINT8 shared) + 3 (sh_hint6v2)
+            .hint4v2_s16d16 => 6, // 3 (HINT8 shared) + 3 (served sh_hint6v2 for HINT6-E4-P4)
+            .hint5v2_s16d16 => 3, // 3 (HINT8 shared)
+            .hint6v2_s16d16 => 3, // 3 (HINT8 shared)
             .hint4l => unreachable,
         };
         try std.testing.expectEqual(expected_unified, unified_count);
