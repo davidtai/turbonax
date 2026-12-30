@@ -111,7 +111,8 @@ pub const HintFormatFacts = struct {
     table_name: []const u8,
     /// True once unified decode/verify (`M = 1..16`) kernels are served for this width.
     served_expert_decode: bool,
-    /// True once prompt regime borders (`selectHintPromptPath`) are measured and locked for this width.
+    /// True once prompt routes are proven and served for this width (`error.UnservedPromptWidth`
+    /// stays active for any format with `served_expert_prompt = false`).
     served_expert_prompt: bool,
 };
 
@@ -172,7 +173,8 @@ pub const HintPromptFormat = enum(u8) {
                 .packing_name = "b256-plane",
                 .table_name = "halfbits-w5-s212-o80-ns16-nd16-b17-d12-abs",
                 .served_expert_decode = true,
-                .served_expert_prompt = false,
+                // Starting prompt borders copy HINT4v2 (not measured yet); short crossover gate locks per-width borders.
+                .served_expert_prompt = true,
             },
             .hint6v2_s16d16 => .{
                 .bits = 6,
@@ -187,7 +189,8 @@ pub const HintPromptFormat = enum(u8) {
                 .packing_name = "b256-plane",
                 .table_name = "halfbits-w6-s104-o40-ns16-nd16-b18-d08-abs",
                 .served_expert_decode = true,
-                .served_expert_prompt = false,
+                // Starting prompt borders copy HINT4v2 (not measured yet); short crossover gate locks per-width borders.
+                .served_expert_prompt = true,
             },
         };
     }
@@ -232,17 +235,25 @@ pub const HintPromptFormat = enum(u8) {
 };
 
 /// Single-owner fail-closed guard for public prompt encoders & `prewarm*`: returns the named
-/// refusal `error.UnservedPromptWidth` for any format whose prompt borders have not yet been
-/// timed and locked (`!fmt.facts().served_expert_prompt`).
+/// refusal `error.UnservedPromptWidth` for any format without a proven prompt route
+/// (`!facts.served_expert_prompt`).
+pub fn requireServedPromptFactsDispatch(facts: HintFormatFacts) error{UnservedPromptWidth}!void {
+    if (!facts.served_expert_prompt) return error.UnservedPromptWidth;
+}
+
 pub fn requireServedPromptFormatDispatch(fmt: HintPromptFormat) error{UnservedPromptWidth}!void {
-    if (!fmt.facts().served_expert_prompt) return error.UnservedPromptWidth;
+    return requireServedPromptFactsDispatch(fmt.facts());
 }
 
 /// Fail-closed backstop inside `op_contract` validators (`op_contract.Error` cannot carry
 /// `error.UnservedPromptWidth`; public encoders and `prewarm*` call `requireServedPromptFormatDispatch`
 /// first so callers observe `error.UnservedPromptWidth`).
+pub fn requireServedPromptFacts(facts: HintFormatFacts) op_contract.Error!void {
+    if (!facts.served_expert_prompt) return error.InvalidDType;
+}
+
 pub fn requireServedPromptFormat(fmt: HintPromptFormat) op_contract.Error!void {
-    if (!fmt.facts().served_expert_prompt) return error.InvalidDType;
+    return requireServedPromptFacts(fmt.facts());
 }
 
 pub fn hintFormatFacts(fmt: HintPromptFormat) HintFormatFacts {
@@ -250,11 +261,12 @@ pub fn hintFormatFacts(fmt: HintPromptFormat) HintFormatFacts {
 }
 
 /// Single-owner prompt regime picker across Hybrid, Inline Coop B256, and Unpack+Direct.
-/// Returns `error.UnservedPromptWidth` for widths whose prompt crossover borders have not yet been
-/// timed on M5 Ultra, and `error.InvalidShape` for `m_rows < 17` (`1..16` belongs to `moe_unified`)
-/// or `m_rows > graphs.COOP_B256_MAX_M` (`63488`, the exact Direct B256 tile cap).
-pub fn selectHintPromptPath(fmt: HintPromptFormat, stage: HintPromptStage, m_rows: u32) HintPromptSelectError!HintPromptPath {
-    if (!fmt.facts().served_expert_prompt) return error.UnservedPromptWidth;
+/// HINT5v2 and HINT6v2 currently use HINT4v2's borders as starting values (not measured yet).
+/// Returns `error.UnservedPromptWidth` for formats without a proven prompt route
+/// (`!facts.served_expert_prompt`), and `error.InvalidShape` for `m_rows < 17` (`1..16` belongs
+/// to `moe_unified`) or `m_rows > graphs.COOP_B256_MAX_M` (`63488`, the exact Direct B256 tile cap).
+pub fn selectHintPromptPathForFacts(facts: HintFormatFacts, stage: HintPromptStage, m_rows: u32) HintPromptSelectError!HintPromptPath {
+    if (!facts.served_expert_prompt) return error.UnservedPromptWidth;
     if (m_rows < HYBRID_MIN_M or m_rows > graphs.COOP_B256_MAX_M) return error.InvalidShape;
     if (m_rows <= HYBRID_MAX_M) return .hybrid;
     return switch (stage) {
@@ -273,26 +285,8 @@ pub fn selectHintPromptPath(fmt: HintPromptFormat, stage: HintPromptStage, m_row
     };
 }
 
-/// Single-owner validator for `ms` / `ms_gu` / `ms_dn` dtype, shape, and byte alignment
-/// across all HINT prompt formats (`hint4l`, `hint4v2_s16d16`, `hint5v2_s16d16`, `hint6v2_s16d16`),
-/// without the `served_expert_prompt` gate (used by `validateHint4Ms` after `requireServedPromptFormat`
-/// and by internal host contract unit tests exercising unserved widths' shape/alignment rules).
-pub fn validateHint4MsDimsOnly(
-    msf: op_contract.ArgFacts,
-    e_cnt: u32,
-    n_dim: u32,
-    k_dim: u32,
-    fmt: HintPromptFormat,
-) op_contract.Error!u64 {
-    const f = fmt.facts();
-    if (msf.dtype != f.ms_dtype) return error.InvalidDType;
-    const want_last: u32 = fmt.msLastDim(k_dim);
-    if (try op_contract.checkedPosDimU32(msf.shape[0]) != e_cnt or
-        try op_contract.checkedPosDimU32(msf.shape[1]) != n_dim or
-        try op_contract.checkedPosDimU32(msf.shape[2]) != want_last)
-        return error.InvalidShape;
-    if (!op_contract.isByteOffsetAligned(msf, f.ms_align_bytes)) return error.InvalidShape;
-    return @as(u64, e_cnt) * n_dim * want_last;
+pub fn selectHintPromptPath(fmt: HintPromptFormat, stage: HintPromptStage, m_rows: u32) HintPromptSelectError!HintPromptPath {
+    return selectHintPromptPathForFacts(fmt.facts(), stage, m_rows);
 }
 
 /// Single-owner validator for `ms` / `ms_gu` / `ms_dn` dtype, shape, and byte alignment
@@ -305,7 +299,15 @@ pub fn validateHint4Ms(
     fmt: HintPromptFormat,
 ) op_contract.Error!u64 {
     try requireServedPromptFormat(fmt);
-    return validateHint4MsDimsOnly(msf, e_cnt, n_dim, k_dim, fmt);
+    const f = fmt.facts();
+    if (msf.dtype != f.ms_dtype) return error.InvalidDType;
+    const want_last: u32 = fmt.msLastDim(k_dim);
+    if (try op_contract.checkedPosDimU32(msf.shape[0]) != e_cnt or
+        try op_contract.checkedPosDimU32(msf.shape[1]) != n_dim or
+        try op_contract.checkedPosDimU32(msf.shape[2]) != want_last)
+        return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(msf, f.ms_align_bytes)) return error.InvalidShape;
+    return @as(u64, e_cnt) * n_dim * want_last;
 }
 
 pub const COLD_S1_BUNDLE: qs.KernelBundle = .{
@@ -564,10 +566,9 @@ pub const Hint4lColdDims = struct {
     max_u: u32,
 };
 
-fn validateHint4lColdS1DimsImpl(
+fn validateHint4lColdS1Dims(
     facts: *const op_contract.Facts(Hint4lColdS1Arg),
     fmt: HintPromptFormat,
-    enforce_served: bool,
 ) op_contract.Error!op_contract.Need(Hint4lColdS1Arg, Hint4lColdDims) {
     const dom = HINT4L_HYBRID_DOMAIN;
     const xf = facts.get(.x_rot) orelse return error.InvalidShape;
@@ -591,10 +592,7 @@ fn validateHint4lColdS1DimsImpl(
     if (try op_contract.checkedPosDimU32(wf.shape[1]) != S1_N or
         try op_contract.checkedPosDimU32(wf.shape[2]) != w_row_bytes)
         return error.InvalidShape;
-    const ms_elems = if (enforce_served)
-        try validateHint4Ms(msf, e_cnt, S1_N, S1_K, fmt)
-    else
-        try validateHint4MsDimsOnly(msf, e_cnt, S1_N, S1_K, fmt);
+    const ms_elems = try validateHint4Ms(msf, e_cnt, S1_N, S1_K, fmt);
     if (try op_contract.checkedPosDimU32(wsf.shape[0]) != e_cnt or
         try op_contract.checkedPosDimU32(wsf.shape[1]) != S1_N or
         try op_contract.checkedPosDimU32(wsf.shape[2]) != S1_NB)
@@ -630,13 +628,6 @@ fn validateHint4lColdS1DimsImpl(
             .y = @as(u64, total_pairs) * S1_N,
         }),
     };
-}
-
-fn validateHint4lColdS1Dims(
-    facts: *const op_contract.Facts(Hint4lColdS1Arg),
-    fmt: HintPromptFormat,
-) op_contract.Error!op_contract.Need(Hint4lColdS1Arg, Hint4lColdDims) {
-    return validateHint4lColdS1DimsImpl(facts, fmt, true);
 }
 
 pub const HINT4L_COLD_S1_CONTRACT: op_contract.OpContract(Hint4lColdS1Arg, dispatch.Route, HintPromptFormat, Hint4lColdDims) = .{
@@ -762,10 +753,9 @@ pub const Hint4lHotDims = struct {
     max_hot_tiles: u32,
 };
 
-fn validateHint4lHotS1DimsImpl(
+fn validateHint4lHotS1Dims(
     facts: *const op_contract.Facts(Hint4lHotS1Arg),
     fmt: HintPromptFormat,
-    enforce_served: bool,
 ) op_contract.Error!op_contract.Need(Hint4lHotS1Arg, Hint4lHotDims) {
     const dom = HINT4L_HYBRID_DOMAIN;
     const xf = facts.get(.x_rot) orelse return error.InvalidShape;
@@ -787,10 +777,7 @@ fn validateHint4lHotS1DimsImpl(
     if (try op_contract.checkedPosDimU32(wf.shape[1]) != S1_N or
         try op_contract.checkedPosDimU32(wf.shape[2]) != w_row_bytes)
         return error.InvalidShape;
-    const ms_elems = if (enforce_served)
-        try validateHint4Ms(msf, e_cnt, S1_N, S1_K, fmt)
-    else
-        try validateHint4MsDimsOnly(msf, e_cnt, S1_N, S1_K, fmt);
+    const ms_elems = try validateHint4Ms(msf, e_cnt, S1_N, S1_K, fmt);
     if (try op_contract.checkedPosDimU32(wsf.shape[0]) != e_cnt or
         try op_contract.checkedPosDimU32(wsf.shape[1]) != S1_N or
         try op_contract.checkedPosDimU32(wsf.shape[2]) != S1_NB)
@@ -826,13 +813,6 @@ fn validateHint4lHotS1DimsImpl(
             .y = @as(u64, total_pairs) * S1_N,
         }),
     };
-}
-
-fn validateHint4lHotS1Dims(
-    facts: *const op_contract.Facts(Hint4lHotS1Arg),
-    fmt: HintPromptFormat,
-) op_contract.Error!op_contract.Need(Hint4lHotS1Arg, Hint4lHotDims) {
-    return validateHint4lHotS1DimsImpl(facts, fmt, true);
 }
 
 pub const HINT4L_HOT_S1_CONTRACT: op_contract.OpContract(Hint4lHotS1Arg, dispatch.Route, HintPromptFormat, Hint4lHotDims) = .{
@@ -951,10 +931,9 @@ pub const Hint4lColdS2Spec = struct {
 
 pub const Hint4lColdS2Arg = enum(u8) { x_rot, w, ms, ws, active_exp, exp_off, num_active, sorted_pair, scores, hot_meta, y };
 
-fn validateHint4lColdS2DimsImpl(
+fn validateHint4lColdS2Dims(
     facts: *const op_contract.Facts(Hint4lColdS2Arg),
     fmt: HintPromptFormat,
-    enforce_served: bool,
 ) op_contract.Error!op_contract.Need(Hint4lColdS2Arg, Hint4lColdDims) {
     const dom = HINT4L_HYBRID_DOMAIN;
     const xf = facts.get(.x_rot) orelse return error.InvalidShape;
@@ -981,10 +960,7 @@ fn validateHint4lColdS2DimsImpl(
     if (try op_contract.checkedPosDimU32(wf.shape[1]) != S2_N or
         try op_contract.checkedPosDimU32(wf.shape[2]) != w_row_bytes)
         return error.InvalidShape;
-    const ms_elems = if (enforce_served)
-        try validateHint4Ms(msf, e_cnt, S2_N, S2_K, fmt)
-    else
-        try validateHint4MsDimsOnly(msf, e_cnt, S2_N, S2_K, fmt);
+    const ms_elems = try validateHint4Ms(msf, e_cnt, S2_N, S2_K, fmt);
     if (try op_contract.checkedPosDimU32(wsf.shape[0]) != e_cnt or
         try op_contract.checkedPosDimU32(wsf.shape[1]) != S2_N or
         try op_contract.checkedPosDimU32(wsf.shape[2]) != S2_NB)
@@ -1028,13 +1004,6 @@ fn validateHint4lColdS2DimsImpl(
             .y = @as(u64, total_pairs) * S2_N,
         }),
     };
-}
-
-fn validateHint4lColdS2Dims(
-    facts: *const op_contract.Facts(Hint4lColdS2Arg),
-    fmt: HintPromptFormat,
-) op_contract.Error!op_contract.Need(Hint4lColdS2Arg, Hint4lColdDims) {
-    return validateHint4lColdS2DimsImpl(facts, fmt, true);
 }
 
 pub const HINT4L_COLD_S2_CONTRACT: op_contract.OpContract(Hint4lColdS2Arg, dispatch.Route, HintPromptFormat, Hint4lColdDims) = .{
@@ -1158,10 +1127,9 @@ pub const Hint4lHotS2Spec = struct {
 
 pub const Hint4lHotS2Arg = enum(u8) { act_rot, w, ms, ws, hot_tiles, hot_meta, sorted_pair, scores, y };
 
-fn validateHint4lHotS2DimsImpl(
+fn validateHint4lHotS2Dims(
     facts: *const op_contract.Facts(Hint4lHotS2Arg),
     fmt: HintPromptFormat,
-    enforce_served: bool,
 ) op_contract.Error!op_contract.Need(Hint4lHotS2Arg, Hint4lHotDims) {
     const dom = HINT4L_HYBRID_DOMAIN;
     const xf = facts.get(.act_rot) orelse return error.InvalidShape;
@@ -1186,10 +1154,7 @@ fn validateHint4lHotS2DimsImpl(
     if (try op_contract.checkedPosDimU32(wf.shape[1]) != S2_N or
         try op_contract.checkedPosDimU32(wf.shape[2]) != w_row_bytes)
         return error.InvalidShape;
-    const ms_elems = if (enforce_served)
-        try validateHint4Ms(msf, e_cnt, S2_N, S2_K, fmt)
-    else
-        try validateHint4MsDimsOnly(msf, e_cnt, S2_N, S2_K, fmt);
+    const ms_elems = try validateHint4Ms(msf, e_cnt, S2_N, S2_K, fmt);
     if (try op_contract.checkedPosDimU32(wsf.shape[0]) != e_cnt or
         try op_contract.checkedPosDimU32(wsf.shape[1]) != S2_N or
         try op_contract.checkedPosDimU32(wsf.shape[2]) != S2_NB)
@@ -1232,13 +1197,6 @@ fn validateHint4lHotS2DimsImpl(
             .y = @as(u64, total_pairs) * S2_N,
         }),
     };
-}
-
-fn validateHint4lHotS2Dims(
-    facts: *const op_contract.Facts(Hint4lHotS2Arg),
-    fmt: HintPromptFormat,
-) op_contract.Error!op_contract.Need(Hint4lHotS2Arg, Hint4lHotDims) {
-    return validateHint4lHotS2DimsImpl(facts, fmt, true);
 }
 
 pub const HINT4L_HOT_S2_CONTRACT: op_contract.OpContract(Hint4lHotS2Arg, dispatch.Route, HintPromptFormat, Hint4lHotDims) = .{
@@ -1493,64 +1451,71 @@ test "nax_int8/hint4l_moe_hybrid: Cold/Hot S1 & S2 contracts, boundaries, alignm
         bad_ms_hs2.set(.ms, fakeFacts(&.{ 256, S2_N, S2_K / 16 }, .uint8, 3, 8));
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &bad_ms_hs2, .hint4v2_s16d16));
 
-        // Unserved prompt widths (HINT5v2 & HINT6v2 prior to M5 Ultra border sweep) fail closed on
-        // public dispatch (`UnservedPromptWidth`) and `op_contract` backstop (`InvalidDType`), while
-        // test-only `enforce_served = false` keeps their exact `K*B/8` width & 16 B alignment checks pinned.
+        // Served HINT5v2 & HINT6v2 prompt widths accept exact `K*B/8` width and refuse wrong width,
+        // 8 B misaligned `w`/`ms`, and 2 B misaligned `ws` across all 4 Hybrid contracts.
         for ([_]HintPromptFormat{ .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
-            try std.testing.expectError(error.UnservedPromptWidth, requireServedPromptFormatDispatch(fmt));
+            try requireServedPromptFormatDispatch(fmt);
             const w1_b: i32 = @intCast(fmt.weightBytesPerRow(S1_K));
             const w2_b: i32 = @intCast(fmt.weightBytesPerRow(S2_K));
 
             var cs1_ok = f_s16_cs1;
             cs1_ok.set(.w, fakeFacts(&.{ 256, S1_N, w1_b }, .uint8, 2, 0));
-            try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT4L_COLD_S1_CONTRACT, .metal, &cs1_ok, fmt));
-            _ = try validateHint4lColdS1DimsImpl(&cs1_ok, fmt, false);
-            try std.testing.expectError(error.InvalidShape, validateHint4lColdS1DimsImpl(&f_s16_cs1, fmt, false));
+            _ = try op_contract.validate(&HINT4L_COLD_S1_CONTRACT, .metal, &cs1_ok, fmt);
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_COLD_S1_CONTRACT, .metal, &f_s16_cs1, fmt));
             var cs1_w8 = cs1_ok;
             cs1_w8.set(.w, fakeFacts(&.{ 256, S1_N, w1_b }, .uint8, 2, 8));
-            try std.testing.expectError(error.InvalidShape, validateHint4lColdS1DimsImpl(&cs1_w8, fmt, false));
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_COLD_S1_CONTRACT, .metal, &cs1_w8, fmt));
             var cs1_m8 = cs1_ok;
             cs1_m8.set(.ms, fakeFacts(&.{ 256, S1_N, S1_K / 16 }, .uint8, 3, 8));
-            try std.testing.expectError(error.InvalidShape, validateHint4lColdS1DimsImpl(&cs1_m8, fmt, false));
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_COLD_S1_CONTRACT, .metal, &cs1_m8, fmt));
+            var cs1_ws2 = cs1_ok;
+            cs1_ws2.set(.ws, fakeFacts(&.{ 256, S1_N, S1_NB }, .float32, 4, 2));
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_COLD_S1_CONTRACT, .metal, &cs1_ws2, fmt));
 
             var hs1_ok = f_s16_misalign;
             hs1_ok.set(.w, fakeFacts(&.{ 256, S1_N, w1_b }, .uint8, 2, 0));
             hs1_ok.set(.ms, fakeFacts(&.{ 256, S1_N, S1_K / 16 }, .uint8, 3, 0));
-            try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT4L_HOT_S1_CONTRACT, .metal, &hs1_ok, fmt));
-            _ = try validateHint4lHotS1DimsImpl(&hs1_ok, fmt, false);
+            _ = try op_contract.validate(&HINT4L_HOT_S1_CONTRACT, .metal, &hs1_ok, fmt);
             var hs1_w4 = hs1_ok;
             hs1_w4.set(.w, fakeFacts(&.{ 256, S1_N, S1_K / 2 }, .uint8, 2, 0));
-            try std.testing.expectError(error.InvalidShape, validateHint4lHotS1DimsImpl(&hs1_w4, fmt, false));
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S1_CONTRACT, .metal, &hs1_w4, fmt));
             var hs1_w8 = hs1_ok;
             hs1_w8.set(.w, fakeFacts(&.{ 256, S1_N, w1_b }, .uint8, 2, 8));
-            try std.testing.expectError(error.InvalidShape, validateHint4lHotS1DimsImpl(&hs1_w8, fmt, false));
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S1_CONTRACT, .metal, &hs1_w8, fmt));
             var hs1_m8 = hs1_ok;
             hs1_m8.set(.ms, fakeFacts(&.{ 256, S1_N, S1_K / 16 }, .uint8, 3, 8));
-            try std.testing.expectError(error.InvalidShape, validateHint4lHotS1DimsImpl(&hs1_m8, fmt, false));
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S1_CONTRACT, .metal, &hs1_m8, fmt));
+            var hs1_ws2 = hs1_ok;
+            hs1_ws2.set(.ws, fakeFacts(&.{ 256, S1_N, S1_NB }, .float32, 4, 2));
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S1_CONTRACT, .metal, &hs1_ws2, fmt));
 
             var cs2_ok = f_s16_cs2;
             cs2_ok.set(.w, fakeFacts(&.{ 256, S2_N, w2_b }, .uint8, 2, 0));
-            try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT4L_COLD_S2_CONTRACT, .metal, &cs2_ok, fmt));
-            _ = try validateHint4lColdS2DimsImpl(&cs2_ok, fmt, false);
-            try std.testing.expectError(error.InvalidShape, validateHint4lColdS2DimsImpl(&f_s16_cs2, fmt, false));
+            _ = try op_contract.validate(&HINT4L_COLD_S2_CONTRACT, .metal, &cs2_ok, fmt);
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_COLD_S2_CONTRACT, .metal, &f_s16_cs2, fmt));
             var cs2_w8 = cs2_ok;
             cs2_w8.set(.w, fakeFacts(&.{ 256, S2_N, w2_b }, .uint8, 2, 8));
-            try std.testing.expectError(error.InvalidShape, validateHint4lColdS2DimsImpl(&cs2_w8, fmt, false));
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_COLD_S2_CONTRACT, .metal, &cs2_w8, fmt));
             var cs2_m8 = cs2_ok;
             cs2_m8.set(.ms, fakeFacts(&.{ 256, S2_N, S2_K / 16 }, .uint8, 3, 8));
-            try std.testing.expectError(error.InvalidShape, validateHint4lColdS2DimsImpl(&cs2_m8, fmt, false));
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_COLD_S2_CONTRACT, .metal, &cs2_m8, fmt));
+            var cs2_ws2 = cs2_ok;
+            cs2_ws2.set(.ws, fakeFacts(&.{ 256, S2_N, S2_NB }, .float32, 4, 2));
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_COLD_S2_CONTRACT, .metal, &cs2_ws2, fmt));
 
             var hs2_ok = f_s16_hs2;
             hs2_ok.set(.w, fakeFacts(&.{ 256, S2_N, w2_b }, .uint8, 2, 0));
-            try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &hs2_ok, fmt));
-            _ = try validateHint4lHotS2DimsImpl(&hs2_ok, fmt, false);
-            try std.testing.expectError(error.InvalidShape, validateHint4lHotS2DimsImpl(&f_s16_hs2, fmt, false));
+            _ = try op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &hs2_ok, fmt);
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &f_s16_hs2, fmt));
             var hs2_w8 = hs2_ok;
             hs2_w8.set(.w, fakeFacts(&.{ 256, S2_N, w2_b }, .uint8, 2, 8));
-            try std.testing.expectError(error.InvalidShape, validateHint4lHotS2DimsImpl(&hs2_w8, fmt, false));
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &hs2_w8, fmt));
             var hs2_m8 = hs2_ok;
             hs2_m8.set(.ms, fakeFacts(&.{ 256, S2_N, S2_K / 16 }, .uint8, 3, 8));
-            try std.testing.expectError(error.InvalidShape, validateHint4lHotS2DimsImpl(&hs2_m8, fmt, false));
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &hs2_m8, fmt));
+            var hs2_ws2 = hs2_ok;
+            hs2_ws2.set(.ws, fakeFacts(&.{ 256, S2_N, S2_NB }, .float32, 4, 2));
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &hs2_ws2, fmt));
         }
 
         // Negative: 2-byte misaligned `ws` (float* requires 4B alignment) rejected across all 4 Hybrid contracts
@@ -1773,7 +1738,7 @@ test "nax_int8/hint4l_moe_hybrid: Cold/Hot S1 & S2 contracts, boundaries, alignm
 }
 
 test "nax_int8/hint4l_moe_hybrid: selectHintPromptPath covers every border fail-closed" {
-    for ([_]HintPromptFormat{ .hint4l, .hint4v2_s16d16 }) |fmt| {
+    for ([_]HintPromptFormat{ .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
         // Out-of-domain borders fail closed (below 17 or above Direct B256 tile cap 63488).
         for ([_]HintPromptStage{ .stage1, .stage2 }) |st| {
             try std.testing.expectError(error.InvalidShape, selectHintPromptPath(fmt, st, 0));
@@ -1808,12 +1773,15 @@ test "nax_int8/hint4l_moe_hybrid: selectHintPromptPath covers every border fail-
         try std.testing.expectEqual(HintPromptPath.unpack_direct, try selectHintPromptPath(fmt, .stage2, graphs.COOP_B256_MAX_M));
     }
 
-    // Unmeasured prompt widths (HINT5/HINT6 prior to M5 Ultra crossover timing) fail closed with named refusal.
-    for ([_]HintPromptFormat{ .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
-        for ([_]HintPromptStage{ .stage1, .stage2 }) |st| {
-            for ([_]u32{ 17, 511, 512, 2048, 5120, 7168, 18432 }) |m| {
-                try std.testing.expectError(error.UnservedPromptWidth, selectHintPromptPath(fmt, st, m));
-            }
+    // Formats without a proven prompt route (`served_expert_prompt = false`) still fail closed
+    // with the named refusal `error.UnservedPromptWidth` (and `InvalidDType` on the contract backstop).
+    var unserved = HintPromptFormat.hint5v2_s16d16.facts();
+    unserved.served_expert_prompt = false;
+    try std.testing.expectError(error.UnservedPromptWidth, requireServedPromptFactsDispatch(unserved));
+    try std.testing.expectError(error.InvalidDType, requireServedPromptFacts(unserved));
+    for ([_]HintPromptStage{ .stage1, .stage2 }) |st| {
+        for ([_]u32{ 17, 511, 512, 2048, 5120, 7168, 18432 }) |m| {
+            try std.testing.expectError(error.UnservedPromptWidth, selectHintPromptPathForFacts(unserved, st, m));
         }
     }
 }
