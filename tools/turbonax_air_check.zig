@@ -5917,7 +5917,7 @@ fn runBase9b7f0490AirProofs(
 }
 
 test "turbonax-air-check: Phase 1c 9b7f0490 reference SHA-256 pins verify and catch tamper" {
-    try std.testing.expect(HINT_TRUNK_BASE_9B7F0490_PROOFS.len > 0);
+    try std.testing.expectEqual(@as(usize, 44), HINT_TRUNK_BASE_9B7F0490_PROOFS.len);
     for (HINT_TRUNK_BASE_9B7F0490_PROOFS) |entry| {
         const prefix = BASE_8BDC9F06_PREFIXES[entry.prefix_idx];
         try verifyRefSha256(prefix, entry.ref_body, entry.expected_full_sha256);
