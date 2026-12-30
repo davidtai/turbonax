@@ -25,6 +25,7 @@ SUITES = (
     ("hint36_format_test.py", ()),
     ("format_records_test.py", ()),
     ("staging_guards_test.py", ()),
+    ("publish_owner_test.py", ()),
     ("cli_usability_test.py", ()),
     ("standard_recipe_test.py", ("collect", "quantize", "hessians", "ngram", "ngram-sha")),
     (

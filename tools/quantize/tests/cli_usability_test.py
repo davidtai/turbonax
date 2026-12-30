@@ -34,7 +34,7 @@ SUBCOMMANDS = {
     "hint_v2.py": ("probe", "build", "expand", "check", "restate"),
     "hint4_v2.py": ("probe", "build", "expand", "check"),
     "collect_h1.py": ("selftest", "collect", "compare"),
-    "quantize_ple_ngram.py": ("selftest", "proxy", "convert", "assemble", "expand", "table"),
+    "quantize_ple_ngram.py": ("selftest", "proxy", "convert", "assemble", "expand", "table", "verify"),
     "splice_trunk.py": ("build", "check", "donor", "donor-check", "layers", "layers-check"),
 }
 

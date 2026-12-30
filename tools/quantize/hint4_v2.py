@@ -31,7 +31,7 @@ V2_M8_FORMAT = hv2.format_id(4)  # locked 8-bit selector (256 rows, 4.625 bpw)
 
 # Re-export single-owner helpers so existing callers and tests share one implementation.
 bank_input = hv2.bank_input
-begin = hv2.begin
+begin = hv2.begin_pack_dir
 h_error = hv2.h_error
 new_shard = hv2.new_shard
 

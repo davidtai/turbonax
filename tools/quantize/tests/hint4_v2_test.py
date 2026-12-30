@@ -114,7 +114,7 @@ def packs():
         for s, r in (("a.safetensors", {b: [(f"{b}.weight", "U8", list(c8.shape), c8.tobytes()), (f"{b}.mscales", "U8", list(ms8.shape), ms8.tobytes()),
                                             (f"{b}.scales", "F32", list(sc.shape), sc.tobytes())]}), ("b.safetensors", {})):
             v2.new_shard(base, s, part8, r)
-        hv2.finish(base, part8, pack8, {"experts": {"format": v2.V2_M8_FORMAT, "record": hv2.table_record(4, "experts", [b])}}, wm)
+        hv2.publish_pack(base, part8, pack8, wm, json.loads((base / "config.json").read_text()), {"experts": {"format": v2.V2_M8_FORMAT, "record": hv2.table_record(4, "experts", [b])}})
         cfg8 = json.loads((pack8 / "config.json").read_text())
         assert cfg8["hint4_v2"] == {"table": f8.name, "levels": lut8.tolist()}
         del cfg8["hint_v2"]  # the published HINT4 v2 packs have hint4_v2 only

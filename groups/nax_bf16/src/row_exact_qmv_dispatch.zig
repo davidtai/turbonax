@@ -243,32 +243,54 @@ pub fn buildQ8G64FnConstants(n_dim: u32, k_dim: u32) qs.Error!qs.FnConstants {
     return fc;
 }
 
-pub const RowFamily = enum { q8_single, q8_group4, q6_single, bf16 };
+pub const RowFamily = union(enum) {
+    /// `n_dim`, the output columns.
+    q8_single: u32,
+    q8_group4,
+    q6_single,
+    bf16,
+};
+
+/// The fewest output columns with which a single Q8-G64 matrix runs a kernel of 5 to 8 rows at 9 to 15
+/// rows. Timed with `K = 2048`: 2048 columns gain 2 to 13 %, 512 columns lose 4 to 21 %. Between them
+/// nothing is timed, so those shapes keep the kernel of 4 rows.
+const Q8_SINGLE_MANY_ROWS_MIN_N = 2048;
 
 /// Rows per threadgroup of the row-exact kernel that serves `m_rows` (`1..16`): the faster form in
-/// paired timing on an M5 Ultra with weights larger than the cache. Kernels of 5 rows and more read
-/// each weight once per pass but own 2 columns instead of 4, so two full passes of 4 rows beat one
-/// of 8, except for the LM head (Q6), which is limited by memory. Row counts without a time use 4.
+/// paired timing on an M5 Ultra with weights larger than the cache. A kernel of 5 rows and more takes
+/// fewer passes over the weights than the one of 4 but owns 2 columns instead of 4. So it wins where
+/// it saves a pass at 9 to 14 rows, and at 8 and 16 rows the kernel of 4 beats the one of 8, except for
+/// the LM head (Q6), which is limited by memory. The router (BF16) keeps 4 for 13 to 15 rows, and a
+/// single Q8 matrix with few columns keeps 4 from 9 rows on.
 pub fn kernelRowsForM(family: RowFamily, m_rows: u32) u32 {
+    if (family == .q8_single and family.q8_single < Q8_SINGLE_MANY_ROWS_MIN_N and m_rows > 8) return 4;
     return switch (m_rows) {
         1, 2, 5, 6 => m_rows,
         3 => if (family == .q6_single) 3 else 4,
         7 => if (family == .bf16) 4 else 7,
-        8 => if (family == .q6_single) 8 else 4,
-        9 => if (family == .q6_single or family == .q8_group4) 5 else 4,
+        8, 16 => if (family == .q6_single) 8 else 4,
+        9, 10 => 5,
+        11, 12 => 6,
+        13, 14 => if (family == .bf16) 4 else 7,
+        15 => if (family == .q8_single or family == .q6_single) 8 else 4,
         else => 4,
     };
 }
 
-/// The row counts of the single Q8-G64 kernels. A model that calls `encodeQ8G64Fc` with any row
-/// count runs `prewarmQ8G64Fc` for each of these at load.
+/// For each single Q8-G64 kernel, the smallest served row count that runs it. A model that calls
+/// `encodeQ8G64Fc` with any row count runs `prewarmQ8G64Fc` for each of these at load. A matrix with
+/// fewer than `Q8_SINGLE_MANY_ROWS_MIN_N` columns never runs the kernel of 8 rows, so for it the last
+/// row count prepares the kernel of 4 rows once more and adds no pipeline.
 pub const Q8G64_KERNEL_ROWS = blk: {
-    var rows: []const u32 = &.{};
+    var kernels: []const u32 = &.{};
+    var served: []const u32 = &.{};
     for (1..17) |m| {
-        const r = kernelRowsForM(.q8_single, m);
-        if (std.mem.indexOfScalar(u32, rows, r) == null) rows = rows ++ &[_]u32{r};
+        const r = kernelRowsForM(.{ .q8_single = Q8_SINGLE_MANY_ROWS_MIN_N }, m);
+        if (std.mem.indexOfScalar(u32, kernels, r) != null) continue;
+        kernels = kernels ++ &[_]u32{r};
+        served = served ++ &[_]u32{m};
     }
-    break :blk rows[0..rows.len].*;
+    break :blk served[0..served.len].*;
 };
 
 /// Single owner for the M=1 single-matrix Q8-G64 column-tile width (`RPS in {1, 4}`) used by BOTH
@@ -313,7 +335,7 @@ pub fn prewarmQ8G64Fc(
     if (m_rows == 0 or m_rows > 16 or n_dim == 0 or k_dim == 0 or (k_dim % 256) != 0 or k_dim > (1 << 27)) {
         return error.UnsupportedShape;
     }
-    const bundle: qs.KernelBundle = switch (kernelRowsForM(.q8_single, m_rows)) {
+    const bundle: qs.KernelBundle = switch (kernelRowsForM(.{ .q8_single = n_dim }, m_rows)) {
         1 => if (q8SingleM1Rps(n_dim, k_dim) == 4) .{
             .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r1_rps4_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_q8_g64_r1_rps4_bf16_metal_msl,
@@ -413,7 +435,7 @@ fn encodeQ8G64Impl(
         .y_out = spec.y_out.facts(),
     });
     const v = try op_contract.validate(&SINGLE_Q8_CONTRACT, .metal, &facts, {});
-    return switch (kernelRowsForM(.q8_single, v.dims.m)) {
+    return switch (kernelRowsForM(.{ .q8_single = v.dims.n }, v.dims.m)) {
         1 => if (q8SingleM1Rps(v.dims.n, v.dims.k) == 4)
             launchSingle(rq.graph_q8_g64_r1_rps4_bf16.single, 1, 4, require_fc, .{
                 .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r1_rps4_bf16_metal_fn,
@@ -983,18 +1005,32 @@ fn makeFakeFacts(shape: []const usize, dtype: op_contract.DType, buf_id: usize, 
 }
 
 test "row_exact_qmv: kernel rows of every family for 1 to 16 rows, and the Q8 list that a model prepares" {
-    const want = std.EnumArray(RowFamily, [16]u32).init(.{
-        .q8_single = .{ 1, 2, 4, 4, 5, 6, 7, 4, 4, 4, 4, 4, 4, 4, 4, 4 },
-        .q8_group4 = .{ 1, 2, 4, 4, 5, 6, 7, 4, 5, 4, 4, 4, 4, 4, 4, 4 },
-        .q6_single = .{ 1, 2, 3, 4, 5, 6, 7, 8, 5, 4, 4, 4, 4, 4, 4, 4 },
-        .bf16 = .{ 1, 2, 4, 4, 5, 6, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4 },
-    });
-    for (std.enums.values(RowFamily)) |family| {
-        for (want.get(family), 1..) |rows, m| {
+    const q8_many = [16]u32{ 1, 2, 4, 4, 5, 6, 7, 4, 5, 5, 6, 6, 7, 7, 8, 4 };
+    const q8_few = [16]u32{ 1, 2, 4, 4, 5, 6, 7, 4, 4, 4, 4, 4, 4, 4, 4, 4 };
+    const want = [_]struct { RowFamily, [16]u32 }{
+        .{ .{ .q8_single = 12352 }, q8_many }, // GDN input
+        .{ .{ .q8_single = 9856 }, q8_many }, // attention input
+        .{ .{ .q8_single = 8192 }, q8_many }, // PLE key
+        .{ .{ .q8_single = 2048 }, q8_many }, // output projection, PLE value, drafter input
+        .{ .{ .q8_single = 2047 }, q8_few },
+        .{ .{ .q8_single = 512 }, q8_few }, // drafter k and v
+        .{ .{ .q8_single = 128 }, q8_few }, // drafter index key
+        .{ .q8_group4, .{ 1, 2, 4, 4, 5, 6, 7, 4, 5, 5, 6, 6, 7, 7, 4, 4 } },
+        .{ .q6_single, .{ 1, 2, 3, 4, 5, 6, 7, 8, 5, 5, 6, 6, 7, 7, 8, 8 } },
+        .{ .bf16, .{ 1, 2, 4, 4, 5, 6, 4, 4, 5, 5, 6, 6, 4, 4, 4, 4 } },
+    };
+    for (want) |w| {
+        const family, const rows_for_m = w;
+        for (rows_for_m, 1..) |rows, m| {
             try std.testing.expectEqual(rows, kernelRowsForM(family, @intCast(m)));
+            if (family != .q8_single) continue;
+            for (Q8G64_KERNEL_ROWS) |prepared| {
+                if (kernelRowsForM(family, prepared) == rows) break;
+            } else return error.KernelNotPrepared;
         }
     }
-    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 4, 5, 6, 7 }, &Q8G64_KERNEL_ROWS);
+    // `prewarmQ8G64Fc` takes a served row count, so 8 would prepare the kernel of 4 rows; 15 runs the one of 8.
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3, 5, 6, 7, 15 }, &Q8G64_KERNEL_ROWS);
 }
 
 test "row_exact_qmv: fail-closed byte_offset alignment validation" {

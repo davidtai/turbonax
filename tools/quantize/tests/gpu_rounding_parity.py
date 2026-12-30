@@ -63,22 +63,20 @@ CASES = {
 
 
 def read_st(path: Path) -> dict:
-    with path.open("rb") as f:
-        n = struct.unpack("<Q", f.read(8))[0]
-        hdr = json.loads(f.read(n))
-        base = 8 + n
-        out = {}
-        for k, v in hdr.items():
-            if k == "__metadata__":
-                continue
-            o0, o1 = v["data_offsets"]
-            f.seek(base + o0)
-            raw = f.read(o1 - o0)
-            if v["dtype"] == "BF16":
-                a = (np.frombuffer(raw, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32)
-            else:
-                a = np.frombuffer(raw, dtype={"F32": np.float32, "I64": np.int64}[v["dtype"]]).copy()
-            out[k] = a.reshape(v["shape"])
+    from formats.job_memory import read_range, read_safetensors_header
+
+    hdr, base = read_safetensors_header(path)
+    out = {}
+    for k, v in hdr.items():
+        if k == "__metadata__":
+            continue
+        o0, o1 = v["data_offsets"]
+        raw = read_range(path, base + o0, o1 - o0)
+        if v["dtype"] == "BF16":
+            a = (np.frombuffer(raw, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32)
+        else:
+            a = np.frombuffer(raw, dtype={"F32": np.float32, "I64": np.int64}[v["dtype"]]).copy()
+        out[k] = a.reshape(v["shape"])
     return out
 
 

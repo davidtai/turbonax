@@ -332,7 +332,10 @@ def assemble_after_expand():
         art = root / "art"
         art.mkdir()
         qn.write_safetensors(art / "n.safetensors", [(NGRAM, "U8", [3, 76], bytes(3 * 76))])
+        fsha = {"n.safetensors": qn.sha256_file(art / "n.safetensors")}
+        marker = {**marker, "verified": True, "files_sha256": fsha}
         (art / "ple_ngram.index.json").write_text(json.dumps({NGRAM: "n.safetensors"}))
+        (art / "ple_ngram_report.json").write_text(json.dumps({"files_sha256": fsha}))
         (art / "ple_ngram_quant.json").write_text(json.dumps(marker))
         assert qn.main(["assemble", "--pack", str(root / "pack"), "--artifact", str(art), "--dst", str(root / "new")]) == 0
         assert fx.config(root / "new") == {"ple_ngram_quant": marker}
