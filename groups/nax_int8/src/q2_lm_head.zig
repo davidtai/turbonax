@@ -46,6 +46,10 @@ pub const q2_nax_smallm_lse1_bundle: qs.KernelBundle = .{
     .msl_source = gen.nax_int8_q2_g64_nax_smallm_lse1_f16_metal_msl,
     .math_mode = gen.nax_int8_q2_g64_nax_smallm_lse1_f16_metal_math_mode,
 };
+pub const q2_wide_nax_lse0_bundle = makeGenBundle("nax_int8_q2_g64_wide_nax_lse0_f16");
+pub const q2_wide_nax_lse1_bundle = makeGenBundle("nax_int8_q2_g64_wide_nax_lse1_f16");
+pub const q2_wide_nax_m128_bn64_lse0_bundle = makeGenBundle("nax_int8_q2_g64_wide_nax_m128_bn64_lse0_f16");
+pub const q2_wide_nax_m128_bn64_lse1_bundle = makeGenBundle("nax_int8_q2_g64_wide_nax_m128_bn64_lse1_f16");
 pub const q2_gemv_bm1_lse0_bundle: qs.KernelBundle = .{
     .fn_name_z = gen.nax_int8_q2_g64_gemv_top32_bm1_lse0_f16_metal_fn,
     .msl_source = gen.nax_int8_q2_g64_gemv_top32_bm1_lse0_f16_metal_msl,
@@ -317,11 +321,72 @@ pub const Q2Pass1Spec = struct {
 };
 
 pub const MIN_NUM_TGS: u32 = 8; // v1 `hint8_decode.zig:1887-1897` uses TOP_K_P1=4 strictly when NUM_TGS >= 8
+pub const Q2_WIDE_NAX_MAX_M: u32 = 1024;
+pub const Q2_WIDE_NAX_M128_BN64_MIN_M: u32 = 65;
+
 pub fn numTgsForNaxSmallM(vocab: u32) u32 {
     return (vocab + 63) / 64;
 }
 pub fn numTgsForGemv(vocab: u32) u32 {
     return (vocab + 127) / 128;
+}
+pub fn numTgsForWideNax(vocab: u32) u32 {
+    return (vocab + 127) / 128;
+}
+pub fn numTgsForWideNaxM128Bn64(vocab: u32) u32 {
+    return (vocab + 63) / 64;
+}
+
+/// Single-owner Pass-1 kernel regime selector covering `M = 1..1024` across all HINT packs
+/// (`HINT8`, `HINT4L`, `HINT4/5/6v2`, `HINT3/2v2`):
+///   - `M == 1` (`k_dim <= 2048`): `Q2G64GemvTop32Core` (`BN=128`, `TG=256`)
+///   - `M <= 8` (`need_lse=true`) or `M <= 12` (`need_lse=false`): `Q2G64NaxSmallMCore` (`BN=64`, `TG=128`)
+///   - `M <= 64`: `Q2G64WideNaxCore` (`BM_CHUNK=64`, `BN=128`, `TG=128`, 18 KB SMEM)
+///   - `65 <= M <= 1024`: `Q2G64WideNaxM128Bn64Core` (`BM_CHUNK=128`, `BN=64`, `TG=128`, 9 KB SMEM)
+pub const Q2Pass1Kernel = enum(u8) {
+    gemv_bm1,
+    nax_smallm,
+    wide_nax,
+    wide_nax_m128_bn64,
+};
+
+pub fn selectQ2Pass1Kernel(m_rows: u32, k_dim: u32, need_lse: bool) Error!Q2Pass1Kernel {
+    if (m_rows == 0 or m_rows > Q2_WIDE_NAX_MAX_M) return error.InvalidShape;
+    if (k_dim < 256 or k_dim > 65536 or k_dim % 256 != 0) return error.InvalidShape;
+    if (m_rows == 1 and k_dim <= 2048) return .gemv_bm1;
+    const smallm_max: u32 = if (need_lse) 8 else 12;
+    if (m_rows <= smallm_max) return .nax_smallm;
+    if (m_rows < Q2_WIDE_NAX_M128_BN64_MIN_M) return .wide_nax;
+    return .wide_nax_m128_bn64;
+}
+
+pub fn numTgsForPass1Kernel(kernel: Q2Pass1Kernel, vocab: u32) u32 {
+    return switch (kernel) {
+        .gemv_bm1 => numTgsForGemv(vocab),
+        .nax_smallm => numTgsForNaxSmallM(vocab),
+        .wide_nax => numTgsForWideNax(vocab),
+        .wide_nax_m128_bn64 => numTgsForWideNaxM128Bn64(vocab),
+    };
+}
+
+pub fn q2Pass1BundleFor(kernel: Q2Pass1Kernel, need_lse: bool) qs.KernelBundle {
+    return switch (kernel) {
+        .gemv_bm1 => if (need_lse) q2_gemv_bm1_lse1_bundle else q2_gemv_bm1_lse0_bundle,
+        .nax_smallm => if (need_lse) q2_nax_smallm_lse1_bundle else q2_nax_smallm_lse0_bundle,
+        .wide_nax => if (need_lse) q2_wide_nax_lse1_bundle else q2_wide_nax_lse0_bundle,
+        .wide_nax_m128_bn64 => if (need_lse) q2_wide_nax_m128_bn64_lse1_bundle else q2_wide_nax_m128_bn64_lse0_bundle,
+    };
+}
+
+/// All 4 wide-M Q2-G64 Pass-1 bundles (`Q2G64WideNaxCore` + `Q2G64WideNaxM128Bn64Core`, `lse0`/`lse1`).
+pub fn allWideNaxPass1Bundles() []const qs.KernelBundle {
+    const list = [_]qs.KernelBundle{
+        q2_wide_nax_lse0_bundle,
+        q2_wide_nax_lse1_bundle,
+        q2_wide_nax_m128_bn64_lse0_bundle,
+        q2_wide_nax_m128_bn64_lse1_bundle,
+    };
+    return &list;
 }
 
 const Q2P1Lse0Arg = enum { x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i };
@@ -330,6 +395,8 @@ const MASK_DTS: op_contract.DTypeSet = op_contract.DTypeSet.fromSlice(&.{ .uint8
 
 const Q2_P1_LSE0_CONTRACT = makeContract(Q2P1Lse0Arg, &.{
     gen.nax_int8_q2_g64_nax_smallm_lse0_f16_metal_fn,
+    gen.nax_int8_q2_g64_wide_nax_lse0_f16_metal_fn,
+    gen.nax_int8_q2_g64_wide_nax_m128_bn64_lse0_f16_metal_fn,
     gen.nax_int8_q2_g64_gemv_top32_bm1_lse0_f16_metal_fn,
 }, .init(.{
     .x_rot = roArg(op_contract.DTypeSet.only(.float16)),
@@ -343,6 +410,8 @@ const Q2_P1_LSE0_CONTRACT = makeContract(Q2P1Lse0Arg, &.{
 
 const Q2_P1_LSE1_CONTRACT = makeContract(Q2P1Lse1Arg, &.{
     gen.nax_int8_q2_g64_nax_smallm_lse1_f16_metal_fn,
+    gen.nax_int8_q2_g64_wide_nax_lse1_f16_metal_fn,
+    gen.nax_int8_q2_g64_wide_nax_m128_bn64_lse1_f16_metal_fn,
     gen.nax_int8_q2_g64_gemv_top32_bm1_lse1_f16_metal_fn,
 }, .init(.{
     .x_rot = roArg(op_contract.DTypeSet.only(.float16)),
@@ -447,6 +516,102 @@ pub fn encodeQ2NaxSmallMWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: Q2Pass
         try enc.setValue(graphs.Q2NaxSmallMParams, &p, comptime paramsSlot(root));
         try enc.launchThreadgroups(v.ticket(), .{ num_tgs, 1, 1 }, .{ 128, 1, 1 });
     }
+}
+
+pub fn validateQ2WideNax(spec: Q2Pass1Spec, x_rot: Tensor, wq_q2: Tensor, ws_q2: Tensor, wb_q2: Tensor, mask: Tensor, out_v: Tensor, out_i: Tensor, out_max_opt: ?Tensor, out_sum_opt: ?Tensor) Error!void {
+    try validateQ2Pass1Common(spec, Q2_WIDE_NAX_MAX_M, 65536, numTgsForWideNax(spec.vocab), x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_max_opt, out_sum_opt);
+}
+
+pub fn encodeQ2WideNaxWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: Q2Pass1Spec, x_rot: Tensor, wq_q2: Tensor, ws_q2: Tensor, wb_q2: Tensor, mask: Tensor, out_v: Tensor, out_i: Tensor, out_max_opt: ?Tensor, out_sum_opt: ?Tensor) Error!void {
+    try validateQ2WideNax(spec, x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_max_opt, out_sum_opt);
+    const num_tgs = numTgsForWideNax(spec.vocab);
+    const p: graphs.Q2NaxSmallMParams = .{ .m_rows = spec.m_rows, .k_dim = spec.k_dim, .vocab = spec.vocab, .num_tgs = num_tgs, .has_mask = @intFromBool(spec.has_mask) };
+    if (spec.need_lse) {
+        try checkPso(pso, q2_wide_nax_lse1_bundle, 128);
+        const om = out_max_opt.?;
+        const os = out_sum_opt.?;
+        const facts: op_contract.Facts(Q2P1Lse1Arg) = .init(.{ .x_rot = x_rot.facts(), .wq_q2 = wq_q2.facts(), .ws_q2 = ws_q2.facts(), .wb_q2 = wb_q2.facts(), .mask = mask.facts(), .out_v = out_v.facts(), .out_i = out_i.facts(), .out_max = om.facts(), .out_sum = os.facts() });
+        const v = try op_contract.validate(&Q2_P1_LSE1_CONTRACT, .metal, &facts, {});
+        const root = graphs.graph_nax_int8_q2_g64_wide_nax_lse1_f16.single;
+        try fusion.params.bindSpecialized(root, enc, v.ticket(), pso, &p);
+        try enc.setTensorReadOnly(x_rot, comptime bufSlot(root, "x_rot"));
+        try enc.setTensorReadOnly(wq_q2, comptime bufSlot(root, "wq_q2"));
+        try enc.setTensorReadOnly(ws_q2, comptime bufSlot(root, "ws_q2"));
+        try enc.setTensorReadOnly(wb_q2, comptime bufSlot(root, "wb_q2"));
+        try enc.setTensorReadOnly(mask, comptime bufSlot(root, "mask"));
+        try enc.setTensor(out_v, comptime bufSlot(root, "out_v"));
+        try enc.setTensor(out_i, comptime bufSlot(root, "out_i"));
+        try enc.setTensor(om, comptime bufSlot(root, "out_max"));
+        try enc.setTensor(os, comptime bufSlot(root, "out_sum"));
+        try enc.launchThreadgroups(v.ticket(), .{ num_tgs, 1, 1 }, .{ 128, 1, 1 });
+    } else {
+        try checkPso(pso, q2_wide_nax_lse0_bundle, 128);
+        const facts: op_contract.Facts(Q2P1Lse0Arg) = .init(.{ .x_rot = x_rot.facts(), .wq_q2 = wq_q2.facts(), .ws_q2 = ws_q2.facts(), .wb_q2 = wb_q2.facts(), .mask = mask.facts(), .out_v = out_v.facts(), .out_i = out_i.facts() });
+        const v = try op_contract.validate(&Q2_P1_LSE0_CONTRACT, .metal, &facts, {});
+        const root = graphs.graph_nax_int8_q2_g64_wide_nax_lse0_f16.single;
+        try fusion.params.bindSpecialized(root, enc, v.ticket(), pso, &p);
+        try enc.setTensorReadOnly(x_rot, comptime bufSlot(root, "x_rot"));
+        try enc.setTensorReadOnly(wq_q2, comptime bufSlot(root, "wq_q2"));
+        try enc.setTensorReadOnly(ws_q2, comptime bufSlot(root, "ws_q2"));
+        try enc.setTensorReadOnly(wb_q2, comptime bufSlot(root, "wb_q2"));
+        try enc.setTensorReadOnly(mask, comptime bufSlot(root, "mask"));
+        try enc.setTensor(out_v, comptime bufSlot(root, "out_v"));
+        try enc.setTensor(out_i, comptime bufSlot(root, "out_i"));
+        try enc.launchThreadgroups(v.ticket(), .{ num_tgs, 1, 1 }, .{ 128, 1, 1 });
+    }
+}
+
+pub fn validateQ2WideNaxM128Bn64(spec: Q2Pass1Spec, x_rot: Tensor, wq_q2: Tensor, ws_q2: Tensor, wb_q2: Tensor, mask: Tensor, out_v: Tensor, out_i: Tensor, out_max_opt: ?Tensor, out_sum_opt: ?Tensor) Error!void {
+    try validateQ2Pass1Common(spec, Q2_WIDE_NAX_MAX_M, 65536, numTgsForWideNaxM128Bn64(spec.vocab), x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_max_opt, out_sum_opt);
+}
+
+pub fn encodeQ2WideNaxM128Bn64WithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: Q2Pass1Spec, x_rot: Tensor, wq_q2: Tensor, ws_q2: Tensor, wb_q2: Tensor, mask: Tensor, out_v: Tensor, out_i: Tensor, out_max_opt: ?Tensor, out_sum_opt: ?Tensor) Error!void {
+    try validateQ2WideNaxM128Bn64(spec, x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_max_opt, out_sum_opt);
+    const num_tgs = numTgsForWideNaxM128Bn64(spec.vocab);
+    const p: graphs.Q2NaxSmallMParams = .{ .m_rows = spec.m_rows, .k_dim = spec.k_dim, .vocab = spec.vocab, .num_tgs = num_tgs, .has_mask = @intFromBool(spec.has_mask) };
+    if (spec.need_lse) {
+        try checkPso(pso, q2_wide_nax_m128_bn64_lse1_bundle, 128);
+        const om = out_max_opt.?;
+        const os = out_sum_opt.?;
+        const facts: op_contract.Facts(Q2P1Lse1Arg) = .init(.{ .x_rot = x_rot.facts(), .wq_q2 = wq_q2.facts(), .ws_q2 = ws_q2.facts(), .wb_q2 = wb_q2.facts(), .mask = mask.facts(), .out_v = out_v.facts(), .out_i = out_i.facts(), .out_max = om.facts(), .out_sum = os.facts() });
+        const v = try op_contract.validate(&Q2_P1_LSE1_CONTRACT, .metal, &facts, {});
+        const root = graphs.graph_nax_int8_q2_g64_wide_nax_m128_bn64_lse1_f16.single;
+        try fusion.params.bindSpecialized(root, enc, v.ticket(), pso, &p);
+        try enc.setTensorReadOnly(x_rot, comptime bufSlot(root, "x_rot"));
+        try enc.setTensorReadOnly(wq_q2, comptime bufSlot(root, "wq_q2"));
+        try enc.setTensorReadOnly(ws_q2, comptime bufSlot(root, "ws_q2"));
+        try enc.setTensorReadOnly(wb_q2, comptime bufSlot(root, "wb_q2"));
+        try enc.setTensorReadOnly(mask, comptime bufSlot(root, "mask"));
+        try enc.setTensor(out_v, comptime bufSlot(root, "out_v"));
+        try enc.setTensor(out_i, comptime bufSlot(root, "out_i"));
+        try enc.setTensor(om, comptime bufSlot(root, "out_max"));
+        try enc.setTensor(os, comptime bufSlot(root, "out_sum"));
+        try enc.launchThreadgroups(v.ticket(), .{ num_tgs, 1, 1 }, .{ 128, 1, 1 });
+    } else {
+        try checkPso(pso, q2_wide_nax_m128_bn64_lse0_bundle, 128);
+        const facts: op_contract.Facts(Q2P1Lse0Arg) = .init(.{ .x_rot = x_rot.facts(), .wq_q2 = wq_q2.facts(), .ws_q2 = ws_q2.facts(), .wb_q2 = wb_q2.facts(), .mask = mask.facts(), .out_v = out_v.facts(), .out_i = out_i.facts() });
+        const v = try op_contract.validate(&Q2_P1_LSE0_CONTRACT, .metal, &facts, {});
+        const root = graphs.graph_nax_int8_q2_g64_wide_nax_m128_bn64_lse0_f16.single;
+        try fusion.params.bindSpecialized(root, enc, v.ticket(), pso, &p);
+        try enc.setTensorReadOnly(x_rot, comptime bufSlot(root, "x_rot"));
+        try enc.setTensorReadOnly(wq_q2, comptime bufSlot(root, "wq_q2"));
+        try enc.setTensorReadOnly(ws_q2, comptime bufSlot(root, "ws_q2"));
+        try enc.setTensorReadOnly(wb_q2, comptime bufSlot(root, "wb_q2"));
+        try enc.setTensorReadOnly(mask, comptime bufSlot(root, "mask"));
+        try enc.setTensor(out_v, comptime bufSlot(root, "out_v"));
+        try enc.setTensor(out_i, comptime bufSlot(root, "out_i"));
+        try enc.launchThreadgroups(v.ticket(), .{ num_tgs, 1, 1 }, .{ 128, 1, 1 });
+    }
+}
+
+/// Single-owner Pass-1 dispatch matching `selectQ2Pass1Kernel(spec.m_rows, spec.k_dim, spec.need_lse)`.
+pub fn encodeQ2Pass1WithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: Q2Pass1Spec, x_rot: Tensor, wq_q2: Tensor, ws_q2: Tensor, wb_q2: Tensor, mask: Tensor, out_v: Tensor, out_i: Tensor, out_max_opt: ?Tensor, out_sum_opt: ?Tensor) Error!void {
+    return switch (try selectQ2Pass1Kernel(spec.m_rows, spec.k_dim, spec.need_lse)) {
+        .gemv_bm1 => encodeQ2GemvTop32WithPso(enc, pso, spec, x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_max_opt, out_sum_opt),
+        .nax_smallm => encodeQ2NaxSmallMWithPso(enc, pso, spec, x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_max_opt, out_sum_opt),
+        .wide_nax => encodeQ2WideNaxWithPso(enc, pso, spec, x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_max_opt, out_sum_opt),
+        .wide_nax_m128_bn64 => encodeQ2WideNaxM128Bn64WithPso(enc, pso, spec, x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_max_opt, out_sum_opt),
+    };
 }
 
 pub fn validateQ2GemvTop32(spec: Q2Pass1Spec, x_rot: Tensor, wq_q2: Tensor, ws_q2: Tensor, wb_q2: Tensor, mask: Tensor, out_v: Tensor, out_i: Tensor, out_max_opt: ?Tensor, out_sum_opt: ?Tensor) Error!void {
@@ -1200,4 +1365,40 @@ test "q2_lm_head: fail-closed domain, alignment, and alias checks" {
     }
     try std.testing.expectError(error.InvalidDType, validateHintV2ToQ2(.{ .format = .hint4l, .n_rows = 512, .k_dim = 2048 }, dummyTensor(31, 0, 512 * 1024, .uint8), dummyTensor(32, 0, 512 * 128, .uint8), ws, wq_q2, ws_q2, wb_q2));
     try std.testing.expectError(error.InvalidDType, validateQ2RerankBlkHintV2(.{ .format = .hint4l, .m_rows = 7, .k_dim = 2048, .n_tot = 512, .vocab = 512, .num_tgs = 8, .topk = 1, .need_lse = false }, x_rot_bf16, dummyTensor(31, 0, 512 * 1024, .uint8), dummyTensor(32, 0, 512 * 128, .uint8), ws, out_v, out_i, null, null, top_ids, null));
+
+    // Wide-M Q2-G64 Pass-1 (`Q2G64WideNaxCore` BN=128, `Q2G64WideNaxM128Bn64Core` BN=64) regime policy & contracts (M=1..1024).
+    try std.testing.expectEqual(@as(usize, 4), allWideNaxPass1Bundles().len);
+    try std.testing.expectEqual(@as(u32, 1940), numTgsForWideNax(248320));
+    try std.testing.expectEqual(@as(u32, 3880), numTgsForWideNaxM128Bn64(248320));
+    try std.testing.expectEqual(Q2Pass1Kernel.gemv_bm1, try selectQ2Pass1Kernel(1, 2048, false));
+    try std.testing.expectEqual(Q2Pass1Kernel.gemv_bm1, try selectQ2Pass1Kernel(1, 2048, true));
+    try std.testing.expectEqual(Q2Pass1Kernel.nax_smallm, try selectQ2Pass1Kernel(1, 4096, false));
+    try std.testing.expectEqual(Q2Pass1Kernel.nax_smallm, try selectQ2Pass1Kernel(8, 2048, true));
+    try std.testing.expectEqual(Q2Pass1Kernel.wide_nax, try selectQ2Pass1Kernel(9, 2048, true));
+    try std.testing.expectEqual(Q2Pass1Kernel.nax_smallm, try selectQ2Pass1Kernel(12, 2048, false));
+    try std.testing.expectEqual(Q2Pass1Kernel.wide_nax, try selectQ2Pass1Kernel(13, 2048, false));
+    try std.testing.expectEqual(Q2Pass1Kernel.wide_nax, try selectQ2Pass1Kernel(32, 2048, true));
+    try std.testing.expectEqual(Q2Pass1Kernel.wide_nax, try selectQ2Pass1Kernel(64, 2048, false));
+    try std.testing.expectEqual(Q2Pass1Kernel.wide_nax_m128_bn64, try selectQ2Pass1Kernel(65, 2048, false));
+    try std.testing.expectEqual(Q2Pass1Kernel.wide_nax_m128_bn64, try selectQ2Pass1Kernel(1024, 2048, true));
+    try std.testing.expectError(error.InvalidShape, selectQ2Pass1Kernel(0, 2048, false));
+    try std.testing.expectError(error.InvalidShape, selectQ2Pass1Kernel(1025, 2048, false));
+
+    const w_wq_1024 = dummyTensor(40, 0, 1024 * 512, .uint8);
+    const w_ws_1024 = dummyTensor(41, 0, 1024 * 32, .float16);
+    const w_wb_1024 = dummyTensor(42, 0, 1024 * 32, .float16);
+    const w_mask_1024 = dummyTensor(43, 0, 1024, .uint8);
+    const w_x_1024 = dummyTensor(44, 0, 1024 * 2048, .float16);
+    const w_ov = dummyTensor(45, 0, 1024 * 16 * 4, .float32);
+    const w_oi = dummyTensor(46, 0, 1024 * 16 * 4, .int32);
+    const w_om = dummyTensor(47, 0, 1024 * 16, .float32);
+    const w_os = dummyTensor(48, 0, 1024 * 16, .float32);
+    try validateQ2WideNax(.{ .m_rows = 32, .k_dim = 2048, .n_tot = 1024, .vocab = 1024, .has_mask = true, .need_lse = true }, w_x_1024, w_wq_1024, w_ws_1024, w_wb_1024, w_mask_1024, w_ov, w_oi, w_om, w_os);
+    try validateQ2WideNax(.{ .m_rows = 64, .k_dim = 2048, .n_tot = 1024, .vocab = 1024, .has_mask = false, .need_lse = false }, w_x_1024, w_wq_1024, w_ws_1024, w_wb_1024, w_mask_1024, w_ov, w_oi, null, null);
+    try std.testing.expectError(error.InvalidShape, validateQ2WideNax(.{ .m_rows = 1025, .k_dim = 2048, .n_tot = 1024, .vocab = 1024, .has_mask = false, .need_lse = false }, dummyTensor(44, 0, 1025 * 2048, .float16), w_wq_1024, w_ws_1024, w_wb_1024, w_mask_1024, w_ov, w_oi, null, null));
+    try std.testing.expectError(error.InvalidShape, validateQ2WideNax(.{ .m_rows = 32, .k_dim = 2048, .n_tot = 1024, .vocab = 896, .has_mask = false, .need_lse = false }, w_x_1024, w_wq_1024, w_ws_1024, w_wb_1024, w_mask_1024, w_ov, w_oi, null, null));
+    try validateQ2WideNaxM128Bn64(.{ .m_rows = 65, .k_dim = 2048, .n_tot = 1024, .vocab = 1024, .has_mask = true, .need_lse = true }, w_x_1024, w_wq_1024, w_ws_1024, w_wb_1024, w_mask_1024, w_ov, w_oi, w_om, w_os);
+    try validateQ2WideNaxM128Bn64(.{ .m_rows = 1024, .k_dim = 2048, .n_tot = 1024, .vocab = 1024, .has_mask = false, .need_lse = false }, w_x_1024, w_wq_1024, w_ws_1024, w_wb_1024, w_mask_1024, w_ov, w_oi, null, null);
+    try std.testing.expectError(error.InvalidShape, validateQ2WideNaxM128Bn64(.{ .m_rows = 1025, .k_dim = 2048, .n_tot = 1024, .vocab = 1024, .has_mask = false, .need_lse = false }, dummyTensor(44, 0, 1025 * 2048, .float16), w_wq_1024, w_ws_1024, w_wb_1024, w_mask_1024, w_ov, w_oi, null, null));
+    try std.testing.expectError(error.InvalidShape, validateQ2WideNaxM128Bn64(.{ .m_rows = 65, .k_dim = 2048, .n_tot = 1024, .vocab = 448, .has_mask = false, .need_lse = false }, w_x_1024, w_wq_1024, w_ws_1024, w_wb_1024, w_mask_1024, w_ov, w_oi, null, null));
 }
