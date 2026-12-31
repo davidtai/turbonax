@@ -516,6 +516,8 @@ test "gpu-gdn-lazy-verify-parity: TL4, TL8 & B=256 0-ULP vs N solo runs (holes, 
         _ = try gdn.prewarmLazyVerifyPoolRotFc(ctx.dev, &ctx.pipelines, .{ .bucket = .tl4 });
         _ = try gdn.prewarmLazyVerifyPoolQuantFc(ctx.dev, &ctx.pipelines, .{ .bucket = .tl4 });
 
+        // Pre-fill `rt_t` with bogus lines: encoder MUST overwrite `req_table` from validated `requests`.
+        @memset(rt_t.hostSlice(u32).?, 0xDEADBEEF);
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
         _ = try gdn.encodeLazyVerifyPoolRotFc(ctx.dev, &ctx.pipelines, &enc, .{
@@ -545,6 +547,9 @@ test "gpu-gdn-lazy-verify-parity: TL4, TL8 & B=256 0-ULP vs N solo runs (holes, 
             .x_rot = x_rot,
             .requests = &requests,
         });
+        const expected_rt_1a: []const u32 = @ptrCast(&requests);
+        try std.testing.expectEqualSlices(u32, expected_rt_1a, rt_t.hostSlice(u32).?[0..expected_rt_1a.len]);
+        @memset(rt_t.hostSlice(u32).?, 0xCAFEBABE);
         _ = try gdn.encodeLazyVerifyPoolQuantFc(ctx.dev, &ctx.pipelines, &enc, .{
             .qkv = qkvz,
             .x_in = x_in,
@@ -573,6 +578,7 @@ test "gpu-gdn-lazy-verify-parity: TL4, TL8 & B=256 0-ULP vs N solo runs (holes, 
             .xs = xs,
             .requests = &requests,
         });
+        try std.testing.expectEqualSlices(u32, expected_rt_1a, rt_t.hostSlice(u32).?[0..expected_rt_1a.len]);
         enc.end();
         _ = try cb.commitAndWait();
 

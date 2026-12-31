@@ -8,6 +8,7 @@
 //! into `state_out[place]` (in-place safe; skips write when `state_out == state_in` and `prev_acc <= 0`),
 //! then runs `req.rows` (`1..TL`) linear verify steps with fused 128-leaf binary-tree `x_in @ w_ab`,
 //! writes `(cur_pk, cur_pv, cur_pg, cur_conv_in)` for the next round, and emits FWHT-256 `x_rot` or `(xq, xs)`.
+//! Linear verify rows only (`verify_shape == .linear`); tree verify (`verify_shape == .tree`) is refused fail-closed.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -66,6 +67,12 @@ fn woArg(comptime rank: op_contract.Rank, comptime dtypes: op_contract.DTypeSet)
         .in_place_with = null,
     };
 }
+
+/// Current-round draft verification topology: linear verify rows only; tree verify is refused.
+pub const LazyVerifyShape = enum(u8) {
+    linear,
+    tree,
+};
 
 pub const LazyVerifyTlBucket = enum(u8) {
     tl4 = 4,
@@ -183,6 +190,7 @@ pub const LazyVerifyPoolRotConfig = struct {
     z_off: u32 = graphs.SUPPORTED_Z_OFF,
     eps: f32 = DEFAULT_EPS,
     flags: u32 = 0,
+    verify_shape: LazyVerifyShape = .linear,
 };
 
 pub const LazyVerifyPoolRotSpec = struct {
@@ -215,7 +223,12 @@ pub const LazyVerifyPoolRotSpec = struct {
     eps: f32 = DEFAULT_EPS,
     /// When true, previous-round accepted paths are linear (`0, 1, ..., prev_L-1`, e.g. DFlash2 /
     /// MTP linear drafts): skips dependent device `prev_path[]` reads during lazy commit.
+    /// Caller promise the kernel cannot check: passing a branching tree with `linear_prev_path = true`
+    /// silently commits the wrong rows. Set only from the single round planner that knows chain
+    /// vs tree (DFlash2 tree rounds are NOT linear), never as a default at a call site.
     linear_prev_path: bool = false,
+    /// Linear verify rows only; passing `.tree` is refused fail-closed (`error.InvalidShape`).
+    verify_shape: LazyVerifyShape = .linear,
 };
 
 pub const LazyVerifyPoolRotFcKey = struct {
@@ -234,7 +247,9 @@ fn validateCommonLazyVerify(
     z_off: u32,
     eps: f32,
     flags: u32,
+    verify_shape: LazyVerifyShape,
 ) op_contract.Error!LazyVerifyPoolRotDims {
+    if (verify_shape != .linear) return error.InvalidShape;
     if (!std.math.isFinite(eps) or eps < 0.0) return error.InvalidShape;
     const allowed_flags: u32 = lazy_graphs.LAZY_VERIFY_FLAG_INPLACE | lazy_graphs.LAZY_VERIFY_FLAG_LINEAR_PREV_PATH;
     if ((flags & ~allowed_flags) != 0) return error.InvalidShape;
@@ -422,6 +437,7 @@ fn validateLazyVerifyRotDims(
         cfg.z_off,
         cfg.eps,
         cfg.flags,
+        cfg.verify_shape,
     );
     const xr = facts.get(.x_rot) orelse return error.InvalidShape;
     if (try op_contract.checkedPosDimU32(xr.shape[0]) != dims.m_tot or
@@ -595,6 +611,7 @@ fn dispatchLazyVerifyRot(
     spec: LazyVerifyPoolRotSpec,
 ) common.DispatchError!common.Route {
     const root = lazy_graphs.graph_gdn_lazy_verify_pool_tl4_fwht256_rot_bf16.single;
+    try req_table.write(spec.req_table, spec.requests);
     try fc_pipeline.bindChecked(enc, v.ticket(), bundle, pso, expected_fc, LAZY_VERIFY_TG_THREADS);
     const p: lazy_graphs.LazyVerifyPoolRotParams = .{
         .m_tot = v.dims.m_tot,
@@ -651,6 +668,7 @@ pub fn encodeLazyVerifyPoolRot(
         .z_off = spec.z_off,
         .eps = spec.eps,
         .flags = flags,
+        .verify_shape = spec.verify_shape,
     });
     const bundle = lazyVerifyPoolRotBundle(v.dims.tl_bucket);
     const pso = try cache.getOrCompileBundle(dev, bundle);
@@ -673,6 +691,7 @@ pub fn encodeLazyVerifyPoolRotFc(
         .z_off = spec.z_off,
         .eps = spec.eps,
         .flags = flags,
+        .verify_shape = spec.verify_shape,
     });
     const fc = try buildLazyVerifyPoolRotFnConstants(.{
         .bucket = v.dims.tl_bucket,
@@ -730,6 +749,7 @@ pub const LazyVerifyPoolQuantConfig = struct {
     eps: f32 = DEFAULT_EPS,
     scale_floor: f32 = DEFAULT_QUANT_SCALE_FLOOR,
     flags: u32 = 0,
+    verify_shape: LazyVerifyShape = .linear,
 };
 
 pub const LazyVerifyPoolQuantSpec = struct {
@@ -764,7 +784,12 @@ pub const LazyVerifyPoolQuantSpec = struct {
     scale_floor: f32 = DEFAULT_QUANT_SCALE_FLOOR,
     /// When true, previous-round accepted paths are linear (`0, 1, ..., prev_L-1`, e.g. DFlash2 /
     /// MTP linear drafts): skips dependent device `prev_path[]` reads during lazy commit.
+    /// Caller promise the kernel cannot check: passing a branching tree with `linear_prev_path = true`
+    /// silently commits the wrong rows. Set only from the single round planner that knows chain
+    /// vs tree (DFlash2 tree rounds are NOT linear), never as a default at a call site.
     linear_prev_path: bool = false,
+    /// Linear verify rows only; passing `.tree` is refused fail-closed (`error.InvalidShape`).
+    verify_shape: LazyVerifyShape = .linear,
 };
 
 pub const LazyVerifyPoolQuantFcKey = struct {
@@ -789,6 +814,7 @@ fn validateLazyVerifyQuantDims(
         cfg.z_off,
         cfg.eps,
         cfg.flags,
+        cfg.verify_shape,
     );
 
     const xq = facts.get(.xq) orelse return error.InvalidShape;
@@ -976,6 +1002,7 @@ fn dispatchLazyVerifyQuant(
     spec: LazyVerifyPoolQuantSpec,
 ) common.DispatchError!common.Route {
     const root = lazy_graphs.graph_gdn_lazy_verify_pool_tl4_fwht256_quant_bf16.single;
+    try req_table.write(spec.req_table, spec.requests);
     try fc_pipeline.bindChecked(enc, v.ticket(), bundle, pso, expected_fc, LAZY_VERIFY_TG_THREADS);
     const p: lazy_graphs.LazyVerifyPoolQuantParams = .{
         .m_tot = v.dims.base.m_tot,
@@ -1035,6 +1062,7 @@ pub fn encodeLazyVerifyPoolQuant(
         .eps = spec.eps,
         .scale_floor = spec.scale_floor,
         .flags = flags,
+        .verify_shape = spec.verify_shape,
     });
     const bundle = lazyVerifyPoolQuantBundle(v.dims.base.tl_bucket);
     const pso = try cache.getOrCompileBundle(dev, bundle);
@@ -1058,6 +1086,7 @@ pub fn encodeLazyVerifyPoolQuantFc(
         .eps = spec.eps,
         .scale_floor = spec.scale_floor,
         .flags = flags,
+        .verify_shape = spec.verify_shape,
     });
     const fc = try buildLazyVerifyPoolQuantFnConstants(.{
         .bucket = v.dims.base.tl_bucket,
@@ -1175,6 +1204,11 @@ test "lazy_verify_dispatch: bucket selection, contract validation, aliasing & fa
     try std.testing.expectError(
         error.InvalidShape,
         op_contract.validate(&LAZY_VERIFY_POOL_ROT_CONTRACT, .metal, &f4, .{ .requests = &reqs, .eps = std.math.nan(f32) }),
+    );
+    // Tree verify refused fail-closed (linear verify rows only)
+    try std.testing.expectError(
+        error.InvalidShape,
+        op_contract.validate(&LAZY_VERIFY_POOL_ROT_CONTRACT, .metal, &f4, .{ .requests = &reqs, .verify_shape = .tree }),
     );
     // TL8 accepted
     const reqs8 = [_]req_table.Request{.{ .place = 0, .row0 = 0, .rows = 8, .pos = 0 }};

@@ -128,6 +128,7 @@ pub const encodeDecode1DispPoolRotFc = pool_dispatch.encodeDecode1DispPoolRotFc;
 pub const prewarmDecode1DispPoolRotFc = pool_dispatch.prewarmDecode1DispPoolRotFc;
 pub const encodeDecode1DispPoolQuant = pool_dispatch.encodeDecode1DispPoolQuant;
 pub const encodeDecode1DispPoolQuantFc = pool_dispatch.encodeDecode1DispPoolQuantFc;
+pub const LazyVerifyShape = lazy_verify_dispatch.LazyVerifyShape;
 pub const LazyVerifyTlBucket = lazy_verify_dispatch.LazyVerifyTlBucket;
 pub const selectLazyVerifyTlBucket = lazy_verify_dispatch.selectLazyVerifyTlBucket;
 pub const LazyVerifyPoolRotSpec = lazy_verify_dispatch.LazyVerifyPoolRotSpec;
@@ -165,4 +166,6 @@ test {
     _ = gdn_unified;
     _ = pool_graphs;
     _ = pool_dispatch;
+    _ = lazy_verify_graphs;
+    _ = lazy_verify_dispatch;
 }
