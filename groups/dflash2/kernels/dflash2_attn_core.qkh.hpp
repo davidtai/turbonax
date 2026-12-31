@@ -14,6 +14,7 @@
 #include <metal_stdlib>
 #include <metal_simdgroup>
 #include <metal_simdgroup_matrix>
+#include "common/request_table.qkh.hpp"
 #endif
 
 namespace qs_hooks {
@@ -21,10 +22,43 @@ namespace qs_hooks {
 struct Dflash2AttnPartLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool kPooled = false;
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
         return ctx.qs__op_q[(size_t)ctx.row_idx * 128u + (size_t)ctx.col_idx];
     }
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename B> static QS_DEVICE QS_FORCEINLINE tnx_requests::Request load_req(QS_CONST_REF(B), uint) { return { 0u, 0u, 0u, 0u }; }
+    template <typename P> static QS_DEVICE QS_FORCEINLINE int get_q_len(QS_PARAM_REF(P) p, tnx_requests::Request) { return int(p.qs__op_q_len); }
+    template <typename B> static QS_DEVICE QS_FORCEINLINE int get_ctx_start(QS_CONST_REF(B) b, uint) { return b.qs__op_meta[0]; }
+    template <typename B> static QS_DEVICE QS_FORCEINLINE int get_n(QS_CONST_REF(B) b, uint) { return b.qs__op_meta[1]; }
+    template <typename B, typename P> static QS_DEVICE QS_FORCEINLINE int get_cap(QS_CONST_REF(B) b, QS_PARAM_REF(P)) { return b.qs__op_meta[2]; }
+    template <typename B> static QS_DEVICE QS_FORCEINLINE int get_kps(QS_CONST_REF(B) b, uint) { return b.qs__op_meta[3]; }
+    template <typename B, typename P> static QS_DEVICE QS_FORCEINLINE int get_window(QS_CONST_REF(B) b, QS_PARAM_REF(P)) { return b.qs__op_meta[4]; }
+    template <typename B> static QS_DEVICE QS_FORCEINLINE int get_req_splits(QS_CONST_REF(B), uint) { return 0; }
+    template <typename P> static QS_DEVICE QS_FORCEINLINE uint get_stride_rows(QS_PARAM_REF(P), int Q_LEN) { return uint(Q_LEN); }
+#endif
+};
+
+struct Dflash2AttnPartPoolLoader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool kPooled = true;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_q[(size_t)ctx.row_idx * 128u + (size_t)ctx.col_idx];
+    }
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename B> static QS_DEVICE QS_FORCEINLINE tnx_requests::Request load_req(QS_CONST_REF(B) b, uint bi) { return tnx_requests::load_request(b.qs__op_req_table, bi); }
+    template <typename P> static QS_DEVICE QS_FORCEINLINE int get_q_len(QS_PARAM_REF(P), tnx_requests::Request req) { return int(req.rows); }
+    template <typename B> static QS_DEVICE QS_FORCEINLINE int get_ctx_start(QS_CONST_REF(B) b, uint bi) { return b.qs__op_attn_meta[bi * 4u + 0u]; }
+    template <typename B> static QS_DEVICE QS_FORCEINLINE int get_n(QS_CONST_REF(B) b, uint bi) { return b.qs__op_attn_meta[bi * 4u + 1u]; }
+    template <typename B, typename P> static QS_DEVICE QS_FORCEINLINE int get_cap(QS_CONST_REF(B), QS_PARAM_REF(P) p) { return int(p.qs__op_ring_cap); }
+    template <typename B> static QS_DEVICE QS_FORCEINLINE int get_kps(QS_CONST_REF(B) b, uint bi) { return b.qs__op_attn_meta[bi * 4u + 2u]; }
+    template <typename B, typename P> static QS_DEVICE QS_FORCEINLINE int get_window(QS_CONST_REF(B), QS_PARAM_REF(P) p) { return int(p.qs__op_window); }
+    template <typename B> static QS_DEVICE QS_FORCEINLINE int get_req_splits(QS_CONST_REF(B) b, uint bi) { return b.qs__op_attn_meta[bi * 4u + 3u]; }
+    template <typename P> static QS_DEVICE QS_FORCEINLINE uint get_stride_rows(QS_PARAM_REF(P) p, int) { return p.qs__op_total_rows; }
+#endif
 };
 
 struct Dflash2AttnPartStore {
@@ -60,6 +94,7 @@ struct Dflash2AttnPartCore {
     ) {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         using namespace metal;
+        typedef typename Binding::in_t InLoader;
         constexpr int D = 128;
         constexpr int HQ = 16;
         constexpr int HKV = 2;
@@ -69,7 +104,9 @@ struct Dflash2AttnPartCore {
         constexpr int LDV = D + 8; // 136
         constexpr float LOG2E = 1.4426950408889634f;
 
-        const int Q_LEN = int(p.qs__op_q_len);
+        const uint bi = InLoader::kPooled ? uint(QS_BLOCK_IDX_Z()) : 0u;
+        const tnx_requests::Request req = InLoader::load_req(b, bi);
+        const int Q_LEN = InLoader::get_q_len(p, req);
         const bool is_causal = (p.qs__op_is_causal != 0u);
         const int kvh = int(QS_BLOCK_IDX_Y());
         const int split = int(QS_BLOCK_IDX_X());
@@ -77,25 +114,51 @@ struct Dflash2AttnPartCore {
         const uint sg = uint(QS_HW_WARP_ID());
         const uint lane = uint(QS_HW_LANE_ID());
 
-        const int ctx_start = b.qs__op_meta[0];
-        const int n = b.qs__op_meta[1];
-        const int cap = b.qs__op_meta[2];
-        const int kps = b.qs__op_meta[3];
-        const int window = b.qs__op_meta[4];
+        const int ctx_start = InLoader::get_ctx_start(b, bi);
+        const int n = InLoader::get_n(b, bi);
+        const int cap = InLoader::get_cap(b, p);
+        const int kps = InLoader::get_kps(b, bi);
+        const int window = InLoader::get_window(b, p);
         const int head = kvh * G + int(sg);
+        const uint stride_rows = InLoader::get_stride_rows(p, Q_LEN);
 
-        const device bfloat* q_head = reinterpret_cast<const device bfloat*>(b.qs__op_q) + size_t(head) * size_t(Q_LEN) * size_t(D);
-        const device bfloat* k_ring = reinterpret_cast<const device bfloat*>(b.qs__op_k_ctx) + size_t(kvh) * size_t(cap) * size_t(D);
-        const device bfloat* v_ring = reinterpret_cast<const device bfloat*>(b.qs__op_v_ctx) + size_t(kvh) * size_t(cap) * size_t(D);
-        const device bfloat* k_own = reinterpret_cast<const device bfloat*>(b.qs__op_kb) + size_t(kvh) * size_t(Q_LEN) * size_t(D);
-        const device bfloat* v_own = reinterpret_cast<const device bfloat*>(b.qs__op_vb) + size_t(kvh) * size_t(Q_LEN) * size_t(D);
+        const device bfloat* q_head = InLoader::kPooled
+            ? (reinterpret_cast<const device bfloat*>(b.qs__op_q) + (size_t(head) * size_t(stride_rows) + size_t(req.row0)) * size_t(D))
+            : (reinterpret_cast<const device bfloat*>(b.qs__op_q) + size_t(head) * size_t(Q_LEN) * size_t(D));
+        const device bfloat* k_ring = InLoader::kPooled
+            ? (reinterpret_cast<const device bfloat*>(b.qs__op_k_ctx) + (size_t(req.place) * size_t(HKV) + size_t(kvh)) * size_t(cap) * size_t(D))
+            : (reinterpret_cast<const device bfloat*>(b.qs__op_k_ctx) + size_t(kvh) * size_t(cap) * size_t(D));
+        const device bfloat* v_ring = InLoader::kPooled
+            ? (reinterpret_cast<const device bfloat*>(b.qs__op_v_ctx) + (size_t(req.place) * size_t(HKV) + size_t(kvh)) * size_t(cap) * size_t(D))
+            : (reinterpret_cast<const device bfloat*>(b.qs__op_v_ctx) + size_t(kvh) * size_t(cap) * size_t(D));
+        const device bfloat* k_own = InLoader::kPooled
+            ? (reinterpret_cast<const device bfloat*>(b.qs__op_kb) + (size_t(kvh) * size_t(stride_rows) + size_t(req.row0)) * size_t(D))
+            : (reinterpret_cast<const device bfloat*>(b.qs__op_kb) + size_t(kvh) * size_t(Q_LEN) * size_t(D));
+        const device bfloat* v_own = InLoader::kPooled
+            ? (reinterpret_cast<const device bfloat*>(b.qs__op_vb) + (size_t(kvh) * size_t(stride_rows) + size_t(req.row0)) * size_t(D))
+            : (reinterpret_cast<const device bfloat*>(b.qs__op_vb) + size_t(kvh) * size_t(Q_LEN) * size_t(D));
 
         const int kbeg = split * kps;
         const int kend = min(n + Q_LEN, kbeg + kps);
         const float qscale = rsqrt(float(D)) * LOG2E;
+
         const short fm = short(((lane / 4u) & 4u) + ((lane / 2u) % 4u));
         const short fn = short((((lane / 4u) & 2u) * 2u) + ((lane % 2u) * 2u));
         const bool row_ok = (int(fm) < Q_LEN);
+
+        if constexpr (InLoader::kPooled) {
+            const int req_splits = InLoader::get_req_splits(b, bi);
+            // Inactive split short-circuit (threadgroup-uniform): skip Q/K/V loads & barriers,
+            // write zero-weight `ml` so `dflash2_attn_merge_bf16` ignores this split (0-ULP solo match).
+            if (split >= req_splits) {
+                if (row_ok && fn == 0) {
+                    const size_t at = (size_t(split) * size_t(stride_rows) + size_t(req.row0) + size_t(fm)) * size_t(HQ) + size_t(head);
+                    b.qs__op_ml[at * 2u] = -1e30f;
+                    b.qs__op_ml[at * 2u + 1u] = 0.0f;
+                }
+                return;
+            }
+        }
 
         struct AttnSmem {
             half Ks[D * LDK];
@@ -241,8 +304,10 @@ struct Dflash2AttnPartCore {
         if (simd_any(row_ok && row_sum == 0.0f)) {
             uint q_nf = 0u;
             if (row_ok && row_sum == 0.0f) {
-                const device bfloat* qb_ = reinterpret_cast<const device bfloat*>(b.qs__op_q)
-                    + (size_t(head) * size_t(Q_LEN) + size_t(fm)) * size_t(D) + size_t(fn);
+                const device bfloat* qb_ = InLoader::kPooled
+                    ? (q_head + size_t(fm) * size_t(D) + size_t(fn))
+                    : (reinterpret_cast<const device bfloat*>(b.qs__op_q)
+                        + (size_t(head) * size_t(Q_LEN) + size_t(fm)) * size_t(D) + size_t(fn));
                 for (int db_ = 0; db_ < 16; ++db_) {
                     const float f0_ = float(qb_[size_t(db_ * 8)]);
                     const float f1_ = float(qb_[size_t(db_ * 8 + 1)]);
@@ -259,7 +324,9 @@ struct Dflash2AttnPartCore {
                 row_max = qs_qnan_f32();
                 row_sum = qs_qnan_f32();
             }
-            const size_t at = (size_t(split) * size_t(Q_LEN) + size_t(fm)) * size_t(HQ) + size_t(head);
+            const size_t at = InLoader::kPooled
+                ? ((size_t(split) * size_t(stride_rows) + size_t(req.row0) + size_t(fm)) * size_t(HQ) + size_t(head))
+                : ((size_t(split) * size_t(Q_LEN) + size_t(fm)) * size_t(HQ) + size_t(head));
 #define DF2_STORE_PART(DB_)                                                              \
             b.qs__op_part[at * size_t(D) + size_t((DB_) * 8) + size_t(fn)] = acc_##DB_.thread_elements()[0]; \
             b.qs__op_part[at * size_t(D) + size_t((DB_) * 8) + size_t(fn) + 1u] = acc_##DB_.thread_elements()[1];

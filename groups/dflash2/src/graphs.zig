@@ -285,8 +285,9 @@ fn elemRoBuf(comptime name: []const u8, comptime vt: c.ValueType) c.OperandDecl 
     };
 }
 
-fn makeSharedMapGraph(
+fn makeSharedMapGraphWithHeader(
     comptime id: []const u8,
+    comptime loader_header: []const u8,
     comptime loader_sym: []const u8,
     comptime in_ops: []const c.OperandDecl,
     comptime in_vt: c.ValueType,
@@ -310,7 +311,7 @@ fn makeSharedMapGraph(
             .block_m = 1,
             .block_k = 1,
             .cpp_symbol = loader_sym,
-            .cpp_header = "dflash2/dflash2_map_hooks.qkh.hpp",
+            .cpp_header = loader_header,
         },
         refStub(id ++ "_loader"),
         METAL_ONLY_BACKEND,
@@ -356,6 +357,15 @@ fn makeSharedMapGraph(
     };
 }
 
+fn makeSharedMapGraph(
+    comptime id: []const u8,
+    comptime loader_sym: []const u8,
+    comptime in_ops: []const c.OperandDecl,
+    comptime in_vt: c.ValueType,
+) tree.Graph {
+    return makeSharedMapGraphWithHeader(id, "dflash2/dflash2_map_hooks.qkh.hpp", loader_sym, in_ops, in_vt);
+}
+
 fn cloneSharedMapWithId(comptime base: tree.MapCore, comptime id: []const u8) tree.Graph {
     var m = base;
     m.id = id;
@@ -394,6 +404,15 @@ pub const graph_dflash2_dyn_conv_v2_s1_lb2_bf16 = makeDynConvFixedGraph("dflash2
 pub const graph_dflash2_dyn_conv_v2_s1_lb3_bf16 = makeDynConvFixedGraph("dflash2_dyn_conv_v2_s1_lb3_bf16", "Dflash2DynConvV2S1Lb3Loader", 1);
 pub const graph_dflash2_dyn_conv_v2_s1_lb4_bf16 = makeDynConvFixedGraph("dflash2_dyn_conv_v2_s1_lb4_bf16", "Dflash2DynConvV2S1Lb4Loader", 1);
 pub const graph_dflash2_dyn_conv_v2_s1_lb8_bf16 = makeDynConvFixedGraph("dflash2_dyn_conv_v2_s1_lb8_bf16", "Dflash2DynConvV2S1Lb8Loader", 1);
+
+// Packed ragged multi-request DynConv V2 stage 0 (`row_pos[t]` = local index within request, 0 at start).
+pub const graph_dflash2_dyn_conv_v2_s0_ragged_bf16 = makeSharedMapGraphWithHeader(
+    "dflash2_dyn_conv_v2_s0_ragged_bf16",
+    "dflash2/dflash2_ragged_hooks.qkh.hpp",
+    "Dflash2DynConvV2S0RaggedLoader",
+    &.{ elemRoBuf("x", VT_BF16), elemRoBuf("dyn_flat", VT_BF16), elemRoBuf("base", VT_BF16), elemRoBuf("row_pos", VT_U32) },
+    VT_BF16,
+);
 
 // ── 2. KV Norm+RoPE (L24 contiguous + circular-ring store hook) on dedicated Dflash2KvNormRopeCore ──
 pub const graph_dflash2_kv_norm_rope_bf16 = makeSimpleMapGraph(
@@ -434,6 +453,22 @@ pub const graph_dflash2_qkv_norm_rope_bf16 = cloneSharedMapWithId(
     "dflash2_qkv_norm_rope_bf16",
 );
 
+const node_qkv_split_pos_array_store: tree.KernelNode = blk: {
+    var n = fusion.graphs.node_qkv_split_store;
+    n.id = "dflash2_qkv_split_pos_array_store";
+    n.contract.cpp_symbol = "Dflash2QkvSplitPosArrayStore";
+    n.contract.cpp_header = "dflash2/dflash2_ragged_hooks.qkh.hpp";
+    break :blk n;
+};
+
+// Packed ragged QKV Norm+RoPE on shared `qs_cores::HeadNormRopeCore` (`kPosMode = 1`, reads `pos_arr[t]`).
+pub const graph_dflash2_qkv_norm_rope_ragged_bf16: tree.Graph = blk: {
+    var m = fusion.graphs.graph_drf05_qkv_norm_rope.single.map;
+    m.id = "dflash2_qkv_norm_rope_ragged_bf16";
+    m.slots.store = &node_qkv_split_pos_array_store;
+    break :blk .{ .single = .{ .map = m } };
+};
+
 // ── 4. SwiGLU (L66) on shared qs_cores::MapCore + drf04_hooks AS-IS ──
 pub const graph_dflash2_swiglu_bf16 = cloneSharedMapWithId(
     fusion.graphs.graph_drf04_swiglu.single.map,
@@ -457,6 +492,31 @@ pub const graph_dflash2_attn_part_bf16 = makeSimpleMapGraph(
     VT_F32,
 );
 
+// Pooled multi-request DFlash2 Split-K Attention Part (per-request `splits_i`/`kps_i`, packed ragged rows).
+pub const graph_dflash2_attn_part_pool_bf16 = makeSimpleMapGraph(
+    "dflash2_attn_part_pool_bf16",
+    "dflash2/dflash2_attn_core.qkh.hpp",
+    "Dflash2AttnPartPoolLoader",
+    "Dflash2AttnPartStore",
+    "Dflash2AttnPartCore",
+    &.{
+        roBuf("q", VT_BF16),
+        roBuf("kb", VT_BF16),
+        roBuf("vb", VT_BF16),
+        roBuf("k_ctx", VT_BF16),
+        roBuf("v_ctx", VT_BF16),
+        roBuf("req_table", VT_U32),
+        roBuf("attn_meta", VT_I32),
+    },
+    &.{ woBuf("part", VT_F32), woBuf("ml", VT_F32) },
+    &.{ scalarU32("total_rows"), scalarU32("ring_cap"), scalarU32("window"), scalarU32("is_causal") },
+    ATTN_PART_SMEM_BYTES,
+    SUPPORTED_HEAD_DIM,
+    SUPPORTED_HEAD_DIM,
+    VT_BF16,
+    VT_F32,
+);
+
 // Split-K Attention Merge (L63) on shared qs_cores::MapCore + Dflash2AttnMergeLoader + StoreBf16HwElem.
 pub const graph_dflash2_attn_merge_bf16 = makeSharedMapGraph(
     "dflash2_attn_merge_bf16",
@@ -473,8 +533,10 @@ pub const KvNormRopeRingHostParams = params.HostParamsType(graph_dflash2_kv_norm
 pub const QkvNormRopeHostParams = params.HostParamsType(graph_dflash2_qkv_norm_rope_bf16.single);
 pub const SwigluHostParams = params.HostParamsType(graph_dflash2_swiglu_bf16.single);
 pub const AttnPartHostParams = params.HostParamsType(graph_dflash2_attn_part_bf16.single);
+pub const AttnPartPoolHostParams = params.HostParamsType(graph_dflash2_attn_part_pool_bf16.single);
 pub const AttnMergeHostParams = params.HostParamsType(graph_dflash2_attn_merge_bf16.single);
 pub const EdgesProbsHostParams = params.HostParamsType(graph_dflash2_edges_probs_bf16.single);
+pub const EdgesProbsBatchHostParams = params.HostParamsType(graph_dflash2_edges_probs_batch_bf16.single);
 pub const ScatterProbsHostParams = params.HostParamsType(graph_dflash2_scatter_probs_f32.single);
 pub const SampledSelectHostParams = params.HostParamsType(graph_dflash2_sampled_select_bf16.single);
 pub const OverlapVerdictHostParams = params.HostParamsType(graph_dflash2_overlap_verdict_i32.single);
@@ -487,6 +549,31 @@ pub const graph_dflash2_edges_probs_bf16 = makeSimpleMapGraph(
     "Dflash2EdgesProbsStore",
     "Dflash2EdgesProbsCore",
     &.{ roBuf("cands", VT_I32), roBuf("unary", VT_F32), roBuf("hp", VT_BF16), roBuf("pred", VT_BF16), roBuf("succ", VT_BF16), roBuf("anchor", VT_I32) },
+    &.{woBuf("probs", VT_F32)},
+    &.{ scalarU32("k_sel"), scalarU32("true_mass"), scalarU32("vocab_size") },
+    EDGES_PROBS_SMEM_BYTES,
+    SUPPORTED_SELECTOR_MAX_K,
+    SUPPORTED_SELECTOR_RANK,
+    VT_F32,
+    VT_F32,
+);
+
+// Batched packed-ragged Edges Probs across `B` requests (`RequestTable` + per-request `anchor[B]`).
+pub const graph_dflash2_edges_probs_batch_bf16 = makeSimpleMapGraph(
+    "dflash2_edges_probs_batch_bf16",
+    "dflash2/dflash2_selector_core.qkh.hpp",
+    "Dflash2EdgesProbsBatchLoader",
+    "Dflash2EdgesProbsStore",
+    "Dflash2EdgesProbsCore",
+    &.{
+        roBuf("cands", VT_I32),
+        roBuf("unary", VT_F32),
+        roBuf("hp", VT_BF16),
+        roBuf("pred", VT_BF16),
+        roBuf("succ", VT_BF16),
+        roBuf("anchor", VT_I32),
+        roBuf("req_table", VT_U32),
+    },
     &.{woBuf("probs", VT_F32)},
     &.{ scalarU32("k_sel"), scalarU32("true_mass"), scalarU32("vocab_size") },
     EDGES_PROBS_SMEM_BYTES,
@@ -579,13 +666,17 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_dflash2_dyn_conv_v2_s1_lb3_bf16, .served_base_name = "msv_q4dflash2_dyn_conv_v2" },
     .{ .graph = graph_dflash2_dyn_conv_v2_s1_lb4_bf16, .served_base_name = "msv_q4dflash2_dyn_conv_v2" },
     .{ .graph = graph_dflash2_dyn_conv_v2_s1_lb8_bf16, .served_base_name = "msv_q4dflash2_dyn_conv_v2" },
+    .{ .graph = graph_dflash2_dyn_conv_v2_s0_ragged_bf16, .served_base_name = "msv_q4dflash2_dyn_conv_v2" },
     .{ .graph = graph_dflash2_kv_norm_rope_bf16, .served_base_name = "msv_q4dflash2_kv_norm_rope" },
     .{ .graph = graph_dflash2_kv_norm_rope_ring_bf16 },
     .{ .graph = graph_dflash2_qkv_norm_rope_bf16, .served_base_name = "msv_q4dflash2_qkv_norm_rope" },
+    .{ .graph = graph_dflash2_qkv_norm_rope_ragged_bf16, .served_base_name = "msv_q4dflash2_qkv_norm_rope" },
     .{ .graph = graph_dflash2_swiglu_bf16, .served_base_name = "msv_q4dflash2_swiglu" },
     .{ .graph = graph_dflash2_attn_part_bf16, .served_base_name = "msv_q4dflash2_attn_part" },
+    .{ .graph = graph_dflash2_attn_part_pool_bf16, .served_base_name = "msv_q4dflash2_attn_part" },
     .{ .graph = graph_dflash2_attn_merge_bf16, .served_base_name = "msv_q4dflash2_attn_merge" },
     .{ .graph = graph_dflash2_edges_probs_bf16, .served_base_name = "msv_q4dflash2_edges_probs" },
+    .{ .graph = graph_dflash2_edges_probs_batch_bf16, .served_base_name = "msv_q4dflash2_edges_probs" },
     .{ .graph = graph_dflash2_scatter_probs_f32, .served_base_name = "msv_q4dflash2_scatter_probs" },
     .{ .graph = graph_dflash2_sampled_select_bf16, .served_base_name = "msv_q4dflash2_sampled_select" },
     .{ .graph = graph_dflash2_overlap_verdict_i32, .served_base_name = "msv_q4dflash2_overlap_verdict" },
