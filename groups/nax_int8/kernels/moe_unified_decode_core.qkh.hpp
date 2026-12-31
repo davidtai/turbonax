@@ -668,7 +668,7 @@ struct MoeHint4G16Decoder {
 
         if (LevelsT::kMs8Bit && no_prefetch) {
             // Non-prefetch `g0 += 4` loop for `s16d16` (`M = 1..16`, `c2` and `c4`), exact 0-ULP order.
-            // `MoeUnifiedDecodeS1Core` owns the choice (`kS1PrefetchOneRow`).
+            // `MoeUnifiedDecodeS1Core` owns the choice (`kS1Prefetch`).
             float acc_g = 0.0f;
             float acc_u = 0.0f;
             for (uint g0 = 0u; g0 < nb; g0 += 4u) {
@@ -900,13 +900,13 @@ struct MoeHint4G16Decoder {
 };
 
 // The generator declares each hook as a struct of its own, and Metal has no derived structs: a thin struct names the loop.
-// `S1_PREFETCH_ONE_ROW`: S1 at `M = 1` prefetches the next block of weights. `M = 2..16` never does (HINT4L always does).
-#define QS_DEFINE_HINT4_DECODER(NAME, LEVELS, S1_PREFETCH_ONE_ROW) \
+// `S1_PREFETCH`: S1 prefetches the next weight block across `M = 1..16` (HINT4L and HINT8-E4).
+#define QS_DEFINE_HINT4_DECODER(NAME, LEVELS, S1_PREFETCH) \
 struct NAME { \
     typedef MoeHint4G16Decoder<LEVELS> Impl; \
     typedef LEVELS Levels; \
-    static_assert(!(S1_PREFETCH_ONE_ROW) || LEVELS::kBits == 4u, "only the 4-bit formats have an S1 loop with prefetch"); \
-    QS_STATIC_CONSTEXPR bool kS1PrefetchOneRow = S1_PREFETCH_ONE_ROW; \
+    static_assert(!(S1_PREFETCH) || LEVELS::kBits == 4u, "only the 4-bit formats have an S1 loop with prefetch"); \
+    QS_STATIC_CONSTEXPR bool kS1Prefetch = S1_PREFETCH; \
     QS_STATIC_CONSTEXPR qs_u32 kPack = Impl::kPack; \
     QS_STATIC_CONSTEXPR QsReductionOrder kReductionOrder = Impl::kReductionOrder; \
     QS_STATIC_CONSTEXPR bool kFuseMidFwht = false; \
@@ -1853,7 +1853,7 @@ struct MoeUnifiedDecodeS1Core {
                         return;
                     }
                     float g_val = 0.0f, u_val = 0.0f;
-                    const bool no_prefetch = !RoutedDecoder::kS1PrefetchOneRow || is_s16_c4;
+                    const bool no_prefetch = !RoutedDecoder::kS1Prefetch;
                     RoutedDecoder::Impl::s1_gate_up_1tok(b, exp_id, col, inter, k_dim, x_row, lut_tg, lane, g_val, u_val, no_prefetch);
                     if (lane == 0u) {
                         sw_out[dst_row_off + size_t(col)] = ::qs_moeu_detail::CommonMath::swiglu_f32_hint(g_val, u_val);
