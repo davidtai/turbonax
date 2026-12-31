@@ -27,10 +27,10 @@
         },
         // Pinned Quicksilver runtime, op_contract (CBC + alignment checks #2017), quickgroup_fusion
         // DAG compiler, quickgroup-catalog (#1905), single-owner `qs_nonfinite.h` / `qs_nonfinite_lint`
-        // (#1749), Batches 28-89 (1c672fc5; re-pinned to batch 89 merge commit before merge).
+        // (#1749), Batches 28-89 + quickbatch ABI 6 (#2324 e8687606; re-pinned to merge commit before merge).
         .quicksilver = .{
-            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#1c672fc57851c83fa716fa68e675698a022be8cc",
-            .hash = "quicksilver-0.1.0-v3PSMwDxTwNzAftte4SOMsX-IXlvsk2FJhWbDbmyD01V",
+            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#e8687606a810d6003c272e2125b54e4c2d5cf5b1",
+            .hash = "quicksilver-0.1.0-v3PSMwAxUAMHuoLa241TOq_QHQ7a2EmRard3S_2H6QYX",
         },
     },
 }
