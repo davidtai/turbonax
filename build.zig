@@ -2649,6 +2649,37 @@ pub fn build(b: *std.Build) void {
     run_qsa_requests_score_parity.has_side_effects = true;
     gpu_qsa_requests_score_parity_step.dependOn(&run_qsa_requests_score_parity.step);
 
+    const moe_groups_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_moe_groups_speed.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_dense_int8", .module = dense_int8_mod },
+            .{ .name = "turbonax_quant", .module = quant_mod },
+            .{ .name = "microbench_core", .module = mb_core_mod },
+        },
+    });
+    const moe_groups_parity_test = addStrictTest(b, .{
+        .name = "turbonax-moe-groups-parity",
+        .root_module = moe_groups_mod,
+        .filters = &.{"gpu-moe-groups-parity:"},
+    });
+    const moe_groups_paired_test = addStrictTest(b, .{
+        .name = "turbonax-moe-groups-paired",
+        .root_module = moe_groups_mod,
+        .filters = &.{"gpu-moe-groups-paired:"},
+    });
+    const gpu_moe_groups_compile_step = b.step("gpu-moe-groups-compile", "Compile the parity test and PairedGate of HINT4L RegDirect for steps with many rows without touching the GPU");
+    gpu_moe_groups_compile_step.dependOn(&b.addInstallArtifact(moe_groups_parity_test, .{}).step);
+    gpu_moe_groups_compile_step.dependOn(&b.addInstallArtifact(moe_groups_paired_test, .{}).step);
+    const gpu_moe_groups_parity_step = b.step("gpu-moe-groups-parity", "Check that a row has the same bits with HINT4L RegDirect beside any other rows");
+    const run_moe_groups_parity = b.addRunArtifact(moe_groups_parity_test);
+    run_moe_groups_parity.has_side_effects = true;
+    gpu_moe_groups_parity_step.dependOn(&run_moe_groups_parity.step);
+
     // Unified QSA (Epic qwen4#208 Slice 3b: MergeGate + GateEpi + DenseVerifyCoop + PoolKWithTail + DirectKvPrep) 0-ULP Parity Gate
     const qsa_unified_parity_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_qsa_unified_parity_gate.zig"),
