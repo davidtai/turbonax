@@ -2649,6 +2649,28 @@ pub fn build(b: *std.Build) void {
     run_qsa_requests_score_parity.has_side_effects = true;
     gpu_qsa_requests_score_parity_step.dependOn(&run_qsa_requests_score_parity.step);
 
+    const qsa_requests_attention_parity_test = addStrictTest(b, .{
+        .name = "turbonax-qsa-requests-attention-parity",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_qsa_requests_attention_parity.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "quickmlx", .module = qmlx_mod },
+                .{ .name = "turbonax_qsa", .module = qsa_mod },
+                .{ .name = "microbench_core", .module = mb_core_mod },
+            },
+        }),
+        .filters = &.{"gpu-qsa-requests-attention-parity:"},
+    });
+    const gpu_qsa_requests_attention_compile_step = b.step("gpu-qsa-requests-attention-compile", "Compile the QSA attention parity test for many requests without touching the GPU");
+    gpu_qsa_requests_attention_compile_step.dependOn(&b.addInstallArtifact(qsa_requests_attention_parity_test, .{}).step);
+    const gpu_qsa_requests_attention_parity_step = b.step("gpu-qsa-requests-attention-parity", "Run QSA attention for many requests against single requests, bit for bit");
+    const run_qsa_requests_attention_parity = b.addRunArtifact(qsa_requests_attention_parity_test);
+    run_qsa_requests_attention_parity.has_side_effects = true;
+    gpu_qsa_requests_attention_parity_step.dependOn(&run_qsa_requests_attention_parity.step);
+
     // Unified QSA (Epic qwen4#208 Slice 3b: MergeGate + GateEpi + DenseVerifyCoop + PoolKWithTail + DirectKvPrep) 0-ULP Parity Gate
     const qsa_unified_parity_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_qsa_unified_parity_gate.zig"),

@@ -66,6 +66,18 @@ The core calls hook helpers on `Bindings` and the loader constants (`kGqa`, `kCh
 - Chips: Metal 4.0 (`__METAL_VERSION__ >= 400`). The dispatch refuses non-Metal devices and a PSO with SIMD width != 32 or fewer than 256 threads per threadgroup.
 - Zig dispatch: `encodeDecodeParts`, `encodeDecodeMerge`, `QsaDecodeSplitPlan.init(kv_len, kb, ratio)` in `groups/qsa/src/decode.zig`. The plan accepts only `kb = 512`, `ratio = 4`, `kv_len >= 2048` and `ns` in {64, 65}; each encoder re-derives the plan and refuses a forged one.
 
+## Many requests
+
+`qsa_decode_parts_requests_bf16` attends the rows of many requests in one launch. It runs `QsaDecodePartsCore` with the loads of `QsaDecodeKvBf16TreeLoader`; `QsaDecodeKvBf16RequestsLoader` only tells the core to read the values of each request from the [request table](../../common/kernels/request_table.md). The launch form comes from v1's pooled attention (`QSA_KERNEL 40`, one threadgroup per split, KV head and row).
+
+- Grid: `(65, 2, m_tot)`. Threadgroup: `(256, 1, 1)`. `m_tot` counts the rows of all requests.
+- `k` and `v` are pools `[places, 2, kv_cap, 256]`. `nk` and `nv` are the K and V of the step, `[1, 2, m_tot, 256]`: a request reads only its own rows.
+- `ancb` has one mask per row. Bit `j` is row `j` of the same request. A chain is a tree in which every row sees all rows before it, so there is no other mode.
+- A request with `pos` tokens and `extra_blocks` new blocks reads blocks below `pos / 4 + extra_blocks`.
+- `pacc` is `[m_tot, 16, 65, 256]`, about 1 MiB per row. `encodeDecodeMergeGateWithPso` with `many_requests = true` merges all rows in one launch.
+- Every row has the bits that its request has alone.
+- Zig dispatch: `encodeAttentionRequestsWithPso` in `groups/qsa/src/many_requests.zig`. Limits per request: those of `QsaDecodeTreeSplitPlan`, so 1 to 8 rows and at least 512 blocks.
+
 ## Exactness
 
 - Math mode: `mlx_safe` (served rows `tnx_qsa_decode_parts`, `tnx_qsa_decode_merge`).
@@ -77,6 +89,7 @@ The core calls hook helpers on `Bindings` and the loader constants (`kGqa`, `kCh
 
 - `qsa/decode: single-owner QsaDecodeSplitPlan ties parts and merge NS=64/65 (A2)` in `groups/qsa/src/decode.zig`.
 - `tests/qsa_served_gate.zig` families `qsa_decode_parts` and `qsa_decode_merge` (`runQsaRow`, `runQsaSyntheticAndOracleTests` and mutants M8 and M9 in `runQsaKernelMutantTests`): 0-ULP against the verbatim kernels, guarded buffers, f64 oracle for NS 64 and 65. They run from `gpu-parity: served-dispatch PR1 per-row bit-exact (distinct sentinels + guard) + derived f64 oracle` and `gpu-abba: served-dispatch PR1 per-row bit-exact + count-weighted A/B/B/A` in `tests/gpu_served_dispatch_gate.zig`.
+- Many requests: `gpu-qsa-requests-attention-parity` in `tests/gpu_qsa_requests_attention_parity.zig`, against `encodeDecodePartsTree` for one request at a time, with seven broken kernels.
 - Zero-overhead proofs 13 (`qsa_decode_parts_gqa8_ch32_bf16`) and 14 (`qsa_decode_merge_ns65_bf16`) in `tools/turbonax_air_check.zig`.
 
 ## Limits

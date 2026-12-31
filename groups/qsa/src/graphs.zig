@@ -1347,6 +1347,42 @@ pub const node_qsa_decode_kv_bf16_tree_loader: tree.KernelNode = tree.KernelNode
     null,
 );
 
+/// Many requests in one launch (`many_requests.zig`).
+pub const node_qsa_decode_kv_bf16_requests_loader: tree.KernelNode = tree.KernelNode.init(
+    "qsa_decode_kv_bf16_requests_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufRo("q", VT_BF16),
+            bufRo("k", VT_BF16),
+            bufRo("v", VT_BF16),
+            bufRo("nk", VT_BF16),
+            bufRo("nv", VT_BF16),
+            bufRo("blocks", VT_I32),
+            bufRo("ancb", VT_U32),
+            bufRo("requests", VT_U32),
+            bufRo("extra_blocks", VT_U32),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "QsaDecodeKvBf16RequestsLoader",
+        .cpp_header = "qsa/qsa_decode_core.qkh.hpp",
+    },
+    makeRef("qsa_decode_kv_bf16_requests_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
 pub const node_qsa_decode_partial_store: tree.KernelNode = tree.KernelNode.init(
     "qsa_decode_partial_store",
     .{
@@ -1525,6 +1561,64 @@ pub const graph_qsa_decode_parts_tree_gqa8_ch32_bf16: tree.Graph = .{
             makeRef("qsa_decode_parts_core"),
             METAL_ONLY_BACKEND,
             .{ .in = &node_qsa_decode_kv_bf16_tree_loader, .store = &node_qsa_decode_partial_store },
+            MAP_SLOTS_QSA,
+        ),
+    },
+};
+
+pub const graph_qsa_decode_parts_requests_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qsa_decode_parts_requests_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_QSA,
+                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "ratio", .spec = .scalar_u32, .required = true },
+                    .{ .name = "n_requests", .spec = .scalar_u32, .required = true },
+                    .{ .name = "kb", .spec = .scalar_u32, .required = true },
+                    .{ .name = "scale", .spec = .scalar_f32, .required = true },
+                    .{ .name = "ns", .spec = .scalar_u32, .required = true },
+                    .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+                    .{ .name = "hq", .spec = .scalar_u32, .required = true },
+                    .{ .name = "bl_s1", .spec = .scalar_u32, .required = true },
+                    .{ .name = "bl_s2", .spec = .scalar_u32, .required = true },
+                    .{ .name = "q_s1", .spec = .scalar_u32, .required = true },
+                    .{ .name = "q_s2", .spec = .scalar_u32, .required = true },
+                    .{ .name = "q_s3", .spec = .scalar_u32, .required = true },
+                    .{ .name = "k_s0", .spec = .scalar_u32, .required = true },
+                    .{ .name = "k_s1", .spec = .scalar_u32, .required = true },
+                    .{ .name = "k_s2", .spec = .scalar_u32, .required = true },
+                    .{ .name = "k_s3", .spec = .scalar_u32, .required = true },
+                    .{ .name = "v_s0", .spec = .scalar_u32, .required = true },
+                    .{ .name = "v_s1", .spec = .scalar_u32, .required = true },
+                    .{ .name = "v_s2", .spec = .scalar_u32, .required = true },
+                    .{ .name = "v_s3", .spec = .scalar_u32, .required = true },
+                    .{ .name = "nk_s1", .spec = .scalar_u32, .required = true },
+                    .{ .name = "nk_s2", .spec = .scalar_u32, .required = true },
+                    .{ .name = "nk_s3", .spec = .scalar_u32, .required = true },
+                    .{ .name = "nv_s1", .spec = .scalar_u32, .required = true },
+                    .{ .name = "nv_s2", .spec = .scalar_u32, .required = true },
+                    .{ .name = "nv_s3", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = HEAD_DIM,
+                .cpp_symbol = "QsaDecodePartsCore",
+                .cpp_header = "qsa/qsa_decode_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            0,
+            makeRef("qsa_decode_parts_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_qsa_decode_kv_bf16_requests_loader, .store = &node_qsa_decode_partial_store },
             MAP_SLOTS_QSA,
         ),
     },
@@ -2535,6 +2629,7 @@ const SERVED_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qsa_score_decode_extra_bf16, .served_base_name = "tnx_qsa_score_decode_extra" },
     .{ .graph = graph_qsa_score_decode_requests_bf16, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_qsa_select_packed_requests_f32, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_decode_parts_requests_bf16, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_qsa_small_s_merge_bf16, .served_base_name = "tnx_qsa_small_s_merge" },
     .{ .graph = graph_qsa_tree_dec_solo_multiq_w2_bf16, .served_base_name = "tnx_qsa_tree_dec_solo_multiq" },
     .{ .graph = graph_qsa_tree_dec_solo_multiq_w3_bf16, .served_base_name = "tnx_qsa_tree_dec_solo_multiq" },
@@ -2604,6 +2699,7 @@ pub const ScoreDecodeParams = params.HostParamsType(graph_qsa_score_decode_bf16.
 pub const ScoreDecodeExtraParams = params.HostParamsType(graph_qsa_score_decode_extra_bf16.single);
 pub const ScoreDecodeRequestsParams = params.HostParamsType(graph_qsa_score_decode_requests_bf16.single);
 pub const SelectPackedRequestsParams = params.HostParamsType(graph_qsa_select_packed_requests_f32.single);
+pub const DecodePartsRequestsParams = params.HostParamsType(graph_qsa_decode_parts_requests_bf16.single);
 pub const SmallSMergeParams = params.HostParamsType(graph_qsa_small_s_merge_bf16.single);
 pub const TreeDecSoloMultiqParams = params.HostParamsType(graph_qsa_tree_dec_solo_multiq_w2_bf16.single);
 
@@ -2637,6 +2733,7 @@ comptime {
         .{ .g = graph_qsa_score_decode_extra_bf16, .sz = @sizeOf(ScoreDecodeExtraParams) },
         .{ .g = graph_qsa_score_decode_requests_bf16, .sz = @sizeOf(ScoreDecodeRequestsParams) },
         .{ .g = graph_qsa_select_packed_requests_f32, .sz = @sizeOf(SelectPackedRequestsParams) },
+        .{ .g = graph_qsa_decode_parts_requests_bf16, .sz = @sizeOf(DecodePartsRequestsParams) },
         .{ .g = graph_qsa_small_s_merge_bf16, .sz = @sizeOf(SmallSMergeParams) },
         .{ .g = graph_qsa_tree_dec_solo_multiq_w2_bf16, .sz = @sizeOf(TreeDecSoloMultiqParams) },
         .{ .g = graph_qsa_tree_dec_solo_multiq_w3_bf16, .sz = @sizeOf(TreeDecSoloMultiqParams) },
