@@ -523,7 +523,8 @@ fn validatedScoreSelect(spec: ScoreSelectRequestsSpec) DispatchError!op_contract
 }
 
 /// Scores the pooled blocks and the new blocks of every request. Columns of `scores` past the blocks of a request keep
-/// their old values.
+/// their old values. The caller puts a buffer barrier after the launches of the same encoder that write `q`, `k_raw`,
+/// `idx_pool` or `raw_tail`.
 pub fn encodeScoreRequestsWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: ScoreSelectRequestsSpec) DispatchError!void {
     const v = try validatedScoreSelect(spec);
     const d = v.dims;

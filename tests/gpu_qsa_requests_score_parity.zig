@@ -147,6 +147,7 @@ const ScoreCase = struct {
         @memset(spec.gids.hostSlice(i32).?, 0);
         @memset(case.want_scores.hostSlice(u32).?, UNTOUCHED);
 
+        _ = try qsa.prewarmSelectPackedFc(ctx.dev, &ctx.pipelines, .f32_t512_k512_d11, 4);
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         const row_scores = s.max_rows * @as(usize, nb_max);
