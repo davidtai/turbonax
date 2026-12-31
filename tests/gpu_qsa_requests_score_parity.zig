@@ -300,8 +300,8 @@ const ScoreCase = struct {
     fn run(self: ScoreCase, ctx: *qs.Context, psos: requests_mod.ScoreSelectRequestsPsos) ![2]usize {
         @memset(self.spec.scores.hostSlice(u32).?, UNTOUCHED);
         @memset(self.spec.ids.hostSlice(i32).?, -1);
-        // An entry that the first stage of the split leaves out counts as empty.
-        if (self.spec.local_ids) |t| @memset(t.hostSlice(i32).?, std.math.maxInt(i32));
+        // A server reuses this scratch: an entry that the first stage of the split leaves out must show up as block 0.
+        if (self.spec.local_ids) |t| @memset(t.hostSlice(i32).?, 0);
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try requests_mod.encodeScoreRequestsWithPso(&enc, psos.score, self.spec);
