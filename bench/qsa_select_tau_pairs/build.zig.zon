@@ -1,0 +1,15 @@
+.{
+    .name = .qsa_select_tau_pairs,
+    .version = "0.1.0",
+    .fingerprint = 0x8ae268a14dc160c8,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{ "build.zig", "build.zig.zon", "gate.zig" },
+    .dependencies = .{
+        .turbonax = .{ .path = "../.." },
+        .turbonax_main = .{ .path = "../../../turbonax-main" },
+        .quicksilver = .{
+            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#853bd91948bd437088ba882ce93002214ca51928",
+            .hash = "quicksilver-0.1.0-v3PSM4KISQMZB24xbIALBBAAt6MnRkM1KoYwR0w8dIJP",
+        },
+    },
+}
