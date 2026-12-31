@@ -1710,10 +1710,8 @@ struct HcL1UnifiedCore {
 //   - `HcL2UnifiedCore`   (`MaxRows = 8, Nsg = 8`): M = 1..8, TG = 256, grid = (128, 1, 1),
 //     SMEM = 4096 B (HINT) or 4736 B (oQ4e Q8-G64, grid = (1, 256, M), M = 1..16).
 //     Compiles to 100% byte-for-byte identical normalized AIR against base `f1d35b94`.
-//   - `HcL2Unified16Core` (`MaxRows = 16, Nsg = 4`): HINT M = 9..16, TG = 128, grid = (256, 1, 1)
-//     (3.20 waves on 80c M5 Ultra), SMEM = 4096 B (2-half `act_tg[8 * 256]`). Reads 2.032 MiB
-//     `up_q` + `up_s` ONCE into registers across rows 0..7 and 8..k_rows-1, keeping live acc
-//     registers identical to M=8 (0 allocas, occupancy >= M=8, 0-ULP identical to M=1).
+//   - `HcL2Unified16Core` (`MaxRows = 16, Nsg = 4`): not served, slower than two launches at 16 rows, see #384.
+//     HINT M = 9..16, TG = 128, grid = (256, 1, 1) (3.20 waves on 80c M5 Ultra), SMEM = 4096 B.
 
 template <uint MaxRows, uint Nsg>
 struct HcL2UnifiedCoreImpl {

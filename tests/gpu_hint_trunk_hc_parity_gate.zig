@@ -572,8 +572,11 @@ test "hint trunk hc parity: L2 all 6 HINT4/5/6v2 pipelines zero-JHS 0-ULP vs JHS
             });
             enc.end();
             _ = try cb.commitAndWait();
-            try std.testing.expectEqual([3]u32{ 256, 1, 1 }, r_nat.grid);
-            try std.testing.expectEqual([3]u32{ 128, 1, 1 }, r_nat.tg);
+            const max_k = hc.hc_unified.l2MaxKernelRows(quant);
+            const last_slice_m: u32 = if (m_nat <= max_k) m_nat else ((m_nat - 1) % hc.hc_unified.MAX_KERNEL_M_ROWS) + 1;
+            const pol = try hc.hc_unified.l2Policy(quant, last_slice_m);
+            try std.testing.expectEqual(pol.grid, r_nat.grid);
+            try std.testing.expectEqual(pol.tg, r_nat.tg);
             try std.testing.expectEqualSlices(u8, mix_m1_all[0 .. m_u * HIDDEN * 2], b_mix_got.bytes().?[0 .. m_u * HIDDEN * 2]);
             try std.testing.expectEqualSlices(u8, inj_m1_all[0 .. m_u * HC_N * 2], b_inj_got.bytes().?[0 .. m_u * HC_N * 2]);
         }
