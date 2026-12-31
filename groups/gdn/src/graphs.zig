@@ -1173,6 +1173,7 @@ pub const graph_gdn_oq4e_decode_step_s16_f32 = makeOq4eStepGraph("gdn_oq4e_decod
 pub const Oq4eDecodeStepParams = params.HostParamsType(graph_gdn_oq4e_decode_step_s1_f32.single);
 
 pub const unified = @import("unified_graphs.zig");
+pub const pool = @import("pool_graphs.zig");
 
 const LEGACY_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_gdn_decode_replay_bf16 },
@@ -1202,9 +1203,16 @@ const LEGACY_GRAPHS = [_]GraphEntry{
 };
 
 pub const GRAPHS = LEGACY_GRAPHS ++ blk: {
-    var ext: [unified.GRAPHS.len]GraphEntry = undefined;
+    var ext: [unified.GRAPHS.len + pool.GRAPHS.len]GraphEntry = undefined;
     for (unified.GRAPHS, 0..) |e, i| {
         ext[i] = .{
+            .graph = e.graph,
+            .served_pipeline_prefix = e.served_pipeline_prefix,
+            .unserved_math_mode = e.unserved_math_mode,
+        };
+    }
+    for (pool.GRAPHS, 0..) |e, i| {
+        ext[unified.GRAPHS.len + i] = .{
             .graph = e.graph,
             .served_pipeline_prefix = e.served_pipeline_prefix,
             .unserved_math_mode = e.unserved_math_mode,
@@ -1251,6 +1259,12 @@ comptime {
             @sizeOf(unified.StepSplit4VerParams)
         else if (std.mem.eql(u8, rid, "gdn_decode_1disp_tl1_fwht256_rot_bf16"))
             @sizeOf(unified.Decode1DispTl1Params)
+        else if (std.mem.startsWith(u8, rid, "gdn_decode_replay_pool_"))
+            @sizeOf(pool.DecodeReplayPoolParams)
+        else if (std.mem.eql(u8, rid, "gdn_decode_1disp_tl1_pool_fwht256_rot_bf16"))
+            @sizeOf(pool.Decode1DispPoolRotParams)
+        else if (std.mem.eql(u8, rid, "gdn_decode_1disp_tl1_pool_fwht256_quant_bf16"))
+            @sizeOf(pool.Decode1DispPoolQuantParams)
         else
             @sizeOf(u32);
         if (abi.params_size != expected_size) {
