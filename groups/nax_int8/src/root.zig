@@ -343,7 +343,7 @@ test "nax_int8: HINTv2 s16d16 exact spec hex literals, safe math mode, format fa
         };
         try std.testing.expectEqual(expected_unified, unified_count);
 
-        // 2D trunk decode bundles: 24 GEMV + 5 Q2 LM-head per served trunk width (HINT2/HINT3 have none).
+        // 2D trunk decode bundles: 28 GEMV + 5 Q2 LM-head per served trunk width (HINT2/HINT3 have none).
         const served_trunk = hintFormatFacts(tc.fmt).served_trunk_decode;
         var gemv_count: usize = 0;
         for (allServedHintGemvBundles()) |b| {
@@ -361,7 +361,7 @@ test "nax_int8: HINTv2 s16d16 exact spec hex literals, safe math mode, format fa
                 try checkBundle(b, tc.hook_tag, tc.param_spec, tc.kscale, tc.kshift);
             }
         }
-        try std.testing.expectEqual(@as(usize, if (served_trunk) 24 else 0), gemv_count);
+        try std.testing.expectEqual(@as(usize, if (served_trunk) 28 else 0), gemv_count);
 
         var q2_count: usize = 0;
         for (allServedHintV2Q2Bundles()) |b| {

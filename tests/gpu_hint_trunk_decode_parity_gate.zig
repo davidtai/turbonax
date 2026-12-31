@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! GPU 0-ULP Parity, Exhaustive `#301` Level Pin, Signed-Zero, Order-Sensitive Cancelling-Sum,
 //! Prewarm (`rt_jit == 0`), and Live-Mutant Gate for 2D Trunk HINT4v2 / HINT5v2 / HINT6v2 Decode:
-//!   1. `NaxInt8GemvCore` (`M = 1..12` BF16 + `lm_head` `fast1`/`nsg4` BF16 & F32, FC & runtime)
+//!   1. `NaxInt8GemvCore` (`M = 1..16` BF16 + `lm_head` `fast1`/`nsg4` BF16 & F32, FC & runtime)
 //!   2. Q2-G64 LM-Head (`Hint8ToQ2G64Core` quantizer + `Q2Top32RerankBlkCore` LSE/NoLSE F16/BF16 + non-finite)
 //!   3. `MoeUnifiedDecodeS1/S1Router/S2` + Verify (`M = 1..16`) `SharedDecoder` on the served
 //!      `(H4, H6)` (`HINT6-E4-P4`) and `(H3, H5)` (`HINT5-E3-P4`) pairs.
@@ -398,16 +398,16 @@ test "hint trunk decode parity: NaxInt8GemvCore exhaustive (sel, code) level pin
 }
 
 // =============================================================================
-// 3. NaxInt8GemvCore: 0-ULP vs HINT8 across M=1..12 BF16, LM-Head fast1/nsg4,
+// 3. NaxInt8GemvCore: 0-ULP vs HINT8 and vs single rows across M=1..16 BF16, LM-Head fast1/nsg4,
 //    FC Prewarm (`rt_jit == 0`), and `±2^20` Order-Sensitive Cancelling Sum
 // =============================================================================
 
-test "hint trunk decode parity: NaxInt8GemvCore 0-ULP vs HINT8 (M=1..12 BF16, LM-head BF16/F32, FC rt_jit==0, 2^20 cancel)" {
+test "hint trunk decode parity: NaxInt8GemvCore 0-ULP vs HINT8 (M=1..16 BF16, LM-head BF16/F32, FC rt_jit==0, 2^20 cancel)" {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
 
-    // Part A: Medium-N (`N=384, K=2048` + tail `N=259, K=512` + `N=128, K=4096`) across ALL M=1..12 BF16 + FC prewarm.
+    // Part A: Medium-N (`N=384, K=2048` + tail `N=259, K=512` + `N=128, K=4096`) across ALL M=1..16 BF16 + FC prewarm.
     {
         var arena = try ctx.createArena(64 * 1024 * 1024);
         defer arena.deinit();
@@ -426,21 +426,38 @@ test "hint trunk decode parity: NaxInt8GemvCore 0-ULP vs HINT8 (M=1..12 BF16, LM
                 const ms_c: usize = fmt.msLastDim(sh.k);
                 const nb: usize = sh.k / 256;
 
-                const x_all = try arena.allocTensor(&.{ 12, @intCast(sh.k) }, .bfloat16);
+                const x_all = try arena.allocTensor(&.{ disp.MAX_COMPILED_BM, @intCast(sh.k) }, .bfloat16);
                 const w_q_h = try arena.allocTensor(&.{ @intCast(sh.n), @intCast(row_b) }, .uint8);
                 const w_ms = try arena.allocTensor(&.{ @intCast(sh.n), @intCast(ms_c) }, .uint8);
                 const w_q_i8 = try arena.allocTensor(&.{ @intCast(sh.n), @intCast(sh.k) }, .int8);
                 const w_s = try arena.allocTensor(&.{ @intCast(nb), @intCast(sh.n) }, .float32);
-                const y_ref = try arena.allocTensor(&.{ 12, @intCast(sh.n) }, .bfloat16);
-                const y_got = try arena.allocTensor(&.{ 12, @intCast(sh.n) }, .bfloat16);
-                const y_fc = try arena.allocTensor(&.{ 12, @intCast(sh.n) }, .bfloat16);
+                const y_one = try arena.allocTensor(&.{ disp.MAX_COMPILED_BM, @intCast(sh.n) }, .bfloat16);
+                const y_ref = try arena.allocTensor(&.{ disp.MAX_COMPILED_BM, @intCast(sh.n) }, .bfloat16);
+                const y_got = try arena.allocTensor(&.{ disp.MAX_COMPILED_BM, @intCast(sh.n) }, .bfloat16);
+                const y_fc = try arena.allocTensor(&.{ disp.MAX_COMPILED_BM, @intCast(sh.n) }, .bfloat16);
 
                 const seed = 0x5100_0001 + @as(u64, fi) * 100 + @as(u64, si) * 17;
                 fillBf16(x_all.hostSlice(u16).?, seed, 0.75);
                 oracle.fillAndDecodeRowMajor(fmt, w_q_h.hostSlice(u8).?, w_ms.hostSlice(u8).?, sh.n, sh.k, w_q_i8.hostSlice(i8).?, seed + 1);
                 fillF32Signed(w_s.hostSlice(f32).?, seed + 2, 0.02);
 
-                const m_list: []const u32 = if (si == 0) &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 } else &.{ 1, 4, 8, 12 };
+                // Every row alone: the bits that a row must keep in a launch of any size.
+                {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginCompute();
+                    for (0..disp.MAX_COMPILED_BM) |r| {
+                        _ = try disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{
+                            .x_in = try x_all.sliceDim0(r, 1),
+                            .w_q = w_q_i8,
+                            .w_s = w_s,
+                            .y_out = try y_one.sliceDim0(r, 1),
+                        });
+                    }
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+
+                const m_list: []const u32 = if (si == 0) &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 } else &.{ 1, 4, 8, 12, 13, 16 };
                 for (m_list) |m| {
                     const xm = try x_all.sliceDim0(0, m);
                     const yr = try y_ref.sliceDim0(0, m);
@@ -479,12 +496,13 @@ test "hint trunk decode parity: NaxInt8GemvCore 0-ULP vs HINT8 (M=1..12 BF16, LM
                     _ = try cb.commitAndWait();
 
                     const n_elems: usize = @as(usize, m) * @as(usize, sh.n);
+                    try expectU16BitsEqual(yr.hostSlice(u16).?[0..n_elems], y_one.hostSlice(u16).?[0..n_elems]);
                     try expectU16BitsEqual(yg.hostSlice(u16).?[0..n_elems], yr.hostSlice(u16).?[0..n_elems]);
                     try expectU16BitsEqual(yf.hostSlice(u16).?[0..n_elems], yr.hostSlice(u16).?[0..n_elems]);
                 }
             }
 
-            // Order-sensitive `±2^20` cancelling-sum test (`N=64, K=1024, M in {1, 4}`):
+            // Order-sensitive `±2^20` cancelling-sum test (`N=64, K=1024, M in {1, 4, 12, 13, 16}`):
             // Uniform constant non-zero weights (`w_const >= 16`, `w_s = 1.0`) so `+2^20` at `lk=0`
             // and `-2^20` at `lk=1` cancel exactly to `0` on the first `simd_shuffle_xor(off=1)` step,
             // preserving the `+1/64` residual at `lk=2` (which would be swallowed if reduction order differed).
@@ -493,16 +511,16 @@ test "hint trunk decode parity: NaxInt8GemvCore 0-ULP vs HINT8 (M=1..12 BF16, LM
             const ck: u32 = 1024;
             const row_b: usize = fmt.weightBytesPerRow(ck);
             const ms_c: usize = fmt.msLastDim(ck);
-            const x_c = try arena.allocTensor(&.{ 4, @intCast(ck) }, .bfloat16);
+            const x_c = try arena.allocTensor(&.{ disp.MAX_COMPILED_BM, @intCast(ck) }, .bfloat16);
             const wq_h = try arena.allocTensor(&.{ @intCast(cn), @intCast(row_b) }, .uint8);
             const ms_h = try arena.allocTensor(&.{ @intCast(cn), @intCast(ms_c) }, .uint8);
             const wq_i8 = try arena.allocTensor(&.{ @intCast(cn), @intCast(ck) }, .int8);
             const ws_c = try arena.allocTensor(&.{ @intCast(ck / 256), @intCast(cn) }, .float32);
-            const yr_c = try arena.allocTensor(&.{ 4, @intCast(cn) }, .bfloat16);
-            const yg_c = try arena.allocTensor(&.{ 4, @intCast(cn) }, .bfloat16);
+            const yr_c = try arena.allocTensor(&.{ disp.MAX_COMPILED_BM, @intCast(cn) }, .bfloat16);
+            const yg_c = try arena.allocTensor(&.{ disp.MAX_COMPILED_BM, @intCast(cn) }, .bfloat16);
 
             const x_sl = x_c.hostSlice(u16).?;
-            for (0..4) |r| {
+            for (0..disp.MAX_COMPILED_BM) |r| {
                 for (0..ck) |k| {
                     const j = k % 256;
                     const v: f32 = if (j == 0)
@@ -519,7 +537,7 @@ test "hint trunk decode parity: NaxInt8GemvCore 0-ULP vs HINT8 (M=1..12 BF16, LM
             const w_const = oracle.fillUniformNonZeroRowMajor(fmt, wq_h.hostSlice(u8).?, ms_h.hostSlice(u8).?, cn, ck, wq_i8.hostSlice(i8).?);
             for (ws_c.hostSlice(f32).?) |*v| v.* = 1.0;
 
-            for ([_]u32{ 1, 4 }) |m| {
+            for ([_]u32{ 1, 4, 12, 13, 16 }) |m| {
                 const xm = try x_c.sliceDim0(0, m);
                 const yr = try yr_c.sliceDim0(0, m);
                 const yg = try yg_c.sliceDim0(0, m);
@@ -530,15 +548,17 @@ test "hint trunk decode parity: NaxInt8GemvCore 0-ULP vs HINT8 (M=1..12 BF16, LM
                 enc.end();
                 _ = try cb.commitAndWait();
                 try expectU16BitsEqual(yg.hostSlice(u16).?[0 .. m * cn], yr.hostSlice(u16).?[0 .. m * cn]);
-                // Verify the exact residual survived cancellation (4 blocks * w_const * 1/64).
-                const exp_row0 = f32ToBf16Bits(4.0 * @as(f32, @floatFromInt(w_const)) * 0.015625);
-                try std.testing.expectEqual(exp_row0, yg.hostSlice(u16).?[0]);
+                // Verify in every row that the exact residual survived cancellation (4 blocks * w_const * (r+1)/64).
+                for (0..m) |r| {
+                    const exp_row = f32ToBf16Bits(4.0 * @as(f32, @floatFromInt(w_const)) * 0.015625 * @as(f32, @floatFromInt(r + 1)));
+                    try std.testing.expectEqual(exp_row, yg.hostSlice(u16).?[r * cn]);
+                }
             }
         }
     }
 
     // Part B: Large-N LM-head (`N = 248320, K = 2048`): `fast1` (`M = 1, 4` BF16; `M = 1, 6` F32)
-    // and `nsg4` (`M = 7` BF16; `M = 8` F32) 0-ULP bit-for-bit vs served `encodeGemv`.
+    // and `nsg4` (`M = 7, 9, 12, 13, 16` BF16; `M = 8` F32) 0-ULP bit-for-bit vs served `encodeGemv`.
     {
         const lm_n: u32 = 248320;
         const lm_k: u32 = 2048;
@@ -552,13 +572,13 @@ test "hint trunk decode parity: NaxInt8GemvCore 0-ULP vs HINT8 (M=1..12 BF16, LM
             const row_b: usize = fmt.weightBytesPerRow(lm_k);
             const ms_c: usize = fmt.msLastDim(lm_k);
 
-            const x_all = try arena.allocTensor(&.{ 8, @intCast(lm_k) }, .bfloat16);
+            const x_all = try arena.allocTensor(&.{ disp.MAX_COMPILED_BM, @intCast(lm_k) }, .bfloat16);
             const w_q_h = try arena.allocTensor(&.{ @intCast(lm_n), @intCast(row_b) }, .uint8);
             const w_ms = try arena.allocTensor(&.{ @intCast(lm_n), @intCast(ms_c) }, .uint8);
             const w_q_i8 = try arena.allocTensor(&.{ @intCast(lm_n), @intCast(lm_k) }, .int8);
             const w_s = try arena.allocTensor(&.{ @intCast(nb), @intCast(lm_n) }, .float32);
-            const y_bf_ref = try arena.allocTensor(&.{ 8, @intCast(lm_n) }, .bfloat16);
-            const y_bf_got = try arena.allocTensor(&.{ 8, @intCast(lm_n) }, .bfloat16);
+            const y_bf_ref = try arena.allocTensor(&.{ disp.MAX_COMPILED_BM, @intCast(lm_n) }, .bfloat16);
+            const y_bf_got = try arena.allocTensor(&.{ disp.MAX_COMPILED_BM, @intCast(lm_n) }, .bfloat16);
             const y_f32_ref = try arena.allocTensor(&.{ 8, @intCast(lm_n) }, .float32);
             const y_f32_got = try arena.allocTensor(&.{ 8, @intCast(lm_n) }, .float32);
 
@@ -582,7 +602,7 @@ test "hint trunk decode parity: NaxInt8GemvCore 0-ULP vs HINT8 (M=1..12 BF16, LM
             }
             fillF32Signed(w_s.hostSlice(f32).?, seed + 2, 0.015);
 
-            for ([_]u32{ 1, 4, 7 }) |m| {
+            for ([_]u32{ 1, 4, 7, 9, 12, 13, 16 }) |m| {
                 const xm = try x_all.sliceDim0(0, m);
                 const yr = try y_bf_ref.sliceDim0(0, m);
                 const yg = try y_bf_got.sliceDim0(0, m);

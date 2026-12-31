@@ -3,7 +3,7 @@
 //
 // Zero threadgroup memory (`smem_bytes() == 0`), zero barriers.
 //   - `BM in {1..4}`: scalar SSA accumulators (strictly 0 AIR stack allocas).
-//   - `BM in {5..12}`: 1 `[BM x float]` AIR alloca with `#pragma clang loop unroll(full)` matching
+//   - `BM in {5..16}`: 1 `[BM x float]` AIR alloca with `#pragma clang loop unroll(full)` matching
 //     verbatim v1 so the AGX backend unrolls and promotes `acc[BM]` without mid-end LICM hoisting
 //     `BM - 1` 64-bit row pointers across the K loop.
 // Exact 0-ULP equivalence with verbatim `src/w8a8/hint8_gemv.metal`:
@@ -11,7 +11,7 @@
 //     (`GEMV_NSG=4, GEMV_RPT=2, GEMV_PAIR=0, GEMV_SMEM_X=0`, `BN=16`, scalar SSA accumulators = 0 allocas).
 //   - `Tile::RPT == 1, Tile::PAIR == true`  (`BM=1`): matches `tnx_hint8_gemv_blk_fast3` (`GEMV_PAIR=1`,
 //     2-block lookahead `w4_c0/w4_c1` prefetching `w4_n0/w4_n1`, `BN=8`).
-//   - `Tile::RPT == 1, Tile::PAIR == false` (`BM in {2..12}`): matches `tnx_hint8_gemv_blk_nsg4`
+//   - `Tile::RPT == 1, Tile::PAIR == false` (`BM in {2..16}`): matches `tnx_hint8_gemv_blk_nsg4`
 //     (`GEMV_NSG=4, GEMV_RPT=1, GEMV_PAIR=0, GEMV_SMEM_X=0`, `BN=8`).
 //
 // Swappable KGDAG slots (zero direct buffer accesses in core):
@@ -345,7 +345,7 @@ struct NaxInt8GemvCore {
 
         QS_STATIC_ASSERT(NSG == 4u, "NaxInt8GemvCore requires NSG == 4");
         QS_STATIC_ASSERT(RPT == 1u || RPT == 2u, "NaxInt8GemvCore requires RPT in {1, 2}");
-        QS_STATIC_ASSERT(BM >= 1u && BM <= 12u, "NaxInt8GemvCore requires BM in 1..12");
+        QS_STATIC_ASSERT(BM >= 1u && BM <= 16u, "NaxInt8GemvCore requires BM in 1..16");
         QS_STATIC_ASSERT(!PAIR || (BM == 1u && RPT == 1u), "NaxInt8GemvCore PAIR path requires BM == 1 and RPT == 1");
         QS_STATIC_ASSERT(RPT == 1u || BM <= 6u, "NaxInt8GemvCore RPT == 2 path requires BM in 1..6");
         QS_STATIC_ASSERT(FG == 256u, "NaxInt8GemvCore requires FG == 256");
@@ -587,7 +587,7 @@ struct NaxInt8GemvCore {
                 accum_all(k, w0, w1, w2, w3, w_scale);
             }
         } else {
-            // Exact `tnx_hint8_gemv_blk_nsg4` loop layout for BM in 5..12. Emits 1 `[BM x float]`
+            // Exact `tnx_hint8_gemv_blk_nsg4` loop layout for BM in 5..16. Emits 1 `[BM x float]`
             // AIR alloca tagged with `!llvm.loop.unroll.full` so the AGX backend unrolls and
             // promotes `acc[BM]` to registers without mid-end LICM hoisting `BM - 1` 64-bit row
             // pointers across the K loop.

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Composable Fast 8-bit HINT8 Decode GEMV kernel-group DAG graphs (`turbonax-nax-int8`).
 //!
-//! Covers all 12 served `hint8_gemv` BF16 decode/verify rows (`BM in {1..12}`, `B_BLK=256`):
+//! Covers all 16 served `hint8_gemv` BF16 decode/verify rows (`BM in {1..16}`, `B_BLK=256`):
 //! - `nax_int8_gemv_i8_b256f_m1_bf16`: `BM=1, PAIR=true`  (matches `tnx_hint8_gemv_blk_fast3`)
-//! - `nax_int8_gemv_i8_b256f_m{2..12}_bf16`: `BM in {2..12}, PAIR=false` (matches `tnx_hint8_gemv_blk_nsg4`)
+//! - `nax_int8_gemv_i8_b256f_m{2..16}_bf16`: `BM in {2..16}, PAIR=false` (matches `tnx_hint8_gemv_blk_nsg4`)
 
 const std = @import("std");
 const fusion = @import("quickgroup_fusion");
@@ -23,7 +23,7 @@ pub const LM_HEAD_SHAPES = [_]GemvServedShape{
 };
 
 pub const MIN_GEMV_M: u32 = 1;
-pub const MAX_COMPILED_BM: u32 = 12;
+pub const MAX_COMPILED_BM: u32 = 16;
 pub const MAX_COMPILED_F32_BM: u32 = 8;
 pub const FAST1_MAX_BM: u32 = 6;
 /// Served large-N `fast1` BF16 widths (`RPT=2, BN=16`). `BM=2` regressed on M5 Ultra and `BM=3` stays on FP32 alongside it.
@@ -5236,9 +5236,9 @@ pub const Hint4v2UnpackParams = params.HostParamsType(graph_nax_int8_hint4v2_s16
 
 const NSG4_F32_COUNT: u32 = MAX_COMPILED_F32_BM - FAST1_MAX_BM; // BM=7..8 -> 2
 const FAST1_BF16_COUNT: u32 = FAST1_BF16_BMS.len; // BM in {1, 4, 5, 6} served in BF16 at N=248320 (`RPT=2, BN=16`)
-const TOTAL_GEMV_GRAPHS: u32 = MAX_COMPILED_BM + FAST1_BF16_COUNT + FAST1_MAX_BM + NSG4_F32_COUNT; // 12 + 4 + 6 + 2 = 24
+const TOTAL_GEMV_GRAPHS: u32 = MAX_COMPILED_BM + FAST1_BF16_COUNT + FAST1_MAX_BM + NSG4_F32_COUNT; // 16 + 4 + 6 + 2 = 28
 const HINTV2_GEMV_WIDTH_COUNT: u32 = 3; // HINT4v2, HINT5v2, HINT6v2
-const TOTAL_HINTV2_GEMV_GRAPHS: u32 = HINTV2_GEMV_WIDTH_COUNT * TOTAL_GEMV_GRAPHS; // 72
+const TOTAL_HINTV2_GEMV_GRAPHS: u32 = HINTV2_GEMV_WIDTH_COUNT * TOTAL_GEMV_GRAPHS; // 84
 
 const ExtraGraphSpec = struct {
     graph: tree.Graph,
@@ -5365,7 +5365,7 @@ pub const GRAPHS: [TOTAL_GEMV_GRAPHS + TOTAL_HINTV2_GEMV_GRAPHS + INLROT_GEMV_GR
     @setEvalBranchQuota(200_000);
     var entries: [TOTAL_GEMV_GRAPHS + TOTAL_HINTV2_GEMV_GRAPHS + INLROT_GEMV_GRAPHS.len + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.len + w8a16_graphs.GRAPHS.len + legacy_moe_graphs.GRAPHS.len + f5a_graphs.GRAPHS.len + f5b_graphs.GRAPHS.len + moe_unified_graphs.GRAPHS.len]GraphEntry = undefined;
     var idx: usize = 0;
-    // 1..12: small/medium-N BF16 (`BM=1` fast3 PAIR=true, `BM=2..12` nsg4 RPT=1)
+    // 1..16: small/medium-N BF16 (`BM=1` fast3 PAIR=true, `BM=2..16` nsg4 RPT=1); `BM=7..16` also serve the LM head
     for (0..MAX_COMPILED_BM) |i| {
         const bm: u32 = @intCast(i + 1);
         const name = std.fmt.comptimePrint("nax_int8_gemv_i8_b256f_m{d}_bf16", .{bm});

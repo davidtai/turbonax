@@ -135,7 +135,7 @@ const AirLintError = error{
 };
 
 /// Strict zero-spill ratchet: `BM=1..4` and all future shaders allow 0 stack allocas.
-/// `BM=5..12` explicitly allow 1 `[BM x float]` AIR alloca matching verbatim v1 (`#pragma clang
+/// `BM=5..16` explicitly allow 1 `[BM x float]` AIR alloca matching verbatim v1 (`#pragma clang
 /// loop unroll(full)` rolled in mid-end AIR and promoted by the AGX backend, avoiding mid-end LICM
 /// hoisting `BM - 1` 64-bit row pointers across the K loop).
 const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
@@ -147,9 +147,13 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_gemv_i8_b256f_m10_bf16", 1 },
     .{ "nax_int8_gemv_i8_b256f_m11_bf16", 1 },
     .{ "nax_int8_gemv_i8_b256f_m12_bf16", 1 },
+    .{ "nax_int8_gemv_i8_b256f_m13_bf16", 1 },
+    .{ "nax_int8_gemv_i8_b256f_m14_bf16", 1 },
+    .{ "nax_int8_gemv_i8_b256f_m15_bf16", 1 },
+    .{ "nax_int8_gemv_i8_b256f_m16_bf16", 1 },
     .{ "nax_int8_gemv_i8_b256f_m7_f32", 1 },
     .{ "nax_int8_gemv_i8_b256f_m8_f32", 1 },
-    // HINT4/5/6v2 2D trunk GEMV (`NaxInt8GemvCore`, `BM=5..12`): same single rolled `[BM x float]`
+    // HINT4/5/6v2 2D trunk GEMV (`NaxInt8GemvCore`, `BM=5..16`): same single rolled `[BM x float]`
     // accumulator alloca as HINT8 (promoted by AGX); `BM=1..4` and all `fast1` stay strictly 0 allocas.
     .{ "nax_int8_gemv_hint4v2_b256f_m5_bf16", 1 },
     .{ "nax_int8_gemv_hint4v2_b256f_m6_bf16", 1 },
@@ -159,6 +163,10 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_gemv_hint4v2_b256f_m10_bf16", 1 },
     .{ "nax_int8_gemv_hint4v2_b256f_m11_bf16", 1 },
     .{ "nax_int8_gemv_hint4v2_b256f_m12_bf16", 1 },
+    .{ "nax_int8_gemv_hint4v2_b256f_m13_bf16", 1 },
+    .{ "nax_int8_gemv_hint4v2_b256f_m14_bf16", 1 },
+    .{ "nax_int8_gemv_hint4v2_b256f_m15_bf16", 1 },
+    .{ "nax_int8_gemv_hint4v2_b256f_m16_bf16", 1 },
     .{ "nax_int8_gemv_hint4v2_b256f_m7_f32", 1 },
     .{ "nax_int8_gemv_hint4v2_b256f_m8_f32", 1 },
     .{ "nax_int8_gemv_hint5v2_b256f_m5_bf16", 1 },
@@ -169,6 +177,10 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_gemv_hint5v2_b256f_m10_bf16", 1 },
     .{ "nax_int8_gemv_hint5v2_b256f_m11_bf16", 1 },
     .{ "nax_int8_gemv_hint5v2_b256f_m12_bf16", 1 },
+    .{ "nax_int8_gemv_hint5v2_b256f_m13_bf16", 1 },
+    .{ "nax_int8_gemv_hint5v2_b256f_m14_bf16", 1 },
+    .{ "nax_int8_gemv_hint5v2_b256f_m15_bf16", 1 },
+    .{ "nax_int8_gemv_hint5v2_b256f_m16_bf16", 1 },
     .{ "nax_int8_gemv_hint5v2_b256f_m7_f32", 1 },
     .{ "nax_int8_gemv_hint5v2_b256f_m8_f32", 1 },
     .{ "nax_int8_gemv_hint6v2_b256f_m5_bf16", 1 },
@@ -179,6 +191,10 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_gemv_hint6v2_b256f_m10_bf16", 1 },
     .{ "nax_int8_gemv_hint6v2_b256f_m11_bf16", 1 },
     .{ "nax_int8_gemv_hint6v2_b256f_m12_bf16", 1 },
+    .{ "nax_int8_gemv_hint6v2_b256f_m13_bf16", 1 },
+    .{ "nax_int8_gemv_hint6v2_b256f_m14_bf16", 1 },
+    .{ "nax_int8_gemv_hint6v2_b256f_m15_bf16", 1 },
+    .{ "nax_int8_gemv_hint6v2_b256f_m16_bf16", 1 },
     .{ "nax_int8_gemv_hint6v2_b256f_m7_f32", 1 },
     .{ "nax_int8_gemv_hint6v2_b256f_m8_f32", 1 },
     // F5b STEP 15 DeepSeek SIMT GEMV `bm2..bm8` & `wide` (`nolse`, `M=2..1024`): verbatim-v1-matched
