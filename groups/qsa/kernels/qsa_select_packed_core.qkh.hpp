@@ -311,6 +311,215 @@ struct QsaSelectPackedCore {
         const bool vec4_ok = Loader::is_vec4_aligned(sc);
 
         if (vb <= TGN * ITEMS_PER_THR) {
+            if constexpr (Store::kStripMode) {
+                static_assert(IS_HALF && ITEMS_PER_THR == 16u && DIGITS == 8u && HIST_DB == 2u, "StripMode requires f16/d8/16-item loader");
+                const uint base_t = tid * 16u;
+                const bool thr_active = (base_t < vb);
+                const uint n_valid = thr_active ? ((vb - base_t < 16u) ? (vb - base_t) : 16u) : 0u;
+                ushort4 u0 = ushort4(0u);
+                ushort4 u1 = ushort4(0u);
+                ushort4 u2 = ushort4(0u);
+                ushort4 u3 = ushort4(0u);
+
+                if (thr_active) {
+                    if (vec16_ok && base_t + 16u <= vb) {
+                        auto ord16 = [](half v) __attribute__((always_inline)) -> ushort {
+                            return ushort(::qs_qsa_select_detail::ord_f16_u32(v) >> 16u);
+                        };
+                        const uint4 w0 = Loader::load_u4(sc, base_t);
+                        const half4 lo0 = as_type<half4>(w0.xy);
+                        const half4 hi0 = as_type<half4>(w0.zw);
+                        u0 = ushort4(ord16(lo0.x), ord16(lo0.y), ord16(lo0.z), ord16(lo0.w));
+                        u1 = ushort4(ord16(hi0.x), ord16(hi0.y), ord16(hi0.z), ord16(hi0.w));
+                        const uint4 w1 = Loader::load_u4(sc, base_t + 8u);
+                        const half4 lo1 = as_type<half4>(w1.xy);
+                        const half4 hi1 = as_type<half4>(w1.zw);
+                        u2 = ushort4(ord16(lo1.x), ord16(lo1.y), ord16(lo1.z), ord16(lo1.w));
+                        u3 = ushort4(ord16(hi1.x), ord16(hi1.y), ord16(hi1.z), ord16(hi1.w));
+                    } else {
+                        auto ord16 = [](half v) __attribute__((always_inline)) -> ushort {
+                            return ushort(::qs_qsa_select_detail::ord_f16_u32(v) >> 16u);
+                        };
+                        auto load_s4 = [&](uint off) __attribute__((always_inline)) -> ushort4 {
+                            return ushort4(
+                                (off + 0u < n_valid) ? ord16(Loader::load_scalar(sc, base_t + off + 0u)) : ushort(0u),
+                                (off + 1u < n_valid) ? ord16(Loader::load_scalar(sc, base_t + off + 1u)) : ushort(0u),
+                                (off + 2u < n_valid) ? ord16(Loader::load_scalar(sc, base_t + off + 2u)) : ushort(0u),
+                                (off + 3u < n_valid) ? ord16(Loader::load_scalar(sc, base_t + off + 3u)) : ushort(0u));
+                        };
+                        u0 = load_s4(0u);
+                        u1 = load_s4(4u);
+                        u2 = load_s4(8u);
+                        u3 = load_s4(12u);
+                    }
+                }
+
+                const uint my_bank = (sg & (NBANKS - 1u)) * BINS;
+                {
+                    const uint clr0_n = NBANKS * BINS;
+                    for (uint bi = tid; bi < clr0_n; bi += TGN) {
+                        metal::atomic_store_explicit(&hist[bi], 0u, metal::memory_order_relaxed);
+                    }
+                    if (tid == 0u) {
+                        sh_flat[0] = 0u; sh_flat[1] = 0u; sh_flat[2] = 0u;
+                        sh_flat[4] = 0u; sh_flat[5] = 0u; sh_flat[6] = 0u;
+                    }
+                    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+                }
+
+                for (uint lv = 0u; lv < NLEV; ++lv) {
+                    const uint width = 8u;
+                    const uint nbins = 256u;
+                    const uint shift = MAX_BITS - fixed - width;
+                    const uint hi_b = (fixed == 0u) ? (MAX_BITS - 1u) : (MAX_BITS - fixed);
+                    const uint sh_b = lv & 1u;
+                    const uint sh_off = sh_b * 4u;
+                    const uint h_base = sh_b * NBANKS * BINS;
+
+                    uint last_d = 0xFFFFFFFFu;
+                    uint run = 0u;
+                    if (thr_active) {
+                        auto hist_item = [&](uint k, uint u) __attribute__((always_inline)) {
+                            if (k < n_valid) {
+                                if (fixed == 0u || (u >> hi_b) == pref) {
+                                    const uint d_bin = (u >> shift) & (nbins - 1u);
+                                    if (d_bin == last_d) {
+                                        run += 1u;
+                                    } else {
+                                        if (run != 0u) {
+                                            metal::atomic_fetch_add_explicit(&hist[h_base + my_bank + last_d], run, metal::memory_order_relaxed);
+                                        }
+                                        last_d = d_bin;
+                                        run = 1u;
+                                    }
+                                }
+                            }
+                        };
+                        auto hist4 = [&](uint off, ushort4 uv) __attribute__((always_inline)) {
+                            hist_item(off + 0u, uint(uv.x));
+                            hist_item(off + 1u, uint(uv.y));
+                            hist_item(off + 2u, uint(uv.z));
+                            hist_item(off + 3u, uint(uv.w));
+                        };
+                        hist4(0u, u0);
+                        hist4(4u, u1);
+                        hist4(8u, u2);
+                        hist4(12u, u3);
+                    }
+                    const uint b0 = metal::simd_shuffle(last_d, 0);
+                    if (metal::simd_all(run != 0u && last_d == b0)) {
+                        const uint sg_sum = metal::simd_sum(run);
+                        if (lane == 0u) {
+                            metal::atomic_fetch_add_explicit(&hist[h_base + my_bank + b0], sg_sum, metal::memory_order_relaxed);
+                        }
+                    } else if (run != 0u) {
+                        metal::atomic_fetch_add_explicit(&hist[h_base + my_bank + last_d], run, metal::memory_order_relaxed);
+                    }
+                    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+                    if (sg == 0u) {
+                        const uint chunk = nbins / SIMDW;
+                        const uint base_b = nbins - (lane + 1u) * chunk;
+                        uint tot = 0u;
+                        for (uint j = 0u; j < chunk; ++j) {
+                            uint c_b = 0u;
+                            for (uint bk = 0u; bk < NBANKS; ++bk) {
+                                c_b += metal::atomic_load_explicit(&hist[h_base + bk * BINS + base_b + j], metal::memory_order_relaxed);
+                            }
+                            tot += c_b;
+                        }
+                        const uint pre = metal::simd_prefix_exclusive_sum(tot);
+                        if (pre < need && need <= pre + tot) {
+                            uint acc = pre;
+                            for (uint jj = chunk; jj > 0u; --jj) {
+                                const uint bidx = base_b + jj - 1u;
+                                uint c_bin = 0u;
+                                for (uint bk = 0u; bk < NBANKS; ++bk) {
+                                    c_bin += metal::atomic_load_explicit(&hist[h_base + bk * BINS + bidx], metal::memory_order_relaxed);
+                                }
+                                if (acc + c_bin >= need) {
+                                    sh_flat[sh_off + 0u] = bidx;
+                                    sh_flat[sh_off + 1u] = acc;
+                                    sh_flat[sh_off + 2u] = c_bin;
+                                    break;
+                                }
+                                acc += c_bin;
+                            }
+                        }
+                    } else if ((lv + 1u) < NLEV) {
+                        const uint next_sh = (lv + 1u) & 1u;
+                        const uint next_base = next_sh * NBANKS * BINS;
+                        const uint clr_n = NBANKS * BINS;
+                        const uint clr_tid = tid - 32u;
+                        const uint clr_stride = TGN - 32u;
+                        for (uint bi = clr_tid; bi < clr_n; bi += clr_stride) {
+                            metal::atomic_store_explicit(&hist[next_base + bi], 0u, metal::memory_order_relaxed);
+                        }
+                        if (tid == 32u) {
+                            sh_flat[next_sh * 4u + 0u] = 0u;
+                            sh_flat[next_sh * 4u + 1u] = 0u;
+                            sh_flat[next_sh * 4u + 2u] = 0u;
+                        }
+                    }
+                    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+                    const uint d_sel = sh_flat[sh_off + 0u];
+                    const uint above_w = sh_flat[sh_off + 1u];
+                    const uint cnt_d = sh_flat[sh_off + 2u];
+
+                    need = need - above_w;
+                    pref = (pref << width) | d_sel;
+                    fixed += width;
+                    if (cnt_d == need || fixed >= MAX_BITS) {
+                        T_thresh = (fixed >= MAX_BITS) ? pref : (pref << (MAX_BITS - fixed));
+                        need_eq = need;
+                        break;
+                    }
+                }
+
+                const ushort thresh_ord = ushort(T_thresh);
+                uint gt_mask = 0u;
+                uint eq_mask = 0u;
+                if (thr_active) {
+                    auto cmp4 = [&](uint off, ushort4 uv) __attribute__((always_inline)) {
+                        if (off + 0u < n_valid) { gt_mask |= (uv.x > thresh_ord) ? (1u << (off + 0u)) : 0u; eq_mask |= (uv.x == thresh_ord) ? (1u << (off + 0u)) : 0u; }
+                        if (off + 1u < n_valid) { gt_mask |= (uv.y > thresh_ord) ? (1u << (off + 1u)) : 0u; eq_mask |= (uv.y == thresh_ord) ? (1u << (off + 1u)) : 0u; }
+                        if (off + 2u < n_valid) { gt_mask |= (uv.z > thresh_ord) ? (1u << (off + 2u)) : 0u; eq_mask |= (uv.z == thresh_ord) ? (1u << (off + 2u)) : 0u; }
+                        if (off + 3u < n_valid) { gt_mask |= (uv.w > thresh_ord) ? (1u << (off + 3u)) : 0u; eq_mask |= (uv.w == thresh_ord) ? (1u << (off + 3u)) : 0u; }
+                    };
+                    cmp4(0u, u0);
+                    cmp4(4u, u1);
+                    cmp4(8u, u2);
+                    cmp4(12u, u3);
+                }
+                const uint tg_c = metal::popcount(gt_mask);
+                const uint te_c = metal::popcount(eq_mask);
+                const uint2 scan = ::qs_qsa_select_detail::scan_packed(tg_c, te_c, lane, sg, NSIMD, sgs_flat);
+                uint gb = scan.x & 0xffffu;
+                uint eb = scan.x >> 16u;
+
+                uint sel_mask = gt_mask | ((eb < need_eq) ? eq_mask : 0u);
+                while (sel_mask != 0u) {
+                    const uint k = metal::ctz(sel_mask);
+                    sel_mask &= (sel_mask - 1u);
+                    const uint bit = 1u << k;
+                    const int gid = int(blk_off + base_t + k);
+                    const ushort4 uv = (k < 8u) ? ((k < 4u) ? u0 : u1) : ((k < 12u) ? u2 : u3);
+                    const ushort2 uv2 = ((k & 2u) == 0u) ? uv.xy : uv.zw;
+                    const ushort ord_v = ((k & 1u) == 0u) ? uv2.x : uv2.y;
+                    if ((gt_mask & bit) != 0u) {
+                        const uint pos = gb + ((eb < need_eq) ? eb : need_eq);
+                        if (pos < KTOP) Store::write_id_ord(outp, ordp, pos, gid, ord_v);
+                        gb += 1u;
+                    } else {
+                        if (eb < need_eq) {
+                            const uint pos = gb + eb;
+                            if (pos < KTOP) Store::write_id_ord(outp, ordp, pos, gid, ord_v);
+                        }
+                        eb += 1u;
+                    }
+                }
+                return;
+            } else {
             using OrdT = metal::conditional_t<IS_HALF, ushort, uint>;
             OrdT u_fast[ITEMS_PER_THR];
             const uint base_t = tid * ITEMS_PER_THR;
@@ -551,35 +760,20 @@ struct QsaSelectPackedCore {
                 const uint k = metal::ctz(sel_mask);
                 sel_mask &= (sel_mask - 1u);
                 const uint bit = 1u << k;
-                if constexpr (Store::kStripMode) {
-                    const int gid = int(blk_off + base_t + k);
-                    const ushort ord_v = ushort(u_fast[k]);
-                    if ((gt_mask & bit) != 0u) {
-                        const uint pos = gb + ((eb < need_eq) ? eb : need_eq);
-                        if (pos < KTOP) Store::write_id_ord(outp, ordp, pos, gid, ord_v);
-                        gb += 1u;
-                    } else {
-                        if (eb < need_eq) {
-                            const uint pos = gb + eb;
-                            if (pos < KTOP) Store::write_id_ord(outp, ordp, pos, gid, ord_v);
-                        }
-                        eb += 1u;
-                    }
+                if ((gt_mask & bit) != 0u) {
+                    const uint pos = gb + metal::min(eb, need_eq);
+                    if (pos < KTOP) Store::write_id(outp, pos, int(base_t + k));
+                    gb += 1u;
                 } else {
-                    if ((gt_mask & bit) != 0u) {
-                        const uint pos = gb + metal::min(eb, need_eq);
+                    if (eb < need_eq) {
+                        const uint pos = gb + eb;
                         if (pos < KTOP) Store::write_id(outp, pos, int(base_t + k));
-                        gb += 1u;
-                    } else {
-                        if (eb < need_eq) {
-                            const uint pos = gb + eb;
-                            if (pos < KTOP) Store::write_id(outp, pos, int(base_t + k));
-                        }
-                        eb += 1u;
                     }
+                    eb += 1u;
                 }
             }
             return;
+            }
         }
 
         if constexpr (!Store::kStripMode) {
