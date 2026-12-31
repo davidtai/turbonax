@@ -20,6 +20,7 @@
 #ifndef QS_GDN_DECODE_1DISP_CORE_QKH_HPP
 #define QS_GDN_DECODE_1DISP_CORE_QKH_HPP
 
+#include "common/request_table.qkh.hpp"
 #include "quant/quant_decoder_hooks.qkh.hpp"
 #include "gdn/gdn_step_unified_core.qkh.hpp"
 #include "gdn/gdn_norm_gate_unified_core.qkh.hpp"
@@ -42,6 +43,7 @@ namespace qs_hooks {
 struct GdnDecode1DispBf16Tl1Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool kUseRequestTable = false;
     QS_STATIC_CONSTEXPR int kHk = TNX_GDN_HK;
     QS_STATIC_CONSTEXPR int kHv = TNX_GDN_HV;
     QS_STATIC_CONSTEXPR int kConvDim = TNX_GDN_CONV_DIM;
@@ -59,18 +61,19 @@ struct GdnDecode1DispBf16Tl1Loader {
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE metal::vec<bfloat, 4> loadConvTap4(
         QS_CONST_REF(Bindings) b,
-        uint b_idx,
+        uint place_idx,
+        uint row_idx,
         uint qs_stride,
         int w_row,
         uint ch_base
     ) {
         if (w_row < 3) {
             const device bfloat* cs = reinterpret_cast<const device bfloat*>(b.qs__op_conv_state) +
-                size_t(b_idx) * 3u * size_t(kConvDim);
+                size_t(place_idx) * 3u * size_t(kConvDim);
             return *reinterpret_cast<const device metal::vec<bfloat, 4>*>(cs + size_t(w_row) * size_t(kConvDim) + ch_base);
         }
         const device bfloat* qkv = reinterpret_cast<const device bfloat*>(b.qs__op_qkv) +
-            size_t(b_idx) * size_t(qs_stride);
+            size_t(row_idx) * size_t(qs_stride);
         return *reinterpret_cast<const device metal::vec<bfloat, 4>*>(qkv + size_t(w_row - 3) * size_t(qs_stride) + ch_base);
     }
 
@@ -163,8 +166,61 @@ struct GdnDecode1DispBf16Tl1Loader {
 #endif
 };
 
+struct GdnDecode1DispPoolLoader {
+    typedef GdnDecode1DispBf16Tl1Loader Base;
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = Base::is_direct_tensor;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = Base::uses_tgp_staging;
+    QS_STATIC_CONSTEXPR bool kUseRequestTable = true;
+    QS_STATIC_CONSTEXPR int kHk = Base::kHk;
+    QS_STATIC_CONSTEXPR int kHv = Base::kHv;
+    QS_STATIC_CONSTEXPR int kConvDim = Base::kConvDim;
+    QS_STATIC_CONSTEXPR int kTl = Base::kTl;
+    QS_STATIC_CONSTEXPR QsReductionOrder kReductionOrder = Base::kReductionOrder;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Base::apply(ctx); }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE metal::vec<bfloat, 4> loadConvTap4(
+        QS_CONST_REF(Bindings) b, uint place_idx, uint row_idx, uint qs_stride, int w_row, uint ch_base
+    ) {
+        return Base::loadConvTap4(b, place_idx, row_idx, qs_stride, w_row, ch_base);
+    }
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE bfloat loadQScale(QS_CONST_REF(Bindings) b) { return Base::loadQScale(b); }
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE bfloat loadKScale(QS_CONST_REF(Bindings) b) { return Base::loadKScale(b); }
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE bfloat loadAIn(QS_CONST_REF(Bindings) b, uint row_idx, uint ab_stride, uint a_off, uint h_ab) {
+        return Base::loadAIn(b, row_idx, ab_stride, a_off, h_ab);
+    }
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE bfloat loadBIn(QS_CONST_REF(Bindings) b, uint row_idx, uint ab_stride, uint b_off, uint h_ab) {
+        return Base::loadBIn(b, row_idx, ab_stride, b_off, h_ab);
+    }
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE bfloat loadALog(QS_CONST_REF(Bindings) b, uint h_ab) { return Base::loadALog(b, h_ab); }
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE bfloat loadDtBias(QS_CONST_REF(Bindings) b, uint h_ab) { return Base::loadDtBias(b, h_ab); }
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE float4 loadState4(QS_CONST_REF(Bindings) b, uint place_idx, uint hv_idx, uint dv_row, uint lane) {
+        return Base::loadState4(b, place_idx, hv_idx, dv_row, lane);
+    }
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void loadZNorm8(
+        QS_CONST_REF(Bindings) b, uint row_idx, uint h, uint z_off_base, uint z_stride, uint d_base,
+        thread metal::vec<bfloat, 4>& z0, thread metal::vec<bfloat, 4>& z1,
+        thread metal::vec<bfloat, 4>& nw0, thread metal::vec<bfloat, 4>& nw1
+    ) {
+        Base::loadZNorm8(b, row_idx, h, z_off_base, z_stride, d_base, z0, z1, nw0, nw1);
+    }
+#endif
+};
+
 struct GdnDecode1DispBf16Store {
     typedef Fwht256RotEpilogue Epilogue;
+    QS_STATIC_CONSTEXPR bool kOutI8 = false;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
@@ -221,6 +277,88 @@ struct GdnDecode1DispBf16Store {
         device bfloat* x_rot = reinterpret_cast<device bfloat*>(b.qs__op_x_rot) +
             size_t(b_idx) * size_t(TNX_GDN_HV * 128u);
         Bf16IdentityEpilogue::store8(x_rot + k_blk, v0, v1, v2, v3, v4, v5, v6, v7);
+    }
+#endif
+};
+
+struct GdnDecode1DispPoolRotStore {
+    typedef GdnDecode1DispBf16Store Base;
+    typedef Base::Epilogue Epilogue;
+    QS_STATIC_CONSTEXPR bool kOutI8 = false;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) { return Base::apply(v, ctx); }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void storeConvOut4(QS_CONST_REF(Bindings) b, uint place_idx, uint r, uint ch_base, metal::vec<bfloat, 4> val) {
+        Base::storeConvOut4(b, place_idx, r, ch_base, val);
+    }
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void storeState4(QS_CONST_REF(Bindings) b, uint place_idx, uint hv_idx, uint dv_row, uint lane, float4 s) {
+        Base::storeState4(b, place_idx, hv_idx, dv_row, lane, s);
+    }
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void storeXRot8(QS_CONST_REF(Bindings) b, uint row_idx, size_t k_blk, float v0, float v1, float v2, float v3, float v4, float v5, float v6, float v7) {
+        Base::storeXRot8(b, row_idx, k_blk, v0, v1, v2, v3, v4, v5, v6, v7);
+    }
+#endif
+};
+
+struct GdnDecode1DispPoolQuantI8Store {
+    typedef GdnDecode1DispBf16Store Base;
+    QS_STATIC_CONSTEXPR bool kOutI8 = true;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_i8 apply(float v, QS_CONST_REF(CtxT) ctx) {
+        const float r = (v >= 0.0f) ? (float)(int)(v + 0.5f) : (float)(int)(v - 0.5f);
+        const float c = (r < -127.0f) ? -127.0f : ((r > 127.0f) ? 127.0f : r);
+        const qs_i8 q = (qs_i8)(int)c;
+        ctx.qs__op_xq[(size_t)ctx.row_idx * 128u + (size_t)ctx.col_idx] = q;
+        return q;
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void storeConvOut4(QS_CONST_REF(Bindings) b, uint place_idx, uint r, uint ch_base, metal::vec<bfloat, 4> val) {
+        Base::storeConvOut4(b, place_idx, r, ch_base, val);
+    }
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void storeState4(QS_CONST_REF(Bindings) b, uint place_idx, uint hv_idx, uint dv_row, uint lane, float4 s) {
+        Base::storeState4(b, place_idx, hv_idx, dv_row, lane, s);
+    }
+    template <typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void storeQuantI8(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p,
+        uint row_idx,
+        uint blk,
+        size_t k_blk,
+        uint lane,
+        float v0,
+        float v1,
+        float v2,
+        float v3,
+        float v4,
+        float v5,
+        float v6,
+        float v7
+    ) {
+        const uint lane_bits = ::qs_fwht::absmax8_bits<true>(v0, v1, v2, v3, v4, v5, v6, v7);
+        const float amax = qs_simd_absmax_f32(lane_bits);
+        const float floor_s = as_type<float>(p.qs__op_floor_s_bits);
+        const float raw_sv = metal::precise::divide(amax, 127.0f);
+        const float sv = qs_floor_scale_f32(raw_sv, floor_s);
+        const float inv = metal::precise::divide(1.0f, sv);
+
+        device int8_t* xq = reinterpret_cast<device int8_t*>(b.qs__op_xq);
+        device float* xs = reinterpret_cast<device float*>(b.qs__op_xs);
+        const size_t out_off = size_t(row_idx) * size_t(TNX_GDN_HV * 128u) + k_blk;
+        *reinterpret_cast<device uint2*>(xq + out_off) =
+            ::qs_fwht::pack_q8_u2(inv, v0, v1, v2, v3, v4, v5, v6, v7);
+        if (lane == 0u) {
+            xs[size_t(blk) * size_t(p.qs__op_m_tot) + size_t(row_idx)] = sv;
+        }
     }
 #endif
 };
@@ -289,7 +427,13 @@ struct GdnDecode1DispCore {
         const uint lane = QS_HW_LANE_ID();
         const uint sgid = QS_HW_WARP_ID();
         const uint blk = QS_BLOCK_IDX_Y();
-        const uint b_idx = QS_BLOCK_IDX_Z();
+        uint b_idx = QS_BLOCK_IDX_Z();
+        uint place_idx = b_idx;
+        if constexpr (InLoader::kUseRequestTable) {
+            const ::tnx_requests::Request req = ::tnx_requests::load_request(b.qs__op_req_table, b_idx);
+            b_idx = req.row0;
+            place_idx = req.place;
+        }
 
         const uint qs_stride = p.qs__op_qs_stride;
         const uint ab_stride = p.qs__op_ab_stride;
@@ -316,14 +460,14 @@ struct GdnDecode1DispCore {
                 : ((comp == 1u) ? ((HK << 7u) + (h_head << 7u)) : ((2u * HK << 7u) + (h_head << 7u)));
             const uint ch_base = cb + (lane << 2u);
 
-            const metal::vec<bfloat, 4> tap0 = InLoader::loadConvTap4(b, b_idx, qs_stride, 0, ch_base);
-            const metal::vec<bfloat, 4> tap1 = InLoader::loadConvTap4(b, b_idx, qs_stride, 1, ch_base);
-            const metal::vec<bfloat, 4> tap2 = InLoader::loadConvTap4(b, b_idx, qs_stride, 2, ch_base);
-            const metal::vec<bfloat, 4> tap3 = InLoader::loadConvTap4(b, b_idx, qs_stride, 3, ch_base);
+            const metal::vec<bfloat, 4> tap0 = InLoader::loadConvTap4(b, place_idx, b_idx, qs_stride, 0, ch_base);
+            const metal::vec<bfloat, 4> tap1 = InLoader::loadConvTap4(b, place_idx, b_idx, qs_stride, 1, ch_base);
+            const metal::vec<bfloat, 4> tap2 = InLoader::loadConvTap4(b, place_idx, b_idx, qs_stride, 2, ch_base);
+            const metal::vec<bfloat, 4> tap3 = InLoader::loadConvTap4(b, place_idx, b_idx, qs_stride, 3, ch_base);
 
-            Store::storeConvOut4(b, b_idx, 0u, ch_base, tap1);
-            Store::storeConvOut4(b, b_idx, 1u, ch_base, tap2);
-            Store::storeConvOut4(b, b_idx, 2u, ch_base, tap3);
+            Store::storeConvOut4(b, place_idx, 0u, ch_base, tap1);
+            Store::storeConvOut4(b, place_idx, 1u, ch_base, tap2);
+            Store::storeConvOut4(b, place_idx, 2u, ch_base, tap3);
 
             const device bfloat* conv_w = reinterpret_cast<const device bfloat*>(b.qs__op_conv_w);
             const bfloat act0 = GdnStepSplit4Core::conv_silu_elem(conv_w, ch_base, 0u, tap0, tap1, tap2, tap3);
@@ -373,14 +517,14 @@ struct GdnDecode1DispCore {
         }
 
         // Stage 3: Prefetch 8 state rows into SSA float4 registers, barrier, linear recurrence, immediate store.
-        float4 st0 = InLoader::loadState4(b, b_idx, hv_idx, dv_base + 0u, lane);
-        float4 st1 = InLoader::loadState4(b, b_idx, hv_idx, dv_base + 1u, lane);
-        float4 st2 = InLoader::loadState4(b, b_idx, hv_idx, dv_base + 2u, lane);
-        float4 st3 = InLoader::loadState4(b, b_idx, hv_idx, dv_base + 3u, lane);
-        float4 st4 = InLoader::loadState4(b, b_idx, hv_idx, dv_base + 4u, lane);
-        float4 st5 = InLoader::loadState4(b, b_idx, hv_idx, dv_base + 5u, lane);
-        float4 st6 = InLoader::loadState4(b, b_idx, hv_idx, dv_base + 6u, lane);
-        float4 st7 = InLoader::loadState4(b, b_idx, hv_idx, dv_base + 7u, lane);
+        float4 st0 = InLoader::loadState4(b, place_idx, hv_idx, dv_base + 0u, lane);
+        float4 st1 = InLoader::loadState4(b, place_idx, hv_idx, dv_base + 1u, lane);
+        float4 st2 = InLoader::loadState4(b, place_idx, hv_idx, dv_base + 2u, lane);
+        float4 st3 = InLoader::loadState4(b, place_idx, hv_idx, dv_base + 3u, lane);
+        float4 st4 = InLoader::loadState4(b, place_idx, hv_idx, dv_base + 4u, lane);
+        float4 st5 = InLoader::loadState4(b, place_idx, hv_idx, dv_base + 5u, lane);
+        float4 st6 = InLoader::loadState4(b, place_idx, hv_idx, dv_base + 6u, lane);
+        float4 st7 = InLoader::loadState4(b, place_idx, hv_idx, dv_base + 7u, lane);
 
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
@@ -397,7 +541,7 @@ struct GdnDecode1DispCore {
             auto step_row_and_store = [&](thread float4& st, float vt_r, uint r_off) __attribute__((always_inline)) {
                 const bfloat out = GdnStepSplit4Core::step_row<false>(st, vt_r, kk, qq, g, beta);
                 if (lane == 0u) smem.v_smem[(h_local << 7u) + dv_base + r_off] = out;
-                Store::storeState4(b, b_idx, hv_idx, dv_base + r_off, lane, st);
+                Store::storeState4(b, place_idx, hv_idx, dv_base + r_off, lane, st);
             };
 
             step_row_and_store(st0, float(vn0[0]), 0u);
@@ -410,32 +554,35 @@ struct GdnDecode1DispCore {
             step_row_and_store(st7, float(vn1[3]), 7u);
         }
 
-        // Stage 4: Barrier + fused per-head RMSNorm(128) * norm_w * sigmoid(z) + SplitMix64 LUT + FWHT-256 -> x_rot
+        // Stage 4: Barrier + fused per-head RMSNorm(128) * norm_w * sigmoid(z) + SplitMix64 LUT + FWHT-256 -> x_rot / (xq, xs)
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-        if (sgid == 0u) {
-            const uint half_sg = lane >> 4u;
-            const uint sub = lane & 15u;
-            const uint h = (blk << 1u) + half_sg;
-            const uint d_base = sub << 3u;
+        if (sgid != 0u) return;
+        const uint half_sg = lane >> 4u;
+        const uint sub = lane & 15u;
+        const uint h = (blk << 1u) + half_sg;
+        const uint d_base = sub << 3u;
 
-            const size_t y_tg_off = (size_t(half_sg) << 7u) + size_t(d_base);
-            const metal::vec<bfloat, 4> y0 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(smem.v_smem + y_tg_off);
-            const metal::vec<bfloat, 4> y1 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(smem.v_smem + y_tg_off + 4u);
-            metal::vec<bfloat, 4> z0, z1, nw0, nw1;
-            InLoader::loadZNorm8(b, b_idx, h, z_off, z_stride, d_base, z0, z1, nw0, nw1);
+        const size_t y_tg_off = (size_t(half_sg) << 7u) + size_t(d_base);
+        const metal::vec<bfloat, 4> y0 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(smem.v_smem + y_tg_off);
+        const metal::vec<bfloat, 4> y1 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(smem.v_smem + y_tg_off + 4u);
+        metal::vec<bfloat, 4> z0, z1, nw0, nw1;
+        InLoader::loadZNorm8(b, b_idx, h, z_off, z_stride, d_base, z0, z1, nw0, nw1);
 
-            const size_t k_blk = (size_t(blk) << 8u) + (size_t(lane) << 3u);
-            const uint smask = tnx_sign_mask8_lut(k_blk);
+        const size_t k_blk = (size_t(blk) << 8u) + (size_t(lane) << 3u);
+        const uint smask = tnx_sign_mask8_lut(k_blk);
 
-            float v0, v1, v2, v3, v4, v5, v6, v7;
-            GdnNormGateUnifiedCore::fwht256_block_norm_gate_sign<false>(
-                y0, y1, z0, z1, nw0, nw1, eps, smask, v0, v1, v2, v3, v4, v5, v6, v7
-            );
-
-            ::qs_fwht::butterfly_unscaled<8, 256>(v0, v1, v2, v3, v4, v5, v6, v7, lane);
+        float v0, v1, v2, v3, v4, v5, v6, v7;
+        GdnNormGateUnifiedCore::fwht256_block_norm_gate_sign<Store::kOutI8>(
+            y0, y1, z0, z1, nw0, nw1, eps, smask, v0, v1, v2, v3, v4, v5, v6, v7
+        );
+        ::qs_fwht::butterfly_unscaled<8, 256>(v0, v1, v2, v3, v4, v5, v6, v7, lane);
+        if constexpr (!Store::kOutI8) {
             ::qs_fwht::scale_vec8(v0, v1, v2, v3, v4, v5, v6, v7, as_type<float>(0x3D800000u));
             Store::storeXRot8(b, b_idx, k_blk, v0, v1, v2, v3, v4, v5, v6, v7);
+        } else {
+            ::qs_fwht::scale_vec8(v0, v1, v2, v3, v4, v5, v6, v7, as_type<float>(0x3D800000u));
+            Store::storeQuantI8(b, p, b_idx, blk, k_blk, lane, v0, v1, v2, v3, v4, v5, v6, v7);
         }
 #else
         (void)b;

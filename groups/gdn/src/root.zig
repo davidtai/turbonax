@@ -11,6 +11,9 @@ pub const wy_state_out = @import("wy_state_out.zig");
 pub const oq4e_decode_step = @import("oq4e_decode_step.zig");
 pub const unified_graphs = @import("unified_graphs.zig");
 pub const gdn_unified = @import("gdn_unified.zig");
+pub const pool_graphs = @import("pool_graphs.zig");
+pub const pool_dispatch = @import("pool_dispatch.zig");
+pub const request_table = @import("request_table");
 
 pub const encodeDecodeReplay = decode_replay.encodeDecodeReplay;
 pub const DecodeReplaySpec = decode_replay.DecodeReplaySpec;
@@ -112,6 +115,19 @@ pub const encodeStepSplit4VerifyTreeWithPso = gdn_unified.encodeStepSplit4Verify
 pub const encodeStepSplit4VerifyTree2Disp = gdn_unified.encodeStepSplit4VerifyTree2Disp;
 pub const StepSplit4VerifyTreeSpec = gdn_unified.StepSplit4VerifyTreeSpec;
 pub const StepSplit4VerifyTree2DispSpec = gdn_unified.StepSplit4VerifyTree2DispSpec;
+pub const DecodeReplayPoolSpec = pool_dispatch.DecodeReplayPoolSpec;
+pub const Decode1DispPoolRotSpec = pool_dispatch.Decode1DispPoolRotSpec;
+pub const Decode1DispPoolRotFcKey = pool_dispatch.Decode1DispPoolRotFcKey;
+pub const Decode1DispPoolQuantSpec = pool_dispatch.Decode1DispPoolQuantSpec;
+pub const Decode1DispPoolQuantFcKey = pool_dispatch.Decode1DispPoolQuantFcKey;
+pub const encodeDecodeReplayPool = pool_dispatch.encodeDecodeReplayPool;
+pub const encodeDecode1DispPoolRot = pool_dispatch.encodeDecode1DispPoolRot;
+pub const encodeDecode1DispPoolRotFc = pool_dispatch.encodeDecode1DispPoolRotFc;
+pub const prewarmDecode1DispPoolRotFc = pool_dispatch.prewarmDecode1DispPoolRotFc;
+pub const encodeDecode1DispPoolQuant = pool_dispatch.encodeDecode1DispPoolQuant;
+pub const encodeDecode1DispPoolQuantFc = pool_dispatch.encodeDecode1DispPoolQuantFc;
+pub const prewarmDecode1DispPoolQuantFc = pool_dispatch.prewarmDecode1DispPoolQuantFc;
+pub const gdnPoolAllServedBundles = pool_dispatch.allServedPoolBundles;
 pub const DispatchResult = common.DispatchResult;
 pub const DispatchError = common.DispatchError;
 
@@ -126,4 +142,6 @@ test {
     _ = oq4e_decode_step;
     _ = unified_graphs;
     _ = gdn_unified;
+    _ = pool_graphs;
+    _ = pool_dispatch;
 }
