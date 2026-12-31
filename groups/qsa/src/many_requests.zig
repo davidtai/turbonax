@@ -697,8 +697,37 @@ pub const ATTENTION_REQUESTS_CONTRACT: op_contract.OpContract(AttentionRequestsA
     .dims = validateAttentionRequests,
 };
 
+/// The sizes that the model fixes: constants of the pipeline, and the same values in `Params`.
+const ATTENTION_FIXED = .{
+    .ratio = RATIO,
+    .kb = SELECT_TOPK,
+    .ns = N_SPLITS,
+    .hq = HQ,
+    .bl_s1 = SELECT_TOPK,
+    .bl_s2 = 1,
+    .q_s2 = HEAD_DIM,
+    .q_s3 = 1,
+    .k_s2 = HEAD_DIM,
+    .k_s3 = 1,
+    .v_s2 = HEAD_DIM,
+    .v_s3 = 1,
+    .nk_s2 = HEAD_DIM,
+    .nk_s3 = 1,
+    .nv_s2 = HEAD_DIM,
+    .nv_s3 = 1,
+};
+
+pub fn attentionFnConstants() qs.Error!qs.FnConstants {
+    var fc: qs.FnConstants = .{};
+    inline for (graphs.DECODE_PARTS_REQUESTS_FN_CONSTS) |name| {
+        try fusion.params.putFnConst(ATTENTION_ROOT, name, &fc, @field(ATTENTION_FIXED, name));
+    }
+    return fc;
+}
+
 pub fn prewarmAttentionRequests(dev: qs.Device, cache: *qs.PipelineCache) DispatchError!qs.Pipeline {
-    return fc_pipeline.compileStaticFc(dev, cache, ATTENTION_REQUESTS_BUNDLE, &.none);
+    const fc = try attentionFnConstants();
+    return fc_pipeline.compileStaticFc(dev, cache, ATTENTION_REQUESTS_BUNDLE, &fc);
 }
 
 /// Attends every row to the blocks in `ids`, the unpooled tail of its request and the rows it sees in this step. The
@@ -727,7 +756,8 @@ pub fn encodeAttentionRequestsWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: 
     const d = v.dims;
     try writeRequests(spec.table, spec.extra_table, spec.requests, spec.extra_blocks);
 
-    try fc_pipeline.bindChecked(enc, v.ticket(), ATTENTION_REQUESTS_BUNDLE, pso, &.none, ATTENTION_TG);
+    const fc = try attentionFnConstants();
+    try fc_pipeline.bindChecked(enc, v.ticket(), ATTENTION_REQUESTS_BUNDLE, pso, &fc, ATTENTION_TG);
     try enc.setTensorReadOnly(spec.q, comptime prep.bufSlot(ATTENTION_ROOT, "q"));
     try enc.setTensorReadOnly(spec.k_pool, comptime prep.bufSlot(ATTENTION_ROOT, "k"));
     try enc.setTensorReadOnly(spec.v_pool, comptime prep.bufSlot(ATTENTION_ROOT, "v"));
@@ -742,32 +772,32 @@ pub fn encodeAttentionRequestsWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: 
     const kv_stride = d.kv_cap * HEAD_DIM;
     const step_stride = d.m_tot * HEAD_DIM;
     const p: graphs.DecodePartsRequestsParams = .{
-        .ratio = RATIO,
+        .ratio = ATTENTION_FIXED.ratio,
         .n_requests = d.n_requests,
-        .kb = SELECT_TOPK,
+        .kb = ATTENTION_FIXED.kb,
         .scale = spec.scale,
-        .ns = N_SPLITS,
+        .ns = ATTENTION_FIXED.ns,
         .m_rows = d.m_tot,
-        .hq = HQ,
-        .bl_s1 = SELECT_TOPK,
-        .bl_s2 = 1,
+        .hq = ATTENTION_FIXED.hq,
+        .bl_s1 = ATTENTION_FIXED.bl_s1,
+        .bl_s2 = ATTENTION_FIXED.bl_s2,
         .q_s1 = step_stride,
-        .q_s2 = HEAD_DIM,
-        .q_s3 = 1,
+        .q_s2 = ATTENTION_FIXED.q_s2,
+        .q_s3 = ATTENTION_FIXED.q_s3,
         .k_s0 = d.place_stride,
         .k_s1 = kv_stride,
-        .k_s2 = HEAD_DIM,
-        .k_s3 = 1,
+        .k_s2 = ATTENTION_FIXED.k_s2,
+        .k_s3 = ATTENTION_FIXED.k_s3,
         .v_s0 = d.place_stride,
         .v_s1 = kv_stride,
-        .v_s2 = HEAD_DIM,
-        .v_s3 = 1,
+        .v_s2 = ATTENTION_FIXED.v_s2,
+        .v_s3 = ATTENTION_FIXED.v_s3,
         .nk_s1 = step_stride,
-        .nk_s2 = HEAD_DIM,
-        .nk_s3 = 1,
+        .nk_s2 = ATTENTION_FIXED.nk_s2,
+        .nk_s3 = ATTENTION_FIXED.nk_s3,
         .nv_s1 = step_stride,
-        .nv_s2 = HEAD_DIM,
-        .nv_s3 = 1,
+        .nv_s2 = ATTENTION_FIXED.nv_s2,
+        .nv_s3 = ATTENTION_FIXED.nv_s3,
     };
     try enc.setValue(graphs.DecodePartsRequestsParams, &p, comptime prep.paramsSlot(ATTENTION_ROOT));
     try enc.launchThreadgroups(v.ticket(), .{ N_SPLITS, HKV, d.m_tot }, .{ ATTENTION_TG, 1, 1 });

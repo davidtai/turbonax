@@ -1620,8 +1620,14 @@ pub const graph_qsa_decode_parts_requests_bf16: tree.Graph = .{
             METAL_ONLY_BACKEND,
             .{ .in = &node_qsa_decode_kv_bf16_requests_loader, .store = &node_qsa_decode_partial_store },
             MAP_SLOTS_QSA,
-        ),
+        ).withFnConstParams(&DECODE_PARTS_REQUESTS_FN_CONSTS),
     },
+};
+
+/// The sizes that the model fixes. Sizes that change with the step or the pool stay in `Params`.
+pub const DECODE_PARTS_REQUESTS_FN_CONSTS = [_][]const u8{
+    "ratio", "kb",   "ns",   "hq",   "bl_s1", "bl_s2", "q_s2",  "q_s3",
+    "k_s2",  "k_s3", "v_s2", "v_s3", "nk_s2", "nk_s3", "nv_s2", "nv_s3",
 };
 
 fn makeDecodeMergeLoader(comptime id: []const u8, comptime sym: []const u8) tree.KernelNode {

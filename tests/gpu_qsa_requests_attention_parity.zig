@@ -340,6 +340,7 @@ test "gpu-qsa-requests-attention-parity: broken attention kernels are caught" {
     try std.testing.expectEqual(@as(usize, 0), try case.run(&ctx, try requests_mod.prewarmAttentionRequests(ctx.dev, &ctx.pipelines)));
 
     const bundle = requests_mod.ATTENTION_REQUESTS_BUNDLE;
+    const fc = try requests_mod.attentionFnConstants();
     const Mutant = struct { name: []const u8, needle: []const u8, replacement: []const u8 };
     for ([_]Mutant{
         .{ .name = "keys of the wrong place", .needle = "k_base += (long)req.place", .replacement = "k_base += (long)line" },
@@ -357,7 +358,7 @@ test "gpu-qsa-requests-attention-parity: broken attention kernels are caught" {
             bundle.fn_name_z,
             bundle.msl_source.?,
             bundle.math_mode,
-            &.none,
+            &fc,
             .{ .name = m.name, .site_class = .bounds, .needle = m.needle, .replacement = m.replacement },
         );
         errdefer std.debug.print("not caught: {s}\n", .{m.name});
