@@ -84,11 +84,21 @@ fn encodeScoreI8Pso(
         .pool_s = pool_s.facts(),
         .out = out.facts(),
     });
-    const opts = if (qsa == new_qsa)
-        .{ .q_row_off = q_row_off, .nsh_override = @as(u32, 0), .causal_off = causal_off, .causal_ratio = @as(i32, RATIO), .blk_off = blk_off }
+    const v = if (qsa == new_qsa)
+        try qs.op_contract.validate(&qsa.score_select.SCORE_I8_CONTRACT, .metal, &facts, .{
+            .q_row_off = q_row_off,
+            .nsh_override = 0,
+            .causal_off = causal_off,
+            .causal_ratio = RATIO,
+            .blk_off = blk_off,
+        })
     else
-        .{ .q_row_off = q_row_off, .nsh_override = @as(u32, 0), .causal_off = causal_off, .causal_ratio = @as(i32, RATIO) };
-    const v = try qs.op_contract.validate(&qsa.score_select.SCORE_I8_CONTRACT, .metal, &facts, opts);
+        try qs.op_contract.validate(&qsa.score_select.SCORE_I8_CONTRACT, .metal, &facts, .{
+            .q_row_off = q_row_off,
+            .nsh_override = 0,
+            .causal_off = causal_off,
+            .causal_ratio = RATIO,
+        });
     const root = qsa.graphs.graph_qsa_score_i8_nax_nsg4_f16.single;
     const p: qsa.graphs.ScoreI8Params = .{
         .q_tot_rows = v.dims.q_tot_rows,
