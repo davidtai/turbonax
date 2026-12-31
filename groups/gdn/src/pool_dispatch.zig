@@ -150,7 +150,8 @@ pub const DecodeReplayPoolSpec = struct {
     pg: qs.Tensor,
     /// Per-place conv capture `[P, 3 + tl_cap, C]`, BF16, row-contiguous.
     conv_in: qs.Tensor,
-    /// Device request table `[>= requests.len, 4]` U32 (host-written via `request_table.write`).
+    /// Device request table `[>= requests.len, 4]` U32, host-visible; written by the encoder
+    /// from validated `requests` after contract checks pass.
     req_table: qs.Tensor,
     /// Accepted row counts `[>= requests.len]` I32 (`<= 0` commits nothing; clamped to `min(rows, tl_cap)`).
     acc_lens: qs.Tensor,
@@ -162,6 +163,12 @@ pub const DecodeReplayPoolSpec = struct {
     conv_out: qs.Tensor,
     /// Checked host mirror of `req_table[0..requests.len]` validated fail-closed before launch.
     requests: []const req_table.Request,
+    /// When true, all accepted paths are linear (`0, 1, ..., acc-1`, e.g. DFlash2 / MTP linear
+    /// drafts): skips dependent device `path[]` reads in both conv copy and state replay.
+    /// Caller promise the kernel cannot check: passing a branching tree with `linear_path = true`
+    /// silently commits the wrong rows. Set only from the single round planner that knows chain
+    /// vs tree (DFlash2 tree rounds are NOT linear), never as a default at a call site.
+    linear_path: bool = false,
 };
 
 pub const DecodeReplayPoolArg = enum(u8) {
@@ -350,14 +357,17 @@ pub fn encodeDecodeReplayPool(
     if (metrics.max_total_threads_per_threadgroup < POOL_TG_THREADS) return error.OccupancyFloorFailed;
 
     const root = pool_graphs.graph_gdn_decode_replay_pool_bf16.single;
-    const inplace_state: u32 = if (isSameTensorStorage(spec.state_out, spec.state_in)) 1 else 0;
+    var flags: u32 = 0;
+    if (isSameTensorStorage(spec.state_out, spec.state_in)) flags |= pool_graphs.REPLAY_FLAG_INPLACE_STATE;
+    if (spec.linear_path) flags |= pool_graphs.REPLAY_FLAG_LINEAR_PATH;
     const p: pool_graphs.DecodeReplayPoolParams = .{
         .tl_cap = v.dims.tl_cap,
-        .inplace_state = inplace_state,
+        .flags = flags,
     };
     const grid: [3]u32 = .{ 1, SUPPORTED_HV / 2, v.dims.batch };
     const tg: [3]u32 = .{ SIMD_WIDTH, 32, 1 };
 
+    try req_table.write(spec.req_table, spec.requests);
     try enc.bindPipeline(v.ticket(), pso);
     try enc.setTensorReadOnly(spec.state_in, comptime common.bufSlot(root, "state_in"));
     try enc.setTensorReadOnly(spec.pk, comptime common.bufSlot(root, "pk"));
@@ -745,6 +755,7 @@ fn dispatchDecode1DispPoolRot(
 ) common.DispatchError!common.DispatchResult {
     const bundle = decode1DispPoolRotBundle();
     const root = pool_graphs.graph_gdn_decode_1disp_tl1_pool_fwht256_rot_bf16.single;
+    try req_table.write(spec.req_table, spec.requests);
     try fc_pipeline.bindChecked(enc, v.ticket(), bundle, pso, expected_fc, POOL_TG_THREADS);
     const p: pool_graphs.Decode1DispPoolRotParams = .{
         .qs_stride = v.dims.qs_stride,
@@ -1124,6 +1135,7 @@ fn dispatchDecode1DispPoolQuant(
 ) common.DispatchError!common.DispatchResult {
     const bundle = decode1DispPoolQuantBundle();
     const root = pool_graphs.graph_gdn_decode_1disp_tl1_pool_fwht256_quant_bf16.single;
+    try req_table.write(spec.req_table, spec.requests);
     try fc_pipeline.bindChecked(enc, v.ticket(), bundle, pso, expected_fc, POOL_TG_THREADS);
     const p: pool_graphs.Decode1DispPoolQuantParams = .{
         .m_tot = v.dims.m_tot,

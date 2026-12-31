@@ -853,6 +853,71 @@ pub const graph_qsa_select_packed_f16_t128_k512_d8 =
 pub const graph_qsa_select_packed_f16_t512_k512_d11 =
     makeSelectGraph("qsa_select_packed_f16_t512_k512_d11", &node_qsa_select_f16_t512_k512_d11_loader, VT_F16, SELECT_F16_T512_K512_D11.tgs, SELECT_F16_T512_K512_D11.digits);
 
+/// The f32 policy for many requests in one launch (`many_requests.zig`).
+pub const node_qsa_select_requests_loader: tree.KernelNode = tree.KernelNode.init(
+    "qsa_select_requests_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufRo("scores", VT_F32),
+            bufRo("requests", VT_U32),
+            bufRo("extra_blocks", VT_U32),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = IDX_DIM,
+        .cpp_symbol = "QsaSelectF32T512K512D11RequestsLoader",
+        .cpp_header = "qsa/qsa_select_packed_core.qkh.hpp",
+    },
+    makeRef("qsa_select_requests_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const graph_qsa_select_packed_requests_f32: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qsa_select_packed_requests_f32",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_QSA,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_I32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "w_max", .spec = .scalar_u32, .required = true },
+                    .{ .name = "nb_max", .spec = .scalar_u32, .required = true },
+                    .{ .name = "ratio", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = IDX_DIM,
+                .cpp_symbol = "QsaSelectPackedCore",
+                .cpp_header = "qsa/qsa_select_packed_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            selectSmemBytes(SELECT_F32_T512_K512_D11.tgs, SELECT_F32_T512_K512_D11.digits),
+            makeRef("qsa_select_packed_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_qsa_select_requests_loader, .store = &node_qsa_select_id_store },
+            MAP_SLOTS_QSA,
+        ).withFnConstParams(&.{"ratio"}),
+    },
+};
+
 // ── 4b. QsaSelectSplitLocalCore + QsaSelectSplitMergeCore (16-way split radix) ─
 
 pub const SELECT_SPLIT_G: u32 = 16;
@@ -2126,6 +2191,83 @@ pub const graph_qsa_score_decode_extra_bf16: tree.Graph = .{
     },
 };
 
+/// Many requests in one launch (`many_requests.zig`).
+pub const node_qsa_score_decode_requests_loader: tree.KernelNode = tree.KernelNode.init(
+    "qsa_score_decode_requests_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufRo("q", VT_BF16),
+            bufRo("pool", VT_BF16),
+            bufRo("tail", VT_BF16),
+            bufRo("kraw", VT_BF16),
+            bufRo("knorm", VT_BF16),
+            bufRo("gids", VT_I32),
+            bufRo("vflags", VT_I32),
+            bufRo("requests", VT_U32),
+            bufRo("extra_blocks", VT_U32),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = IDX_DIM,
+        .cpp_symbol = "QsaScoreDecodeRequestsLoader",
+        .cpp_header = "qsa/qsa_score_decode_core.qkh.hpp",
+    },
+    makeRef("qsa_score_decode_requests_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const graph_qsa_score_decode_requests_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qsa_score_decode_requests_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_QSA,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "m_tot", .spec = .scalar_u32, .required = true },
+                    .{ .name = "w_max", .spec = .scalar_u32, .required = true },
+                    .{ .name = "nb_max", .spec = .scalar_u32, .required = true },
+                    .{ .name = "pool_cap", .spec = .scalar_u32, .required = true },
+                    .{ .name = "tail_cap", .spec = .scalar_u32, .required = true },
+                    .{ .name = "max_extra", .spec = .scalar_u32, .required = true },
+                    .{ .name = "rope_dims", .spec = .scalar_u32, .required = true },
+                    .{ .name = "rope_theta_bits", .spec = .scalar_u32, .required = true },
+                    .{ .name = "eps_bits", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = IDX_DIM,
+                .cpp_symbol = "QsaScoreDecodeCore",
+                .cpp_header = "qsa/qsa_score_decode_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            0,
+            makeRef("qsa_score_decode_requests_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_qsa_score_decode_requests_loader, .store = &node_qsa_score_decode_store },
+            MAP_SLOTS_QSA,
+        ),
+    },
+};
+
 // ── 14. Verify Small-S Split-KV Merge (`L49`, `QSA_KERNEL == 10`) ────────────
 
 pub const SMALL_S_MERGE_SMEM_BYTES: u32 = 528;
@@ -2391,6 +2533,8 @@ const SERVED_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qsa_qk_norm_rope_256_bf16 },
     .{ .graph = graph_qsa_score_decode_bf16, .served_base_name = "tnx_qsa_score_decode" },
     .{ .graph = graph_qsa_score_decode_extra_bf16, .served_base_name = "tnx_qsa_score_decode_extra" },
+    .{ .graph = graph_qsa_score_decode_requests_bf16, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_select_packed_requests_f32, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_qsa_small_s_merge_bf16, .served_base_name = "tnx_qsa_small_s_merge" },
     .{ .graph = graph_qsa_tree_dec_solo_multiq_w2_bf16, .served_base_name = "tnx_qsa_tree_dec_solo_multiq" },
     .{ .graph = graph_qsa_tree_dec_solo_multiq_w3_bf16, .served_base_name = "tnx_qsa_tree_dec_solo_multiq" },
@@ -2458,6 +2602,8 @@ pub const AttnPrefillQkvPrepKvBf16Params = params.HostParamsType(graph_qsa_attn_
 pub const QkNormRope256Params = params.HostParamsType(graph_qsa_qk_norm_rope_256_bf16.single);
 pub const ScoreDecodeParams = params.HostParamsType(graph_qsa_score_decode_bf16.single);
 pub const ScoreDecodeExtraParams = params.HostParamsType(graph_qsa_score_decode_extra_bf16.single);
+pub const ScoreDecodeRequestsParams = params.HostParamsType(graph_qsa_score_decode_requests_bf16.single);
+pub const SelectPackedRequestsParams = params.HostParamsType(graph_qsa_select_packed_requests_f32.single);
 pub const SmallSMergeParams = params.HostParamsType(graph_qsa_small_s_merge_bf16.single);
 pub const TreeDecSoloMultiqParams = params.HostParamsType(graph_qsa_tree_dec_solo_multiq_w2_bf16.single);
 
@@ -2489,6 +2635,8 @@ comptime {
         .{ .g = graph_qsa_qk_norm_rope_256_bf16, .sz = @sizeOf(QkNormRope256Params) },
         .{ .g = graph_qsa_score_decode_bf16, .sz = @sizeOf(ScoreDecodeParams) },
         .{ .g = graph_qsa_score_decode_extra_bf16, .sz = @sizeOf(ScoreDecodeExtraParams) },
+        .{ .g = graph_qsa_score_decode_requests_bf16, .sz = @sizeOf(ScoreDecodeRequestsParams) },
+        .{ .g = graph_qsa_select_packed_requests_f32, .sz = @sizeOf(SelectPackedRequestsParams) },
         .{ .g = graph_qsa_small_s_merge_bf16, .sz = @sizeOf(SmallSMergeParams) },
         .{ .g = graph_qsa_tree_dec_solo_multiq_w2_bf16, .sz = @sizeOf(TreeDecSoloMultiqParams) },
         .{ .g = graph_qsa_tree_dec_solo_multiq_w3_bf16, .sz = @sizeOf(TreeDecSoloMultiqParams) },

@@ -27,7 +27,7 @@ const V1_TAIL_CAP: usize = 3;
 const EPS: f32 = 1e-6;
 const THETA: f32 = 10_000_000.0;
 
-fn randomBf16(rand: std.Random, out: []u16) void {
+pub fn randomBf16(rand: std.Random, out: []u16) void {
     for (out) |*v| {
         const x: f32 = (rand.float(f32) * 2.0 - 1.0) * 1.3;
         v.* = @truncate(@as(u32, @bitCast(x)) >> 16);
@@ -323,25 +323,25 @@ fn acceptedRows(r: Request, acc: i32) u32 {
     return @intCast(std.math.clamp(acc, 0, @as(i32, @intCast(r.rows))));
 }
 
-const V1Kernel = struct {
+pub const V1Kernel = struct {
     gen: qmlx.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
 
-    fn init(
+    pub fn init(
         gpa: std.mem.Allocator,
         ctx: *qs.Context,
         desc: qmlx.custom_kernel.KernelDesc,
         ins: []const qs.Tensor,
-        dep_out: qs.Tensor,
-        template: qmlx.custom_kernel.TemplateBinding,
+        out: qs.Tensor,
+        templates: []const qmlx.custom_kernel.TemplateBinding,
     ) !V1Kernel {
-        var gen = try qmlx.custom_kernel.generateSource(gpa, desc, ins, &.{dep_out}, &.{template});
+        var gen = try qmlx.custom_kernel.generateSource(gpa, desc, ins, &.{out}, templates);
         errdefer gen.deinit(gpa);
         return .{ .gen = gen, .pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, desc.math_mode) };
     }
 
-    fn encode(self: *const V1Kernel, ctx: *qs.Context, enc: *qs.Encoder, ins: []const qs.Tensor, dep_out: qs.Tensor, grid: [3]u32) !void {
-        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, enc, self.pso, self.gen.shape_infos, ins, &.{dep_out}, grid, .{ 32, 1, 1 }, null);
+    pub fn encode(self: *const V1Kernel, ctx: *qs.Context, enc: *qs.Encoder, ins: []const qs.Tensor, out: qs.Tensor, grid: [3]u32, tg: u32) !void {
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, enc, self.pso, self.gen.shape_infos, ins, &.{out}, grid, .{ tg, 1, 1 }, null);
     }
 };
 
@@ -457,7 +457,7 @@ const V1Commit = struct {
             .header = "#define QSA_HEADER_STD\n" ++ v1_qsa_src,
             .atomic_outputs = false,
             .math_mode = .fast,
-        }, &step.append_ins, step.append_dep, .{ .name = "T", .value = .{ .dtype = .bfloat16 } });
+        }, &step.append_ins, step.append_dep, &.{.{ .name = "T", .value = .{ .dtype = .bfloat16 } }});
         errdefer append.gen.deinit(gpa);
         var commit_name: [64]u8 = undefined;
         return .{ .append = append, .commit = try V1Kernel.init(gpa, ctx, .{
@@ -468,7 +468,7 @@ const V1Commit = struct {
             .header = "#define QSA_HEADER_STD\n" ++ v1_qsa_src,
             .atomic_outputs = false,
             .math_mode = .fast,
-        }, &step.commit_ins, step.commit_dep, .{ .name = "KNORM_T", .value = .{ .dtype = .bfloat16 } }) };
+        }, &step.commit_ins, step.commit_dep, &.{.{ .name = "KNORM_T", .value = .{ .dtype = .bfloat16 } }}) };
     }
 
     fn deinit(self: *V1Commit, gpa: std.mem.Allocator) void {
@@ -478,8 +478,8 @@ const V1Commit = struct {
 
     fn encode(self: *const V1Commit, ctx: *qs.Context, enc: *qs.Encoder, step: *const V1Step, s: Shape) !void {
         const n: u32 = @intCast(s.n_requests);
-        try self.append.encode(ctx, enc, &step.append_ins, step.append_dep, .{ 32 * s.max_rows, 2 * HKV, n });
-        try self.commit.encode(ctx, enc, &step.commit_ins, step.commit_dep, .{ 32, n, 1 });
+        try self.append.encode(ctx, enc, &step.append_ins, step.append_dep, .{ 32 * s.max_rows, 2 * HKV, n }, 32);
+        try self.commit.encode(ctx, enc, &step.commit_ins, step.commit_dep, .{ 32, n, 1 }, 32);
     }
 };
 

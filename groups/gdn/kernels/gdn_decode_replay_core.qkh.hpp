@@ -454,27 +454,33 @@ struct GdnDecodeReplayCore {
             const uint b_idx = QS_BLOCK_IDX_Z();
 
             const uint tl_cap = p.qs__op_tl_cap;
-            const uint inplace_state = p.qs__op_inplace_state;
+            const uint flags = p.qs__op_flags;
+            const uint inplace_state = flags & 1u;
+            const bool linear_path = (flags & 2u) != 0u;
 
             const ::tnx_requests::Request req = ::tnx_requests::load_request(b.qs__op_req_table, b_idx);
             const uint place = req.place;
             const uint rows_safe = (req.rows < tl_cap) ? req.rows : tl_cap;
             const uint acc = ::tnx_requests::accepted(b.qs__op_acc_lens, b_idx, rows_safe);
 
-            // Part A: trailing 3-row conv_out[place] computed from acc + path (0, linear, or branching).
+            // Part A: trailing 3-row conv_out[place] computed from acc (+ path when branching).
             {
                 const uint gtid = blk * 1024u + sgid * 32u + lane;
                 constexpr uint c_v4 = C >> 2u; // 2048
                 if (gtid < 3u * c_v4) {
                     const uint r = gtid >> 11u;
                     const uint col4 = (gtid & (c_v4 - 1u)) << 2u;
-                    const int idx = int(acc) - 3 + int(r);
                     uint src_row;
-                    if (idx < 0) {
-                        src_row = uint(3 + idx);
+                    if (linear_path) {
+                        src_row = acc + r;
                     } else {
-                        const uint node = ::tnx_requests::path_row(b.qs__op_path, req, uint(idx));
-                        src_row = 3u + ((node < tl_cap - 1u) ? node : (tl_cap - 1u));
+                        const int idx = int(acc) - 3 + int(r);
+                        if (idx < 0) {
+                            src_row = uint(3 + idx);
+                        } else {
+                            const uint node = ::tnx_requests::path_row(b.qs__op_path, req, uint(idx));
+                            src_row = 3u + ((node < tl_cap - 1u) ? node : (tl_cap - 1u));
+                        }
                     }
                     const device bfloat* ci = reinterpret_cast<const device bfloat*>(b.qs__op_conv_in) +
                         size_t(place) * size_t(3u + tl_cap) * size_t(C);
@@ -493,6 +499,13 @@ struct GdnDecodeReplayCore {
             const uint dv_base = (sgid & 15u) << 3u;
             const uint hk = hv / GRP;
 
+            // Preload step-0 node before cold state_in DRAM loads when branching; linear path skips path[].
+            uint cur_node = 0u;
+            if (!linear_path && acc > 0u) {
+                const uint raw0 = ::tnx_requests::path_row(b.qs__op_path, req, 0u);
+                cur_node = (raw0 < tl_cap - 1u) ? raw0 : (tl_cap - 1u);
+            }
+
             const size_t st_head_off = (size_t(place) * size_t(HV) + size_t(hv)) * 128u * 128u;
             float4 st0 = InLoader::loadPoolState4(b, st_head_off, dv_base + 0u, lane);
             float4 st1 = InLoader::loadPoolState4(b, st_head_off, dv_base + 1u, lane);
@@ -504,8 +517,11 @@ struct GdnDecodeReplayCore {
             float4 st7 = InLoader::loadPoolState4(b, st_head_off, dv_base + 7u, lane);
 
             for (uint step = 0u; step < acc; ++step) {
-                const uint raw_node = ::tnx_requests::path_row(b.qs__op_path, req, step);
-                const uint node = (raw_node < tl_cap - 1u) ? raw_node : (tl_cap - 1u);
+                const uint node = linear_path ? step : cur_node;
+                if (!linear_path && (step + 1u) < acc) {
+                    const uint raw_next = ::tnx_requests::path_row(b.qs__op_path, req, step + 1u);
+                    cur_node = (raw_next < tl_cap - 1u) ? raw_next : (tl_cap - 1u);
+                }
                 const float4 kk = InLoader::loadPoolKey4(b, place, tl_cap, node, hk, lane);
                 float g, beta;
                 InLoader::loadPoolGateBeta(b, place, tl_cap, node, hv, g, beta);

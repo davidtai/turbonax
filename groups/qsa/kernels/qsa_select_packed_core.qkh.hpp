@@ -12,6 +12,8 @@
 // Exact 0-ULP equivalence with verbatim `src/attention/qsa.metal` (including odd/non-multiple-of-4
 // `nb = 4431` and `vb <= K` fast-exit sentinel padding). Zero direct buffer accesses in core.
 // Grid: `(1, seq_len, 1)`, TG: `(kTgs, 1, 1)`, `.mlx_safe`.
+// Many requests (`QsaSelectF32T512K512D11RequestsLoader`): grid `(1, most rows of a request, requests)`, the launch form
+// of v1's `QSA_SELECT_BATCH 1`. Every block that has a score takes part, as in a decode step of one request.
 
 #ifndef QS_QSA_SELECT_PACKED_CORE_QKH_HPP
 #define QS_QSA_SELECT_PACKED_CORE_QKH_HPP
@@ -20,6 +22,8 @@
 #include <metal_stdlib>
 #include <metal_atomic>
 #endif
+
+#include "common/request_table.qkh.hpp"
 
 namespace qs_qsa_select_detail {
 
@@ -76,11 +80,12 @@ static QS_DEVICE QS_FORCEINLINE uint2 scan_packed(
 namespace qs_hooks {
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-#define QS_DEFINE_QSA_SELECT_LOADER(NAME, ELEM_T, HOST_T, IS_HALF_V, TGS_V, K_V, DIGITS_V, ITEMS_V) \
+#define QS_DEFINE_QSA_SELECT_LOADER(NAME, ELEM_T, HOST_T, IS_HALF_V, TGS_V, K_V, DIGITS_V, ITEMS_V, REQUESTS_V) \
 struct NAME { \
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true; \
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false; \
     typedef ELEM_T ElemT; \
+    QS_STATIC_CONSTEXPR bool request_table = (REQUESTS_V); \
     QS_STATIC_CONSTEXPR bool kIsHalf = (IS_HALF_V); \
     QS_STATIC_CONSTEXPR qs_u32 kTgs = (TGS_V); \
     QS_STATIC_CONSTEXPR qs_u32 kTopK = (K_V); \
@@ -113,10 +118,11 @@ struct NAME { \
     } \
 }
 #else
-#define QS_DEFINE_QSA_SELECT_LOADER(NAME, ELEM_T, HOST_T, IS_HALF_V, TGS_V, K_V, DIGITS_V, ITEMS_V) \
+#define QS_DEFINE_QSA_SELECT_LOADER(NAME, ELEM_T, HOST_T, IS_HALF_V, TGS_V, K_V, DIGITS_V, ITEMS_V, REQUESTS_V) \
 struct NAME { \
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true; \
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false; \
+    QS_STATIC_CONSTEXPR bool request_table = (REQUESTS_V); \
     QS_STATIC_CONSTEXPR bool kIsHalf = (IS_HALF_V); \
     QS_STATIC_CONSTEXPR qs_u32 kTgs = (TGS_V); \
     QS_STATIC_CONSTEXPR qs_u32 kTopK = (K_V); \
@@ -129,11 +135,12 @@ struct NAME { \
 }
 #endif
 
-QS_DEFINE_QSA_SELECT_LOADER(QsaSelectHalf512K512D8Loader,  half,  qs_f16, true,  512u, 512u,  8u, 16u);
-QS_DEFINE_QSA_SELECT_LOADER(QsaSelectF32T512K512D11Loader, float, float,  false, 512u, 512u, 11u, 16u);
-QS_DEFINE_QSA_SELECT_LOADER(QsaSelectF32T512K64D11Loader,  float, float,  false, 512u,  64u, 11u, 16u);
-QS_DEFINE_QSA_SELECT_LOADER(QsaSelectHalf128K512D8Loader,  half,  qs_f16, true,  128u, 512u,  8u, 32u);
-QS_DEFINE_QSA_SELECT_LOADER(QsaSelectHalf512K512D11Loader, half,  qs_f16, true,  512u, 512u, 11u, 16u);
+QS_DEFINE_QSA_SELECT_LOADER(QsaSelectHalf512K512D8Loader,  half,  qs_f16, true,  512u, 512u,  8u, 16u, false);
+QS_DEFINE_QSA_SELECT_LOADER(QsaSelectF32T512K512D11Loader, float, float,  false, 512u, 512u, 11u, 16u, false);
+QS_DEFINE_QSA_SELECT_LOADER(QsaSelectF32T512K64D11Loader,  float, float,  false, 512u,  64u, 11u, 16u, false);
+QS_DEFINE_QSA_SELECT_LOADER(QsaSelectHalf128K512D8Loader,  half,  qs_f16, true,  128u, 512u,  8u, 32u, false);
+QS_DEFINE_QSA_SELECT_LOADER(QsaSelectHalf512K512D11Loader, half,  qs_f16, true,  512u, 512u, 11u, 16u, false);
+QS_DEFINE_QSA_SELECT_LOADER(QsaSelectF32T512K512D11RequestsLoader, float, float, false, 512u, 512u, 11u, 16u, true);
 #undef QS_DEFINE_QSA_SELECT_LOADER
 
 struct QsaSelectIdStore {
@@ -217,19 +224,34 @@ struct QsaSelectPackedCore {
         threadgroup uint* sh_flat = reinterpret_cast<threadgroup uint*>(smem + hist_bytes<Binding>() + sgs_bytes<Binding>());
 
         const uint row = QS_BLOCK_IDX_Y();
-        if (row >= p.qs__op_seq_len) return;
+        ::tnx_requests::Request req;
+        if constexpr (Loader::request_table) {
+            req = ::tnx_requests::load_request(b.qs__op_requests, QS_BLOCK_IDX_Z());
+            if (row >= req.rows) return;
+        } else {
+            if (row >= p.qs__op_seq_len) return;
+        }
         const uint sg = QS_HW_WARP_ID();
         const uint lane = QS_HW_LANE_ID();
         const uint tid = sg * 32u + lane;
 
-        const uint nb = p.qs__op_nb;
-        const int q_pos = p.qs__op_q_offset + int(row);
-        const int ratio_v = (int)p.qs__op_ratio;
-        const int vbi = (q_pos + 1 > 0) ? metal::min((q_pos + 1) / ratio_v, int(nb)) : 0;
-        const uint vb = (vbi > 0) ? uint(vbi) : 0u;
-
-        const device ElemT* sc = Loader::row_ptr(b, row, nb);
-        device int* outp = Store::row_ptr(b, row, KTOP);
+        uint vb;
+        const device ElemT* sc;
+        device int* outp;
+        if constexpr (Loader::request_table) {
+            const uint line = QS_BLOCK_IDX_Z();
+            vb = req.pos / uint(p.qs__op_ratio) + b.qs__op_extra_blocks[line];
+            sc = Loader::row_ptr(b, line * p.qs__op_w_max + row, p.qs__op_nb_max);
+            outp = Store::row_ptr(b, req.row0 + row, KTOP);
+        } else {
+            const uint nb = p.qs__op_nb;
+            const int q_pos = p.qs__op_q_offset + int(row);
+            const int ratio_v = (int)p.qs__op_ratio;
+            const int vbi = (q_pos + 1 > 0) ? metal::min((q_pos + 1) / ratio_v, int(nb)) : 0;
+            vb = (vbi > 0) ? uint(vbi) : 0u;
+            sc = Loader::row_ptr(b, row, nb);
+            outp = Store::row_ptr(b, row, KTOP);
+        }
 
         if (vb <= KTOP) {
             for (uint i = tid; i < KTOP; i += TGN) {

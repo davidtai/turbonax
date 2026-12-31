@@ -2616,6 +2616,39 @@ pub fn build(b: *std.Build) void {
     run_qsa_requests_paired.has_side_effects = true;
     gpu_qsa_requests_gate_step.dependOn(&run_qsa_requests_paired.step);
 
+    const qsa_requests_score_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_qsa_requests_score_parity.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+            .{ .name = "microbench_core", .module = mb_core_mod },
+        },
+    });
+    const qsa_requests_score_parity_test = addStrictTest(b, .{
+        .name = "turbonax-qsa-requests-score-parity",
+        .root_module = qsa_requests_score_mod,
+        .filters = &.{"gpu-qsa-requests-score-parity:"},
+    });
+    const qsa_requests_score_paired_test = addStrictTest(b, .{
+        .name = "turbonax-qsa-requests-score-paired",
+        .root_module = qsa_requests_score_mod,
+        .filters = &.{"gpu-qsa-requests-score-paired:"},
+    });
+    const gpu_qsa_requests_score_compile_step = b.step("gpu-qsa-requests-score-compile", "Compile the QSA score and select parity test and PairedGate for many requests without touching the GPU");
+    gpu_qsa_requests_score_compile_step.dependOn(&b.addInstallArtifact(qsa_requests_score_parity_test, .{}).step);
+    gpu_qsa_requests_score_compile_step.dependOn(&b.addInstallArtifact(qsa_requests_score_paired_test, .{}).step);
+    const gpu_qsa_requests_score_gate_step = b.step("gpu-qsa-requests-score-gate", "Run one process of the QSA score and select PairedGate for many requests, case TNX_PAIRED_CASE (a verdict needs paired.py)");
+    const run_qsa_requests_score_paired = b.addRunArtifact(qsa_requests_score_paired_test);
+    run_qsa_requests_score_paired.has_side_effects = true;
+    gpu_qsa_requests_score_gate_step.dependOn(&run_qsa_requests_score_paired.step);
+    const gpu_qsa_requests_score_parity_step = b.step("gpu-qsa-requests-score-parity", "Run QSA score and select for many requests against single requests, bit for bit");
+    const run_qsa_requests_score_parity = b.addRunArtifact(qsa_requests_score_parity_test);
+    run_qsa_requests_score_parity.has_side_effects = true;
+    gpu_qsa_requests_score_parity_step.dependOn(&run_qsa_requests_score_parity.step);
+
     // Unified QSA (Epic qwen4#208 Slice 3b: MergeGate + GateEpi + DenseVerifyCoop + PoolKWithTail + DirectKvPrep) 0-ULP Parity Gate
     const qsa_unified_parity_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_qsa_unified_parity_gate.zig"),
@@ -2861,6 +2894,43 @@ pub fn build(b: *std.Build) void {
     const run_gdn_pool_paired = b.addRunArtifact(gdn_pool_paired_test);
     run_gdn_pool_paired.has_side_effects = true;
     gpu_gdn_pool_gate_step.dependOn(&run_gdn_pool_paired.step);
+
+    // Pooled Multi-Request GDN PR 2 (Lazy-Commit Verify) 0-ULP Parity, Multi-Round Chain, NaN-Isolation, Mutant & PairedGate
+    const gdn_lazy_verify_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_gdn_lazy_verify_parity_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
+            .{ .name = "turbonax_gdn", .module = gdn_mod },
+            .{ .name = "sign_lut", .module = sign_lut_mod },
+            .{ .name = "microbench_core", .module = mb_core_mod },
+        },
+    });
+    const gdn_lazy_verify_parity_test = addStrictTest(b, .{
+        .name = "turbonax-gdn-lazy-verify-parity",
+        .root_module = gdn_lazy_verify_mod,
+        .filters = &.{"gpu-gdn-lazy-verify-parity:"},
+    });
+    const gdn_lazy_verify_paired_test = addStrictTest(b, .{
+        .name = "turbonax-gdn-lazy-verify-paired",
+        .root_module = gdn_lazy_verify_mod,
+        .filters = &.{"gpu-gdn-lazy-verify-paired:"},
+    });
+    const gpu_gdn_lazy_verify_compile_step = b.step("gpu-gdn-lazy-verify-compile", "Compile pooled multi-request GDN PR 2 parity gate and PairedGate");
+    gpu_gdn_lazy_verify_compile_step.dependOn(&b.addInstallArtifact(gdn_lazy_verify_parity_test, .{}).step);
+    gpu_gdn_lazy_verify_compile_step.dependOn(&b.addInstallArtifact(gdn_lazy_verify_paired_test, .{}).step);
+
+    const gpu_gdn_lazy_verify_parity_step = b.step("gpu-gdn-lazy-verify-parity", "Run pooled multi-request GDN PR 2 0-ULP parity, multi-round chain, NaN-isolation, and mutant gate");
+    const run_gdn_lazy_verify_parity = b.addRunArtifact(gdn_lazy_verify_parity_test);
+    run_gdn_lazy_verify_parity.has_side_effects = true;
+    gpu_gdn_lazy_verify_parity_step.dependOn(&run_gdn_lazy_verify_parity.step);
+
+    const gpu_gdn_lazy_verify_gate_step = b.step("gpu-gdn-lazy-verify-gate", "Run one process of the GDN PR 2 PairedGate, case TNX_PAIRED_CASE (verdict needs paired.py)");
+    const run_gdn_lazy_verify_paired = b.addRunArtifact(gdn_lazy_verify_paired_test);
+    run_gdn_lazy_verify_paired.has_side_effects = true;
+    gpu_gdn_lazy_verify_gate_step.dependOn(&run_gdn_lazy_verify_paired.step);
 
     // Qwen4 Staging-Retirement Ports GPU Parity, Oracle & Core-Math Mutant Gate (8 functions + generic DET5)
     const staging_ports_gate_mod = b.createModule(.{
