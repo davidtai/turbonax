@@ -37,15 +37,18 @@ pub const Limits = struct {
     cap: u32,
 };
 
-/// Refuses a request outside its limits, and two requests with one place: their writes would race.
+/// Refuses a request outside its limits, and two requests with one place or one step row: their writes would race.
+/// The requests must come in the order of their rows; unused rows between them are fine.
 pub fn check(requests: []const Request, limits: Limits) error{InvalidShape}!void {
     if (requests.len == 0 or requests.len > MAX_REQUESTS or limits.places > MAX_REQUESTS) return error.InvalidShape;
     var used: std.StaticBitSet(MAX_REQUESTS) = .empty;
+    var rows_end: u32 = 0;
     for (requests) |r| {
         if (r.place >= limits.places or used.isSet(r.place)) return error.InvalidShape;
         used.set(r.place);
         if (r.rows == 0 or r.rows > MAX_ROWS) return error.InvalidShape;
-        if (r.row0 > limits.m_tot or r.rows > limits.m_tot - r.row0) return error.InvalidShape;
+        if (r.row0 < rows_end or r.row0 > limits.m_tot or r.rows > limits.m_tot - r.row0) return error.InvalidShape;
+        rows_end = r.row0 + r.rows;
         if (r.pos > limits.cap or r.rows > limits.cap - r.pos) return error.InvalidShape;
     }
 }
@@ -73,6 +76,7 @@ test "request_table: a request must fit its limits and own its place" {
         .{ .field = .place, .value = 3 }, // the place of the first request
         .{ .field = .place, .value = 4 },
         .{ .field = .place, .value = max },
+        .{ .field = .row0, .value = 0 }, // the row of the first request
         .{ .field = .row0, .value = 2 },
         .{ .field = .row0, .value = max },
         .{ .field = .rows, .value = 0 },

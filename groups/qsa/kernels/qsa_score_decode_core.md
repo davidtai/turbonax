@@ -53,11 +53,35 @@ The base and extra paths are two graphs over one core. Swapping in another loade
 - Chips: Metal 4.0. The dispatch checks the device is Metal, the SIMD width is 32 and the threadgroup limit is at least 256.
 - Zig dispatch: `encodeScoreDecode` and `encodeScoreDecodeExtra` (and their `...WithPso` forms) in `groups/qsa/src/verify_score_decode.zig`.
 
+## Many requests
+
+`qsa_score_decode_requests_bf16` (loader `QsaScoreDecodeRequestsLoader`) scores the rows of many requests in one launch. The arithmetic is that of the graphs for one request, so the scores are bit-equal. The launch form comes from v1's `tnx_qsa_score_dec_pooled` (`QSA_KERNEL == 43`).
+
+- Grid: `(most threadgroups of a request, requests, 1)`; a request needs `ceil(nb_hist / 16) + extra blocks`. Threadgroup: `(256, 1, 1)` threads.
+- `grid.y` picks the line of the [request table](../../common/kernels/request_table.md). A request at `pos` tokens has `pos / 4` pooled blocks and `pos % 4` rows in its tail.
+- **Main model only.** The table has no offset between the cache length and the position, so new blocks start at position `pos - pos % 4`. An MTP head with its own offset must not use this graph.
+- Zig dispatch: `encodeScoreRequestsWithPso` in `groups/qsa/src/many_requests.zig` (`SCORE_SELECT_REQUESTS_CONTRACT`).
+
+| Slot | Name | Type / Shape | Role |
+|---:|---|---|---|
+| 0 | `q` | bf16 `[1, 4, m_tot, 128]` | Block queries of the step, rows of all requests |
+| 1 | `pool` | bf16 `[places, pool_cap, 128]` | Pooled block keys of all places |
+| 2 | `tail` | bf16 `[places, >= 4, 128]` | Raw tails of all places |
+| 3 | `kraw` | bf16 `[m_tot, 128]` | Raw block keys of the step |
+| 4 | `knorm` | bf16 `[128]` | RMSNorm weight of the block keys |
+| 5 | `gids` | i32 `[m_tot, max_extra, 4]` | Raw keys of each new block: first the tail, then the rows of the request |
+| 6 | `vflags` | i32 `[m_tot, max_extra]` | Visible new blocks |
+| 7 | `requests` | u32 `[>= requests, 4]` | Request table |
+| 8 | `extra_blocks` | u32 `[>= requests]` | New blocks of each request |
+| 9 | `out` | f32 `[requests, w_max, nb_max]` | Scores. Columns past the blocks of a request keep their old values |
+
+The `gids` and `vflags` entries of a request start at row `row0`. Inside, new block `b` of row `r` is entry `b * rows + r`, the order of the extra path for one request.
+
 ## Exactness
 
-- Math mode: `mlx_safe` (served rows of `tnx_qsa_score_decode` and `tnx_qsa_score_decode_extra`).
+- Math mode: `mlx_safe` (served rows of `tnx_qsa_score_decode` and `tnx_qsa_score_decode_extra`; the graph for many requests has the same mode).
 - Base path: each history block is handled by one half-simdgroup (16 lanes, 8 bf16 values each). The dot product starts with `d0 = q0*p0` and `d1 = q1*p1`, then adds six more terms with `fma` alternating between `d0` and `d1` (`q2*p2` and `q3*p3` first, up to `q6*p6` and `q7*p7`); `d = d0 + d1`, reduced with `simd_shuffle_xor` steps 1, 2, 4, 8, then `qs_relu_nan_f32(d)` per head (`max(d, 0)`, and NaN stays NaN). The four head scores are summed with plain `+=` in a fixed order; on the `uint4` paths the first head starts the sum, which has the same bits as `0.0f + relu` because the ReLU never gives `-0.0`. `n_q == 3` and `n_q == 4` have unrolled fast paths that do the same arithmetic.
-- Extra path: the four gathered rows per block are added as `(((s0 + s1) + s2) + s3)`, multiplied by 0.25 and rounded to bfloat16. RMSNorm uses `rsqrt(ss * (1/128) + eps)` on `simd_sum` of squares and rounds each element to bfloat16 after the weight multiply. With `rope_dims == 64`, `inv_freq = pow(rope_theta, -2*lane/64)` at position `abs_blk0 + b_idx*4`, then `cos`/`sin` applied to lanes 0..31 pairs `v0`, `v1`. Each head score is `simd_sum(fma(q0, v0, fma(q1, v1, fma(q2, v2, q3*v3))))`, passed through `qs_relu_nan_f32(dh)` and summed over the 4 heads. A hidden block (`vflags == 0`) writes `-INFINITY`.
+- Extra path: the four gathered rows per block are added as `(((s0 + s1) + s2) + s3)`, multiplied by 0.25 and rounded to bfloat16. RMSNorm adds the squares in groups of 8 values, then over the groups, uses `rsqrt(ss / 128 + eps)` and rounds each element to bfloat16 after the weight multiply. With `rope_dims == 64`, `inv_freq = exp2(-(lane/32) * log2(rope_theta))` at position `abs_blk0 + b_idx*4`; `fast::cos` and `fast::sin` rotate the pairs `v0`, `v1`, and both are rounded to bfloat16. The key is then rearranged to the layout of the base path, so the dot product has the same order of terms as there. A hidden block (`vflags == 0`) writes `-INFINITY`.
 - The file header states exact 0-ULP equivalence with `src/attention/qsa.metal` (`tnx_qsa_score_decode` and `tnx_qsa_score_decode_extra`). This holds when every head's dot product is not NaN: v1 clamps with `max` and drops a NaN.
 
 ## Tests
@@ -65,6 +89,7 @@ The base and extra paths are two graphs over one core. Swapping in another loade
 - `qsa/verify_score_decode: base and extra domains, boundaries, and PSO guards` in `groups/qsa/src/verify_score_decode.zig`.
 - `qsa-1m: verify_score_decode base & extra at nb_hist=65537 and 262144 (1M)` in `tests/qsa_1m_context_gate.zig`.
 - `verifyScoreDecode` and the mutants `score_decode_relu_sign` and `score_decode_extra_relu_sign` in `tests/gpu_pr14_mtp_verify_gate.zig`, run from `gpu-pr14-mtp-verify-parity: 8 MTP verify kernels 0-ULP + oracles + 8 GPU mutants` and `gpu-pr14-mtp-verify-abba: ...` in the same file.
+- Many requests: `gpu-qsa-requests-score-parity` in `tests/gpu_qsa_requests_score_parity.zig` compares scores and block ids with single requests, and has seven broken score kernels.
 - Zero-overhead proof: none found.
 
 ## Limits

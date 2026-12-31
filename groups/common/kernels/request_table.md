@@ -33,7 +33,7 @@ A step packs the rows of all requests behind each other. The caches lie in pools
 
 ## Host check
 
-`request_table.check` refuses the launch when a request does not fit the step tensors or its place, when two requests have the same place, or when there are more than 256 requests, 256 places or 16 rows in one request.
+`request_table.check` refuses the launch when a request does not fit the step tensors or its place, when two requests have the same place or share a step row, when the requests are not in the order of their rows, or when there are more than 256 requests, 256 places or 16 rows in one request.
 
 ## Verification
 
