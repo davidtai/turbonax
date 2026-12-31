@@ -48,6 +48,17 @@ A new policy is a new `SelectPolicyConfig` and loader struct; the core body need
 - Chips: Metal 4.0 only (it uses `metal::atomic_uint` in threadgroup memory and `simd_prefix_exclusive_sum`). The dispatch checks the device is Metal, the SIMD width is 32 and the threadgroup limit is at least `tgs`.
 - Zig dispatch: `encodeSelectPacked` in `groups/qsa/src/score_select.zig:349` (unspecialized pipeline). `groups/qsa/src/select_packed_fc.zig` holds the specialized forms: `encodeSelectPackedFc` (`:51`; it refuses when `prewarmSelectPackedFc` (`:34`) has not compiled the pipeline), `encodeSelectAutoFc` (`:112`) and `buildSelectPackedFnConstants` (`:14`).
 
+## Many requests
+
+`qsa_select_packed_requests_f32` selects the blocks of every row of many requests in one launch, with the constants of the `f32_t512_k512_d11` policy. The launch form comes from v1's `QSA_SELECT_BATCH 1`.
+
+- Grid: `(1, most rows of a request, requests)`. Threadgroup: `(512, 1, 1)`.
+- `scores` is `[requests, w_max, nb_max]` and `ids` is `[m_tot, 512]`: row `r` of a request goes to `ids` row `row0 + r`.
+- A request with `pos` tokens and `extra_blocks` new blocks takes part with its first `pos / 4 + extra_blocks` columns, as in a decode step of one request. Hidden blocks have the score `-inf`.
+- `ratio` is a function constant; `w_max` and `nb_max` are in `SelectPackedRequestsParams`.
+- **Main model only**, as the [score](qsa_score_decode_core.md#many-requests) that it reads.
+- Zig dispatch: `encodeSelectRequestsWithPso` in `groups/qsa/src/many_requests.zig`. It has no split over several threadgroups; for one request, `encodeSelectAuto` splits from 16,384 blocks on.
+
 ## Exactness
 
 - Math mode: `mlx_safe` (the five served rows `qsa_select_packed_*`).
@@ -60,6 +71,7 @@ A new policy is a new `SelectPolicyConfig` and loader struct; the core body need
 
 - `qsa/score_select: ABI slots, odd nb=4431 acceptance, and policy dtype/K/window refusals` in `groups/qsa/src/score_select.zig:410`.
 - `runQsaRow` (the `.qsa_select_packed` branch) and mutant M6 (`QsaSelectPackedCore`, radix digit shift) in `tests/qsa_served_gate.zig`, reached through `gpu-parity: served-dispatch PR1 ...` and `gpu-abba: served-dispatch PR1 ...` in `tests/gpu_served_dispatch_gate.zig`.
+- Many requests: `gpu-qsa-requests-score-parity` in `tests/gpu_qsa_requests_score_parity.zig`, with three broken select kernels.
 - Zero-overhead proof `qsa_select_packed_f16_t512_k512_d8` (proof 11, `tools/turbonax_air_check.zig:789`): the AIR of the generated kernel must equal that of a direct kernel calling `QsaSelectPackedCore` with `QsaSelectHalf512K512D8Loader` and `QsaSelectIdStore`, and a `+ 1` mutant on the id store must differ. It runs as part of `zig build v2-test` and `zig build test` (`run_air_check` in `build.zig`).
 
 ## Limits

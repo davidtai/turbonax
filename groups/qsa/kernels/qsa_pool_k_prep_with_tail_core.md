@@ -54,6 +54,7 @@ flowchart LR
 
 - **Launch geometry**: `grid = (max(1, most blocks of a request), requests, 1)`, `tg = (32, 1, 1)`, `SMEM = 0 B`.
 - `grid.y` picks the line of the [request table](../../common/kernels/request_table.md). A request at `pos` tokens has `pos / ratio` pooled blocks and `pos % ratio` rows in its tail.
+- **Main model only.** The table has no `pos_base`: block `b` stands at position `b * ratio`. An MTP head with its own offset must not use this graph.
 - The host refuses a request whose blocks do not fit its place, so the shader does not clamp them.
 
 | Slot | Name | Type / Shape | Access | Role |
