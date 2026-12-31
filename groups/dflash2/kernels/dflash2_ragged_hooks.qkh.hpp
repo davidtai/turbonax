@@ -10,12 +10,12 @@
 
 namespace qs_hooks {
 
-// Packed ragged multi-request DynConv V2 loader on shared `qs_cores::MapCore`.
+// Packed ragged multi-request DynConv V2 stage-0 loader on shared `qs_cores::MapCore`.
 // Each global row `t` carries its local offset `pos = row_pos[t]` within its owning request
 // (`0 <= pos < req.rows`), preventing causal taps from crossing request boundaries while matching
-// `Dflash2DynConvV2Loader<STAGE>` arithmetic bit-for-bit (0-ULP).
-template <qs_u32 STAGE>
-struct Dflash2DynConvV2RaggedLoader {
+// `Dflash2DynConvV2Loader<0u>` arithmetic bit-for-bit (0-ULP).
+// (Stage 1 is served via fused `Dflash2DynConvRmsNorm` in `qwen4`, not standalone stage-1 conv.)
+struct Dflash2DynConvV2S0RaggedLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = false;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
 
@@ -27,42 +27,20 @@ struct Dflash2DynConvV2RaggedLoader {
         const qs_u32 g = c >> 4u; // / 16
         const qs_u32 pos = ctx.qs__op_row_pos[t];
         float acc = 0.0f;
-        if constexpr (STAGE == 1u) {
-            acc = qs_f32_from_bf16_hw(ctx.qs__op_res[i]);
-        }
-        const qs_u32 base_stage = STAGE * 2u;
-        const qs_u32 dyn_row = t * 2u + STAGE;
+        const qs_u32 dyn_row = t * 2u;
         {
             const float v = qs_f32_from_bf16_hw(ctx.qs__op_x[(qs_u64)t * 2048ull + (qs_u64)c]);
-            const float bv = qs_f32_from_bf16_hw(ctx.qs__op_base[(qs_u64)base_stage * 2048ull + (qs_u64)c]);
+            const float bv = qs_f32_from_bf16_hw(ctx.qs__op_base[(qs_u64)c]);
             const float dv = qs_f32_from_bf16_hw(ctx.qs__op_dyn_flat[(qs_u64)dyn_row * 256ull + (qs_u64)g]);
             acc += bv * v + dv * v;
         }
         {
             const float v = (pos >= 1u) ? qs_f32_from_bf16_hw(ctx.qs__op_x[(qs_u64)(t - 1u) * 2048ull + (qs_u64)c]) : 0.0f;
-            const float bv = qs_f32_from_bf16_hw(ctx.qs__op_base[(qs_u64)(base_stage + 1u) * 2048ull + (qs_u64)c]);
+            const float bv = qs_f32_from_bf16_hw(ctx.qs__op_base[2048ull + (qs_u64)c]);
             const float dv = qs_f32_from_bf16_hw(ctx.qs__op_dyn_flat[((qs_u64)dyn_row * 2ull + 1ull) * 128ull + (qs_u64)g]);
             acc += bv * v + dv * v;
         }
         return acc;
-    }
-};
-
-struct Dflash2DynConvV2S0RaggedLoader {
-    QS_STATIC_CONSTEXPR bool is_direct_tensor = false;
-    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
-        return Dflash2DynConvV2RaggedLoader<0u>::apply(ctx);
-    }
-};
-
-struct Dflash2DynConvV2S1RaggedLoader {
-    QS_STATIC_CONSTEXPR bool is_direct_tensor = false;
-    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
-        return Dflash2DynConvV2RaggedLoader<1u>::apply(ctx);
     }
 };
 

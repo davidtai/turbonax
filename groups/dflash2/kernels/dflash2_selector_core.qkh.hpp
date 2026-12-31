@@ -153,15 +153,12 @@ struct Dflash2EdgesProbsCore {
         if (i >= K) return;
 
         int t = t_local;
-        int anchor_tok = 0;
+        uint bi = 0u;
         if constexpr (InLoader::kBatched) {
-            const uint bi = uint(QS_BLOCK_IDX_Z());
+            bi = uint(QS_BLOCK_IDX_Z());
             const tnx_requests::Request req = tnx_requests::load_request(b.qs__op_req_table, bi);
             if (uint(t_local) >= req.rows) return;
             t = int(req.row0) + t_local;
-            anchor_tok = b.qs__op_anchor[bi];
-        } else {
-            anchor_tok = b.qs__op_anchor[0];
         }
 
         const size_t out_base = (size_t(t) * size_t(K) + size_t(i)) * size_t(K);
@@ -169,7 +166,9 @@ struct Dflash2EdgesProbsCore {
             for (int j = lane; j < K; j += 32) b.qs__op_probs[out_base + size_t(j)] = 0.0f;
             return;
         }
-        const int prev_tok = (t_local == 0) ? anchor_tok : b.qs__op_cands[(t - 1) * K + i];
+        const int prev_tok = (t_local == 0)
+            ? (InLoader::kBatched ? b.qs__op_anchor[bi] : b.qs__op_anchor[0])
+            : b.qs__op_cands[(t - 1) * K + i];
         const uint prev_row = Dflash2SelectorHelpers::boundCodebookRow(prev_tok, vocab_size);
         const device bfloat* p_row = reinterpret_cast<const device bfloat*>(b.qs__op_pred) + size_t(prev_row) * size_t(RANK);
         const device bfloat* h_row = reinterpret_cast<const device bfloat*>(b.qs__op_hp) + size_t(t) * size_t(RANK);

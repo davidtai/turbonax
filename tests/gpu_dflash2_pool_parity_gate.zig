@@ -2,8 +2,8 @@
 //! GPU 0-ULP Parity, Neighbor-Invariance, NaN-Isolation, Live-Mutant & PairedGate Suite
 //! for Pooled / Packed-Ragged Multi-Request DFlash2 Draft Forward & Selector (PR 1):
 //!   1. `encodeQkvNormRopeRaggedWithPso` (`dflash2_qkv_norm_rope_ragged_bf16`, `kPosMode = 1`)
-//!   2. `encodeDynConvRaggedWithPso` (`dflash2_dyn_conv_v2_s{0,1}_ragged_bf16`)
-//!   3. `encodeAttnPartPoolWithPso` + `encodeAttnMergeWithPso` & `encodeAttnPartPoolSpWithPso`
+//!   2. `encodeDynConvRaggedWithPso` (`dflash2_dyn_conv_v2_s0_ragged_bf16`, stage 0 only)
+//!   3. `encodeAttnPartPoolWithPso` + `encodeAttnMergeWithPso` (split-K `splits >= 2`, 0-ULP vs solo)
 //!   4. `encodeEdgesProbsBatchWithPso` (`dflash2_edges_probs_batch_bf16`)
 //!
 //! Bit reference: independent `N` solo runs on `main`'s served `turbonax_dflash2` encoders matching
@@ -197,7 +197,6 @@ fn runDynConvParityCase(
     places: u32,
     requests: []const req_table.Request,
     total_rows: u32,
-    stage: u32,
     seed: u64,
 ) !void {
     const mark = arena.offset;
@@ -210,26 +209,22 @@ fn runDynConvParityCase(
     const x = try arena.allocTensor(&.{ @intCast(tr), @intCast(H) }, .bfloat16);
     const dyn_flat = try arena.allocTensor(&.{ @intCast(tr * 2 * CONV_KS), @intCast(CONV_G) }, .bfloat16);
     const base = try arena.allocTensor(&.{ @intCast(2 * CONV_KS), @intCast(H) }, .bfloat16);
-    const res = try arena.allocTensor(&.{ @intCast(tr), @intCast(H) }, .bfloat16);
     const row_pos = try arena.allocTensor(&.{@intCast(tr)}, .uint32);
     const y = try arena.allocTensor(&.{ @intCast(tr), @intCast(H) }, .bfloat16);
 
     try fillBf16(x, &rng, 1.5);
     try fillBf16(dyn_flat, &rng, 0.5);
     try fillBf16(base, &rng, 0.5);
-    try fillBf16(res, &rng, 1.0);
     @memset(row_pos.hostSlice(u32).?, 0xDEADBEEF);
 
-    const bundle = if (stage == 0) dflash2.dyn_conv_s0_ragged_bundle else dflash2.dyn_conv_s1_ragged_bundle;
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, bundle);
+    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.dyn_conv_s0_ragged_bundle);
     var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
     try dflash2.encodeDynConvRaggedWithPso(&enc, pso, .{
         .requests = requests,
         .places = places,
         .total_rows = total_rows,
-        .stage = stage,
-    }, x, dyn_flat, base, if (stage == 1) res else null, row_pos, y);
+    }, x, dyn_flat, base, row_pos, y);
     enc.end();
     _ = try cb.commitAndWait();
 
@@ -240,7 +235,6 @@ fn runDynConvParityCase(
 
     const x_all = x.hostSlice(u16).?;
     const df_all = dyn_flat.hostSlice(u16).?;
-    const res_all = res.hostSlice(u16).?;
     const y_got = y.hostSlice(u16).?;
     for (requests) |r| {
         const smark = arena.offset;
@@ -248,26 +242,24 @@ fn runDynConvParityCase(
         const ql: usize = r.rows;
         const sx = try arena.allocTensor(&.{ @intCast(ql), @intCast(H) }, .bfloat16);
         const sdf = try arena.allocTensor(&.{ @intCast(ql * 2 * CONV_KS), @intCast(CONV_G) }, .bfloat16);
-        const sres = try arena.allocTensor(&.{ @intCast(ql), @intCast(H) }, .bfloat16);
         const sy = try arena.allocTensor(&.{ @intCast(ql), @intCast(H) }, .bfloat16);
 
         @memcpy(sx.hostSlice(u16).?, x_all[@as(usize, r.row0) * H .. (@as(usize, r.row0) + ql) * H]);
         @memcpy(sdf.hostSlice(u16).?, df_all[@as(usize, r.row0) * dyn_row .. (@as(usize, r.row0) + ql) * dyn_row]);
-        @memcpy(sres.hostSlice(u16).?, res_all[@as(usize, r.row0) * H .. (@as(usize, r.row0) + ql) * H]);
 
-        const solo_bundle = try dflash2.dynConvBundleFor(stage, r.rows);
+        const solo_bundle = try dflash2.dynConvBundleFor(0, r.rows);
         const solo_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, solo_bundle);
         var scb = try ctx.beginCommandBuffer(false);
         var senc = try scb.beginCompute();
         try dflash2.encodeDynConvWithPso(&senc, solo_pso, .{
             .l_len = r.rows,
             .lb_len = r.rows,
-            .stage = stage,
-        }, sx, sdf, base, if (stage == 1) sres else null, sy);
+            .stage = 0,
+        }, sx, sdf, base, null, sy);
         senc.end();
         _ = try scb.commitAndWait();
 
-        try expectSlicesEqualU16("dyn_conv_ragged", y_got[@as(usize, r.row0) * H .. (@as(usize, r.row0) + ql) * H], sy.hostSlice(u16).?);
+        try expectSlicesEqualU16("dyn_conv_s0_ragged", y_got[@as(usize, r.row0) * H .. (@as(usize, r.row0) + ql) * H], sy.hostSlice(u16).?);
     }
 }
 
@@ -279,8 +271,6 @@ fn runAttnPoolParityCase(
     attn_reqs: []const dflash2.AttnPoolReqMeta,
     total_rows: u32,
     ring_cap: u32,
-    splits_cfg: u32,
-    allow_single_pass: bool,
     seed: u64,
 ) !void {
     const mark = arena.offset;
@@ -307,7 +297,7 @@ fn runAttnPoolParityCase(
     @memset(rt_t.hostSlice(u32).?, 0xDEADBEEF);
     @memset(am_t.hostSlice(i32).?, -999);
 
-    const plan = try dflash2.planAttnPoolSplits(requests, attn_reqs, ring_cap, splits_cfg, allow_single_pass);
+    const plan = try dflash2.planAttnPoolSplits(requests, attn_reqs, ring_cap, 0);
     const spec: dflash2.AttnPartPoolSpec = .{
         .requests = requests,
         .attn_reqs = attn_reqs,
@@ -315,37 +305,27 @@ fn runAttnPoolParityCase(
         .total_rows = total_rows,
         .ring_cap = ring_cap,
         .window = ring_cap,
-        .splits_cfg = splits_cfg,
-        .allow_single_pass = allow_single_pass,
+        .splits_cfg = 0,
         .is_causal = true,
     };
 
-    if (plan.use_single_pass) {
-        const sp_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.attn_part_pool_sp_bundle);
-        var cb = try ctx.beginCommandBuffer(false);
-        var enc = try cb.beginCompute();
-        _ = try dflash2.encodeAttnPartPoolSpWithPso(&enc, sp_pso, spec, q, kb, vb, k_pool, v_pool, rt_t, am_t, out);
-        enc.end();
-        _ = try cb.commitAndWait();
-    } else {
-        const pool_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.attn_part_pool_bundle);
-        const merge_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.attn_merge_bundle);
-        const part = try arena.allocTensor(&.{ @intCast(plan.max_splits), @intCast(tr * HQ), @intCast(D) }, .float32);
-        const ml = try arena.allocTensor(&.{ @intCast(plan.max_splits), @intCast(tr * HQ), 2 }, .float32);
-        @memset(part.hostSlice(f32).?, std.math.nan(f32));
-        @memset(ml.hostSlice(f32).?, std.math.nan(f32));
+    const pool_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.attn_part_pool_bundle);
+    const merge_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.attn_merge_bundle);
+    const part = try arena.allocTensor(&.{ @intCast(plan.max_splits), @intCast(tr * HQ), @intCast(D) }, .float32);
+    const ml = try arena.allocTensor(&.{ @intCast(plan.max_splits), @intCast(tr * HQ), 2 }, .float32);
+    @memset(part.hostSlice(f32).?, std.math.nan(f32));
+    @memset(ml.hostSlice(f32).?, std.math.nan(f32));
 
-        var cb = try ctx.beginCommandBuffer(false);
-        var enc = try cb.beginCompute();
-        _ = try dflash2.encodeAttnPartPoolWithPso(&enc, pool_pso, spec, q, kb, vb, k_pool, v_pool, rt_t, am_t, part, ml);
-        enc.memoryBarrierBuffers();
-        try dflash2.encodeAttnMergeWithPso(&enc, merge_pso, .{
-            .splits = plan.max_splits,
-            .rows = total_rows * dflash2.graphs.SUPPORTED_HQ,
-        }, part, ml, out);
-        enc.end();
-        _ = try cb.commitAndWait();
-    }
+    var cb = try ctx.beginCommandBuffer(false);
+    var enc = try cb.beginCompute();
+    _ = try dflash2.encodeAttnPartPoolWithPso(&enc, pool_pso, spec, q, kb, vb, k_pool, v_pool, rt_t, am_t, part, ml);
+    enc.memoryBarrierBuffers();
+    try dflash2.encodeAttnMergeWithPso(&enc, merge_pso, .{
+        .splits = plan.max_splits,
+        .rows = total_rows * dflash2.graphs.SUPPORTED_HQ,
+    }, part, ml, out);
+    enc.end();
+    _ = try cb.commitAndWait();
 
     const rt_words = rt_t.hostSlice(u32).?;
     const am_words = am_t.hostSlice(i32).?;
@@ -371,8 +351,8 @@ fn runAttnPoolParityCase(
         const smark = arena.offset;
         defer arena.offset = smark;
         const ql: usize = r.rows;
-        const sp = try dflash2.planAttnSplits(m.eff_ctx_len + r.rows, splits_cfg);
-        const s_splits: u32 = if (allow_single_pass) sp.splits else @max(@as(u32, 2), sp.splits);
+        const sp = try dflash2.planAttnSplits(m.eff_ctx_len + r.rows, 0);
+        const s_splits: u32 = @max(@as(u32, 2), sp.splits);
 
         const sq = try arena.allocTensor(&.{ @intCast(HQ), @intCast(ql), @intCast(D) }, .bfloat16);
         const skb = try arena.allocTensor(&.{ @intCast(HKV), @intCast(ql), @intCast(D) }, .bfloat16);
@@ -423,7 +403,7 @@ fn runAttnPoolParityCase(
         _ = try scb.commitAndWait();
 
         try expectSlicesEqualU16(
-            if (plan.use_single_pass) "attn_part_pool_sp" else "attn_part_pool",
+            "attn_part_pool",
             out_got[@as(usize, r.row0) * HQ * D .. (@as(usize, r.row0) + ql) * HQ * D],
             sout.hostSlice(u16).?,
         );
@@ -552,10 +532,8 @@ test "gpu-dflash2-pool-parity: 1. 0-ULP parity vs N solo qwen4 calls across B=1,
         .{ .ctx_start = 2040, .eff_ctx_len = 128 },
     };
     try runQkvNormRopeParityCase(&ctx, &arena, 1, &req1, 4, 0x101);
-    try runDynConvParityCase(&ctx, &arena, 1, &req1, 4, 0, 0x102);
-    try runDynConvParityCase(&ctx, &arena, 1, &req1, 4, 1, 0x103);
-    try runAttnPoolParityCase(&ctx, &arena, 1, &req1, &am1, 4, RING_CAP, 0, false, 0x104);
-    try runAttnPoolParityCase(&ctx, &arena, 1, &req1, &am1, 4, RING_CAP, 1, true, 0x105);
+    try runDynConvParityCase(&ctx, &arena, 1, &req1, 4, 0x102);
+    try runAttnPoolParityCase(&ctx, &arena, 1, &req1, &am1, 4, RING_CAP, 0x104);
     const ereq1 = [_]req_table.Request{.{ .place = 0, .row0 = 0, .rows = 3, .pos = 0 }};
     try runEdgesProbsBatchParityCase(&ctx, &arena, 1, &ereq1, 3, 16, 256, true, 0x106);
 
@@ -573,10 +551,8 @@ test "gpu-dflash2-pool-parity: 1. 0-ULP parity vs N solo qwen4 calls across B=1,
         .{ .ctx_start = 100, .eff_ctx_len = 2040 },
     };
     try runQkvNormRopeParityCase(&ctx, &arena, 8, &req4, 17, 0x201);
-    try runDynConvParityCase(&ctx, &arena, 8, &req4, 17, 0, 0x202);
-    try runDynConvParityCase(&ctx, &arena, 8, &req4, 17, 1, 0x203);
-    try runAttnPoolParityCase(&ctx, &arena, 8, &req4, &am4, 17, RING_CAP, 0, false, 0x204);
-    try runAttnPoolParityCase(&ctx, &arena, 8, &req4, &am4, 17, RING_CAP, 1, true, 0x205);
+    try runDynConvParityCase(&ctx, &arena, 8, &req4, 17, 0x202);
+    try runAttnPoolParityCase(&ctx, &arena, 8, &req4, &am4, 17, RING_CAP, 0x204);
     const ereq4 = [_]req_table.Request{
         .{ .place = 5, .row0 = 0, .rows = 1, .pos = 0 },
         .{ .place = 1, .row0 = 1, .rows = 7, .pos = 0 },
@@ -605,10 +581,8 @@ test "gpu-dflash2-pool-parity: 1. 0-ULP parity vs N solo qwen4 calls across B=1,
         eoff16 += w - 1;
     }
     try runQkvNormRopeParityCase(&ctx, &arena, 20, &req16, off16, 0x301);
-    try runDynConvParityCase(&ctx, &arena, 20, &req16, off16, 0, 0x302);
-    try runDynConvParityCase(&ctx, &arena, 20, &req16, off16, 1, 0x303);
-    try runAttnPoolParityCase(&ctx, &arena, 20, &req16, &am16, off16, RING_CAP, 0, false, 0x304);
-    try runAttnPoolParityCase(&ctx, &arena, 20, &req16, &am16, off16, RING_CAP, 1, true, 0x305);
+    try runDynConvParityCase(&ctx, &arena, 20, &req16, off16, 0x302);
+    try runAttnPoolParityCase(&ctx, &arena, 20, &req16, &am16, off16, RING_CAP, 0x304);
     try runEdgesProbsBatchParityCase(&ctx, &arena, 20, &ereq16, eoff16, 16, 256, true, 0x306);
 
     // B = 64: scale proof above 16 (ring_cap = 256, mixed ragged rows 2..8, wraparound & mixed splits)
@@ -623,8 +597,7 @@ test "gpu-dflash2-pool-parity: 1. 0-ULP parity vs N solo qwen4 calls across B=1,
         am64[i] = .{ .ctx_start = if (c == 0) 0 else @intCast((256 - 7 + i * 11) % 256), .eff_ctx_len = c };
         off64 += w;
     }
-    try runAttnPoolParityCase(&ctx, &arena, 64, &req64, &am64, off64, 256, 0, false, 0x401);
-    try runAttnPoolParityCase(&ctx, &arena, 64, &req64, &am64, off64, 256, 1, true, 0x402);
+    try runAttnPoolParityCase(&ctx, &arena, 64, &req64, &am64, off64, 256, 0x401);
 
     // Mixed-splits -0.0 preservation check (claude-review-kernels point b):
     // Short-context request (eff_ctx_len=0 -> splits_i=1, V = -0.0) in the same launch as a
@@ -665,8 +638,8 @@ test "gpu-dflash2-pool-parity: 1. 0-ULP parity vs N solo qwen4 calls across B=1,
         const vp_s = vp.hostSlice(u16).?;
         @memset(vp_s[HKV * RING_CAP * D .. 2 * HKV * RING_CAP * D], neg_zero_bf16);
 
-        const plan = try dflash2.planAttnPoolSplits(&mreqs, &mam, RING_CAP, 0, false);
-        try std.testing.expect(plan.max_splits > 1);
+        const plan = try dflash2.planAttnPoolSplits(&mreqs, &mam, RING_CAP, 0);
+        try std.testing.expect(plan.max_splits > 2);
         const part = try arena.allocTensor(&.{ @intCast(plan.max_splits), @intCast(mtr * HQ), @intCast(D) }, .float32);
         const ml = try arena.allocTensor(&.{ @intCast(plan.max_splits), @intCast(mtr * HQ), 2 }, .float32);
         // Poison `part` and `ml` with NaN so any fold of an inactive split (`sp >= splits_i`,
@@ -688,7 +661,6 @@ test "gpu-dflash2-pool-parity: 1. 0-ULP parity vs N solo qwen4 calls across B=1,
             .ring_cap = RING_CAP,
             .window = RING_CAP,
             .splits_cfg = 0,
-            .allow_single_pass = false,
             .is_causal = true,
         }, q, kb, vb, kp, vp, rt_t, am_t, part, ml);
         enc.memoryBarrierBuffers();
@@ -773,34 +745,31 @@ test "gpu-dflash2-pool-parity: 2. neighbor invariance and NaN isolation across a
     const rc: u32 = 256;
     const nan_bf16: u16 = 0x7FC0;
 
-    // 2A. DynConv stage 1 NaN isolation
+    // 2A. DynConv stage 0 NaN isolation
     {
         const mark = arena.offset;
         defer arena.offset = mark;
         const x = try arena.allocTensor(&.{ @intCast(tr), @intCast(H) }, .bfloat16);
         const df = try arena.allocTensor(&.{ @intCast(tr * 2 * CONV_KS), @intCast(CONV_G) }, .bfloat16);
         const base = try arena.allocTensor(&.{ @intCast(2 * CONV_KS), @intCast(H) }, .bfloat16);
-        const res = try arena.allocTensor(&.{ @intCast(tr), @intCast(H) }, .bfloat16);
         const rp = try arena.allocTensor(&.{@intCast(tr)}, .uint32);
         const y_clean = try arena.allocTensor(&.{ @intCast(tr), @intCast(H) }, .bfloat16);
         const y_nan = try arena.allocTensor(&.{ @intCast(tr), @intCast(H) }, .bfloat16);
         try fillBf16(x, &rng, 1.0);
         try fillBf16(df, &rng, 0.5);
         try fillBf16(base, &rng, 0.5);
-        try fillBf16(res, &rng, 1.0);
 
-        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.dyn_conv_s1_ragged_bundle);
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.dyn_conv_s0_ragged_bundle);
         var cb1 = try ctx.beginCommandBuffer(false);
         var enc1 = try cb1.beginCompute();
-        try dflash2.encodeDynConvRaggedWithPso(&enc1, pso, .{ .requests = &reqs, .places = 4, .total_rows = tr, .stage = 1 }, x, df, base, res, rp, y_clean);
+        try dflash2.encodeDynConvRaggedWithPso(&enc1, pso, .{ .requests = &reqs, .places = 4, .total_rows = tr }, x, df, base, rp, y_clean);
         enc1.end();
         _ = try cb1.commitAndWait();
 
         x.hostSlice(u16).?[6 * H + 17] = nan_bf16;
-        res.hostSlice(u16).?[4 * H + 3] = nan_bf16;
         var cb2 = try ctx.beginCommandBuffer(false);
         var enc2 = try cb2.beginCompute();
-        try dflash2.encodeDynConvRaggedWithPso(&enc2, pso, .{ .requests = &reqs, .places = 4, .total_rows = tr, .stage = 1 }, x, df, base, res, rp, y_nan);
+        try dflash2.encodeDynConvRaggedWithPso(&enc2, pso, .{ .requests = &reqs, .places = 4, .total_rows = tr }, x, df, base, rp, y_nan);
         enc2.end();
         _ = try cb2.commitAndWait();
 
@@ -812,7 +781,7 @@ test "gpu-dflash2-pool-parity: 2. neighbor invariance and NaN isolation across a
         try expectSlicesEqualU16("dyn_conv.nan.bi3", yn[12 * H .. 14 * H], yc[12 * H .. 14 * H]);
     }
 
-    // 2B. AttnPartPool (split-K & single-pass) NaN isolation
+    // 2B. AttnPartPool (split-K) NaN isolation
     {
         const mark = arena.offset;
         defer arena.offset = mark;
@@ -825,8 +794,6 @@ test "gpu-dflash2-pool-parity: 2. neighbor invariance and NaN isolation across a
         const am_t = try arena.allocTensor(&.{ 4, @intCast(dflash2.pool_dispatch.ATTN_META_WORDS) }, .int32);
         const out_clean = try arena.allocTensor(&.{ @intCast(tr), @intCast(HQ * D) }, .bfloat16);
         const out_nan = try arena.allocTensor(&.{ @intCast(tr), @intCast(HQ * D) }, .bfloat16);
-        const sp_clean = try arena.allocTensor(&.{ @intCast(tr), @intCast(HQ * D) }, .bfloat16);
-        const sp_nan = try arena.allocTensor(&.{ @intCast(tr), @intCast(HQ * D) }, .bfloat16);
 
         try fillBf16(q, &rng, 0.7);
         try fillBf16(kb, &rng, 0.7);
@@ -834,12 +801,11 @@ test "gpu-dflash2-pool-parity: 2. neighbor invariance and NaN isolation across a
         try fillBf16(kp, &rng, 0.7);
         try fillBf16(vp, &rng, 0.7);
 
-        const plan = try dflash2.planAttnPoolSplits(&reqs, &am, rc, 0, false);
+        const plan = try dflash2.planAttnPoolSplits(&reqs, &am, rc, 0);
         const part = try arena.allocTensor(&.{ @intCast(plan.max_splits), @intCast(tr * HQ), @intCast(D) }, .float32);
         const ml = try arena.allocTensor(&.{ @intCast(plan.max_splits), @intCast(tr * HQ), 2 }, .float32);
 
         const pool_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.attn_part_pool_bundle);
-        const sp_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.attn_part_pool_sp_bundle);
         const merge_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.attn_merge_bundle);
 
         const split_spec: dflash2.AttnPartPoolSpec = .{
@@ -850,18 +816,6 @@ test "gpu-dflash2-pool-parity: 2. neighbor invariance and NaN isolation across a
             .ring_cap = rc,
             .window = rc,
             .splits_cfg = 0,
-            .allow_single_pass = false,
-            .is_causal = true,
-        };
-        const sp_spec: dflash2.AttnPartPoolSpec = .{
-            .requests = &reqs,
-            .attn_reqs = &am,
-            .places = 4,
-            .total_rows = tr,
-            .ring_cap = rc,
-            .window = rc,
-            .splits_cfg = 1,
-            .allow_single_pass = true,
             .is_causal = true,
         };
 
@@ -872,12 +826,6 @@ test "gpu-dflash2-pool-parity: 2. neighbor invariance and NaN isolation across a
         try dflash2.encodeAttnMergeWithPso(&enc1, merge_pso, .{ .splits = plan.max_splits, .rows = tr * dflash2.graphs.SUPPORTED_HQ }, part, ml, out_clean);
         enc1.end();
         _ = try cb1.commitAndWait();
-
-        var cb1_sp = try ctx.beginCommandBuffer(false);
-        var enc1_sp = try cb1_sp.beginCompute();
-        _ = try dflash2.encodeAttnPartPoolSpWithPso(&enc1_sp, sp_pso, sp_spec, q, kb, vb, kp, vp, rt_t, am_t, sp_clean);
-        enc1_sp.end();
-        _ = try cb1_sp.commitAndWait();
 
         // Poison bi=1's Q row 4 AND place=1's V ring entry (wrapped index 2).
         q.hostSlice(u16).?[(0 * tr + 4) * D + 5] = nan_bf16;
@@ -891,24 +839,12 @@ test "gpu-dflash2-pool-parity: 2. neighbor invariance and NaN isolation across a
         enc2.end();
         _ = try cb2.commitAndWait();
 
-        var cb2_sp = try ctx.beginCommandBuffer(false);
-        var enc2_sp = try cb2_sp.beginCompute();
-        _ = try dflash2.encodeAttnPartPoolSpWithPso(&enc2_sp, sp_pso, sp_spec, q, kb, vb, kp, vp, rt_t, am_t, sp_nan);
-        enc2_sp.end();
-        _ = try cb2_sp.commitAndWait();
-
         const oc = out_clean.hostSlice(u16).?;
         const on = out_nan.hostSlice(u16).?;
-        const sc = sp_clean.hostSlice(u16).?;
-        const sn = sp_nan.hostSlice(u16).?;
         try std.testing.expect(hasNonFiniteBf16(on[4 * HQ * D .. 7 * HQ * D]));
-        try std.testing.expect(hasNonFiniteBf16(sn[4 * HQ * D .. 7 * HQ * D]));
         try expectSlicesEqualU16("attn_pool.nan.bi0", on[0 .. 4 * HQ * D], oc[0 .. 4 * HQ * D]);
         try expectSlicesEqualU16("attn_pool.nan.bi2", on[7 * HQ * D .. 12 * HQ * D], oc[7 * HQ * D .. 12 * HQ * D]);
         try expectSlicesEqualU16("attn_pool.nan.bi3", on[12 * HQ * D .. 14 * HQ * D], oc[12 * HQ * D .. 14 * HQ * D]);
-        try expectSlicesEqualU16("attn_pool_sp.nan.bi0", sn[0 .. 4 * HQ * D], sc[0 .. 4 * HQ * D]);
-        try expectSlicesEqualU16("attn_pool_sp.nan.bi2", sn[7 * HQ * D .. 12 * HQ * D], sc[7 * HQ * D .. 12 * HQ * D]);
-        try expectSlicesEqualU16("attn_pool_sp.nan.bi3", sn[12 * HQ * D .. 14 * HQ * D], sc[12 * HQ * D .. 14 * HQ * D]);
     }
 
     // 2C. EdgesProbsBatch neighbor invariance
@@ -1066,14 +1002,14 @@ test "gpu-dflash2-pool-parity: 3. live GPU mutants caught across dyn_conv, attn_
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try dflash2.encodeDynConvRaggedWithPso(&enc, good_pso, .{ .requests = &reqs, .places = 4, .total_rows = tr, .stage = 0 }, x, df, base, null, rp, y_good);
-        try dflash2.encodeDynConvRaggedWithPso(&enc, mut_pso, .{ .requests = &reqs, .places = 4, .total_rows = tr, .stage = 0 }, x, df, base, null, rp, y_mut);
+        try dflash2.encodeDynConvRaggedWithPso(&enc, good_pso, .{ .requests = &reqs, .places = 4, .total_rows = tr }, x, df, base, rp, y_good);
+        try dflash2.encodeDynConvRaggedWithPso(&enc, mut_pso, .{ .requests = &reqs, .places = 4, .total_rows = tr }, x, df, base, rp, y_mut);
         enc.end();
         _ = try cb.commitAndWait();
         try std.testing.expect(!std.mem.eql(u16, y_good.hostSlice(u16).?[3 * H .. 4 * H], y_mut.hostSlice(u16).?[3 * H .. 4 * H]));
     }
 
-    // Mutant 2: attn_part_pool_sp ignores req.place (reads place 0 instead of req.place).
+    // Mutant 2: attn_part_pool ignores req.place (reads place 0 instead of req.place).
     {
         const mark = arena.offset;
         defer arena.offset = mark;
@@ -1082,6 +1018,7 @@ test "gpu-dflash2-pool-parity: 3. live GPU mutants caught across dyn_conv, attn_
             .{ .ctx_start = 8, .eff_ctx_len = 24 },
         };
         const rc: u32 = 64;
+        const plan = try dflash2.planAttnPoolSplits(&reqs, &am, rc, 0);
         const q = try arena.allocTensor(&.{ @intCast(HQ), @intCast(tr), @intCast(D) }, .bfloat16);
         const kb = try arena.allocTensor(&.{ @intCast(HKV), @intCast(tr), @intCast(D) }, .bfloat16);
         const vb = try arena.allocTensor(&.{ @intCast(HKV), @intCast(tr), @intCast(D) }, .bfloat16);
@@ -1089,6 +1026,10 @@ test "gpu-dflash2-pool-parity: 3. live GPU mutants caught across dyn_conv, attn_
         const vp = try arena.allocTensor(&.{ 4, @intCast(HKV), @intCast(rc), @intCast(D) }, .bfloat16);
         const rt_t = try arena.allocTensor(&.{ 2, @intCast(req_table.WORDS) }, .uint32);
         const am_t = try arena.allocTensor(&.{ 2, @intCast(dflash2.pool_dispatch.ATTN_META_WORDS) }, .int32);
+        const part_good = try arena.allocTensor(&.{ @intCast(plan.max_splits), @intCast(tr * HQ), @intCast(D) }, .float32);
+        const ml_good = try arena.allocTensor(&.{ @intCast(plan.max_splits), @intCast(tr * HQ), 2 }, .float32);
+        const part_mut = try arena.allocTensor(&.{ @intCast(plan.max_splits), @intCast(tr * HQ), @intCast(D) }, .float32);
+        const ml_mut = try arena.allocTensor(&.{ @intCast(plan.max_splits), @intCast(tr * HQ), 2 }, .float32);
         const out_good = try arena.allocTensor(&.{ @intCast(tr), @intCast(HQ * D) }, .bfloat16);
         const out_mut = try arena.allocTensor(&.{ @intCast(tr), @intCast(HQ * D) }, .bfloat16);
         try fillBf16(q, &rng, 0.8);
@@ -1097,26 +1038,29 @@ test "gpu-dflash2-pool-parity: 3. live GPU mutants caught across dyn_conv, attn_
         try fillBf16(kp, &rng, 0.8);
         try fillBf16(vp, &rng, 0.8);
 
-        const good_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.attn_part_pool_sp_bundle);
-        const mut_src = try mutateOnce(alloc, gen.dflash2_attn_part_pool_sp_bf16_metal_msl, "size_t(req.place) * size_t(HKV)", "size_t(0u) * size_t(HKV)");
+        const good_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.attn_part_pool_bundle);
+        const merge_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.attn_merge_bundle);
+        const mut_src = try mutateOnce(alloc, gen.dflash2_attn_part_pool_bf16_metal_msl, "b.qs__op_k_ctx) + (size_t(req.place) * size_t(HKV)", "b.qs__op_k_ctx) + (size_t(0u) * size_t(HKV)");
         defer alloc.free(mut_src);
-        const mut_pso = try harness.compileRuntimeMsl(&ctx, mut_src, gen.dflash2_attn_part_pool_sp_bf16_metal_fn, gen.dflash2_attn_part_pool_sp_bf16_metal_math_mode);
+        const mut_pso = try harness.compileRuntimeMsl(&ctx, mut_src, gen.dflash2_attn_part_pool_bf16_metal_fn, gen.dflash2_attn_part_pool_bf16_metal_math_mode);
 
-        const sp_spec: dflash2.AttnPartPoolSpec = .{
+        const pool_spec: dflash2.AttnPartPoolSpec = .{
             .requests = &reqs,
             .attn_reqs = &am,
             .places = 4,
             .total_rows = tr,
             .ring_cap = rc,
             .window = rc,
-            .splits_cfg = 1,
-            .allow_single_pass = true,
+            .splits_cfg = 0,
             .is_causal = true,
         };
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        _ = try dflash2.encodeAttnPartPoolSpWithPso(&enc, good_pso, sp_spec, q, kb, vb, kp, vp, rt_t, am_t, out_good);
-        _ = try dflash2.encodeAttnPartPoolSpWithPso(&enc, mut_pso, sp_spec, q, kb, vb, kp, vp, rt_t, am_t, out_mut);
+        _ = try dflash2.encodeAttnPartPoolWithPso(&enc, good_pso, pool_spec, q, kb, vb, kp, vp, rt_t, am_t, part_good, ml_good);
+        _ = try dflash2.encodeAttnPartPoolWithPso(&enc, mut_pso, pool_spec, q, kb, vb, kp, vp, rt_t, am_t, part_mut, ml_mut);
+        enc.memoryBarrierBuffers();
+        try dflash2.encodeAttnMergeWithPso(&enc, merge_pso, .{ .splits = plan.max_splits, .rows = tr * dflash2.graphs.SUPPORTED_HQ }, part_good, ml_good, out_good);
+        try dflash2.encodeAttnMergeWithPso(&enc, merge_pso, .{ .splits = plan.max_splits, .rows = tr * dflash2.graphs.SUPPORTED_HQ }, part_mut, ml_mut, out_mut);
         enc.end();
         _ = try cb.commitAndWait();
         try std.testing.expect(!std.mem.eql(u16, out_good.hostSlice(u16).?, out_mut.hostSlice(u16).?));
@@ -1146,7 +1090,7 @@ test "gpu-dflash2-pool-parity: 3. live GPU mutants caught across dyn_conv, attn_
         anc.hostSlice(i32).?[1] = 97;
 
         const good_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.edges_probs_batch_bundle);
-        const mut_src = try mutateOnce(alloc, gen.dflash2_edges_probs_batch_bf16_metal_msl, "anchor_tok = b.qs__op_anchor[bi];", "anchor_tok = b.qs__op_anchor[0];");
+        const mut_src = try mutateOnce(alloc, gen.dflash2_edges_probs_batch_bf16_metal_msl, "InLoader::kBatched ? b.qs__op_anchor[bi] : b.qs__op_anchor[0]", "InLoader::kBatched ? b.qs__op_anchor[0] : b.qs__op_anchor[0]");
         defer alloc.free(mut_src);
         const mut_pso = try harness.compileRuntimeMsl(&ctx, mut_src, gen.dflash2_edges_probs_batch_bf16_metal_fn, gen.dflash2_edges_probs_batch_bf16_metal_math_mode);
 
@@ -1169,7 +1113,7 @@ test "gpu-dflash2-pool-parity: 3. live GPU mutants caught across dyn_conv, attn_
 }
 
 // ============================================================================
-// PairedGate (4 deciding rows: attn_16_solo, attn_16_sp_v1, attn_64_sp_v1, edges_64_solo)
+// PairedGate (4 deciding rows: attn_16_pool_v1, attn_64_pool_v1, attn_64_solo, edges_64_solo)
 // Driven externally by `paired.py` via `TNX_PAIRED_CASE`.
 // ============================================================================
 
@@ -1345,7 +1289,7 @@ const V1_SP_CONTRACT: qs.op_contract.OpContract(V1SpArg, dflash2.dispatch.Route,
     }.f,
 };
 
-const RaceKind = enum { attn_sp_v1, attn_solo, edges_solo };
+const RaceKind = enum { attn_pool_v1, attn_solo, edges_solo };
 const RaceShape = struct {
     label: []const u8,
     kind: RaceKind,
@@ -1353,17 +1297,18 @@ const RaceShape = struct {
 };
 
 const RACES = [_]RaceShape{
-    .{ .label = "attn_16_solo", .kind = .attn_solo, .b_cnt = 16 },
-    .{ .label = "attn_16_sp_v1", .kind = .attn_sp_v1, .b_cnt = 16 },
-    .{ .label = "attn_64_sp_v1", .kind = .attn_sp_v1, .b_cnt = 64 },
+    .{ .label = "attn_16_pool_v1", .kind = .attn_pool_v1, .b_cnt = 16 },
+    .{ .label = "attn_64_pool_v1", .kind = .attn_pool_v1, .b_cnt = 64 },
+    .{ .label = "attn_64_solo", .kind = .attn_solo, .b_cnt = 64 },
     .{ .label = "edges_64_solo", .kind = .edges_solo, .b_cnt = 64 },
 };
 
-const AttnSpArm = struct {
+const AttnPoolV1Arm = struct {
     alloc: std.mem.Allocator,
     ctx: *qs.Context,
     b_cnt: u32,
     q_len: u32,
+    splits: u32,
     q: qs.Tensor,
     kb: qs.Tensor,
     vb: qs.Tensor,
@@ -1371,6 +1316,8 @@ const AttnSpArm = struct {
     v_pool: qs.Tensor,
     rt_t: qs.Tensor,
     am_t: qs.Tensor,
+    part: qs.Tensor,
+    ml: qs.Tensor,
     out_v2: qs.Tensor,
     v1_q: qs.Tensor,
     v1_kb: qs.Tensor,
@@ -1382,9 +1329,10 @@ const AttnSpArm = struct {
     am: []dflash2.AttnPoolReqMeta,
     v1_pso_a: ?qs.Pipeline = null,
     v1_pso_b: ?qs.Pipeline = null,
-    v2_pso: ?qs.Pipeline = null,
+    pool_pso: ?qs.Pipeline = null,
+    merge_pso: ?qs.Pipeline = null,
 
-    fn init(alloc: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Arena, b_cnt: u32) !AttnSpArm {
+    fn init(alloc: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Arena, b_cnt: u32) !AttnPoolV1Arm {
         const q_len: u32 = 4;
         const tr: usize = b_cnt * q_len;
         const reqs = try alloc.alloc(req_table.Request, b_cnt);
@@ -1395,6 +1343,8 @@ const AttnSpArm = struct {
             reqs[i] = .{ .place = @intCast(i), .row0 = @intCast(i * q_len), .rows = q_len, .pos = 2040 };
             am[i] = .{ .ctx_start = @intCast((i * 17) % RING_CAP), .eff_ctx_len = 2040 };
         }
+        const plan = try dflash2.planAttnPoolSplits(reqs, am, RING_CAP, 0);
+        const splits: u32 = plan.max_splits;
         var rng: Rng = .{ .s = 0x901 };
         const q = try arena.allocTensor(&.{ @intCast(HQ), @intCast(tr), @intCast(D) }, .bfloat16);
         const kb = try arena.allocTensor(&.{ @intCast(HKV), @intCast(tr), @intCast(D) }, .bfloat16);
@@ -1403,6 +1353,8 @@ const AttnSpArm = struct {
         const vp = try arena.allocTensor(&.{ @intCast(b_cnt), @intCast(HKV), @intCast(RING_CAP), @intCast(D) }, .bfloat16);
         const rt_t = try arena.allocTensor(&.{ @intCast(b_cnt), @intCast(req_table.WORDS) }, .uint32);
         const am_t = try arena.allocTensor(&.{ @intCast(b_cnt), @intCast(dflash2.pool_dispatch.ATTN_META_WORDS) }, .int32);
+        const part = try arena.allocTensor(&.{ @intCast(splits), @intCast(tr * HQ), @intCast(D) }, .float32);
+        const ml = try arena.allocTensor(&.{ @intCast(splits), @intCast(tr * HQ), 2 }, .float32);
         const out_v2 = try arena.allocTensor(&.{ @intCast(tr), @intCast(HQ * D) }, .bfloat16);
         const v1_q = try arena.allocTensor(&.{ @intCast(b_cnt), @intCast(HQ), @intCast(q_len), @intCast(D) }, .bfloat16);
         const v1_kb = try arena.allocTensor(&.{ @intCast(b_cnt), @intCast(HKV), @intCast(q_len), @intCast(D) }, .bfloat16);
@@ -1433,6 +1385,7 @@ const AttnSpArm = struct {
             .ctx = ctx,
             .b_cnt = b_cnt,
             .q_len = q_len,
+            .splits = splits,
             .q = q,
             .kb = kb,
             .vb = vb,
@@ -1440,6 +1393,8 @@ const AttnSpArm = struct {
             .v_pool = vp,
             .rt_t = rt_t,
             .am_t = am_t,
+            .part = part,
+            .ml = ml,
             .out_v2 = out_v2,
             .v1_q = v1_q,
             .v1_kb = v1_kb,
@@ -1452,22 +1407,23 @@ const AttnSpArm = struct {
         };
     }
 
-    fn deinit(self: *AttnSpArm) void {
+    fn deinit(self: *AttnPoolV1Arm) void {
         self.alloc.free(self.reqs);
         self.alloc.free(self.am);
     }
 
-    fn makeOldA(self: *AttnSpArm) anyerror!void {
+    fn makeOldA(self: *AttnPoolV1Arm) anyerror!void {
         self.v1_pso_a = try harness.compileRuntimeMsl(self.ctx, comptime mb.copyMsl(V1_POOL_SP_MSL, "old"), "v1_dflash2_attn_pool_sp", .mlx_safe);
     }
-    fn makeOldB(self: *AttnSpArm) anyerror!void {
+    fn makeOldB(self: *AttnPoolV1Arm) anyerror!void {
         self.v1_pso_b = try harness.compileRuntimeMsl(self.ctx, comptime mb.copyMsl(V1_POOL_SP_MSL, "copy"), "v1_dflash2_attn_pool_sp", .mlx_safe);
     }
-    fn makeNew(self: *AttnSpArm) anyerror!void {
-        self.v2_pso = try self.ctx.pipelines.getOrCompileBundle(self.ctx.dev, dflash2.attn_part_pool_sp_bundle);
+    fn makeNew(self: *AttnPoolV1Arm) anyerror!void {
+        self.pool_pso = try self.ctx.pipelines.getOrCompileBundle(self.ctx.dev, dflash2.attn_part_pool_bundle);
+        self.merge_pso = try self.ctx.pipelines.getOrCompileBundle(self.ctx.dev, dflash2.attn_merge_bundle);
     }
 
-    fn runV1(self: *AttnSpArm, pso: qs.Pipeline, reps: usize) anyerror!void {
+    fn runV1(self: *AttnPoolV1Arm, pso: qs.Pipeline, reps: usize) anyerror!void {
         const facts: qs.op_contract.Facts(V1SpArg) = .init(.{
             .q = self.v1_q.facts(),
             .kb = self.v1_kb.facts(),
@@ -1494,27 +1450,32 @@ const AttnSpArm = struct {
         _ = try cb.commitAndWait();
     }
 
-    fn runOldA(self: *AttnSpArm, reps: usize) anyerror!void {
+    fn runOldA(self: *AttnPoolV1Arm, reps: usize) anyerror!void {
         try self.runV1(self.v1_pso_a.?, reps);
     }
-    fn runOldB(self: *AttnSpArm, reps: usize) anyerror!void {
+    fn runOldB(self: *AttnPoolV1Arm, reps: usize) anyerror!void {
         try self.runV1(self.v1_pso_b.?, reps);
     }
-    fn runNew(self: *AttnSpArm, reps: usize) anyerror!void {
+    fn runNew(self: *AttnPoolV1Arm, reps: usize) anyerror!void {
         var cb = try self.ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
         for (0..reps) |_| {
-            _ = try dflash2.encodeAttnPartPoolSpWithPso(&enc, self.v2_pso.?, .{
+            _ = try dflash2.encodeAttnPartPoolWithPso(&enc, self.pool_pso.?, .{
                 .requests = self.reqs,
                 .attn_reqs = self.am,
                 .places = self.b_cnt,
                 .total_rows = self.b_cnt * self.q_len,
                 .ring_cap = RING_CAP,
                 .window = RING_CAP,
-                .splits_cfg = 1,
-                .allow_single_pass = true,
+                .splits_cfg = 0,
                 .is_causal = true,
-            }, self.q, self.kb, self.vb, self.k_pool, self.v_pool, self.rt_t, self.am_t, self.out_v2);
+            }, self.q, self.kb, self.vb, self.k_pool, self.v_pool, self.rt_t, self.am_t, self.part, self.ml);
+            enc.memoryBarrierBuffers();
+            try dflash2.encodeAttnMergeWithPso(&enc, self.merge_pso.?, .{
+                .splits = self.splits,
+                .rows = self.b_cnt * self.q_len * dflash2.graphs.SUPPORTED_HQ,
+            }, self.part, self.ml, self.out_v2);
+            enc.memoryBarrierBuffers();
         }
         enc.end();
         _ = try cb.commitAndWait();
@@ -1584,14 +1545,23 @@ const AttnSoloArm = struct {
         try fillBf16(vp, &rng, 0.7);
 
         const sq = try alloc.alloc(qs.Tensor, b_cnt);
+        errdefer alloc.free(sq);
         const skb = try alloc.alloc(qs.Tensor, b_cnt);
+        errdefer alloc.free(skb);
         const svb = try alloc.alloc(qs.Tensor, b_cnt);
+        errdefer alloc.free(svb);
         const skc = try alloc.alloc(qs.Tensor, b_cnt);
+        errdefer alloc.free(skc);
         const svc = try alloc.alloc(qs.Tensor, b_cnt);
+        errdefer alloc.free(svc);
         const smeta = try alloc.alloc(qs.Tensor, b_cnt);
+        errdefer alloc.free(smeta);
         const spart = try alloc.alloc(qs.Tensor, b_cnt);
+        errdefer alloc.free(spart);
         const sml = try alloc.alloc(qs.Tensor, b_cnt);
+        errdefer alloc.free(sml);
         const sout = try alloc.alloc(qs.Tensor, b_cnt);
+        errdefer alloc.free(sout);
         for (0..b_cnt) |i| {
             sq[i] = try arena.allocTensor(&.{ @intCast(HQ), @intCast(q_len), @intCast(D) }, .bfloat16);
             skb[i] = try arena.allocTensor(&.{ @intCast(HKV), @intCast(q_len), @intCast(D) }, .bfloat16);
@@ -1707,7 +1677,6 @@ const AttnSoloArm = struct {
                 .ring_cap = RING_CAP,
                 .window = RING_CAP,
                 .splits_cfg = 0,
-                .allow_single_pass = false,
                 .is_causal = true,
             }, self.q, self.kb, self.vb, self.k_pool, self.v_pool, self.rt_t, self.am_t, self.part, self.ml);
             enc.memoryBarrierBuffers();
@@ -1772,10 +1741,15 @@ const EdgesSoloArm = struct {
         for (anchors.hostSlice(i32).?) |*a| a.* = @intCast(rng.nextU32() % vocab);
 
         const scands = try alloc.alloc(qs.Tensor, b_cnt);
+        errdefer alloc.free(scands);
         const sunary = try alloc.alloc(qs.Tensor, b_cnt);
+        errdefer alloc.free(sunary);
         const shp = try alloc.alloc(qs.Tensor, b_cnt);
+        errdefer alloc.free(shp);
         const sanc = try alloc.alloc(qs.Tensor, b_cnt);
+        errdefer alloc.free(sanc);
         const sprobs = try alloc.alloc(qs.Tensor, b_cnt);
+        errdefer alloc.free(sprobs);
         for (0..b_cnt) |i| {
             scands[i] = try arena.allocTensor(&.{@intCast(r_len * k_sel)}, .int32);
             sunary[i] = try arena.allocTensor(&.{@intCast(r_len * k_sel)}, .float32);
@@ -1878,7 +1852,7 @@ test "gpu-dflash2-pool-paired: pooled DFlash2 attn and edges_probs vs v1 / solo"
     const gpa = std.testing.allocator;
     var ctx = try qs.Context.init(gpa);
     defer ctx.deinit();
-    var arena = try ctx.createArena(512 * 1024 * 1024);
+    var arena = try ctx.createArena(768 * 1024 * 1024);
     defer arena.deinit();
 
     const s = try harness.pairedCase(RaceShape, &RACES);
@@ -1886,16 +1860,16 @@ test "gpu-dflash2-pool-paired: pooled DFlash2 attn and edges_probs vs v1 / solo"
     var gate: mb.PairedGate = .{};
 
     switch (s.kind) {
-        .attn_sp_v1 => {
-            var arm = try AttnSpArm.init(gpa, &ctx, &arena, s.b_cnt);
+        .attn_pool_v1 => {
+            var arm = try AttnPoolV1Arm.init(gpa, &ctx, &arena, s.b_cnt);
             defer arm.deinit();
             try gate.build(&arm, &.{
-                .{ .name = "v1", .make = AttnSpArm.makeOldA },
-                .{ .name = "copy", .make = AttnSpArm.makeOldB },
-                .{ .name = "v2", .make = AttnSpArm.makeNew },
+                .{ .name = "v1", .make = AttnPoolV1Arm.makeOldA },
+                .{ .name = "copy", .make = AttnPoolV1Arm.makeOldB },
+                .{ .name = "pool", .make = AttnPoolV1Arm.makeNew },
             });
-            _ = try gate.time(gpa, .control, s.label, &arm, AttnSpArm.runOldA, AttnSpArm.runOldB, &.{}, cfg);
-            _ = try gate.time(gpa, .pair, s.label, &arm, AttnSpArm.runOldA, AttnSpArm.runNew, &.{}, cfg);
+            _ = try gate.time(gpa, .control, s.label, &arm, AttnPoolV1Arm.runOldA, AttnPoolV1Arm.runOldB, &.{}, cfg);
+            _ = try gate.time(gpa, .pair, s.label, &arm, AttnPoolV1Arm.runOldA, AttnPoolV1Arm.runNew, &.{}, cfg);
         },
         .attn_solo => {
             var arm = try AttnSoloArm.init(gpa, &ctx, &arena, s.b_cnt);

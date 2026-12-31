@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Fail-closed Quicksilver Metal 4.0 OpContract dispatchers for pooled / packed-ragged
 //! multi-request DFlash2 draft forward & selector kernels (`groups/dflash2/`):
-//!   1. `encodeQkvNormRopeRagged{WithPso,}`: `dflash2_qkv_norm_rope_ragged_bf16` on shared
+//!   1. `encodeQkvNormRopeRaggedWithPso`: `dflash2_qkv_norm_rope_ragged_bf16` on shared
 //!      `HeadNormRopeCore` (`Dflash2QkvSplitPosArrayStore`, `kPosMode = 1` reading `pos_arr[t]`).
-//!   2. `encodeDynConvRagged{WithPso,}`: `dflash2_dyn_conv_v2_s{0,1}_ragged_bf16` on shared `MapCore`.
-//!   3. `encodeAttnPartPool{WithPso,}` & `encodeAttnPartPoolSp{WithPso,}`: `Dflash2AttnPartCore`
-//!      reading pooled `[P, HKV=2, RING_CAP, D=128]` rings with per-request `(splits_i, kps_i)` from
+//!   2. `encodeDynConvRaggedWithPso`: `dflash2_dyn_conv_v2_s0_ragged_bf16` on shared `MapCore`
+//!      (stage 1 is served via fused `Dflash2DynConvRmsNorm` in `qwen4`).
+//!   3. `encodeAttnPartPoolWithPso`: `Dflash2AttnPartCore` split-K (`splits >= 2`) reading pooled
+//!      `[P, HKV=2, RING_CAP, D=128]` rings with per-request `(splits_i, kps_i)` from
 //!      `planAttnSplits` (0-ULP vs solo `qwen4` `planDraftAttn`, even across mixed context lengths).
-//!   4. `encodeEdgesProbsBatch{WithPso,}`: `Dflash2EdgesProbsCore` across `B` packed-ragged requests.
+//!   4. `encodeEdgesProbsBatchWithPso`: `Dflash2EdgesProbsCore` across `B` packed-ragged requests.
 //!
 //! Every pooled/ragged encoder validates `spec.requests` and writes its own device table/metadata
 //! (`req_table`, `pos_arr`, `row_pos`, `attn_meta`) after `op_contract.validate` so validated host
@@ -32,7 +33,6 @@ pub const ATTN_META_WORDS: u32 = 4; // { ctx_start, eff_ctx_len, kps, req_splits
 
 pub const DynConvRaggedParams = paramsType(graphs.graph_dflash2_dyn_conv_v2_s0_ragged_bf16.single);
 pub const AttnPartPoolParams = graphs.AttnPartPoolHostParams;
-pub const AttnPartPoolSpParams = graphs.AttnPartPoolSpHostParams;
 pub const EdgesProbsBatchParams = graphs.EdgesProbsBatchHostParams;
 
 fn paramsType(comptime root: fusion.tree.Root) type {
@@ -54,9 +54,7 @@ fn assertParamsAbiMatches(comptime T: type, comptime root: fusion.tree.Root) voi
 
 comptime {
     assertParamsAbiMatches(DynConvRaggedParams, graphs.graph_dflash2_dyn_conv_v2_s0_ragged_bf16.single);
-    assertParamsAbiMatches(DynConvRaggedParams, graphs.graph_dflash2_dyn_conv_v2_s1_ragged_bf16.single);
     assertParamsAbiMatches(AttnPartPoolParams, graphs.graph_dflash2_attn_part_pool_bf16.single);
-    assertParamsAbiMatches(AttnPartPoolSpParams, graphs.graph_dflash2_attn_part_pool_sp_bf16.single);
     assertParamsAbiMatches(EdgesProbsBatchParams, graphs.graph_dflash2_edges_probs_batch_bf16.single);
 }
 
@@ -74,22 +72,10 @@ pub const dyn_conv_s0_ragged_bundle: qs.KernelBundle = .{
     .math_mode = gen.dflash2_dyn_conv_v2_s0_ragged_bf16_metal_math_mode,
 };
 
-pub const dyn_conv_s1_ragged_bundle: qs.KernelBundle = .{
-    .fn_name_z = gen.dflash2_dyn_conv_v2_s1_ragged_bf16_metal_fn,
-    .msl_source = gen.dflash2_dyn_conv_v2_s1_ragged_bf16_metal_msl,
-    .math_mode = gen.dflash2_dyn_conv_v2_s1_ragged_bf16_metal_math_mode,
-};
-
 pub const attn_part_pool_bundle: qs.KernelBundle = .{
     .fn_name_z = gen.dflash2_attn_part_pool_bf16_metal_fn,
     .msl_source = gen.dflash2_attn_part_pool_bf16_metal_msl,
     .math_mode = gen.dflash2_attn_part_pool_bf16_metal_math_mode,
-};
-
-pub const attn_part_pool_sp_bundle: qs.KernelBundle = .{
-    .fn_name_z = gen.dflash2_attn_part_pool_sp_bf16_metal_fn,
-    .msl_source = gen.dflash2_attn_part_pool_sp_bf16_metal_msl,
-    .math_mode = gen.dflash2_attn_part_pool_sp_bf16_metal_math_mode,
 };
 
 pub const edges_probs_batch_bundle: qs.KernelBundle = .{
@@ -103,9 +89,7 @@ pub fn allServedPoolBundles() []const qs.KernelBundle {
         const bundles = [_]qs.KernelBundle{
             qkv_norm_rope_ragged_bundle,
             dyn_conv_s0_ragged_bundle,
-            dyn_conv_s1_ragged_bundle,
             attn_part_pool_bundle,
-            attn_part_pool_sp_bundle,
             edges_probs_batch_bundle,
         };
     };
@@ -352,18 +336,16 @@ pub fn encodeQkvNormRopeRaggedWithPso(
 }
 
 // ============================================================================
-// 2. Packed-Ragged DynConv V2 (stage 0 & stage 1 on shared `MapCore`)
+// 2. Packed-Ragged DynConv V2 Stage 0 (on shared `MapCore`)
 // ============================================================================
 
 pub const DynConvRaggedSpec = struct {
     requests: []const req_table.Request,
     places: u32,
     total_rows: u32,
-    stage: u32, // 0 or 1
 };
 
 const DynConvRaggedS0Arg = enum { x, dyn_flat, base, row_pos, y };
-const DynConvRaggedS1Arg = enum { x, dyn_flat, base, res, row_pos, y };
 
 const DYN_CONV_RAGGED_S0_CONTRACT = makePoolContract(
     DynConvRaggedS0Arg,
@@ -377,29 +359,14 @@ const DYN_CONV_RAGGED_S0_CONTRACT = makePoolContract(
     }),
 );
 
-const DYN_CONV_RAGGED_S1_CONTRACT = makePoolContract(
-    DynConvRaggedS1Arg,
-    gen.dflash2_dyn_conv_v2_s1_ragged_bf16_metal_fn,
-    .init(.{
-        .x = roArg(.bfloat16),
-        .dyn_flat = roArg(.bfloat16),
-        .base = roArg(.bfloat16),
-        .res = roArg(.bfloat16),
-        .row_pos = roArg(.uint32),
-        .y = woArg(.bfloat16),
-    }),
-);
-
 pub fn validateDynConvRagged(
     spec: DynConvRaggedSpec,
     x: Tensor,
     dyn_flat: Tensor,
     base: Tensor,
-    res_opt: ?Tensor,
     row_pos: Tensor,
     y: Tensor,
 ) Error!void {
-    if (spec.stage > 1) return error.InvalidShape;
     _ = try checkPackedRequests(
         spec.requests,
         spec.places,
@@ -416,14 +383,7 @@ pub fn validateDynConvRagged(
     try checkBuf(base, .bfloat16, 2 * graphs.SUPPORTED_CONV_KS * h * 2, 2);
     try checkBuf(row_pos, .uint32, tr * 4, 4);
     try checkBuf(y, .bfloat16, y_bytes, 2);
-    if (spec.stage == 1) {
-        const res = res_opt orelse return error.InvalidShape;
-        try checkBuf(res, .bfloat16, y_bytes, 2);
-        try checkNoAlias(y, y_bytes, &.{ x, dyn_flat, base, res, row_pos });
-    } else {
-        if (res_opt != null) return error.InvalidShape;
-        try checkNoAlias(y, y_bytes, &.{ x, dyn_flat, base, row_pos });
-    }
+    try checkNoAlias(y, y_bytes, &.{ x, dyn_flat, base, row_pos });
 }
 
 fn writeRaggedRowPos(row_pos: Tensor, total_rows: u32, requests: []const req_table.Request) Error!void {
@@ -444,61 +404,35 @@ pub fn encodeDynConvRaggedWithPso(
     x: Tensor,
     dyn_flat: Tensor,
     base: Tensor,
-    res_opt: ?Tensor,
     row_pos: Tensor,
     y: Tensor,
 ) Error!void {
-    try validateDynConvRagged(spec, x, dyn_flat, base, res_opt, row_pos, y);
-    const expected_bundle = if (spec.stage == 0) dyn_conv_s0_ragged_bundle else dyn_conv_s1_ragged_bundle;
-    try checkPso(pso, expected_bundle, 256);
+    try validateDynConvRagged(spec, x, dyn_flat, base, row_pos, y);
+    try checkPso(pso, dyn_conv_s0_ragged_bundle, 256);
     const total: u32 = std.math.mul(u32, spec.total_rows, graphs.SUPPORTED_HIDDEN) catch return error.InvalidShape;
     const p: DynConvRaggedParams = .{ .total_elems = total };
-    if (spec.stage == 0) {
-        const facts: op_contract.Facts(DynConvRaggedS0Arg) = .init(.{
-            .x = x.facts(),
-            .dyn_flat = dyn_flat.facts(),
-            .base = base.facts(),
-            .row_pos = row_pos.facts(),
-            .y = y.facts(),
-        });
-        const v = try op_contract.validate(&DYN_CONV_RAGGED_S0_CONTRACT, .metal, &facts, {});
-        try writeRaggedRowPos(row_pos, spec.total_rows, spec.requests);
-        const root = graphs.graph_dflash2_dyn_conv_v2_s0_ragged_bf16.single;
-        try enc.bindPipeline(v.ticket(), pso);
-        try enc.setTensorReadOnly(x, comptime bufSlot(root, "x"));
-        try enc.setTensorReadOnly(dyn_flat, comptime bufSlot(root, "dyn_flat"));
-        try enc.setTensorReadOnly(base, comptime bufSlot(root, "base"));
-        try enc.setTensorReadOnly(row_pos, comptime bufSlot(root, "row_pos"));
-        try enc.setTensor(y, comptime bufSlot(root, "act"));
-        try enc.setValue(DynConvRaggedParams, &p, comptime paramsSlot(root));
-        try enc.launchThreadgroups(v.ticket(), .{ (total + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
-    } else {
-        const res = res_opt orelse return error.InvalidShape;
-        const facts: op_contract.Facts(DynConvRaggedS1Arg) = .init(.{
-            .x = x.facts(),
-            .dyn_flat = dyn_flat.facts(),
-            .base = base.facts(),
-            .res = res.facts(),
-            .row_pos = row_pos.facts(),
-            .y = y.facts(),
-        });
-        const v = try op_contract.validate(&DYN_CONV_RAGGED_S1_CONTRACT, .metal, &facts, {});
-        try writeRaggedRowPos(row_pos, spec.total_rows, spec.requests);
-        const root = graphs.graph_dflash2_dyn_conv_v2_s1_ragged_bf16.single;
-        try enc.bindPipeline(v.ticket(), pso);
-        try enc.setTensorReadOnly(x, comptime bufSlot(root, "x"));
-        try enc.setTensorReadOnly(dyn_flat, comptime bufSlot(root, "dyn_flat"));
-        try enc.setTensorReadOnly(base, comptime bufSlot(root, "base"));
-        try enc.setTensorReadOnly(res, comptime bufSlot(root, "res"));
-        try enc.setTensorReadOnly(row_pos, comptime bufSlot(root, "row_pos"));
-        try enc.setTensor(y, comptime bufSlot(root, "act"));
-        try enc.setValue(DynConvRaggedParams, &p, comptime paramsSlot(root));
-        try enc.launchThreadgroups(v.ticket(), .{ (total + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
-    }
+    const facts: op_contract.Facts(DynConvRaggedS0Arg) = .init(.{
+        .x = x.facts(),
+        .dyn_flat = dyn_flat.facts(),
+        .base = base.facts(),
+        .row_pos = row_pos.facts(),
+        .y = y.facts(),
+    });
+    const v = try op_contract.validate(&DYN_CONV_RAGGED_S0_CONTRACT, .metal, &facts, {});
+    try writeRaggedRowPos(row_pos, spec.total_rows, spec.requests);
+    const root = graphs.graph_dflash2_dyn_conv_v2_s0_ragged_bf16.single;
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(x, comptime bufSlot(root, "x"));
+    try enc.setTensorReadOnly(dyn_flat, comptime bufSlot(root, "dyn_flat"));
+    try enc.setTensorReadOnly(base, comptime bufSlot(root, "base"));
+    try enc.setTensorReadOnly(row_pos, comptime bufSlot(root, "row_pos"));
+    try enc.setTensor(y, comptime bufSlot(root, "act"));
+    try enc.setValue(DynConvRaggedParams, &p, comptime paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), .{ (total + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
 }
 
 // ============================================================================
-// 3. Pooled Multi-Request Attention Part (Split-K & Single-Pass)
+// 3. Pooled Multi-Request Attention Part (Split-K >= 2, 0-ULP vs Solo qwen4)
 // ============================================================================
 
 /// Per-request ring-buffer context window metadata (exact mirror of `qwen4` `planDraftAttn`).
@@ -511,34 +445,31 @@ pub const AttnPoolReqMeta = struct {
 
 pub const AttnPoolSplitPlan = struct {
     max_splits: u32,
-    use_single_pass: bool,
 };
 
-/// Single-owner planner for pooled multi-request DFlash2 attention.
+/// Single-owner planner for pooled multi-request DFlash2 split-K attention.
 /// Derives every request's `(splits_i, kps_i)` from `dispatch.planAttnSplits(eff_ctx_len + rows, splits_cfg)`
-/// so each request's split-K reduction order matches its solo `qwen4` `planDraftAttn` run 0-ULP,
-/// even when requests in the same launch have different context lengths.
+/// with `splits_i = max(2, sp.splits)`, matching solo `qwen4` `planDraftAttn` (`splits >= 2`, retired single-pass
+/// refused via `splits_cfg == 1 -> error.InvalidSplits`) so each request matches solo 0-ULP even across
+/// mixed context lengths.
 pub fn planAttnPoolSplits(
     requests: []const req_table.Request,
     attn_reqs: []const AttnPoolReqMeta,
     ring_cap: u32,
     splits_cfg: u32,
-    allow_single_pass: bool,
 ) Error!AttnPoolSplitPlan {
+    if (splits_cfg == 1) return error.InvalidSplits;
     if (requests.len == 0 or requests.len != attn_reqs.len or ring_cap == 0) return error.InvalidShape;
-    var max_splits: u32 = 1;
+    var max_splits: u32 = 2;
     for (requests, attn_reqs) |r, m| {
         if (r.rows == 0 or r.rows > MAX_DRAFT_BLOCK_ROWS) return error.InvalidShape;
         if (m.eff_ctx_len > ring_cap or m.ctx_start >= ring_cap) return error.InvalidShape;
         const total_keys = std.math.add(u32, m.eff_ctx_len, r.rows) catch return error.InvalidShape;
         const sp = try dispatch.planAttnSplits(total_keys, splits_cfg);
-        const req_splits: u32 = if (allow_single_pass) sp.splits else @max(@as(u32, 2), sp.splits);
+        const req_splits: u32 = @max(@as(u32, 2), sp.splits);
         if (req_splits > max_splits) max_splits = req_splits;
     }
-    return .{
-        .max_splits = max_splits,
-        .use_single_pass = allow_single_pass and max_splits == 1,
-    };
+    return .{ .max_splits = max_splits };
 }
 
 pub const AttnPartPoolSpec = struct {
@@ -548,15 +479,12 @@ pub const AttnPartPoolSpec = struct {
     total_rows: u32,
     ring_cap: u32,
     window: u32 = graphs.SUPPORTED_WINDOW,
-    /// `0` = exact solo `planAttnSplits` per request (0-ULP vs solo); `1` = force single-pass.
+    /// `0` = exact solo `planAttnSplits` per request (`splits_i >= 2`, 0-ULP vs solo); `1` refused.
     splits_cfg: u32 = 0,
-    /// When `false`, matches solo `qwen4` `planDraftAttn` (`req_splits >= 2`).
-    allow_single_pass: bool = false,
     is_causal: bool = true,
 };
 
 const AttnPartPoolArg = enum { q, kb, vb, k_ctx, v_ctx, req_table, attn_meta, part, ml };
-const AttnPartPoolSpArg = enum { q, kb, vb, k_ctx, v_ctx, req_table, attn_meta, out };
 
 const ATTN_PART_POOL_CONTRACT = makePoolContract(
     AttnPartPoolArg,
@@ -571,21 +499,6 @@ const ATTN_PART_POOL_CONTRACT = makePoolContract(
         .attn_meta = roArg(.int32),
         .part = woArg(.float32),
         .ml = woArg(.float32),
-    }),
-);
-
-const ATTN_PART_POOL_SP_CONTRACT = makePoolContract(
-    AttnPartPoolSpArg,
-    gen.dflash2_attn_part_pool_sp_bf16_metal_fn,
-    .init(.{
-        .q = roArg(.bfloat16),
-        .kb = roArg(.bfloat16),
-        .vb = roArg(.bfloat16),
-        .k_ctx = roArg(.bfloat16),
-        .v_ctx = roArg(.bfloat16),
-        .req_table = roArg(.uint32),
-        .attn_meta = roArg(.int32),
-        .out = woArg(.bfloat16),
     }),
 );
 
@@ -613,7 +526,6 @@ fn validateAttnPartPoolCommon(
         spec.attn_reqs,
         spec.ring_cap,
         spec.splits_cfg,
-        spec.allow_single_pass,
     );
     const hq: usize = graphs.SUPPORTED_HQ;
     const hkv: usize = graphs.SUPPORTED_HKV;
@@ -636,7 +548,6 @@ fn writeAttnMeta(
     requests: []const req_table.Request,
     attn_reqs: []const AttnPoolReqMeta,
     splits_cfg: u32,
-    allow_single_pass: bool,
 ) Error!void {
     const dst = attn_meta_t.hostSlice(i32) orelse return error.InvalidShape;
     const need: usize = requests.len * ATTN_META_WORDS;
@@ -644,7 +555,7 @@ fn writeAttnMeta(
     for (requests, attn_reqs, 0..) |r, m, bi| {
         const total_keys: u32 = m.eff_ctx_len + r.rows;
         const sp = try dispatch.planAttnSplits(total_keys, splits_cfg);
-        const req_splits: u32 = if (allow_single_pass) sp.splits else @max(@as(u32, 2), sp.splits);
+        const req_splits: u32 = @max(@as(u32, 2), sp.splits);
         dst[bi * ATTN_META_WORDS + 0] = @intCast(m.ctx_start);
         dst[bi * ATTN_META_WORDS + 1] = @intCast(m.eff_ctx_len);
         dst[bi * ATTN_META_WORDS + 2] = @intCast(sp.kps);
@@ -692,7 +603,7 @@ pub fn encodeAttnPartPoolWithPso(
     });
     const v = try op_contract.validate(&ATTN_PART_POOL_CONTRACT, .metal, &facts, {});
     try req_table.write(req_table_t, spec.requests);
-    try writeAttnMeta(attn_meta_t, spec.requests, spec.attn_reqs, spec.splits_cfg, spec.allow_single_pass);
+    try writeAttnMeta(attn_meta_t, spec.requests, spec.attn_reqs, spec.splits_cfg);
     const p: AttnPartPoolParams = .{
         .total_rows = spec.total_rows,
         .ring_cap = spec.ring_cap,
@@ -712,63 +623,6 @@ pub fn encodeAttnPartPoolWithPso(
     try enc.setTensor(ml, comptime bufSlot(root, "ml"));
     try enc.setValue(AttnPartPoolParams, &p, comptime paramsSlot(root));
     try enc.launchThreadgroups(v.ticket(), .{ plan.max_splits, graphs.SUPPORTED_HKV, @intCast(spec.requests.len) }, .{ 256, 1, 1 });
-    return plan;
-}
-
-/// Encodes pooled multi-request Single-Pass DFlash2 Attention directly into BF16 `out [total_rows, 2048]`.
-/// Fail-closed: refuses (`error.InvalidSplits`) unless every request plans to `splits == 1`
-/// (i.e. `spec.allow_single_pass == true` and `plan.max_splits == 1`).
-pub fn encodeAttnPartPoolSpWithPso(
-    enc: *qs.Encoder,
-    pso: qs.Pipeline,
-    spec: AttnPartPoolSpec,
-    q: Tensor,
-    kb: Tensor,
-    vb: Tensor,
-    k_ctx: Tensor,
-    v_ctx: Tensor,
-    req_table_t: Tensor,
-    attn_meta_t: Tensor,
-    out: Tensor,
-) Error!AttnPoolSplitPlan {
-    const plan = try validateAttnPartPoolCommon(spec, q, kb, vb, k_ctx, v_ctx, req_table_t, attn_meta_t);
-    if (!plan.use_single_pass or plan.max_splits != 1) return error.InvalidSplits;
-    try checkPso(pso, attn_part_pool_sp_bundle, 256);
-    const out_bytes: usize = @as(usize, spec.total_rows) * graphs.SUPPORTED_HQ * graphs.SUPPORTED_HEAD_DIM * 2;
-    try checkBuf(out, .bfloat16, out_bytes, 2);
-    try checkNoAlias(out, out_bytes, &.{ q, kb, vb, k_ctx, v_ctx, req_table_t, attn_meta_t });
-
-    const facts: op_contract.Facts(AttnPartPoolSpArg) = .init(.{
-        .q = q.facts(),
-        .kb = kb.facts(),
-        .vb = vb.facts(),
-        .k_ctx = k_ctx.facts(),
-        .v_ctx = v_ctx.facts(),
-        .req_table = req_table_t.facts(),
-        .attn_meta = attn_meta_t.facts(),
-        .out = out.facts(),
-    });
-    const v = try op_contract.validate(&ATTN_PART_POOL_SP_CONTRACT, .metal, &facts, {});
-    try req_table.write(req_table_t, spec.requests);
-    try writeAttnMeta(attn_meta_t, spec.requests, spec.attn_reqs, spec.splits_cfg, true);
-    const p: AttnPartPoolSpParams = .{
-        .total_rows = spec.total_rows,
-        .ring_cap = spec.ring_cap,
-        .window = spec.window,
-        .is_causal = @intFromBool(spec.is_causal),
-    };
-    const root = graphs.graph_dflash2_attn_part_pool_sp_bf16.single;
-    try enc.bindPipeline(v.ticket(), pso);
-    try enc.setTensorReadOnly(q, comptime bufSlot(root, "q"));
-    try enc.setTensorReadOnly(kb, comptime bufSlot(root, "kb"));
-    try enc.setTensorReadOnly(vb, comptime bufSlot(root, "vb"));
-    try enc.setTensorReadOnly(k_ctx, comptime bufSlot(root, "k_ctx"));
-    try enc.setTensorReadOnly(v_ctx, comptime bufSlot(root, "v_ctx"));
-    try enc.setTensorReadOnly(req_table_t, comptime bufSlot(root, "req_table"));
-    try enc.setTensorReadOnly(attn_meta_t, comptime bufSlot(root, "attn_meta"));
-    try enc.setTensor(out, comptime bufSlot(root, "out"));
-    try enc.setValue(AttnPartPoolSpParams, &p, comptime paramsSlot(root));
-    try enc.launchThreadgroups(v.ticket(), .{ 1, graphs.SUPPORTED_HKV, @intCast(spec.requests.len) }, .{ 256, 1, 1 });
     return plan;
 }
 
@@ -922,19 +776,16 @@ test "pool_dispatch: checkPackedRequests & planAttnPoolSplits contracts" {
 
     // planAttnPoolSplits matches solo planAttnSplits per request across mixed context lengths
     const metas = [_]AttnPoolReqMeta{
-        .{ .ctx_start = 10, .eff_ctx_len = 12 }, // 16 total keys -> sp.splits=1 (min 2 when !allow_sp)
-        .{ .ctx_start = 0, .eff_ctx_len = 0 }, // 2 total keys -> sp.splits=1
+        .{ .ctx_start = 10, .eff_ctx_len = 12 }, // 16 total keys -> sp.splits=1 (clamped to 2)
+        .{ .ctx_start = 0, .eff_ctx_len = 0 }, // 2 total keys -> sp.splits=1 (clamped to 2)
         .{ .ctx_start = 1000, .eff_ctx_len = 2040 }, // 2048 total keys -> solo sp.splits=43
     };
     const solo_big = try dispatch.planAttnSplits(2040 + 8, 0);
-    const p_split = try planAttnPoolSplits(&ok, &metas, 2048, 0, false);
+    const p_split = try planAttnPoolSplits(&ok, &metas, 2048, 0);
     try std.testing.expectEqual(solo_big.splits, p_split.max_splits);
-    try std.testing.expect(!p_split.use_single_pass);
 
-    // Single-pass allowed when splits_cfg = 1
-    const p_sp = try planAttnPoolSplits(&ok, &metas, 2048, 1, true);
-    try std.testing.expectEqual(@as(u32, 1), p_sp.max_splits);
-    try std.testing.expect(p_sp.use_single_pass);
+    // Retired single-pass (splits_cfg == 1) refused fail-closed
+    try std.testing.expectError(error.InvalidSplits, planAttnPoolSplits(&ok, &metas, 2048, 1));
 
     // Out-of-range ctx_start / eff_ctx_len refused
     const bad_ctx = [_]AttnPoolReqMeta{
@@ -942,14 +793,14 @@ test "pool_dispatch: checkPackedRequests & planAttnPoolSplits contracts" {
         .{ .ctx_start = 0, .eff_ctx_len = 0 },
         .{ .ctx_start = 0, .eff_ctx_len = 10 },
     };
-    try std.testing.expectError(error.InvalidShape, planAttnPoolSplits(&ok, &bad_ctx, 2048, 0, false));
+    try std.testing.expectError(error.InvalidShape, planAttnPoolSplits(&ok, &bad_ctx, 2048, 0));
     const bad_len = [_]AttnPoolReqMeta{
         .{ .ctx_start = 0, .eff_ctx_len = 2049 },
         .{ .ctx_start = 0, .eff_ctx_len = 0 },
         .{ .ctx_start = 0, .eff_ctx_len = 10 },
     };
-    try std.testing.expectError(error.InvalidShape, planAttnPoolSplits(&ok, &bad_len, 2048, 0, false));
+    try std.testing.expectError(error.InvalidShape, planAttnPoolSplits(&ok, &bad_len, 2048, 0));
 
-    // allServedPoolBundles exposes all 5 new bundles
-    try std.testing.expectEqual(@as(usize, 6), allServedPoolBundles().len);
+    // allServedPoolBundles exposes all 4 served pool/ragged bundles
+    try std.testing.expectEqual(@as(usize, 4), allServedPoolBundles().len);
 }

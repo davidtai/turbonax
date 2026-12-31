@@ -35,9 +35,7 @@ pub const sampled_select_bundle = dispatch.sampled_select_bundle;
 pub const overlap_verdict_bundle = dispatch.overlap_verdict_bundle;
 pub const qkv_norm_rope_ragged_bundle = pool_dispatch.qkv_norm_rope_ragged_bundle;
 pub const dyn_conv_s0_ragged_bundle = pool_dispatch.dyn_conv_s0_ragged_bundle;
-pub const dyn_conv_s1_ragged_bundle = pool_dispatch.dyn_conv_s1_ragged_bundle;
 pub const attn_part_pool_bundle = pool_dispatch.attn_part_pool_bundle;
-pub const attn_part_pool_sp_bundle = pool_dispatch.attn_part_pool_sp_bundle;
 pub const edges_probs_batch_bundle = pool_dispatch.edges_probs_batch_bundle;
 pub const allServedPoolBundles = pool_dispatch.allServedPoolBundles;
 
@@ -90,7 +88,6 @@ pub const encodeQkvNormRopeRaggedWithPso = pool_dispatch.encodeQkvNormRopeRagged
 pub const validateDynConvRagged = pool_dispatch.validateDynConvRagged;
 pub const encodeDynConvRaggedWithPso = pool_dispatch.encodeDynConvRaggedWithPso;
 pub const encodeAttnPartPoolWithPso = pool_dispatch.encodeAttnPartPoolWithPso;
-pub const encodeAttnPartPoolSpWithPso = pool_dispatch.encodeAttnPartPoolSpWithPso;
 pub const validateEdgesProbsBatch = pool_dispatch.validateEdgesProbsBatch;
 pub const encodeEdgesProbsBatchWithPso = pool_dispatch.encodeEdgesProbsBatchWithPso;
 
