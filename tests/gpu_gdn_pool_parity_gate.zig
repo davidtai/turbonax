@@ -431,6 +431,36 @@ test "gpu-gdn-pool-parity: decode_replay_pool 0-ULP vs N solo runs & verbatim v1
             try expectSliceBitsEq(u16, v2_state_out.hostSlice(u16).?[p_idx * STATE_ELEMS .. (p_idx + 1) * STATE_ELEMS], v1_state_out.hostSlice(u16).?[b * STATE_ELEMS .. (b + 1) * STATE_ELEMS], "replay_pool_vs_v1_epi14.state");
             try expectSliceBitsEq(u16, v2_conv_out.hostSlice(u16).?[p_idx * CONV_ELEMS .. (p_idx + 1) * CONV_ELEMS], v1_conv_out.hostSlice(u16).?[b * CONV_ELEMS .. (b + 1) * CONV_ELEMS], "replay_pool_vs_v1_epi14.conv");
         }
+
+        // Also verify `linear_path = true` is 0-ULP identical to v1 EPI_MODE 14 while NEVER reading `path_t`
+        // (poison `path_t` with 999 and verify exact bit-equality).
+        @memset(path_t.hostSlice(i32).?, 999);
+        @memset(v2_state_out.hostSlice(u16).?, 0xA5A5);
+        @memset(v2_conv_out.hostSlice(u16).?, 0xA5A5);
+        var cb_lin = try ctx.beginCommandBuffer(false);
+        var enc_lin = try cb_lin.beginCompute();
+        _ = try gdn.encodeDecodeReplayPool(ctx.dev, &ctx.pipelines, &enc_lin, .{
+            .state_in = state_in,
+            .pk = pk,
+            .pv = pv,
+            .pg = pg,
+            .conv_in = conv_in,
+            .req_table = rt_t,
+            .acc_lens = acc_t,
+            .path = path_t,
+            .state_out = v2_state_out,
+            .conv_out = v2_conv_out,
+            .requests = &requests,
+            .linear_path = true,
+        });
+        enc_lin.end();
+        _ = try cb_lin.commitAndWait();
+
+        for (requests, 0..) |r, b| {
+            const p_idx: usize = r.place;
+            try expectSliceBitsEq(u16, v2_state_out.hostSlice(u16).?[p_idx * STATE_ELEMS .. (p_idx + 1) * STATE_ELEMS], v1_state_out.hostSlice(u16).?[b * STATE_ELEMS .. (b + 1) * STATE_ELEMS], "replay_pool_linear_vs_v1_epi14.state");
+            try expectSliceBitsEq(u16, v2_conv_out.hostSlice(u16).?[p_idx * CONV_ELEMS .. (p_idx + 1) * CONV_ELEMS], v1_conv_out.hostSlice(u16).?[b * CONV_ELEMS .. (b + 1) * CONV_ELEMS], "replay_pool_linear_vs_v1_epi14.conv");
+        }
     }
 
     // 1C. Scale check up to MAX_REQUESTS = 256 (`B = 256`, `places = 256`, `tl_cap = 2`, in-place):
@@ -1186,7 +1216,7 @@ test "gpu-gdn-pool-parity: live GPU kernel mutants caught across replay_pool and
         @memcpy(pa.hostSlice(i32).?, &[_]i32{ 0, 1, 0, 1 });
 
         const root = gdn.pool_graphs.graph_gdn_decode_replay_pool_bf16.single;
-        const p: gdn.pool_graphs.DecodeReplayPoolParams = .{ .tl_cap = 2, .inplace_state = 0 };
+        const p: gdn.pool_graphs.DecodeReplayPoolParams = .{ .tl_cap = 2, .flags = 0 };
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
         _ = try gdn.encodeDecodeReplayPool(ctx.dev, &ctx.pipelines, &enc, .{
@@ -1353,6 +1383,7 @@ const RaceShape = struct {
     kind: RaceKind,
     n_requests: usize,
     tl_cap: usize,
+    solo: bool = false,
 };
 
 const RACES = [_]RaceShape{
@@ -1360,6 +1391,9 @@ const RACES = [_]RaceShape{
     .{ .label = "replay_16", .kind = .replay, .n_requests = 16, .tl_cap = 4 },
     .{ .label = "replay_64", .kind = .replay, .n_requests = 64, .tl_cap = 4 },
     .{ .label = "replay_256", .kind = .replay, .n_requests = 256, .tl_cap = 4 },
+    .{ .label = "replay_16_solo", .kind = .replay, .n_requests = 16, .tl_cap = 4, .solo = true },
+    .{ .label = "replay_64_solo", .kind = .replay, .n_requests = 64, .tl_cap = 4, .solo = true },
+    .{ .label = "replay_256_solo", .kind = .replay, .n_requests = 256, .tl_cap = 4, .solo = true },
     .{ .label = "decode_1", .kind = .decode, .n_requests = 1, .tl_cap = 1 },
     .{ .label = "decode_16", .kind = .decode, .n_requests = 16, .tl_cap = 1 },
     .{ .label = "decode_64", .kind = .decode, .n_requests = 64, .tl_cap = 1 },
@@ -1383,6 +1417,9 @@ const ReplaySpeedArm = struct {
     path_t: qs.Tensor,
     v1_path_lens: qs.Tensor,
     v1_row_map: qs.Tensor,
+    solo_pk: ?qs.Tensor = null,
+    solo_pv: ?qs.Tensor = null,
+    solo_conv_rows: ?qs.Tensor = null,
     v1_gen_a: ?qmlx.custom_kernel.GeneratedKernel = null,
     v1_pso_a: ?qs.Pipeline = null,
     v1_gen_b: ?qmlx.custom_kernel.GeneratedKernel = null,
@@ -1422,6 +1459,26 @@ const ReplaySpeedArm = struct {
             v1_row_map.hostSlice(i32).?[b] = @intCast(b);
             for (0..tl) |t| path_t.hostSlice(i32).?[b * tl + t] = @intCast(t);
         }
+
+        var solo_pk: ?qs.Tensor = null;
+        var solo_pv: ?qs.Tensor = null;
+        var solo_conv_rows: ?qs.Tensor = null;
+        if (s.solo) {
+            const spk = try arena.allocTensor(&.{ @intCast(n), @intCast(tl), @intCast(HK), @intCast(DK) }, .float32);
+            const spv = try arena.allocTensor(&.{ @intCast(n), @intCast(tl), @intCast(HV), @intCast(DV) }, .float32);
+            const scr = try arena.allocTensor(&.{ @intCast(n), 3 }, .int32);
+            for (pk.hostSlice(u16).?, spk.hostSlice(f32).?) |src, *dst| dst.* = harness.bf16BitsToF32(src);
+            for (pv.hostSlice(u16).?, spv.hostSlice(f32).?) |src, *dst| dst.* = harness.bf16BitsToF32(src);
+            for (0..n) |b| {
+                const acc: i32 = acc_t.hostSlice(i32).?[b];
+                scr.hostSlice(i32).?[b * 3 + 0] = acc + 0;
+                scr.hostSlice(i32).?[b * 3 + 1] = acc + 1;
+                scr.hostSlice(i32).?[b * 3 + 2] = acc + 2;
+            }
+            solo_pk = spk;
+            solo_pv = spv;
+            solo_conv_rows = scr;
+        }
         return .{
             .allocator = allocator,
             .ctx = ctx,
@@ -1439,6 +1496,9 @@ const ReplaySpeedArm = struct {
             .path_t = path_t,
             .v1_path_lens = v1_path_lens,
             .v1_row_map = v1_row_map,
+            .solo_pk = solo_pk,
+            .solo_pv = solo_pv,
+            .solo_conv_rows = solo_conv_rows,
         };
     }
 
@@ -1489,7 +1549,16 @@ const ReplaySpeedArm = struct {
     }
 
     fn makeNew(a: *@This()) anyerror!void {
-        _ = try a.ctx.pipelines.getOrCompileBundle(a.ctx.dev, gdn.pool_dispatch.decodeReplayPoolBf16Bundle());
+        if (a.shape.solo) {
+            const solo_bundle: qs.KernelBundle = .{
+                .fn_name_z = fusion_gen.gdn_decode_replay_bf16_metal_fn,
+                .msl_source = fusion_gen.gdn_decode_replay_bf16_metal_msl,
+                .math_mode = fusion_gen.gdn_decode_replay_bf16_metal_math_mode,
+            };
+            _ = try a.ctx.pipelines.getOrCompileBundle(a.ctx.dev, solo_bundle);
+        } else {
+            _ = try a.ctx.pipelines.getOrCompileBundle(a.ctx.dev, gdn.pool_dispatch.decodeReplayPoolBf16Bundle());
+        }
     }
 
     fn runV1(a: *@This(), gen: *const qmlx.custom_kernel.GeneratedKernel, pso: qs.Pipeline, batch: usize) !void {
@@ -1529,19 +1598,49 @@ const ReplaySpeedArm = struct {
         var enc = try cb.beginCompute();
         for (0..batch) |i| {
             if (i > 0) enc.memoryBarrierBuffers();
-            _ = try gdn.encodeDecodeReplayPool(a.ctx.dev, &a.ctx.pipelines, &enc, .{
-                .state_in = a.state_in,
-                .pk = a.pk,
-                .pv = a.pv,
-                .pg = a.pg,
-                .conv_in = a.conv_in,
-                .req_table = a.rt_t,
-                .acc_lens = a.acc_t,
-                .path = a.path_t,
-                .state_out = a.state_out,
-                .conv_out = a.conv_out,
-                .requests = a.requests,
-            });
+            if (a.shape.solo) {
+                const tl = a.shape.tl_cap;
+                const spk = a.solo_pk.?;
+                const spv = a.solo_pv.?;
+                const scr = a.solo_conv_rows.?;
+                for (0..a.shape.n_requests) |b| {
+                    var pk_b = try spk.sliceDim0(b, 1);
+                    pk_b = try pk_b.reshape(&.{ @intCast(tl), @intCast(HK), @intCast(DK) });
+                    var pv_b = try spv.sliceDim0(b, 1);
+                    pv_b = try pv_b.reshape(&.{ @intCast(tl), @intCast(HV), @intCast(DV) });
+                    var pg_b = try a.pg.sliceDim0(b, 1);
+                    pg_b = try pg_b.reshape(&.{ @intCast(tl), @intCast(HV), 2 });
+                    var cr_b = try scr.sliceDim0(b, 1);
+                    cr_b = try cr_b.reshape(&.{3});
+                    _ = try gdn.encodeDecodeReplay(a.ctx.dev, &a.ctx.pipelines, &enc, .{
+                        .state_in = try a.state_in.sliceDim0(b, 1),
+                        .pk = pk_b,
+                        .pv = pv_b,
+                        .pg = pg_b,
+                        .path = try a.path_t.sliceDim0(b * tl, tl),
+                        .n_path = try a.acc_t.sliceDim0(b, 1),
+                        .conv_in = try a.conv_in.sliceDim0(b, 1),
+                        .conv_rows = cr_b,
+                        .state_out = try a.state_out.sliceDim0(b, 1),
+                        .conv_out = try a.conv_out.sliceDim0(b, 1),
+                    });
+                }
+            } else {
+                _ = try gdn.encodeDecodeReplayPool(a.ctx.dev, &a.ctx.pipelines, &enc, .{
+                    .state_in = a.state_in,
+                    .pk = a.pk,
+                    .pv = a.pv,
+                    .pg = a.pg,
+                    .conv_in = a.conv_in,
+                    .req_table = a.rt_t,
+                    .acc_lens = a.acc_t,
+                    .path = a.path_t,
+                    .state_out = a.state_out,
+                    .conv_out = a.conv_out,
+                    .requests = a.requests,
+                    .linear_path = true,
+                });
+            }
         }
         enc.end();
         _ = try cb.commitAndWait();
@@ -1569,6 +1668,8 @@ const DecodeSpeedArm = struct {
     x_rot: qs.Tensor,
     old_cache_a: qs.PipelineCache,
     old_cache_b: qs.PipelineCache,
+    pso_old: ?qs.Pipeline = null,
+    pso_copy: ?qs.Pipeline = null,
 
     fn init(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Arena, s: RaceShape) !@This() {
         const n = s.n_requests;
@@ -1653,25 +1754,34 @@ const DecodeSpeedArm = struct {
         .eps_bits = @bitCast(@as(f32, 1e-6)),
     };
 
+    fn compileSoloCopy(a: *@This(), cache: *qs.PipelineCache, comptime tag: []const u8) !qs.Pipeline {
+        if (comptime !harness.has_microbench) return error.MicrobenchRequired;
+        const base = gdn.decode1DispTl1Bundle();
+        const target = base.sourceFor(.metal) orelse return error.UnsupportedOperation;
+        const src = comptime mb.copyMsl(fusion_gen.gdn_decode_1disp_tl1_fwht256_rot_bf16_metal_msl, tag);
+        const fc = try gdn.buildDecode1DispTl1FnConstants(solo_fc_key);
+        return cache.getOrCompileStaticFc(a.ctx.dev, target.lang, src, base.fn_name_z, base.math_mode, &fc);
+    }
+
     fn makeOldA(a: *@This()) anyerror!void {
-        _ = try gdn.prewarmDecode1DispTl1Fc(a.ctx.dev, &a.old_cache_a, solo_fc_key);
+        a.pso_old = try a.compileSoloCopy(&a.old_cache_a, "old");
     }
 
     fn makeOldB(a: *@This()) anyerror!void {
-        _ = try gdn.prewarmDecode1DispTl1Fc(a.ctx.dev, &a.old_cache_b, solo_fc_key);
+        a.pso_copy = try a.compileSoloCopy(&a.old_cache_b, "copy");
     }
 
     fn makeNew(a: *@This()) anyerror!void {
         _ = try gdn.prewarmDecode1DispPoolRotFc(a.ctx.dev, &a.ctx.pipelines, pool_fc_key);
     }
 
-    fn runOldWith(a: *@This(), cache: *qs.PipelineCache, batch: usize) !void {
+    fn runOldWith(a: *@This(), pso: qs.Pipeline, batch: usize) !void {
         var cb = try a.ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         for (0..batch) |iter| {
             if (iter > 0) enc.memoryBarrierBuffers();
             for (0..a.shape.n_requests) |i| {
-                _ = try gdn.encodeDecode1DispTl1Fc(a.ctx.dev, cache, &enc, .{
+                _ = try gdn.encodeDecode1DispTl1WithPso(&enc, pso, true, .{
                     .qkv = try a.qkvz.sliceDim0(i, 1),
                     .a_in = try a.ab.sliceDim0(i, 1),
                     .b_in = try a.ab.sliceDim0(i, 1),
@@ -1698,11 +1808,11 @@ const DecodeSpeedArm = struct {
     }
 
     fn runOldA(a: *@This(), batch: usize) anyerror!void {
-        return a.runOldWith(&a.old_cache_a, batch);
+        return a.runOldWith(a.pso_old.?, batch);
     }
 
     fn runOldB(a: *@This(), batch: usize) anyerror!void {
-        return a.runOldWith(&a.old_cache_b, batch);
+        return a.runOldWith(a.pso_copy.?, batch);
     }
 
     fn runNew(a: *@This(), batch: usize) anyerror!void {

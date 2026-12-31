@@ -147,6 +147,9 @@ fn makeMapSlots(
 // 1. Pooled Batched Commit on `GdnDecodeReplayCore` (`EPI_MODE == 14` launch form)
 // ============================================================================
 
+pub const REPLAY_FLAG_INPLACE_STATE: u32 = 1;
+pub const REPLAY_FLAG_LINEAR_PATH: u32 = 2;
+
 const REPLAY_HDR = "gdn/gdn_decode_replay_core.qkh.hpp";
 const TILES_REPLAY = [_]c.TileShape{.{ .m = 1, .n = SUPPORTED_DK, .k = SUPPORTED_DK }};
 
@@ -235,7 +238,7 @@ fn makeReplayPoolGraph(comptime id: []const u8, comptime loader: *const tree.Ker
                     .output_transform = .none,
                     .operands = &.{
                         .{ .name = "tl_cap", .spec = .scalar_u32, .required = true },
-                        .{ .name = "inplace_state", .spec = .scalar_u32, .required = true },
+                        .{ .name = "flags", .spec = .scalar_u32, .required = true },
                     },
                     .needs_context = c.ContextMask.empty,
                     .load_schedule = .default,
