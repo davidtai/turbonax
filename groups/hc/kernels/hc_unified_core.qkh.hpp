@@ -960,6 +960,65 @@ struct HcHintL2DecoderImpl {
         }
     }
 
+    template <typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void prepActsHalf(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) params,
+        uint row_base,
+        uint half_rows,
+        uint sgid,
+        uint lane,
+        threadgroup bfloat* act_tg
+    ) {
+        (void)params;
+        const device float* down_part = reinterpret_cast<const device float*>(b.qs__op_down_part);
+        const uint smask = tnx_sign_mask8_lut(lane << 3u);
+        // NSG == 4, half_rows <= 8: each warp processes up to 2 rows (sgid and sgid + 4),
+        // with the exact same per-row down_part sum, bf16 round, SiLU, sign mask, and FWHT256.
+        #pragma clang loop unroll(full)
+        for (uint pass = 0u; pass < 2u; ++pass) {
+            const uint m_local = sgid + (pass << 2u);
+            if (m_local < half_rows) {
+                const uint m_row = row_base + m_local;
+                float4 dp0 = float4(0.0f);
+                float4 dp1 = float4(0.0f);
+                #pragma clang loop unroll(full)
+                for (uint s_i = 0u; s_i < 4u; ++s_i) {
+                    const uint dp_off = (((m_row << 2u) + s_i) << 8u) + (lane << 3u);
+                    dp0 += *reinterpret_cast<const device float4*>(down_part + dp_off);
+                    dp1 += *reinterpret_cast<const device float4*>(down_part + dp_off + 4u);
+                }
+                const float ha0 = float(bfloat(dp0[0])), ha1 = float(bfloat(dp0[1]));
+                const float ha2 = float(bfloat(dp0[2])), ha3 = float(bfloat(dp0[3]));
+                const float ha4 = float(bfloat(dp1[0])), ha5 = float(bfloat(dp1[1]));
+                const float ha6 = float(bfloat(dp1[2])), ha7 = float(bfloat(dp1[3]));
+                const float hsw0 = ha0 / (1.0f + metal::fast::exp(-ha0));
+                const float hsw1 = ha1 / (1.0f + metal::fast::exp(-ha1));
+                const float hsw2 = ha2 / (1.0f + metal::fast::exp(-ha2));
+                const float hsw3 = ha3 / (1.0f + metal::fast::exp(-ha3));
+                const float hsw4 = ha4 / (1.0f + metal::fast::exp(-ha4));
+                const float hsw5 = ha5 / (1.0f + metal::fast::exp(-ha5));
+                const float hsw6 = ha6 / (1.0f + metal::fast::exp(-ha6));
+                const float hsw7 = ha7 / (1.0f + metal::fast::exp(-ha7));
+
+                float v0 = ((smask & 1u) != 0u) ? -hsw0 : hsw0;
+                float v1 = (((smask >> 1u) & 1u) != 0u) ? -hsw1 : hsw1;
+                float v2 = (((smask >> 2u) & 1u) != 0u) ? -hsw2 : hsw2;
+                float v3 = (((smask >> 3u) & 1u) != 0u) ? -hsw3 : hsw3;
+                float v4 = (((smask >> 4u) & 1u) != 0u) ? -hsw4 : hsw4;
+                float v5 = (((smask >> 5u) & 1u) != 0u) ? -hsw5 : hsw5;
+                float v6 = (((smask >> 6u) & 1u) != 0u) ? -hsw6 : hsw6;
+                float v7 = (((smask >> 7u) & 1u) != 0u) ? -hsw7 : hsw7;
+
+                HcUnifiedFwht256::runScaled(v0, v1, v2, v3, v4, v5, v6, v7, lane);
+                const metal::vec<bfloat, 4> ab0 = metal::vec<bfloat, 4>(bfloat(v0), bfloat(v1), bfloat(v2), bfloat(v3));
+                const metal::vec<bfloat, 4> ab1 = metal::vec<bfloat, 4>(bfloat(v4), bfloat(v5), bfloat(v6), bfloat(v7));
+                *reinterpret_cast<threadgroup uint4*>(act_tg + (m_local << 8u) + (lane << 3u)) =
+                    uint4(as_type<uint2>(ab0), as_type<uint2>(ab1));
+            }
+        }
+    }
+
     template <typename Store, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void reduceAndStoreInj(
         QS_CONST_REF(Bindings) b,
@@ -1664,10 +1723,19 @@ struct HcL1UnifiedCore {
 };
 
 // =============================================================================
-// 4. Canonical Unified L2 Core (`HcL2UnifiedCore`, `u2v`, `BM = 1..8`, `grid.z == 1`)
+// 4. Canonical Unified L2 Core (`HcL2UnifiedCoreImpl<MaxRows, Nsg>`, `u2v`, `grid.z == 1`)
 // =============================================================================
+// One core parameterized by `(MaxRows, Nsg)`:
+//   - `HcL2UnifiedCore`   (`MaxRows = 8, Nsg = 8`): M = 1..8, TG = 256, grid = (128, 1, 1),
+//     SMEM = 4096 B (HINT) or 4736 B (oQ4e Q8-G64, grid = (1, 256, M), M = 1..16).
+//     Compiles to 100% byte-for-byte identical normalized AIR against base `f1d35b94`.
+//   - `HcL2Unified16Core` (`MaxRows = 16, Nsg = 4`): HINT M = 9..16, TG = 128, grid = (256, 1, 1)
+//     (3.20 waves on 80c M5 Ultra), SMEM = 4096 B (2-half `act_tg[8 * 256]`). Reads 2.032 MiB
+//     `up_q` + `up_s` ONCE into registers across rows 0..7 and 8..k_rows-1, keeping live acc
+//     registers identical to M=8 (0 allocas, occupancy >= M=8, 0-ULP identical to M=1).
 
-struct HcL2UnifiedCore {
+template <uint MaxRows, uint Nsg>
+struct HcL2UnifiedCoreImpl {
     template <typename Binding>
     static constexpr qs_u32 smem_bytes() {
         return (Binding::in_t::Impl::kQuant == ::qs_hooks::QS_HC_L2_AFFINE_Q8G64)
@@ -1692,6 +1760,107 @@ struct HcL2UnifiedCore {
             >::value,
             "Rule 1: HcL2UnifiedCore BM=1 and BM=2..8 MUST share identical QsReductionOrder"
         );
+
+        if constexpr (MaxRows == 16u) {
+            static_assert(
+                Decoder::kQuant != ::qs_hooks::QS_HC_L2_AFFINE_Q8G64,
+                "HcL2Unified16Core serves HINT L2 M=9..16 only (oQ4e Q8-G64 uses HcL2UnifiedCore grid.z=M)"
+            );
+            static_assert(Nsg == 4u, "HcL2Unified16Core requires Nsg == 4 (TG=128, grid=256)");
+            const uint tg_x = QS_BLOCK_IDX_X();
+            if (tg_x >= 256u) return;
+
+            const uint sgid = QS_HW_WARP_ID();
+            const uint lane = QS_HW_LANE_ID();
+            const uint tid = (sgid << 5u) + lane;
+            const uint k_rows = is_function_constant_defined(tnx_fc_hc_unified_rows)
+                ? uint(tnx_fc_hc_unified_rows)
+                : params.qs__op_m_rows;
+
+            // NSG 8 -> 4 moves columns between TGs (8 cols/TG instead of 16); each column's
+            // K-sum (part = 0..3) and HC-stream sum (h = 0..3) remain inside one simdgroup
+            // in the exact same order as HcL2UnifiedCore (0-ULP row invariant).
+            const uint part = lane & 3u;
+            const uint h = (lane >> 2u) & 3u;
+            const uint cl = lane >> 4u;
+            const uint j = (tg_x << 3u) + (sgid << 1u) + cl;
+
+            threadgroup bfloat* act_tg = reinterpret_cast<threadgroup bfloat*>(smem_raw);
+
+            uint4 wv0, wv1, wv2, wv3;
+            float sc, bi;
+            Decoder::loadUpWeights(b, j, h, part, wv0, wv1, wv2, wv3, sc, bi);
+
+            // Half 0 (rows 0..min(k_rows, 8)-1).
+            const uint h0_rows = (k_rows < 8u) ? k_rows : 8u;
+            Decoder::prepActsHalf(b, params, 0u, h0_rows, sgid, lane, act_tg);
+            if constexpr (Decoder::kWithInj) {
+                // TG=128 >= 16 * 4 = 64: one pass reduces & stores inj for all k_rows in 9..16.
+                if (tg_x == 0u) {
+                    Decoder::template reduceAndStoreInj<Store>(b, params, k_rows, tid);
+                }
+            }
+            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+            const uint k_base = part << 6u;
+            #define TNX_HC_UNI_L2_16_STORE_HINT_ROW(base_, r_, lim_, acc_r_)                             \
+              if ((lim_) > (r_)) {                                                                       \
+                const float sig_ = Decoder::reduceSigmoidAcc((acc_r_), sc, part);                        \
+                float mv_ = 0.0f;                                                                        \
+                if (part == 0u) {                                                                        \
+                    const float xv_ = Decoder::loadN4Elem(b, (base_) + (r_), h, j, 0u);                  \
+                    mv_ = sig_ * xv_;                                                                    \
+                }                                                                                        \
+                mv_ += metal::simd_shuffle_xor(mv_, ushort(4));                                          \
+                mv_ += metal::simd_shuffle_xor(mv_, ushort(8));                                          \
+                if ((lane & 15u) == 0u) {                                                                \
+                    Store::storeMixed(b, (base_) + (r_), j, bfloat(mv_ * 0.25f));                        \
+                }                                                                                        \
+              }
+            {
+                float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+                float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+                Decoder::dotAccumChunk16AllRows(wv0, act_tg, k_base +  0u, h0_rows, acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7);
+                Decoder::dotAccumChunk16AllRows(wv1, act_tg, k_base + 16u, h0_rows, acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7);
+                Decoder::dotAccumChunk16AllRows(wv2, act_tg, k_base + 32u, h0_rows, acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7);
+                Decoder::dotAccumChunk16AllRows(wv3, act_tg, k_base + 48u, h0_rows, acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7);
+
+                TNX_HC_UNI_L2_16_STORE_HINT_ROW(0u, 0u, h0_rows, acc0)
+                TNX_HC_UNI_L2_16_STORE_HINT_ROW(0u, 1u, h0_rows, acc1)
+                TNX_HC_UNI_L2_16_STORE_HINT_ROW(0u, 2u, h0_rows, acc2)
+                TNX_HC_UNI_L2_16_STORE_HINT_ROW(0u, 3u, h0_rows, acc3)
+                TNX_HC_UNI_L2_16_STORE_HINT_ROW(0u, 4u, h0_rows, acc4)
+                TNX_HC_UNI_L2_16_STORE_HINT_ROW(0u, 5u, h0_rows, acc5)
+                TNX_HC_UNI_L2_16_STORE_HINT_ROW(0u, 6u, h0_rows, acc6)
+                TNX_HC_UNI_L2_16_STORE_HINT_ROW(0u, 7u, h0_rows, acc7)
+            }
+
+            // Half 1 (rows 8..k_rows-1): reuse act_tg[8 * 256] and wv0..wv3 + sc in registers.
+            if (k_rows > 8u) {
+                metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+                const uint h1_rows = k_rows - 8u;
+                Decoder::prepActsHalf(b, params, 8u, h1_rows, sgid, lane, act_tg);
+                metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+                float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+                float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+                Decoder::dotAccumChunk16AllRows(wv0, act_tg, k_base +  0u, h1_rows, acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7);
+                Decoder::dotAccumChunk16AllRows(wv1, act_tg, k_base + 16u, h1_rows, acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7);
+                Decoder::dotAccumChunk16AllRows(wv2, act_tg, k_base + 32u, h1_rows, acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7);
+                Decoder::dotAccumChunk16AllRows(wv3, act_tg, k_base + 48u, h1_rows, acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7);
+
+                TNX_HC_UNI_L2_16_STORE_HINT_ROW(8u, 0u, h1_rows, acc0)
+                TNX_HC_UNI_L2_16_STORE_HINT_ROW(8u, 1u, h1_rows, acc1)
+                TNX_HC_UNI_L2_16_STORE_HINT_ROW(8u, 2u, h1_rows, acc2)
+                TNX_HC_UNI_L2_16_STORE_HINT_ROW(8u, 3u, h1_rows, acc3)
+                TNX_HC_UNI_L2_16_STORE_HINT_ROW(8u, 4u, h1_rows, acc4)
+                TNX_HC_UNI_L2_16_STORE_HINT_ROW(8u, 5u, h1_rows, acc5)
+                TNX_HC_UNI_L2_16_STORE_HINT_ROW(8u, 6u, h1_rows, acc6)
+                TNX_HC_UNI_L2_16_STORE_HINT_ROW(8u, 7u, h1_rows, acc7)
+            }
+            #undef TNX_HC_UNI_L2_16_STORE_HINT_ROW
+            return;
+        }
 
         if constexpr (Decoder::kQuant == ::qs_hooks::QS_HC_L2_AFFINE_Q8G64) {
             // ── oQ4e Affine Q8-G64 right-sized `q[32 * 33]` path (`4736 B` SMEM, `TG = 256`, 0-ULP exact) ──
@@ -1841,6 +2010,9 @@ struct HcL2UnifiedCore {
     }
 #endif
 };
+
+using HcL2UnifiedCore = HcL2UnifiedCoreImpl<8u, 8u>;
+using HcL2Unified16Core = HcL2UnifiedCoreImpl<16u, 4u>;
 
 // =============================================================================
 // 5. Verbatim Pre-#243 oQ4e Affine Q8-G64 L2 Core (`HcL2UnifiedPre243Core`, M = 3, 6)

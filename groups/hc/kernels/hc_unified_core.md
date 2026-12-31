@@ -9,10 +9,11 @@ Fourteen graphs in `groups/hc/src/unified_graphs.zig` (re-exported in `groups/hc
 - **8x L1 (`HcL1UnifiedCore`, SMEM `4160 B`):** `hc_unified_l1_{hint8,q8g64}{,_write}_{noinj,inj}`
   - `.in`: `HcHint8L1{NoWrite,Write}{NoInj,WithInj}Decoder` or `HcAffineQ8G64L1{NoWrite,Write}{NoInj,WithInj}Decoder`
   - `.store`: `HcUnifiedHintL1{NoWrite,Write}{NoInj,WithInj}Store` or `HcUnifiedAffineL1{NoWrite,Write}Store`
-- **4x L2 (`HcL2UnifiedCore`):** `hc_unified_l2_hint8_{noinj,inj}` (SMEM `4096 B`), `hc_unified_l2_q8g64_{noinj,inj}` (SMEM `4736 B`, `M = 1, 2, 4, 5, 7, 8`)
+- **4x L2 (`HcL2UnifiedCore`, `M = 1..8` HINT / `M = 1..16` Q8-G64):** `hc_unified_l2_hint8_{noinj,inj}` (SMEM `4096 B`, TG `256`, `128` TGs), `hc_unified_l2_q8g64_{noinj,inj}` (SMEM `4736 B`, `M = 1, 2, 4, 5, 7..16`)
   - `.in`: `HcHint8L2{NoInj,WithInj}Decoder` or `HcAffineQ8G64L2{NoInj,WithInj}Decoder`
   - `.store`: `HcUnifiedL2{NoInj,WithInj}IdStore`
-- **2x L2 pre-#243 restore (`HcL2UnifiedPre243Core`, SMEM `17408 B`, TG `(320, 1, 1)`):** `hc_unified_l2_q8g64_pre243_{noinj,inj}` (`M = 3` `NO = 64`, `M = 6` `NO = 128`, plus tail slices of chunked `M = 11` and `M = 14`)
+- **8x L2 native 9..16 (`HcL2Unified16Core` = `HcL2UnifiedCoreImpl<16, 4>`, SMEM `4096 B`, TG `(128, 1, 1)` / `NSG = 4`, `256` TGs):** `hc_unified_l2_16_{hint8,hint4v2,hint5v2,hint6v2}_{noinj,inj}` (`M = 9..16`, 2-half `act_tg[8 * 256]`, reads `up_q` + `up_s` once across both halves)
+- **2x L2 pre-#243 restore (`HcL2UnifiedPre243Core`, SMEM `17408 B`, TG `(320, 1, 1)`):** `hc_unified_l2_q8g64_pre243_{noinj,inj}` (`M = 3` `NO = 64`, `M = 6` `NO = 128`)
   - `.in`: `HcAffineQ8G64L2{NoInj,WithInj}Decoder`
   - `.store`: `HcUnifiedL2{NoInj,WithInj}IdStore`
 
@@ -51,13 +52,13 @@ Static Metal function constants (`fc_pipeline`):
 
 ## Dispatch
 
-- Dispatcher (`groups/hc/src/hc_unified.zig`): `encodeHcL1Unified{,WithPso}` (`HC_L1_UNIFIED_CONTRACT`), `encodeHcL2Unified{,WithPso}` (`HC_L2_UNIFIED_CONTRACT`), `l1Schedule`, `l2Schedule`, `l2Q8G64Pre243No`, `prewarmHcL{1,2}UnifiedFc`.
-- L1 HINT8: TG `(256,1,1)`, grid `(132,1,1)` (`M <= 4`) or `(M,132,1)` (`M = 5..8`), SMEM `4160 B`.
+- Dispatcher (`groups/hc/src/hc_unified.zig`): `encodeHcL1Unified{,WithPso}` (`HC_L1_UNIFIED_CONTRACT`), `encodeHcL2Unified{,WithPso}` (`HC_L2_UNIFIED_CONTRACT`), `l1Schedule`, `l2Policy`, `l2Schedule`, `l2Q8G64Pre243No`, `prewarmHcL{1,2}UnifiedFc`, `prewarmHcUnifiedAll`.
+- L1 HINT8: TG `(256,1,1)`, grid `(132,1,1)` (`M <= 4`) or `(M,132,1)` (`M = 5..8`), SMEM `4160 B`. For `M = 9..16`, `encodeHcL1Unified` chunks into `<= 8`-row slices.
 - L1 Q8G64: TG `(256,1,1)`, grid `(128 or 132, 1, 1)` (`M <= 2`) or `(1, 4 * (256 / (8 * rps) + inj), M)` (`M = 3..8`), SMEM `4160 B`.
-- L2 HINT8: TG `(256,1,1)`, grid `(128,1,1)`, SMEM `4096 B` (zero `qw` SMEM via `u2v` shuffle).
-- L2 Q8G64 (`M = 1, 2, 4, 5, 7, 8`): TG `(256,1,1)`, grid `(1, 256, M)`, SMEM `4736 B` (right-sized `q[32 * 33]`, 1 hidden col / warp, 4-way parallel stream loads).
+- L2 HINT (`M = 1..8`): TG `(256,1,1)`, grid `(128,1,1)`, SMEM `4096 B` (zero `qw` SMEM via `u2v` shuffle).
+- L2 HINT (`M = 9..16`, `HcL2Unified16Core`): TG `(128,1,1)` (`NSG = 4`), grid `(256,1,1)`, SMEM `4096 B` (single launch, 2-half `act_tg[8 * 256]`, reads `up_q` + `up_s` once).
+- L2 Q8G64 (`M = 1, 2, 4, 5, 7..16`): TG `(256,1,1)`, grid `(1, 256, M)`, SMEM `4736 B` (single launch, right-sized `q[32 * 33]`, 1 hidden col / warp, 4-way parallel stream loads).
 - L2 Q8G64 (`M = 3, 6`): TG `(320,1,1)`, grid `(1, 8192 / NO, M)` (`NO = 64` for `M = 3`, `NO = 128` for `M = 6`), SMEM `17408 B` (verbatim pre-#243 NO-tiled `q[NO * 33]`).
-- For `M = 9..16`, the outer dispatcher chunks into `<= 8`-row slices reusing the `1..8` pipelines (`M = 11` runs `8` on `#243` + `3` on pre-#243 `NO = 64`; `M = 14` runs `8` on `#243` + `6` on pre-#243 `NO = 128`).
 
 ## Exactness and limits
 

@@ -27,13 +27,16 @@ pub const SUPPORTED_N_DOWN: u32 = 256;
 pub const SUPPORTED_EPS_BITS: u32 = 897988541; // 1e-6f
 /// Rule 2: strictly 1..8 only (single owner in Slice 1 `quant_decoder_hooks`, zero 9..16 variants).
 pub const MAX_BM: u32 = decoder_hooks.MAX_DECODE_VERIFY_M;
+pub const MAX_M_ROWS_NATIVE16: u32 = 16;
 pub const TG_THREADS: u32 = 256;
+pub const L2_16_TG_THREADS: u32 = 128; // NSG = 4 (8 cols/TG, 256 TGs = 3.20 waves on 80c)
 pub const L2_AFFINE_PRE243_TG_THREADS: u32 = 320;
 
 pub const L1_HINT_TGS: u32 = 132;
 pub const L1_AFFINE_NOINJ_TGS: u32 = 128;
 pub const L1_AFFINE_INJ_TGS: u32 = 132;
 pub const L2_ID_TGS: u32 = 128;
+pub const L2_16_TGS: u32 = 256;
 pub const L2_AFFINE_TGS_PER_ROW: u32 = SUPPORTED_K / 32; // 256 (8 hidden cols x 4 streams per TG)
 
 pub const L1_SMEM_BYTES: u32 = 4160; // red[16] f32 (64 B) + stage[2048] bf16 (4096 B)
@@ -132,6 +135,7 @@ const ROW_COL_CONTEXT: c.ContextMask = .{
 
 const TILES_L1 = [_]c.TileShape{.{ .m = MAX_BM, .n = SUPPORTED_N_DOWN, .k = SUPPORTED_K }};
 const TILES_L2 = [_]c.TileShape{.{ .m = MAX_BM, .n = SUPPORTED_HIDDEN, .k = SUPPORTED_N_DOWN }};
+const TILES_L2_16 = [_]c.TileShape{.{ .m = MAX_M_ROWS_NATIVE16, .n = SUPPORTED_HIDDEN, .k = SUPPORTED_N_DOWN }};
 
 const HDR = "hc/hc_unified_core.qkh.hpp";
 const HDR_HINTV2 = "hc/hc_unified_hintv2_decoders.qkh.hpp";
@@ -342,7 +346,11 @@ fn makeUnifiedL1Graph(
 fn makeUnifiedL2Graph(
     comptime quant: HcQuant,
     comptime with_inj: bool,
+    comptime native16: bool,
 ) tree.Graph {
+    if (native16 and quant == .q8g64) {
+        @compileError("q8g64 uses HcL2UnifiedCore grid.z=M across M=1..16 (no native16 variant)");
+    }
     const q_id = switch (quant) {
         .hint8 => "hint8",
         .q8g64 => "q8g64",
@@ -358,7 +366,11 @@ fn makeUnifiedL2Graph(
         .hint6v2 => "HcHint6v2L2",
     };
     const id_inj = if (with_inj) "_inj" else "_noinj";
-    const id = "hc_unified_l2_" ++ q_id ++ id_inj;
+    const id_16 = if (native16) "_16" else "";
+    const id = "hc_unified_l2" ++ id_16 ++ "_" ++ q_id ++ id_inj;
+    const core_sym = if (native16) "HcL2Unified16Core" else "HcL2UnifiedCore";
+    const block_m: u32 = if (native16) MAX_M_ROWS_NATIVE16 else MAX_BM;
+    const tiles = if (native16) &TILES_L2_16 else &TILES_L2;
 
     const sym_inj = if (with_inj) "WithInj" else "NoInj";
     const decoder_sym = q_sym ++ sym_inj ++ "Decoder";
@@ -398,14 +410,14 @@ fn makeUnifiedL2Graph(
                 .in_arity = 0,
                 .out_arity = 1,
                 .granularity = .row_segment,
-                .supported_tiles = &TILES_L2,
+                .supported_tiles = tiles,
                 .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
                 .width_ratio = RATIO_1_1,
                 .output_transform = .none,
                 .operands = in_ops,
                 .needs_context = ROW_COL_CONTEXT,
                 .load_schedule = .default,
-                .block_m = MAX_BM,
+                .block_m = block_m,
                 .block_k = SUPPORTED_N_DOWN,
                 .cpp_symbol = decoder_sym,
                 .cpp_header = loader_hdr,
@@ -422,14 +434,14 @@ fn makeUnifiedL2Graph(
                 .in_arity = 1,
                 .out_arity = 1,
                 .granularity = .row_segment,
-                .supported_tiles = &TILES_L2,
+                .supported_tiles = tiles,
                 .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
                 .width_ratio = RATIO_1_1,
                 .output_transform = .none,
                 .operands = out_ops,
                 .needs_context = ROW_COL_CONTEXT,
                 .load_schedule = .default,
-                .block_m = MAX_BM,
+                .block_m = block_m,
                 .block_k = SUPPORTED_N_DOWN,
                 .cpp_symbol = store_sym,
                 .cpp_header = HDR,
@@ -451,24 +463,24 @@ fn makeUnifiedL2Graph(
                     .in_arity = 1,
                     .out_arity = 1,
                     .granularity = .row_segment,
-                    .supported_tiles = &TILES_L2,
+                    .supported_tiles = tiles,
                     .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
                     .width_ratio = RATIO_1_1,
                     .output_transform = .none,
                     .operands = core_ops,
                     .needs_context = c.ContextMask.empty,
                     .load_schedule = .default,
-                    .block_m = MAX_BM,
+                    .block_m = block_m,
                     .block_k = SUPPORTED_N_DOWN,
-                    .cpp_symbol = "HcL2UnifiedCore",
+                    .cpp_symbol = core_sym,
                     .cpp_header = HDR,
                 },
                 ROOT_CONSTRAINTS,
                 smem_bytes,
-                refStub("hc_l2_unified_core"),
+                refStub(if (native16) "hc_l2_unified_16_core" else "hc_l2_unified_core"),
                 METAL_ONLY,
                 .{ .in = &H.loader, .store = &H.store },
-                makeMapSlots(&TILES_L2, VT_F32, VT_BF16),
+                makeMapSlots(tiles, VT_F32, VT_BF16),
             ),
         },
     };
@@ -596,22 +608,31 @@ pub const graph_hc_unified_l1_hint6v2_inj = makeUnifiedL1Graph(.hint6v2, false, 
 pub const graph_hc_unified_l1_hint6v2_write_noinj = makeUnifiedL1Graph(.hint6v2, true, false);
 pub const graph_hc_unified_l1_hint6v2_write_inj = makeUnifiedL1Graph(.hint6v2, true, true);
 
-// ── 12 Unified L2 graphs (2x HINT8 + 2x oQ4e Q8-G64 #243 + 2x oQ4e Q8-G64 pre-#243 M=3/6 + 6x HINT4/5/6v2) ──
-pub const graph_hc_unified_l2_hint8_noinj = makeUnifiedL2Graph(.hint8, false);
-pub const graph_hc_unified_l2_hint8_inj = makeUnifiedL2Graph(.hint8, true);
+// ── 20 Unified L2 graphs (2x HINT8 M=1..8 + 2x HINT8 M=9..16 + 2x oQ4e Q8-G64 #243 + 2x oQ4e Q8-G64 pre-#243 M=3/6 + 6x HINT4/5/6v2 M=1..8 + 6x HINT4/5/6v2 M=9..16) ──
+pub const graph_hc_unified_l2_hint8_noinj = makeUnifiedL2Graph(.hint8, false, false);
+pub const graph_hc_unified_l2_hint8_inj = makeUnifiedL2Graph(.hint8, true, false);
+pub const graph_hc_unified_l2_16_hint8_noinj = makeUnifiedL2Graph(.hint8, false, true);
+pub const graph_hc_unified_l2_16_hint8_inj = makeUnifiedL2Graph(.hint8, true, true);
 
-pub const graph_hc_unified_l2_q8g64_noinj = makeUnifiedL2Graph(.q8g64, false);
-pub const graph_hc_unified_l2_q8g64_inj = makeUnifiedL2Graph(.q8g64, true);
+pub const graph_hc_unified_l2_q8g64_noinj = makeUnifiedL2Graph(.q8g64, false, false);
+pub const graph_hc_unified_l2_q8g64_inj = makeUnifiedL2Graph(.q8g64, true, false);
 
 pub const graph_hc_unified_l2_q8g64_pre243_noinj = makeUnifiedL2Pre243Graph(false);
 pub const graph_hc_unified_l2_q8g64_pre243_inj = makeUnifiedL2Pre243Graph(true);
 
-pub const graph_hc_unified_l2_hint4v2_noinj = makeUnifiedL2Graph(.hint4v2, false);
-pub const graph_hc_unified_l2_hint4v2_inj = makeUnifiedL2Graph(.hint4v2, true);
-pub const graph_hc_unified_l2_hint5v2_noinj = makeUnifiedL2Graph(.hint5v2, false);
-pub const graph_hc_unified_l2_hint5v2_inj = makeUnifiedL2Graph(.hint5v2, true);
-pub const graph_hc_unified_l2_hint6v2_noinj = makeUnifiedL2Graph(.hint6v2, false);
-pub const graph_hc_unified_l2_hint6v2_inj = makeUnifiedL2Graph(.hint6v2, true);
+pub const graph_hc_unified_l2_hint4v2_noinj = makeUnifiedL2Graph(.hint4v2, false, false);
+pub const graph_hc_unified_l2_hint4v2_inj = makeUnifiedL2Graph(.hint4v2, true, false);
+pub const graph_hc_unified_l2_hint5v2_noinj = makeUnifiedL2Graph(.hint5v2, false, false);
+pub const graph_hc_unified_l2_hint5v2_inj = makeUnifiedL2Graph(.hint5v2, true, false);
+pub const graph_hc_unified_l2_hint6v2_noinj = makeUnifiedL2Graph(.hint6v2, false, false);
+pub const graph_hc_unified_l2_hint6v2_inj = makeUnifiedL2Graph(.hint6v2, true, false);
+
+pub const graph_hc_unified_l2_16_hint4v2_noinj = makeUnifiedL2Graph(.hint4v2, false, true);
+pub const graph_hc_unified_l2_16_hint4v2_inj = makeUnifiedL2Graph(.hint4v2, true, true);
+pub const graph_hc_unified_l2_16_hint5v2_noinj = makeUnifiedL2Graph(.hint5v2, false, true);
+pub const graph_hc_unified_l2_16_hint5v2_inj = makeUnifiedL2Graph(.hint5v2, true, true);
+pub const graph_hc_unified_l2_16_hint6v2_noinj = makeUnifiedL2Graph(.hint6v2, false, true);
+pub const graph_hc_unified_l2_16_hint6v2_inj = makeUnifiedL2Graph(.hint6v2, true, true);
 
 pub const HcUnifiedL1HintParams = params.HostParamsType(graph_hc_unified_l1_hint8_noinj.single);
 pub const HcUnifiedL1AffineParams = params.HostParamsType(graph_hc_unified_l1_q8g64_noinj.single);
@@ -641,6 +662,8 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_hc_unified_l1_hint6v2_write_inj, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_hc_unified_l2_hint8_noinj },
     .{ .graph = graph_hc_unified_l2_hint8_inj },
+    .{ .graph = graph_hc_unified_l2_16_hint8_noinj },
+    .{ .graph = graph_hc_unified_l2_16_hint8_inj },
     .{ .graph = graph_hc_unified_l2_q8g64_noinj },
     .{ .graph = graph_hc_unified_l2_q8g64_inj },
     .{ .graph = graph_hc_unified_l2_q8g64_pre243_noinj },
@@ -651,15 +674,24 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_hc_unified_l2_hint5v2_inj, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_hc_unified_l2_hint6v2_noinj, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_hc_unified_l2_hint6v2_inj, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_hc_unified_l2_16_hint4v2_noinj, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_hc_unified_l2_16_hint4v2_inj, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_hc_unified_l2_16_hint5v2_noinj, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_hc_unified_l2_16_hint5v2_inj, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_hc_unified_l2_16_hint6v2_noinj, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_hc_unified_l2_16_hint6v2_inj, .unserved_math_mode = "mlx_safe" },
 };
 
 comptime {
-    @setEvalBranchQuota(1_500_000);
-    if (GRAPHS.len != 32) @compileError("unified_graphs.GRAPHS must contain exactly 32 served unified HC graphs");
+    @setEvalBranchQuota(2_000_000);
+    if (GRAPHS.len != 40) @compileError("unified_graphs.GRAPHS must contain exactly 40 unified HC graphs (20 L1 + 20 L2)");
     if (@sizeOf(HcUnifiedL1HintParams) != 4) @compileError("HcUnifiedL1HintParams must be 4 bytes");
     if (@sizeOf(HcUnifiedL1AffineParams) != 12) @compileError("HcUnifiedL1AffineParams must be 12 bytes");
     if (@sizeOf(HcUnifiedL2HintParams) != 4) @compileError("HcUnifiedL2HintParams must be 4 bytes");
     if (@sizeOf(HcUnifiedL2AffineParams) != 8) @compileError("HcUnifiedL2AffineParams must be 8 bytes");
+    if (@sizeOf(params.HostParamsType(graph_hc_unified_l2_16_hint8_noinj.single)) != @sizeOf(HcUnifiedL2HintParams)) {
+        @compileError("native16 L2 params size must match HcUnifiedL2HintParams");
+    }
     if (@sizeOf(params.HostParamsType(graph_hc_unified_l2_q8g64_pre243_noinj.single)) != @sizeOf(HcUnifiedL2AffineParams)) {
         @compileError("pre243 L2 params size must match HcUnifiedL2AffineParams");
     }
