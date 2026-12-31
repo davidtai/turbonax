@@ -1174,6 +1174,7 @@ pub const Oq4eDecodeStepParams = params.HostParamsType(graph_gdn_oq4e_decode_ste
 
 pub const unified = @import("unified_graphs.zig");
 pub const pool = @import("pool_graphs.zig");
+pub const lazy_verify = @import("lazy_verify_graphs.zig");
 
 const LEGACY_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_gdn_decode_replay_bf16 },
@@ -1203,7 +1204,7 @@ const LEGACY_GRAPHS = [_]GraphEntry{
 };
 
 pub const GRAPHS = LEGACY_GRAPHS ++ blk: {
-    var ext: [unified.GRAPHS.len + pool.GRAPHS.len]GraphEntry = undefined;
+    var ext: [unified.GRAPHS.len + pool.GRAPHS.len + lazy_verify.GRAPHS.len]GraphEntry = undefined;
     for (unified.GRAPHS, 0..) |e, i| {
         ext[i] = .{
             .graph = e.graph,
@@ -1213,6 +1214,13 @@ pub const GRAPHS = LEGACY_GRAPHS ++ blk: {
     }
     for (pool.GRAPHS, 0..) |e, i| {
         ext[unified.GRAPHS.len + i] = .{
+            .graph = e.graph,
+            .served_pipeline_prefix = e.served_pipeline_prefix,
+            .unserved_math_mode = e.unserved_math_mode,
+        };
+    }
+    for (lazy_verify.GRAPHS, 0..) |e, i| {
+        ext[unified.GRAPHS.len + pool.GRAPHS.len + i] = .{
             .graph = e.graph,
             .served_pipeline_prefix = e.served_pipeline_prefix,
             .unserved_math_mode = e.unserved_math_mode,
@@ -1265,6 +1273,10 @@ comptime {
             @sizeOf(pool.Decode1DispPoolRotParams)
         else if (std.mem.eql(u8, rid, "gdn_decode_1disp_tl1_pool_fwht256_quant_bf16"))
             @sizeOf(pool.Decode1DispPoolQuantParams)
+        else if (std.mem.startsWith(u8, rid, "gdn_lazy_verify_pool_") and std.mem.endsWith(u8, rid, "_rot_bf16"))
+            @sizeOf(lazy_verify.LazyVerifyPoolRotParams)
+        else if (std.mem.startsWith(u8, rid, "gdn_lazy_verify_pool_") and std.mem.endsWith(u8, rid, "_quant_bf16"))
+            @sizeOf(lazy_verify.LazyVerifyPoolQuantParams)
         else
             @sizeOf(u32);
         if (abi.params_size != expected_size) {
