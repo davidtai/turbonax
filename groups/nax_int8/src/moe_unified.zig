@@ -2973,11 +2973,7 @@ fn encodeHintForm2Verify(
 
 /// The three launches of one Form-2 verify (S1, MidFwht, S2), validated and compiled, but not launched.
 const Form2Waves = struct {
-    s1_spec: union(enum) { standalone_router: MoeUnifiedS1Spec, fused_router: MoeUnifiedS1RouterSpec },
-    s1_ticket: op_contract.DispatchTicket,
-    s1_pso: qs.Pipeline,
-    s1_fc: qs.FnConstants,
-    s1_dims: MoeUnifiedS1Dims,
+    s1: Form2S1,
     mid_spec: MoeUnifiedMidFwhtSpec,
     mid_ticket: op_contract.DispatchTicket,
     mid_pso: qs.Pipeline,
@@ -2990,11 +2986,19 @@ const Form2Waves = struct {
     s2_dims: MoeUnifiedS2Dims,
 };
 
+const Form2S1 = struct {
+    spec: union(enum) { standalone_router: MoeUnifiedS1Spec, fused_router: MoeUnifiedS1RouterSpec },
+    ticket: op_contract.DispatchTicket,
+    pso: qs.Pipeline,
+    fc: qs.FnConstants,
+    dims: MoeUnifiedS1Dims,
+};
+
 /// Launches wave by wave: all parts run S1 side by side, then MidFwht, then S2.
 fn launchForm2Waves(enc: *qs.Encoder, parts: []const Form2Waves) DispatchError!DispatchResult {
-    for (parts) |*p| switch (p.s1_spec) {
-        .standalone_router => |s1| _ = try launchS1WithPso(enc, p.s1_ticket, p.s1_pso, &p.s1_fc, s1, p.s1_dims),
-        .fused_router => |s1| _ = try launchS1RouterWithPso(enc, p.s1_ticket, p.s1_pso, &p.s1_fc, s1, p.s1_dims),
+    for (parts) |*p| switch (p.s1.spec) {
+        .standalone_router => |spec| _ = try launchS1WithPso(enc, p.s1.ticket, p.s1.pso, &p.s1.fc, spec, p.s1.dims),
+        .fused_router => |spec| _ = try launchS1RouterWithPso(enc, p.s1.ticket, p.s1.pso, &p.s1.fc, spec, p.s1.dims),
     };
     enc.memoryBarrierBuffers();
     for (parts) |*p| _ = try launchMidFwhtWithPso(enc, p.mid_ticket, p.mid_pso, &p.mid_fc, p.mid_spec, p.mid_dims);
@@ -3068,12 +3072,8 @@ fn prepareForm2Waves(dev: qs.Device, cache: *qs.PipelineCache, spec: MoeUnifiedV
         .m_rows = spec.m_rows,
         .bind_m = true,
     });
-    var waves: Form2Waves = .{
-        .s1_spec = undefined,
-        .s1_ticket = undefined,
-        .s1_pso = undefined,
-        .s1_fc = undefined,
-        .s1_dims = undefined,
+    return .{
+        .s1 = try prepareForm2S1(dev, cache, spec, x_m, inds_m, scores_m, act_scratch),
         .mid_spec = mid_spec,
         .mid_ticket = mid_v.ticket(),
         .mid_pso = try compileAndCheckOccupancy(dev, cache, MID_FWHT256_BUNDLE, &mid_fc, g.MID_FWHT_TG),
@@ -3085,7 +3085,17 @@ fn prepareForm2Waves(dev: qs.Device, cache: *qs.PipelineCache, spec: MoeUnifiedV
         .s2_fc = s2_fc,
         .s2_dims = s2_v.dims,
     };
+}
 
+fn prepareForm2S1(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    spec: MoeUnifiedVerifySpec,
+    x_m: qs.Tensor,
+    inds_m: qs.Tensor,
+    scores_m: qs.Tensor,
+    act_scratch: qs.Tensor,
+) DispatchError!Form2S1 {
     if (spec.r_logits) |r_logits_raw| {
         const r_logits_m = try sliceTensorDim0Checked(r_logits_raw, 2, 0, spec.m_rows);
         const s1_spec: MoeUnifiedS1RouterSpec = .{
@@ -3126,12 +3136,13 @@ fn prepareForm2Waves(dev: qs.Device, cache: *qs.PipelineCache, spec: MoeUnifiedV
             .e_dim = s1_v.dims.e_dim,
             .m_rows = spec.m_rows,
         });
-        waves.s1_spec = .{ .fused_router = s1_spec };
-        waves.s1_ticket = s1_v.ticket();
-        waves.s1_pso = try compileAndCheckOccupancy(dev, cache, try s1RouterBundleFor(spec.pack, spec.shared_format), &s1_fc, s1Geometry(spec.pack, s1_v.dims).tg_threads);
-        waves.s1_fc = s1_fc;
-        waves.s1_dims = s1_v.dims;
-        return waves;
+        return .{
+            .spec = .{ .fused_router = s1_spec },
+            .ticket = s1_v.ticket(),
+            .pso = try compileAndCheckOccupancy(dev, cache, try s1RouterBundleFor(spec.pack, spec.shared_format), &s1_fc, s1Geometry(spec.pack, s1_v.dims).tg_threads),
+            .fc = s1_fc,
+            .dims = s1_v.dims,
+        };
     }
 
     const s1_spec: MoeUnifiedS1Spec = .{
@@ -3171,12 +3182,13 @@ fn prepareForm2Waves(dev: qs.Device, cache: *qs.PipelineCache, spec: MoeUnifiedV
         .m_rows = spec.m_rows,
     });
 
-    waves.s1_spec = .{ .standalone_router = s1_spec };
-    waves.s1_ticket = s1_v.ticket();
-    waves.s1_pso = try compileAndCheckOccupancy(dev, cache, try s1BundleFor(spec.pack, spec.shared_format), &s1_fc, s1Geometry(spec.pack, s1_v.dims).tg_threads);
-    waves.s1_fc = s1_fc;
-    waves.s1_dims = s1_v.dims;
-    return waves;
+    return .{
+        .spec = .{ .standalone_router = s1_spec },
+        .ticket = s1_v.ticket(),
+        .pso = try compileAndCheckOccupancy(dev, cache, try s1BundleFor(spec.pack, spec.shared_format), &s1_fc, s1Geometry(spec.pack, s1_v.dims).tg_threads),
+        .fc = s1_fc,
+        .dims = s1_v.dims,
+    };
 }
 
 /// Most rows of `encodeMoeUnifiedVerifyHalves`.
