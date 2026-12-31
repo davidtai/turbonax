@@ -265,6 +265,13 @@ struct HcHintV2L2DecoderImpl {
         Base::prepActs(b, params, k_rows, sgid, lane, act_tg);
     }
 
+    template <typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void prepActsHalf(
+        QS_CONST_REF(Bindings) b, QS_PARAM_REF(Params) params, uint row_base, uint half_rows, uint sgid, uint lane, threadgroup bfloat* act_tg
+    ) {
+        Base::prepActsHalf(b, params, row_base, half_rows, sgid, lane, act_tg);
+    }
+
     template <typename Store, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void reduceAndStoreInj(
         QS_CONST_REF(Bindings) b, QS_PARAM_REF(Params) params, uint k_rows, uint tid

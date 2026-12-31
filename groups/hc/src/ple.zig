@@ -496,6 +496,7 @@ pub const PleGateNormConvAddV2Spec = struct {
     norm_query: qs.Tensor,
     norm_conv: qs.Tensor,
     conv_w: qs.Tensor,
+    prev_state: ?qs.Tensor = null,
     prev_out: ?qs.Tensor = null,
     prev_inj: ?qs.Tensor = null,
     out: qs.Tensor,
@@ -510,6 +511,7 @@ pub const PleGateNormConvAddV2Arg = enum(u8) {
     norm_query,
     norm_conv,
     conv_w,
+    prev_state,
     prev_out,
     prev_inj,
     out,
@@ -519,6 +521,7 @@ pub const PleGateNormConvAddV2Arg = enum(u8) {
 pub const PleGateNormConvAddV2Dims = struct {
     seq_len: u32,
     has_write: bool,
+    has_prev: bool,
 };
 
 fn validatePleGateNormConvAddV2Dims(
@@ -545,6 +548,13 @@ fn validatePleGateNormConvAddV2Dims(
     try checkConvWShape(cwf);
     if (try parseStreamRows(of) != s_len) return error.InvalidShape;
     try checkStateShape(nsf);
+
+    const has_prev = facts.get(.prev_state) != null;
+    if (has_prev) {
+        const psf = facts.get(.prev_state).?;
+        try checkStateShape(psf);
+        if (!op_contract.isByteOffsetAligned(psf, 8)) return error.InvalidShape;
+    }
 
     const has_po = facts.get(.prev_out) != null;
     const has_pi = facts.get(.prev_inj) != null;
@@ -575,7 +585,7 @@ fn validatePleGateNormConvAddV2Dims(
     const j_elems = try op_contract.checkedMulU64(s_len, JOINED_COLS);
     const st_elems: u64 = @as(u64, STATE_LEN) * SUPPORTED_K;
     return .{
-        .dims = .{ .seq_len = s_len, .has_write = has_po },
+        .dims = .{ .seq_len = s_len, .has_write = has_po, .has_prev = has_prev },
         .elems = .init(.{
             .j_out = j_elems,
             .stream_in = s_elems,
@@ -583,6 +593,7 @@ fn validatePleGateNormConvAddV2Dims(
             .norm_query = SUPPORTED_K,
             .norm_conv = SUPPORTED_K,
             .conv_w = @as(u64, SUPPORTED_K) * K_SIZE,
+            .prev_state = if (has_prev) st_elems else 0,
             .prev_out = if (has_po) try op_contract.checkedMulU64(s_len, SUPPORTED_HIDDEN) else 0,
             .prev_inj = if (has_po) try op_contract.checkedMulU64(s_len, SUPPORTED_HC) else 0,
             .out = s_elems,
@@ -604,6 +615,7 @@ pub const PLE_GATE_NORM_CONV_ADD_V2_CONTRACT: op_contract.OpContract(
         .norm_query = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.range(1, 2), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .norm_conv = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.range(1, 2), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .conv_w = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.range(2, 3), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .prev_state = .{ .role = .buffer_ro, .required = false, .rank = op_contract.Rank.range(2, 3), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .prev_out = .{ .role = .buffer_ro, .required = false, .rank = op_contract.Rank.range(2, 3), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .prev_inj = .{ .role = .buffer_ro, .required = false, .rank = op_contract.Rank.range(2, 4), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .out = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.range(2, 3), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
@@ -647,6 +659,7 @@ pub fn encodePleGateNormConvAddV2WithPso(
         .norm_query = spec.norm_query.facts(),
         .norm_conv = spec.norm_conv.facts(),
         .conv_w = spec.conv_w.facts(),
+        .prev_state = if (spec.prev_state) |t| t.facts() else null,
         .prev_out = if (spec.prev_out) |t| t.facts() else null,
         .prev_inj = if (spec.prev_inj) |t| t.facts() else null,
         .out = spec.out.facts(),
@@ -658,10 +671,15 @@ pub fn encodePleGateNormConvAddV2WithPso(
         return error.OccupancyFloorFailed;
     }
 
-    const p = graphs.PleGateNormConvAddV2Params{ .seq_len = v.dims.seq_len };
+    const p = graphs.PleGateNormConvAddV2Params{
+        .seq_len = v.dims.seq_len,
+        .has_prev = if (v.dims.has_prev) 1 else 0,
+    };
     const n_blk = common.ceilDiv(v.dims.seq_len, T_TILE * DILATION);
     const grid: [3]u32 = .{ SUPPORTED_HC, DILATION * n_blk, 1 };
     const tg: [3]u32 = .{ TG_THREADS, 1, 1 };
+    // When `has_prev == 0`, bind `stream_in` (validated RO, >= 9*8192 BF16, 8B-aligned); kernel never reads it.
+    const prev_buf = spec.prev_state orelse spec.stream_in;
 
     try enc.bindPipeline(v.ticket(), pso);
     if (v.dims.has_write) {
@@ -672,6 +690,7 @@ pub fn encodePleGateNormConvAddV2WithPso(
         try enc.setTensorReadOnly(spec.norm_query, comptime common.bufSlot(root, "norm_query"));
         try enc.setTensorReadOnly(spec.norm_conv, comptime common.bufSlot(root, "norm_conv"));
         try enc.setTensorReadOnly(spec.conv_w, comptime common.bufSlot(root, "conv_w"));
+        try enc.setTensorReadOnly(prev_buf, comptime common.bufSlot(root, "prev_state"));
         try enc.setTensorReadOnly(spec.prev_out.?, comptime common.bufSlot(root, "prev_out"));
         try enc.setTensorReadOnly(spec.prev_inj.?, comptime common.bufSlot(root, "prev_inj"));
         try enc.setTensor(spec.out, comptime common.bufSlot(root, "out"));
@@ -685,6 +704,7 @@ pub fn encodePleGateNormConvAddV2WithPso(
         try enc.setTensorReadOnly(spec.norm_query, comptime common.bufSlot(root, "norm_query"));
         try enc.setTensorReadOnly(spec.norm_conv, comptime common.bufSlot(root, "norm_conv"));
         try enc.setTensorReadOnly(spec.conv_w, comptime common.bufSlot(root, "conv_w"));
+        try enc.setTensorReadOnly(prev_buf, comptime common.bufSlot(root, "prev_state"));
         try enc.setTensor(spec.out, comptime common.bufSlot(root, "out"));
         try enc.setTensor(spec.new_state, comptime common.bufSlot(root, "new_state"));
         try enc.setValue(graphs.PleGateNormConvAddV2Params, &p, comptime common.paramsSlot(root));
@@ -830,7 +850,7 @@ test "hc ple host: dilated_conv_add accepts S in 1..64 (prev and noprev) and ref
     }
 }
 
-test "hc ple host: gate_norm_conv_add_v2 accepts S in 9..32768 and refuses S=8, S=32769, half-write" {
+test "hc ple host: gate_norm_conv_add_v2 accepts S in 9..32768 (with/without prev_state) and refuses bad shapes, misalignment, aliasing, half-write" {
     for ([_]usize{ V2_MIN_S, 64, 1279, V2_MAX_S }) |s| {
         const f0: op_contract.Facts(PleGateNormConvAddV2Arg) = .init(.{
             .j_out = mkFactsOff(&.{ 1, s, JOINED_COLS }, .bfloat16, 1, 0),
@@ -839,6 +859,7 @@ test "hc ple host: gate_norm_conv_add_v2 accepts S in 9..32768 and refuses S=8, 
             .norm_query = mkFactsOff(&.{SUPPORTED_K}, .bfloat16, 4, 0),
             .norm_conv = mkFactsOff(&.{SUPPORTED_K}, .bfloat16, 5, 0),
             .conv_w = mkFactsOff(&.{ SUPPORTED_K, K_SIZE }, .bfloat16, 6, 0),
+            .prev_state = null,
             .prev_out = null,
             .prev_inj = null,
             .out = mkFactsOff(&.{ 1, s, SUPPORTED_K }, .bfloat16, 7, 0),
@@ -846,6 +867,24 @@ test "hc ple host: gate_norm_conv_add_v2 accepts S in 9..32768 and refuses S=8, 
         });
         const v0 = try op_contract.validate(&PLE_GATE_NORM_CONV_ADD_V2_CONTRACT, .metal, &f0, .{});
         try std.testing.expect(!v0.dims.has_write);
+        try std.testing.expect(!v0.dims.has_prev);
+
+        const f0_prev: op_contract.Facts(PleGateNormConvAddV2Arg) = .init(.{
+            .j_out = mkFactsOff(&.{ 1, s, JOINED_COLS }, .bfloat16, 1, 0),
+            .stream_in = mkFactsOff(&.{ 1, s, SUPPORTED_K }, .bfloat16, 2, 0),
+            .norm_key = mkFactsOff(&.{SUPPORTED_K}, .bfloat16, 3, 0),
+            .norm_query = mkFactsOff(&.{SUPPORTED_K}, .bfloat16, 4, 0),
+            .norm_conv = mkFactsOff(&.{SUPPORTED_K}, .bfloat16, 5, 0),
+            .conv_w = mkFactsOff(&.{ SUPPORTED_K, K_SIZE }, .bfloat16, 6, 0),
+            .prev_state = mkFactsOff(&.{ STATE_LEN, SUPPORTED_K }, .bfloat16, 11, 0),
+            .prev_out = null,
+            .prev_inj = null,
+            .out = mkFactsOff(&.{ 1, s, SUPPORTED_K }, .bfloat16, 7, 0),
+            .new_state = mkFactsOff(&.{ 1, STATE_LEN, SUPPORTED_K }, .bfloat16, 8, 0),
+        });
+        const v0p = try op_contract.validate(&PLE_GATE_NORM_CONV_ADD_V2_CONTRACT, .metal, &f0_prev, .{});
+        try std.testing.expect(!v0p.dims.has_write);
+        try std.testing.expect(v0p.dims.has_prev);
 
         const f1: op_contract.Facts(PleGateNormConvAddV2Arg) = .init(.{
             .j_out = mkFactsOff(&.{ 1, s, JOINED_COLS }, .bfloat16, 1, 0),
@@ -854,6 +893,7 @@ test "hc ple host: gate_norm_conv_add_v2 accepts S in 9..32768 and refuses S=8, 
             .norm_query = mkFactsOff(&.{SUPPORTED_K}, .bfloat16, 4, 0),
             .norm_conv = mkFactsOff(&.{SUPPORTED_K}, .bfloat16, 5, 0),
             .conv_w = mkFactsOff(&.{ SUPPORTED_K, K_SIZE }, .bfloat16, 6, 0),
+            .prev_state = mkFactsOff(&.{ 1, STATE_LEN, SUPPORTED_K }, .bfloat16, 11, 0),
             .prev_out = mkFactsOff(&.{ 1, s, SUPPORTED_HIDDEN }, .bfloat16, 9, 0),
             .prev_inj = mkFactsOff(&.{ 1, s, SUPPORTED_HC, 1 }, .bfloat16, 10, 0),
             .out = mkFactsOff(&.{ 1, s, SUPPORTED_K }, .bfloat16, 7, 0),
@@ -861,6 +901,7 @@ test "hc ple host: gate_norm_conv_add_v2 accepts S in 9..32768 and refuses S=8, 
         });
         const v1 = try op_contract.validate(&PLE_GATE_NORM_CONV_ADD_V2_CONTRACT, .metal, &f1, .{});
         try std.testing.expect(v1.dims.has_write);
+        try std.testing.expect(v1.dims.has_prev);
     }
 
     for ([_]usize{ V2_MIN_S - 1, V2_MAX_S + 1 }) |bad_s| {
@@ -871,6 +912,7 @@ test "hc ple host: gate_norm_conv_add_v2 accepts S in 9..32768 and refuses S=8, 
             .norm_query = mkFactsOff(&.{SUPPORTED_K}, .bfloat16, 4, 0),
             .norm_conv = mkFactsOff(&.{SUPPORTED_K}, .bfloat16, 5, 0),
             .conv_w = mkFactsOff(&.{ SUPPORTED_K, K_SIZE }, .bfloat16, 6, 0),
+            .prev_state = null,
             .prev_out = null,
             .prev_inj = null,
             .out = mkFactsOff(&.{ 1, bad_s, SUPPORTED_K }, .bfloat16, 7, 0),
@@ -887,12 +929,39 @@ test "hc ple host: gate_norm_conv_add_v2 accepts S in 9..32768 and refuses S=8, 
             .norm_query = mkFactsOff(&.{SUPPORTED_K}, .bfloat16, 4, 0),
             .norm_conv = mkFactsOff(&.{SUPPORTED_K}, .bfloat16, 5, 0),
             .conv_w = mkFactsOff(&.{ SUPPORTED_K, K_SIZE }, .bfloat16, 6, 0),
+            .prev_state = null,
             .prev_out = mkFactsOff(&.{ 1, 64, SUPPORTED_HIDDEN }, .bfloat16, 9, 0),
             .prev_inj = null,
             .out = mkFactsOff(&.{ 1, 64, SUPPORTED_K }, .bfloat16, 7, 0),
             .new_state = mkFactsOff(&.{ 1, STATE_LEN, SUPPORTED_K }, .bfloat16, 8, 0),
         });
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&PLE_GATE_NORM_CONV_ADD_V2_CONTRACT, .metal, &fh, .{}));
+    }
+
+    // prev_state refusal cases: bad shape, wrong dtype, misaligned offset, aliasing new_state or out.
+    const bad_prev_cases = [_]struct { f: op_contract.ArgFacts, err: op_contract.Error }{
+        .{ .f = mkFactsOff(&.{ 1, STATE_LEN - 1, SUPPORTED_K }, .bfloat16, 11, 0), .err = error.InvalidShape },
+        .{ .f = mkFactsOff(&.{ 1, STATE_LEN, SUPPORTED_K / 2 }, .bfloat16, 11, 0), .err = error.InvalidShape },
+        .{ .f = mkFactsOff(&.{ 1, STATE_LEN, SUPPORTED_K }, .float32, 11, 0), .err = error.InvalidDType },
+        .{ .f = mkFactsOff(&.{ 1, STATE_LEN, SUPPORTED_K }, .bfloat16, 11, 2), .err = error.InvalidShape },
+        .{ .f = mkFactsOff(&.{ 1, STATE_LEN, SUPPORTED_K }, .bfloat16, 8, 0), .err = error.InvalidShape }, // aliases new_state
+        .{ .f = mkFactsOff(&.{ 1, STATE_LEN, SUPPORTED_K }, .bfloat16, 7, 0), .err = error.InvalidShape }, // aliases out
+    };
+    for (bad_prev_cases) |bad| {
+        const fp: op_contract.Facts(PleGateNormConvAddV2Arg) = .init(.{
+            .j_out = mkFactsOff(&.{ 1, 64, JOINED_COLS }, .bfloat16, 1, 0),
+            .stream_in = mkFactsOff(&.{ 1, 64, SUPPORTED_K }, .bfloat16, 2, 0),
+            .norm_key = mkFactsOff(&.{SUPPORTED_K}, .bfloat16, 3, 0),
+            .norm_query = mkFactsOff(&.{SUPPORTED_K}, .bfloat16, 4, 0),
+            .norm_conv = mkFactsOff(&.{SUPPORTED_K}, .bfloat16, 5, 0),
+            .conv_w = mkFactsOff(&.{ SUPPORTED_K, K_SIZE }, .bfloat16, 6, 0),
+            .prev_state = bad.f,
+            .prev_out = null,
+            .prev_inj = null,
+            .out = mkFactsOff(&.{ 1, 64, SUPPORTED_K }, .bfloat16, 7, 0),
+            .new_state = mkFactsOff(&.{ 1, STATE_LEN, SUPPORTED_K }, .bfloat16, 8, 0),
+        });
+        try std.testing.expectError(bad.err, op_contract.validate(&PLE_GATE_NORM_CONV_ADD_V2_CONTRACT, .metal, &fp, .{}));
     }
 }
 
@@ -911,6 +980,7 @@ test "hc ple host: WithPso rejects mismatched kernel_id across all 3 PLE dispatc
     try std.testing.expectError(error.UnvalidatedDispatch, encodePleDilatedConvAddWithPso(&dummy_enc, bad_pso, s2));
 
     var s3: PleGateNormConvAddV2Spec = undefined;
+    s3.prev_state = null;
     s3.prev_out = null;
     s3.prev_inj = null;
     try std.testing.expectError(error.UnvalidatedDispatch, encodePleGateNormConvAddV2WithPso(&dummy_enc, bad_pso, s3));

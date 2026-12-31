@@ -335,13 +335,28 @@ pub const V1Kernel = struct {
         out: qs.Tensor,
         templates: []const qmlx.custom_kernel.TemplateBinding,
     ) !V1Kernel {
-        var gen = try qmlx.custom_kernel.generateSource(gpa, desc, ins, &.{out}, templates);
+        return initOuts(gpa, ctx, desc, ins, &.{out}, templates);
+    }
+
+    pub fn initOuts(
+        gpa: std.mem.Allocator,
+        ctx: *qs.Context,
+        desc: qmlx.custom_kernel.KernelDesc,
+        ins: []const qs.Tensor,
+        outs: []const qs.Tensor,
+        templates: []const qmlx.custom_kernel.TemplateBinding,
+    ) !V1Kernel {
+        var gen = try qmlx.custom_kernel.generateSource(gpa, desc, ins, outs, templates);
         errdefer gen.deinit(gpa);
         return .{ .gen = gen, .pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, desc.math_mode) };
     }
 
     pub fn encode(self: *const V1Kernel, ctx: *qs.Context, enc: *qs.Encoder, ins: []const qs.Tensor, out: qs.Tensor, grid: [3]u32, tg: u32) !void {
-        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, enc, self.pso, self.gen.shape_infos, ins, &.{out}, grid, .{ tg, 1, 1 }, null);
+        return self.encodeOuts(ctx, enc, ins, &.{out}, grid, tg);
+    }
+
+    pub fn encodeOuts(self: *const V1Kernel, ctx: *qs.Context, enc: *qs.Encoder, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32, tg: u32) !void {
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, enc, self.pso, self.gen.shape_infos, ins, outs, grid, .{ tg, 1, 1 }, null);
     }
 };
 

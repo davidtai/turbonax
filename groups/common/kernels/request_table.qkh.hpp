@@ -21,6 +21,20 @@ static inline __attribute__((always_inline)) Request load_request(const device u
     return reinterpret_cast<const device Request*>(table)[req];
 }
 
+// First request whose rows end after packed step row `row`, or `n`. The requests lie in the order of their rows, so
+// `row` belongs to that request unless it lies before `row0`.
+static inline __attribute__((always_inline)) uint line_of_row(const device uint* table, uint n, uint row) {
+    uint lo = 0u;
+    uint hi = n;
+    while (lo < hi) {
+        const uint mid = (lo + hi) >> 1;
+        const Request r = load_request(table, mid);
+        if (row >= r.row0 + r.rows) lo = mid + 1u;
+        else hi = mid;
+    }
+    return lo;
+}
+
 // Accepted rows of the request, at most `rows`. The GPU may have written the count; 0 or less commits nothing.
 static inline __attribute__((always_inline)) uint accepted(const device int* acc_lens, uint req, uint rows) {
     const int acc = acc_lens[req];

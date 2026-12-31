@@ -7,6 +7,10 @@
 //
 // Exact 0-ULP equivalence with verbatim `src/attention/qsa.metal`, zero direct buffer accesses
 // in cores, zero stack allocas, `.mlx_safe`.
+//
+// Many requests (`QsaDecodeKvBf16RequestsLoader`): grid `(65, hkv, m_tot)`, the launch form of v1's pooled attention
+// (`QSA_KERNEL == 40`, one threadgroup per split, KV head and row). A row finds its request in the request table and
+// reads the history of that request's place; the arithmetic is that of `QsaDecodeKvBf16TreeLoader`.
 
 #ifndef QS_QSA_DECODE_CORE_QKH_HPP
 #define QS_QSA_DECODE_CORE_QKH_HPP
@@ -15,6 +19,7 @@
 #include <metal_stdlib>
 #endif
 
+#include "common/request_table.qkh.hpp"
 #include "common/split_attn_nonfinite.qkh.hpp"
 
 #ifndef TNX_QSA_HEAD_DIM
@@ -94,6 +99,7 @@ namespace qs_hooks {
 // ── 1. Hooks for `QsaDecodePartsCore` ────────────────────────────────────────
 
 struct QsaDecodeKvBf16Loader {
+    typedef QsaDecodeKvBf16Loader Access; // what the core calls to address and load
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool kHasTree = false;
@@ -219,6 +225,7 @@ struct QsaDecodeKvBf16Loader {
 // `kL = p.qs__op_k_len + r` and reads its own `[1, M, KB]` block row and `[1, hq, M, 256]` Q row,
 // matching sequential `M=1` `QsaDecodeParts` + `QsaDecodeMerge` at 0-ULP while leaving `M=1` AIR untouched.
 struct QsaDecodeKvBf16BatchedLoader {
+    typedef QsaDecodeKvBf16BatchedLoader Access;
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool kHasTree = false;
@@ -306,6 +313,8 @@ struct QsaDecodeKvBf16BatchedLoader {
 // Output partial layout matches `QsaDecodeKvBf16BatchedLoader` (`[M, hq, 65, 256]`) so
 // `QsaDecodeMergeNs65BatchedLoader` is reused unchanged, and `M = 1` AIR stays untouched.
 struct QsaDecodeKvBf16TreeLoader {
+    typedef QsaDecodeKvBf16TreeLoader Access;
+    QS_STATIC_CONSTEXPR bool request_table = false;
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool kHasTree = true;
@@ -434,6 +443,19 @@ struct QsaDecodeKvBf16TreeLoader {
 #endif
 };
 
+// The tree loader for the rows of many requests. The core takes the values of a request from the request table.
+struct QsaDecodeKvBf16RequestsLoader {
+    typedef QsaDecodeKvBf16TreeLoader Access;
+    QS_STATIC_CONSTEXPR bool request_table = true;
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return Access::apply(ctx);
+    }
+};
+
 struct QsaDecodePartialStore {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) {
@@ -537,7 +559,7 @@ struct QsaDecodePartsCore {
         QS_METAL_MIN_ATTRS
     ) {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-        typedef typename Binding::in_t Loader;
+        typedef typename Binding::in_t::Access Loader;
         typedef typename Binding::store_t Store;
 
         constexpr int GQA = Loader::kGqa;
@@ -582,8 +604,8 @@ struct QsaDecodePartsCore {
         const long v_s3 = (long)p.qs__op_v_s3;
 
         const long q_base = (long)head * q_s1 + Loader::q_row_off(p, row);
-        const long k_base = (long)hk * k_s1;
-        const long v_base = (long)hk * v_s1;
+        long k_base = (long)hk * k_s1;
+        long v_base = (long)hk * v_s1;
         const bool q_vec = ((reinterpret_cast<ulong>(b.qs__op_q) & 15ul) == 0ul) && (q_s3 == 1l) && ((q_s1 & 7l) == 0l) && Loader::q_row_vec_ok(p);
         const bool k_vec = ((reinterpret_cast<ulong>(b.qs__op_k) & 15ul) == 0ul) && (k_s3 == 1l) && ((k_s1 & 7l) == 0l) && ((k_s2 & 7l) == 0l);
         const bool v_vec = ((reinterpret_cast<ulong>(b.qs__op_v) & 15ul) == 0ul) && (v_s3 == 1l) && ((v_s1 & 7l) == 0l) && ((v_s2 & 7l) == 0l);
@@ -754,10 +776,29 @@ struct QsaDecodePartsCore {
             }
         }
         } else {
-            const int p0 = (int)p.qs__op_p0;
-            const int nk_len = (int)p.qs__op_nk_len;
-            const int nb_blk_limit = (int)p.qs__op_nb_blk_limit;
-            const int tree_mode = (int)p.qs__op_tree_mode;
+            int p0;
+            int nk_len;
+            int nb_blk_limit;
+            int tree_mode;
+            long nk_row0 = 0l;
+            if constexpr (Binding::in_t::request_table) {
+                const uint line = ::tnx_requests::line_of_row(b.qs__op_requests, (uint)p.qs__op_n_requests, (uint)row);
+                if (line >= (uint)p.qs__op_n_requests) return;
+                const ::tnx_requests::Request req = ::tnx_requests::load_request(b.qs__op_requests, line);
+                if ((uint)row < req.row0) return;
+                p0 = (int)req.pos;
+                nk_len = (int)req.rows;
+                nb_blk_limit = p0 / ratio_v + (int)b.qs__op_extra_blocks[line];
+                tree_mode = 1;
+                nk_row0 = (long)req.row0;
+                k_base += (long)req.place * (long)p.qs__op_k_s0;
+                v_base += (long)req.place * (long)p.qs__op_v_s0;
+            } else {
+                p0 = (int)p.qs__op_p0;
+                nk_len = (int)p.qs__op_nk_len;
+                nb_blk_limit = (int)p.qs__op_nb_blk_limit;
+                tree_mode = (int)p.qs__op_tree_mode;
+            }
             const int hist_complete = (p0 > 0) ? (p0 / ratio_v) : 0;
             const int tail_start_h = hist_complete * ratio_v;
             const int n_htail = (p0 > tail_start_h) ? (p0 - tail_start_h) : 0;
@@ -787,8 +828,8 @@ struct QsaDecodePartsCore {
             const long nv_s1 = (long)p.qs__op_nv_s1;
             const long nv_s2 = (long)p.qs__op_nv_s2;
             const long nv_s3 = (long)p.qs__op_nv_s3;
-            const long nk_base = (long)hk * nk_s1;
-            const long nv_base = (long)hk * nv_s1;
+            const long nk_base = (long)hk * nk_s1 + nk_row0 * nk_s2;
+            const long nv_base = (long)hk * nv_s1 + nk_row0 * nv_s2;
             const bool nk_vec = ((reinterpret_cast<ulong>(b.qs__op_nk) & 15ul) == 0ul) && (nk_s3 == 1l) && ((nk_s1 & 7l) == 0l) && ((nk_s2 & 7l) == 0l);
             const bool nv_vec = ((reinterpret_cast<ulong>(b.qs__op_nv) & 15ul) == 0ul) && (nv_s3 == 1l) && ((nv_s1 & 7l) == 0l) && ((nv_s2 & 7l) == 0l);
 
