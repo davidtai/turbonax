@@ -16,6 +16,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const qsa = @import("turbonax_qsa");
+const harness = @import("gpu_gate_harness.zig");
 
 fn f32ToBf16Bits(x: f32) u16 {
     const bits: u32 = @bitCast(x);
@@ -1036,12 +1037,14 @@ fn cpuRefSelectTopK(alloc: std.mem.Allocator, row_f16: []const u16, vb: usize, o
     std.debug.assert(pos == ktop);
 }
 
-fn runSelectTauCase(
+fn runSelectTauCaseWithPso(
     ctx: *qs.Context,
     alloc: std.mem.Allocator,
+    pso: ?qs.Pipeline,
     nb: u32,
     q_offset: i32,
     rows: []const []const u16,
+    out_mismatch_mask: ?*u64,
 ) !void {
     const testing = std.testing;
     const seq_len: u32 = @intCast(rows.len);
@@ -1059,25 +1062,67 @@ fn runSelectTauCase(
 
     var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
-    _ = try qsa.encodeSelectPacked(ctx.dev, &ctx.pipelines, &enc, .{
-        .scores = sc_t,
-        .ids = ids_t,
-        .q_offset = q_offset,
-        .ratio = 4,
-        .policy = .f16_t512_k512_d11,
-    });
+    if (pso) |p| {
+        const policy = qsa.SelectPackedPolicy.f16_t512_k512_d11;
+        const facts: qs.op_contract.Facts(qsa.score_select.SelectPackedArg) = .init(.{
+            .scores = sc_t.facts(),
+            .ids = ids_t.facts(),
+        });
+        const v = try qs.op_contract.validate(&qsa.score_select.SELECT_PACKED_CONTRACT, .metal, &facts, .{
+            .policy = policy,
+            .ratio = 4,
+            .q_offset = q_offset,
+        });
+        const root = qsa.graphs.graph_qsa_select_packed_f16_t512_k512_d11.single;
+        const params: qsa.graphs.SelectPackedParams = .{
+            .seq_len = v.dims.seq_len,
+            .nb = v.dims.nb,
+            .q_offset = q_offset,
+            .ratio = 4,
+        };
+        try enc.bindPipeline(v.ticket(), p);
+        try enc.setTensorReadOnly(sc_t, comptime qsa.prep.bufSlot(root, "scores"));
+        try enc.setTensor(ids_t, comptime qsa.prep.bufSlot(root, "ids"));
+        try enc.setValue(qsa.graphs.SelectPackedParams, &params, comptime qsa.prep.paramsSlot(root));
+        try enc.launchThreadgroups(v.ticket(), .{ 1, v.dims.seq_len, 1 }, .{ policy.tgs(), 1, 1 });
+    } else {
+        _ = try qsa.encodeSelectPacked(ctx.dev, &ctx.pipelines, &enc, .{
+            .scores = sc_t,
+            .ids = ids_t,
+            .q_offset = q_offset,
+            .ratio = 4,
+            .policy = .f16_t512_k512_d11,
+        });
+    }
     enc.end();
     _ = try cb.commitAndWait();
 
     const got_all = ids_t.hostSlice(i32).?;
     var exp: [512]i32 = undefined;
+    var bad_mask: u64 = 0;
     for (rows, 0..) |r, ri| {
         const q_pos: i32 = q_offset + @as(i32, @intCast(ri));
         const vbi: i32 = if (q_pos + 1 > 0) @min(@divTrunc(q_pos + 1, 4), @as(i32, @intCast(nb))) else 0;
         const vb: usize = if (vbi > 0) @intCast(vbi) else 0;
         try cpuRefSelectTopK(alloc, r, vb, &exp);
-        try testing.expectEqualSlices(i32, &exp, got_all[ri * 512 .. (ri + 1) * 512]);
+        const got = got_all[ri * 512 .. (ri + 1) * 512];
+        if (out_mismatch_mask != null) {
+            if (!std.mem.eql(i32, &exp, got)) bad_mask |= (@as(u64, 1) << @intCast(ri));
+        } else {
+            try testing.expectEqualSlices(i32, &exp, got);
+        }
     }
+    if (out_mismatch_mask) |m| m.* = bad_mask;
+}
+
+fn runSelectTauCase(
+    ctx: *qs.Context,
+    alloc: std.mem.Allocator,
+    nb: u32,
+    q_offset: i32,
+    rows: []const []const u16,
+) !void {
+    return runSelectTauCaseWithPso(ctx, alloc, null, nb, q_offset, rows, null);
 }
 
 test "qsa-select-tau: 0-ULP bit parity across size borders, ties at raised T', rising, 1025-surv, NaN, +-0, -inf" {
@@ -1160,6 +1205,252 @@ test "qsa-select-tau: 0-ULP bit parity across size borders, ties at raised T', r
         }
 
         try runSelectTauCase(&ctx, alloc, nb, @intCast(nb * 4), &row_slices);
+
+        // Walk-order mutants: invert Stage 2 before Stage 1 in Merge A (flush_surv) and in
+        // Merge B (full-slab merge), proving the cross-slab raised-threshold tie rows catch both.
+        {
+            const b = qsa.SelectPackedPolicy.f16_t512_k512_d11.bundle();
+            var mut_cache = qs.PipelineCache.init(alloc);
+            defer mut_cache.deinit();
+
+            // Mutant A: Stage 2A (surv) before Stage 1 (kept) -> Row 0 (Merge A tie) MUST go red.
+            const mut_a_pso = try harness.compileMutatedMslWithCache(
+                alloc,
+                ctx.dev,
+                &mut_cache,
+                b.fn_name_z,
+                b.msl_source.?,
+                b.math_mode,
+                &.none,
+                .{
+                    .name = "slab_tau_merge_a_walk_order_surv_before_kept",
+                    .site_class = .tie_break,
+                    .needle =
+                    \\                const ushort thr = ushort(t_thr);
+                    \\                // Stage 1: kept[tid]
+                    \\                const uint gk = (k_ord > thr) ? 1u : 0u;
+                    \\                const uint ek = (k_ord == thr) ? 1u : 0u;
+                    \\                const uint2 sk = ::qs_qsa_select_detail::scan_packed(gk, ek, lane, sg, NSIMD, sgs_flat);
+                    \\                const uint gbk = sk.x & 0xffffu;
+                    \\                const uint ebk = sk.x >> 16u;
+                    \\                const uint tot_gk = sk.y & 0xffffu;
+                    \\                const uint tot_ek = sk.y >> 16u;
+                    \\                if (gk != 0u) {
+                    \\                    const uint pos = gbk + ((ebk < n_eq) ? ebk : n_eq);
+                    \\                    if (pos < KTOP) { kept_id[pos] = k_id; kept_ord[pos] = k_ord; }
+                    \\                } else if (ek != 0u && ebk < n_eq) {
+                    \\                    const uint pos = gbk + ebk;
+                    \\                    if (pos < KTOP) { kept_id[pos] = k_id; kept_ord[pos] = k_ord; }
+                    \\                }
+                    \\
+                    \\                // Stage 2A: surv[tid*2 + 0..1]
+                    \\                const uint gs0 = (s0_ok && s0_ord > thr) ? 1u : 0u;
+                    \\                const uint es0 = (s0_ok && s0_ord == thr) ? 1u : 0u;
+                    \\                const uint gs1 = (s1_ok && s1_ord > thr) ? 1u : 0u;
+                    \\                const uint es1 = (s1_ok && s1_ord == thr) ? 1u : 0u;
+                    \\                const uint2 ss = ::qs_qsa_select_detail::scan_packed(gs0 + gs1, es0 + es1, lane, sg, NSIMD, sgs_flat + NSIMD);
+                    \\                uint gbs = tot_gk + (ss.x & 0xffffu);
+                    \\                uint ebs = tot_ek + (ss.x >> 16u);
+                    \\                if (gs0 != 0u) {
+                    \\                    const uint pos = gbs + ((ebs < n_eq) ? ebs : n_eq);
+                    \\                    if (pos < KTOP) { kept_id[pos] = s0_id; kept_ord[pos] = s0_ord; }
+                    \\                    gbs += 1u;
+                    \\                } else if (es0 != 0u) {
+                    \\                    if (ebs < n_eq) {
+                    \\                        const uint pos = gbs + ebs;
+                    \\                        if (pos < KTOP) { kept_id[pos] = s0_id; kept_ord[pos] = s0_ord; }
+                    \\                    }
+                    \\                    ebs += 1u;
+                    \\                }
+                    \\                if (gs1 != 0u) {
+                    \\                    const uint pos = gbs + ((ebs < n_eq) ? ebs : n_eq);
+                    \\                    if (pos < KTOP) { kept_id[pos] = s1_id; kept_ord[pos] = s1_ord; }
+                    \\                } else if (es1 != 0u && ebs < n_eq) {
+                    \\                    const uint pos = gbs + ebs;
+                    \\                    if (pos < KTOP) { kept_id[pos] = s1_id; kept_ord[pos] = s1_ord; }
+                    \\                }
+                    ,
+                    .replacement =
+                    \\                const ushort thr = ushort(t_thr);
+                    \\                // MUTANT A: Stage 2A (surv) before Stage 1 (kept)
+                    \\                const uint gs0 = (s0_ok && s0_ord > thr) ? 1u : 0u;
+                    \\                const uint es0 = (s0_ok && s0_ord == thr) ? 1u : 0u;
+                    \\                const uint gs1 = (s1_ok && s1_ord > thr) ? 1u : 0u;
+                    \\                const uint es1 = (s1_ok && s1_ord == thr) ? 1u : 0u;
+                    \\                const uint2 ss = ::qs_qsa_select_detail::scan_packed(gs0 + gs1, es0 + es1, lane, sg, NSIMD, sgs_flat);
+                    \\                uint gbs = ss.x & 0xffffu;
+                    \\                uint ebs = ss.x >> 16u;
+                    \\                const uint tot_gs = ss.y & 0xffffu;
+                    \\                const uint tot_es = ss.y >> 16u;
+                    \\                if (gs0 != 0u) {
+                    \\                    const uint pos = gbs + ((ebs < n_eq) ? ebs : n_eq);
+                    \\                    if (pos < KTOP) { kept_id[pos] = s0_id; kept_ord[pos] = s0_ord; }
+                    \\                    gbs += 1u;
+                    \\                } else if (es0 != 0u) {
+                    \\                    if (ebs < n_eq) {
+                    \\                        const uint pos = gbs + ebs;
+                    \\                        if (pos < KTOP) { kept_id[pos] = s0_id; kept_ord[pos] = s0_ord; }
+                    \\                    }
+                    \\                    ebs += 1u;
+                    \\                }
+                    \\                if (gs1 != 0u) {
+                    \\                    const uint pos = gbs + ((ebs < n_eq) ? ebs : n_eq);
+                    \\                    if (pos < KTOP) { kept_id[pos] = s1_id; kept_ord[pos] = s1_ord; }
+                    \\                } else if (es1 != 0u && ebs < n_eq) {
+                    \\                    const uint pos = gbs + ebs;
+                    \\                    if (pos < KTOP) { kept_id[pos] = s1_id; kept_ord[pos] = s1_ord; }
+                    \\                }
+                    \\                const uint gk = (k_ord > thr) ? 1u : 0u;
+                    \\                const uint ek = (k_ord == thr) ? 1u : 0u;
+                    \\                const uint2 sk = ::qs_qsa_select_detail::scan_packed(gk, ek, lane, sg, NSIMD, sgs_flat + NSIMD);
+                    \\                const uint gbk = tot_gs + (sk.x & 0xffffu);
+                    \\                const uint ebk = tot_es + (sk.x >> 16u);
+                    \\                if (gk != 0u) {
+                    \\                    const uint pos = gbk + ((ebk < n_eq) ? ebk : n_eq);
+                    \\                    if (pos < KTOP) { kept_id[pos] = k_id; kept_ord[pos] = k_ord; }
+                    \\                } else if (ek != 0u && ebk < n_eq) {
+                    \\                    const uint pos = gbk + ebk;
+                    \\                    if (pos < KTOP) { kept_id[pos] = k_id; kept_ord[pos] = k_ord; }
+                    \\                }
+                    ,
+                },
+            );
+            var bad_a: u64 = 0;
+            try runSelectTauCaseWithPso(&ctx, alloc, mut_a_pso, nb, @intCast(nb * 4), &row_slices, &bad_a);
+            try testing.expect((bad_a & (1 << 0)) != 0); // Row 0 (Merge A tie) caught
+            try testing.expect((bad_a & (1 << 3)) == 0); // Row 3 (constant) unaffected
+
+            // Mutant B: Stage 2B (slab) before Stage 1 (kept) -> Rows 1 & 2 (Merge B ties) MUST go red.
+            const mut_b_pso = try harness.compileMutatedMslWithCache(
+                alloc,
+                ctx.dev,
+                &mut_cache,
+                b.fn_name_z,
+                b.msl_source.?,
+                b.math_mode,
+                &.none,
+                .{
+                    .name = "slab_tau_merge_b_walk_order_slab_before_kept",
+                    .site_class = .tie_break,
+                    .needle =
+                    \\                const ushort thr_b = ushort(t_thr_b);
+                    \\                // Stage 1: kept[tid]
+                    \\                const uint gk = (k_ord > thr_b) ? 1u : 0u;
+                    \\                const uint ek = (k_ord == thr_b) ? 1u : 0u;
+                    \\                const uint2 sk = ::qs_qsa_select_detail::scan_packed(gk, ek, lane, sg, NSIMD, sgs_flat);
+                    \\                const uint gbk = sk.x & 0xffffu;
+                    \\                const uint ebk = sk.x >> 16u;
+                    \\                const uint tot_gk = sk.y & 0xffffu;
+                    \\                const uint tot_ek = sk.y >> 16u;
+                    \\                if (gk != 0u) {
+                    \\                    const uint pos = gbk + ((ebk < n_eq_b) ? ebk : n_eq_b);
+                    \\                    if (pos < KTOP) { kept_id[pos] = k_id; kept_ord[pos] = k_ord; }
+                    \\                } else if (ek != 0u && ebk < n_eq_b) {
+                    \\                    const uint pos = gbk + ebk;
+                    \\                    if (pos < KTOP) { kept_id[pos] = k_id; kept_ord[pos] = k_ord; }
+                    \\                }
+                    \\
+                    \\                // Stage 2B: slab[base + tid*16 + k]
+                    \\                uint gtm = 0u;
+                    \\                uint eqm = 0u;
+                    \\                if (gt_tau != 0u) {
+                    \\                    auto cmp_m4 = [&](uint off, ushort4 uv) __attribute__((always_inline)) {
+                    \\                        if ((gt_tau & (1u << (off + 0u))) != 0u) { gtm |= (uv.x > thr_b) ? (1u << (off + 0u)) : 0u; eqm |= (uv.x == thr_b) ? (1u << (off + 0u)) : 0u; }
+                    \\                        if ((gt_tau & (1u << (off + 1u))) != 0u) { gtm |= (uv.y > thr_b) ? (1u << (off + 1u)) : 0u; eqm |= (uv.y == thr_b) ? (1u << (off + 1u)) : 0u; }
+                    \\                        if ((gt_tau & (1u << (off + 2u))) != 0u) { gtm |= (uv.z > thr_b) ? (1u << (off + 2u)) : 0u; eqm |= (uv.z == thr_b) ? (1u << (off + 2u)) : 0u; }
+                    \\                        if ((gt_tau & (1u << (off + 3u))) != 0u) { gtm |= (uv.w > thr_b) ? (1u << (off + 3u)) : 0u; eqm |= (uv.w == thr_b) ? (1u << (off + 3u)) : 0u; }
+                    \\                    };
+                    \\                    cmp_m4(0u, u0);
+                    \\                    cmp_m4(4u, u1);
+                    \\                    cmp_m4(8u, u2);
+                    \\                    cmp_m4(12u, u3);
+                    \\                }
+                    \\                const uint2 ss = ::qs_qsa_select_detail::scan_packed(metal::popcount(gtm), metal::popcount(eqm), lane, sg, NSIMD, sgs_flat + NSIMD);
+                    \\                uint gbs = tot_gk + (ss.x & 0xffffu);
+                    \\                uint ebs = tot_ek + (ss.x >> 16u);
+                    \\                uint sel_b = gtm | ((ebs < n_eq_b) ? eqm : 0u);
+                    \\                while (sel_b != 0u) {
+                    \\                    const uint k = metal::ctz(sel_b);
+                    \\                    sel_b &= (sel_b - 1u);
+                    \\                    const uint bit = 1u << k;
+                    \\                    const int gid = int(base + base_t + k);
+                    \\                    const ushort ord_v = ::qs_qsa_select_detail::select_ord16(u0, u1, u2, u3, k);
+                    \\                    if ((gtm & bit) != 0u) {
+                    \\                        const uint pos = gbs + ((ebs < n_eq_b) ? ebs : n_eq_b);
+                    \\                        if (pos < KTOP) { kept_id[pos] = gid; kept_ord[pos] = ord_v; }
+                    \\                        gbs += 1u;
+                    \\                    } else {
+                    \\                        if (ebs < n_eq_b) {
+                    \\                            const uint pos = gbs + ebs;
+                    \\                            if (pos < KTOP) { kept_id[pos] = gid; kept_ord[pos] = ord_v; }
+                    \\                        }
+                    \\                        ebs += 1u;
+                    \\                    }
+                    \\                }
+                    ,
+                    .replacement =
+                    \\                const ushort thr_b = ushort(t_thr_b);
+                    \\                // MUTANT B: Stage 2B (slab) before Stage 1 (kept)
+                    \\                uint gtm = 0u;
+                    \\                uint eqm = 0u;
+                    \\                if (gt_tau != 0u) {
+                    \\                    auto cmp_m4 = [&](uint off, ushort4 uv) __attribute__((always_inline)) {
+                    \\                        if ((gt_tau & (1u << (off + 0u))) != 0u) { gtm |= (uv.x > thr_b) ? (1u << (off + 0u)) : 0u; eqm |= (uv.x == thr_b) ? (1u << (off + 0u)) : 0u; }
+                    \\                        if ((gt_tau & (1u << (off + 1u))) != 0u) { gtm |= (uv.y > thr_b) ? (1u << (off + 1u)) : 0u; eqm |= (uv.y == thr_b) ? (1u << (off + 1u)) : 0u; }
+                    \\                        if ((gt_tau & (1u << (off + 2u))) != 0u) { gtm |= (uv.z > thr_b) ? (1u << (off + 2u)) : 0u; eqm |= (uv.z == thr_b) ? (1u << (off + 2u)) : 0u; }
+                    \\                        if ((gt_tau & (1u << (off + 3u))) != 0u) { gtm |= (uv.w > thr_b) ? (1u << (off + 3u)) : 0u; eqm |= (uv.w == thr_b) ? (1u << (off + 3u)) : 0u; }
+                    \\                    };
+                    \\                    cmp_m4(0u, u0);
+                    \\                    cmp_m4(4u, u1);
+                    \\                    cmp_m4(8u, u2);
+                    \\                    cmp_m4(12u, u3);
+                    \\                }
+                    \\                const uint2 ss = ::qs_qsa_select_detail::scan_packed(metal::popcount(gtm), metal::popcount(eqm), lane, sg, NSIMD, sgs_flat);
+                    \\                uint gbs = ss.x & 0xffffu;
+                    \\                uint ebs = ss.x >> 16u;
+                    \\                const uint tot_gs = ss.y & 0xffffu;
+                    \\                const uint tot_es = ss.y >> 16u;
+                    \\                uint sel_b = gtm | ((ebs < n_eq_b) ? eqm : 0u);
+                    \\                while (sel_b != 0u) {
+                    \\                    const uint k = metal::ctz(sel_b);
+                    \\                    sel_b &= (sel_b - 1u);
+                    \\                    const uint bit = 1u << k;
+                    \\                    const int gid = int(base + base_t + k);
+                    \\                    const ushort ord_v = ::qs_qsa_select_detail::select_ord16(u0, u1, u2, u3, k);
+                    \\                    if ((gtm & bit) != 0u) {
+                    \\                        const uint pos = gbs + ((ebs < n_eq_b) ? ebs : n_eq_b);
+                    \\                        if (pos < KTOP) { kept_id[pos] = gid; kept_ord[pos] = ord_v; }
+                    \\                        gbs += 1u;
+                    \\                    } else {
+                    \\                        if (ebs < n_eq_b) {
+                    \\                            const uint pos = gbs + ebs;
+                    \\                            if (pos < KTOP) { kept_id[pos] = gid; kept_ord[pos] = ord_v; }
+                    \\                        }
+                    \\                        ebs += 1u;
+                    \\                    }
+                    \\                }
+                    \\                const uint gk = (k_ord > thr_b) ? 1u : 0u;
+                    \\                const uint ek = (k_ord == thr_b) ? 1u : 0u;
+                    \\                const uint2 sk = ::qs_qsa_select_detail::scan_packed(gk, ek, lane, sg, NSIMD, sgs_flat + NSIMD);
+                    \\                const uint gbk = tot_gs + (sk.x & 0xffffu);
+                    \\                const uint ebk = tot_es + (sk.x >> 16u);
+                    \\                if (gk != 0u) {
+                    \\                    const uint pos = gbk + ((ebk < n_eq_b) ? ebk : n_eq_b);
+                    \\                    if (pos < KTOP) { kept_id[pos] = k_id; kept_ord[pos] = k_ord; }
+                    \\                } else if (ek != 0u && ebk < n_eq_b) {
+                    \\                    const uint pos = gbk + ebk;
+                    \\                    if (pos < KTOP) { kept_id[pos] = k_id; kept_ord[pos] = k_ord; }
+                    \\                }
+                    ,
+                },
+            );
+            var bad_b: u64 = 0;
+            try runSelectTauCaseWithPso(&ctx, alloc, mut_b_pso, nb, @intCast(nb * 4), &row_slices, &bad_b);
+            try testing.expect((bad_b & (1 << 0)) == 0); // Row 0 (Merge A) unaffected
+            try testing.expect((bad_b & (1 << 1)) != 0); // Row 1 (Merge B tie) caught
+            try testing.expect((bad_b & (1 << 2)) != 0); // Row 2 (kept-saturates) caught
+            try testing.expect((bad_b & (1 << 3)) == 0); // Row 3 (constant) unaffected
+        }
     }
 
     // 2. Size borders (512, 513, 8191, 8192, 8193, 16383, 16384, 16385, 32768, 65536, 131073, 262144)
