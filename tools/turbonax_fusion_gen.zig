@@ -737,6 +737,8 @@ pub fn main(init: std.process.Init) !void {
             "const qs = @import(\"quicksilver\");\n\n",
     );
 
+    // One quota for every comptime loop over the graphs in this function: their number passed 1,000 branches.
+    @setEvalBranchQuota(1_000_000);
     inline for (nax_int8_graphs.GRAPHS) |entry| {
         try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items, entry);
     }
@@ -775,7 +777,6 @@ pub fn main(init: std.process.Init) !void {
             "};\n" ++
             "const GRAPH_MATH_MODES = [_]GraphMathModeEntry{\n",
     );
-    @setEvalBranchQuota(1_000_000);
     inline for (.{
         nax_int8_graphs.GRAPHS,
         qsa_graphs.GRAPHS,
