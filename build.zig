@@ -359,6 +359,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
     });
+    const request_table_mod = b.createModule(.{
+        .root_source_file = b.path("groups/common/request_table.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+    });
 
     const quant_decoder_hooks_mod = b.createModule(.{
         .root_source_file = b.path("groups/quant/src/decoder_hooks.zig"),
@@ -414,6 +420,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
             .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
+            .{ .name = "request_table", .module = request_table_mod },
             .{ .name = "quant_decoder_hooks", .module = quant_decoder_hooks_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
         },
@@ -510,6 +517,7 @@ pub fn build(b: *std.Build) void {
     inline for (.{
         .{ "sign_lut", sign_lut_mod },
         .{ "fc_pipeline", fc_pipeline_mod },
+        .{ "request_table", request_table_mod },
         .{ "dense_rf_rules", dense_rf_rules_mod },
         .{ "hint8_format", hint8_format_mod },
         .{ "quant_decoder_hooks", quant_decoder_hooks_mod },
@@ -2781,6 +2789,43 @@ pub fn build(b: *std.Build) void {
     const run_gdn_unified_parity = b.addRunArtifact(gdn_unified_parity_test);
     run_gdn_unified_parity.has_side_effects = true;
     gpu_gdn_unified_parity_step.dependOn(&run_gdn_unified_parity.step);
+
+    // Pooled Multi-Request GDN PR 1 (Commit + Plain Decode) 0-ULP Parity, NaN-Isolation, Mutant & PairedGate
+    const gdn_pool_parity_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_gdn_pool_parity_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
+            .{ .name = "turbonax_gdn", .module = gdn_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "microbench_core", .module = mb_core_mod },
+        },
+    });
+    const gdn_pool_parity_test = addStrictTest(b, .{
+        .name = "turbonax-gdn-pool-parity",
+        .root_module = gdn_pool_parity_mod,
+        .filters = &.{"gpu-gdn-pool-parity:"},
+    });
+    const gdn_pool_paired_test = addStrictTest(b, .{
+        .name = "turbonax-gdn-pool-paired",
+        .root_module = gdn_pool_parity_mod,
+        .filters = &.{"gpu-gdn-pool-paired:"},
+    });
+    const gpu_gdn_pool_compile_step = b.step("gpu-gdn-pool-compile", "Compile pooled multi-request GDN PR 1 parity gate and PairedGate");
+    gpu_gdn_pool_compile_step.dependOn(&b.addInstallArtifact(gdn_pool_parity_test, .{}).step);
+    gpu_gdn_pool_compile_step.dependOn(&b.addInstallArtifact(gdn_pool_paired_test, .{}).step);
+
+    const gpu_gdn_pool_parity_step = b.step("gpu-gdn-pool-parity", "Run pooled multi-request GDN PR 1 0-ULP parity, NaN-isolation, and mutant gate");
+    const run_gdn_pool_parity = b.addRunArtifact(gdn_pool_parity_test);
+    run_gdn_pool_parity.has_side_effects = true;
+    gpu_gdn_pool_parity_step.dependOn(&run_gdn_pool_parity.step);
+
+    const gpu_gdn_pool_gate_step = b.step("gpu-gdn-pool-gate", "Run one process of the GDN PR 1 PairedGate, case TNX_PAIRED_CASE (verdict needs paired.py)");
+    const run_gdn_pool_paired = b.addRunArtifact(gdn_pool_paired_test);
+    run_gdn_pool_paired.has_side_effects = true;
+    gpu_gdn_pool_gate_step.dependOn(&run_gdn_pool_paired.step);
 
     // Qwen4 Staging-Retirement Ports GPU Parity, Oracle & Core-Math Mutant Gate (8 functions + generic DET5)
     const staging_ports_gate_mod = b.createModule(.{
