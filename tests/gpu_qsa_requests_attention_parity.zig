@@ -2,9 +2,15 @@
 //! Attention of many requests in one launch per stage, against single requests on the served kernels, bit for bit.
 //!
 //! The reference runs `encodeDecodePartsTree` and `encodeDecodeMergeGate` once per request, on that request's slices.
+//!
+//! The speed gate runs against v1's launches for many requests: `QSA_KERNEL` 40 as the plugin served it
+//! (`TNX_QSA_TREE_MULTIQ=2`: the rows of a request share the tokens they read) and its merge, `QSA_KERNEL` 10. The new
+//! merge also multiplies by the gate, which v1 did in another launch that is not timed. Cases with `solo` time one
+//! launch per request on the served kernels in place of the new launches.
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const mb = @import("microbench_core");
 const qsa = @import("turbonax_qsa");
 const harness = @import("gpu_gate_harness.zig");
 const commit = @import("gpu_qsa_requests_parity.zig");
@@ -21,6 +27,7 @@ const NS: usize = 65;
 const SCALE: f32 = 1.0 / 16.0;
 const EMPTY: i32 = std.math.maxInt(i32);
 const NAN_BF16: u16 = 0x7FC0;
+const ONE_BF16: u16 = 0x3F80;
 
 const Shape = struct {
     label: []const u8,
@@ -30,6 +37,8 @@ const Shape = struct {
     nb_max: u32 = 600,
     max_rows: u32 = 8,
     epilogue: qsa.OutEpilogueKind = .bf16,
+    /// For the speed gate: every request has `max_rows` rows and `nb_max` blocks, no value is NaN, and the gate is 1.
+    even: bool = false,
 
     fn gateStride(self: Shape) usize {
         return if (self.epilogue == .bf16) OUT else qsa.qsa_unified.STANDALONE_Q_STRIDE;
@@ -42,8 +51,9 @@ const Shape = struct {
     fn arenaBytes(self: Shape) usize {
         const pool = self.places * HKV * (self.nb_max + 8) * 4 * HD * 2;
         const rows = self.n_requests * self.max_rows;
-        const parts = (rows + 8) * HQ * NS * (HD + 2) * 4;
-        return 2 * pool + parts + rows * 128 * 1024 + 64 * 1024 * 1024;
+        const parts = rows * HQ * NS * (HD + 2) * 4;
+        // The single requests have parts of their own.
+        return 2 * pool + 2 * parts + rows * 128 * 1024 + 64 * 1024 * 1024;
     }
 };
 
@@ -95,7 +105,20 @@ fn stepRows(arena: *qs.Arena, step: qs.Tensor, r: Request) !qs.Tensor {
     return own;
 }
 
+/// One request on the served kernels.
+const Solo = struct {
+    parts: qsa.decode.DecodePartsTreeSpec,
+    merge: qsa.DecodeMergeGateSpec,
+};
+
+fn encodeSolos(ctx: *qs.Context, enc: *qs.Encoder, solos: []const Solo) !void {
+    for (solos) |s| _ = try qsa.encodeDecodePartsTree(ctx.dev, &ctx.pipelines, enc, s.parts);
+    enc.memoryBarrierBuffers();
+    for (solos) |s| _ = try qsa.encodeDecodeMergeGate(ctx.dev, &ctx.pipelines, enc, s.merge);
+}
+
 const AttentionCase = struct {
+    solos: []const Solo,
     shape: Shape,
     spec: requests_mod.AttentionRequestsSpec,
     gate_in: qs.Tensor,
@@ -118,8 +141,8 @@ const AttentionCase = struct {
         defer gpa.free(masks);
         var m_tot: u32 = 0;
         for (requests, extra_blocks, 0..) |*r, *extra, i| {
-            const rows = if (i == 0) s.max_rows else rand.intRangeAtMost(u32, 1, s.max_rows);
-            const nb = if (i + 1 == s.n_requests) s.nb_max else rand.intRangeAtMost(u32, KB, s.nb_max);
+            const rows = if (i == 0 or s.even) s.max_rows else rand.intRangeAtMost(u32, 1, s.max_rows);
+            const nb = if (i + 1 == s.n_requests or s.even) s.nb_max else rand.intRangeAtMost(u32, KB, s.nb_max);
             const tail: u32 = @intCast((i + 3) % 4);
             // Even requests draft a chain, odd ones a tree.
             var max_depth: u32 = 0;
@@ -138,7 +161,10 @@ const AttentionCase = struct {
         const m: i32 = @intCast(m_tot);
         const kv_cap: usize = (s.nb_max + 4) * 4;
         const pool_shape = [_]i32{ @intCast(s.places), HKV, @intCast(kv_cap), HD };
+        const solos = try gpa.alloc(Solo, s.n_requests);
+        errdefer gpa.free(solos);
         const case: AttentionCase = .{
+            .solos = solos,
             .shape = s,
             .spec = .{
                 .requests = requests,
@@ -171,53 +197,64 @@ const AttentionCase = struct {
             }
         }
         // A NaN query and a NaN key belong to one request each.
-        if (s.n_requests > 2) {
+        if (s.even) @memset(case.gate_in.hostSlice(u16).?, ONE_BF16);
+        if (s.n_requests > 2 and !s.even) {
             spec.q.hostSlice(u16).?[(@as(usize, m_tot) + requests[1].row0) * HD + 9] = NAN_BF16;
             const block: usize = @intCast(spec.ids.hostSlice(i32).?[requests[2].row0 * KB + 7]);
             spec.k_pool.hostSlice(u16).?[(@as(usize, requests[2].place) * HKV * kv_cap + block * 4 + 1) * HD + 3] = NAN_BF16;
         }
 
-        const pacc = try arena.allocTensor(&.{ 8, HQ, NS, HD }, .float32);
-        const pml = try arena.allocTensor(&.{ 8, HQ, NS, 2 }, .float32);
-        var cb = try ctx.beginCommandBuffer(true);
-        var enc = try cb.beginCompute();
-        for (requests, extra_blocks) |r, extra| {
+        for (requests, extra_blocks, solos) |r, extra, *solo| {
             const rows: i32 = @intCast(r.rows);
             const place = @as(usize, r.place) * HKV * kv_cap * HD;
             const own_shape = [_]i32{ 1, HKV, @intCast(kv_cap), HD };
-            const own_pacc = try view(pacc, 0, &.{ rows, HQ, NS, HD });
-            const own_pml = try view(pml, 0, &.{ rows, HQ, NS, 2 });
-            enc.memoryBarrierBuffers();
-            _ = try qsa.encodeDecodePartsTree(ctx.dev, &ctx.pipelines, &enc, .{
-                .q = try stepRows(arena, spec.q, r),
-                .k = try view(spec.k_pool, place, &own_shape),
-                .v = try view(spec.v_pool, place, &own_shape),
-                .nk = try stepRows(arena, spec.k_new, r),
-                .nv = try stepRows(arena, spec.v_new, r),
-                .blocks = try view(spec.ids, r.row0 * KB, &.{ 1, rows, KB }),
-                .ancb = try view(spec.ancestors, r.row0, &.{rows}),
-                .pacc = own_pacc,
-                .pml = own_pml,
-                .scale = SCALE,
-                .plan = try qsa.QsaDecodeTreeSplitPlan.init(r.pos, r.rows, r.rows, r.pos / 4 + extra, true, KB, 4),
-            });
-            enc.memoryBarrierBuffers();
-            _ = try qsa.encodeDecodeMergeGate(ctx.dev, &ctx.pipelines, &enc, case.mergeSpec(
-                own_pacc,
-                own_pml,
-                try view(case.gate_in, r.row0 * s.gateStride(), &.{ rows, @intCast(s.gateStride()) }),
-                try view(case.want, r.row0 * OUT, &.{ rows, OUT }),
-                false,
-            ));
+            const pacc = try arena.allocTensor(&.{ rows, HQ, NS, HD }, .float32);
+            const pml = try arena.allocTensor(&.{ rows, HQ, NS, 2 }, .float32);
+            solo.* = .{
+                .parts = .{
+                    .q = try stepRows(arena, spec.q, r),
+                    .k = try view(spec.k_pool, place, &own_shape),
+                    .v = try view(spec.v_pool, place, &own_shape),
+                    .nk = try stepRows(arena, spec.k_new, r),
+                    .nv = try stepRows(arena, spec.v_new, r),
+                    .blocks = try view(spec.ids, r.row0 * KB, &.{ 1, rows, KB }),
+                    .ancb = try view(spec.ancestors, r.row0, &.{rows}),
+                    .pacc = pacc,
+                    .pml = pml,
+                    .scale = SCALE,
+                    .plan = try qsa.QsaDecodeTreeSplitPlan.init(r.pos, r.rows, r.rows, r.pos / 4 + extra, true, KB, 4),
+                },
+                .merge = case.mergeSpec(
+                    pacc,
+                    pml,
+                    try view(case.gate_in, r.row0 * s.gateStride(), &.{ rows, @intCast(s.gateStride()) }),
+                    try view(case.want, r.row0 * OUT, &.{ rows, OUT }),
+                    false,
+                ),
+            };
         }
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try encodeSolos(ctx, &enc, solos);
         enc.end();
         _ = try cb.commitAndWait();
         return case;
     }
 
     fn deinit(self: *AttentionCase, gpa: std.mem.Allocator) void {
+        gpa.free(self.solos);
         gpa.free(self.spec.requests);
         gpa.free(self.spec.extra_blocks);
+    }
+
+    fn prewarmMerge(self: AttentionCase, ctx: *qs.Context) !qs.Pipeline {
+        return qsa.prewarmDecodeMergeGate(ctx.dev, &ctx.pipelines, self.shape.epilogue, @intCast(self.shape.gateStride()), self.shape.gateMode(), NS);
+    }
+
+    fn encode(self: AttentionCase, enc: *qs.Encoder, parts: qs.Pipeline, merge: qs.Pipeline) !void {
+        try requests_mod.encodeAttentionRequestsWithPso(enc, parts, self.spec);
+        enc.memoryBarrierBuffers();
+        _ = try qsa.encodeDecodeMergeGateWithPso(enc, merge, self.mergeSpec(self.spec.pacc, self.spec.pml, self.gate_in, self.out, true));
     }
 
     fn mergeSpec(self: AttentionCase, pacc: qs.Tensor, pml: qs.Tensor, gate_in: qs.Tensor, out: qs.Tensor, many_requests: bool) qsa.DecodeMergeGateSpec {
@@ -236,13 +273,11 @@ const AttentionCase = struct {
 
     /// Differing output values with `parts`.
     fn run(self: AttentionCase, ctx: *qs.Context, parts: qs.Pipeline) !usize {
-        const merge = try qsa.prewarmDecodeMergeGate(ctx.dev, &ctx.pipelines, self.shape.epilogue, @intCast(self.shape.gateStride()), self.shape.gateMode(), NS);
+        const merge = try self.prewarmMerge(ctx);
         @memset(self.out.hostSlice(u16).?, 0x1234);
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try requests_mod.encodeAttentionRequestsWithPso(&enc, parts, self.spec);
-        enc.memoryBarrierBuffers();
-        _ = try qsa.encodeDecodeMergeGateWithPso(&enc, merge, self.mergeSpec(self.spec.pacc, self.spec.pml, self.gate_in, self.out, true));
+        try self.encode(&enc, parts, merge);
         enc.end();
         _ = try cb.commitAndWait();
         var diff: usize = 0;
@@ -328,4 +363,271 @@ test "gpu-qsa-requests-attention-parity: broken attention kernels are caught" {
         errdefer std.debug.print("not caught: {s}\n", .{m.name});
         try std.testing.expect(try case.run(&ctx, pso) > 0);
     }
+}
+
+const v1_qsa_src = @embedFile("ref/v1/attention/qsa.metal");
+
+/// v1's attention of the same step. Its pool holds K and V in one tensor, and its output is ordered by head.
+const V1Step = struct {
+    parts_ins: [10]qs.Tensor,
+    pacc: qs.Tensor,
+    pml: qs.Tensor,
+    out: qs.Tensor,
+    /// The rows of a request share the tokens that they read.
+    shares: bool,
+    n_splits: u32,
+    n_requests: u32,
+    m_tot: u32,
+
+    /// The choices of `qsaGatherSdpaTreePooledWithOpts`.
+    fn init(arena: *qs.Arena, c: AttentionCase) !V1Step {
+        const spec = c.spec;
+        const n: u32 = @intCast(spec.requests.len);
+        const m_tot: u32 = @intCast(spec.q.shape[2]);
+        const places = spec.k_pool.shape[0];
+        const kv_cap = spec.k_pool.shape[2];
+        const shares = c.shape.max_rows > 1;
+        std.debug.assert(c.shape.max_rows <= 5);
+        const ch: u32 = if (!shares) 32 else if (n >= 4) 256 else 64;
+        const n_splits = try std.math.divCeil(u32, KB * 4 + 4 + 16, ch);
+
+        const kv = try arena.allocTensor(&.{ places, 2, HKV, kv_cap, HD }, .bfloat16);
+        const per_place = HKV * @as(usize, @intCast(kv_cap)) * HD;
+        for (0..@intCast(places)) |place| {
+            for ([_]qs.Tensor{ spec.k_pool, spec.v_pool }, 0..) |src, i| {
+                @memcpy(kv.hostSlice(u16).?[(place * 2 + i) * per_place ..][0..per_place], src.hostSlice(u16).?[place * per_place ..][0..per_place]);
+            }
+        }
+        const place_list = try arena.allocTensor(&.{@intCast(n)}, .int32);
+        const pos = try arena.allocTensor(&.{@intCast(n)}, .int32);
+        const meta = try arena.allocTensor(&.{@intCast(16 + n * 8)}, .int32);
+        const words = meta.hostSlice(i32).?;
+        const head = [16]i32{ 4, @bitCast(SCALE), @intCast(m_tot), KB, @intCast(n), places, HKV, kv_cap, 0, 0, HQ, @intCast(n_splits), 0, 0, 0, 0 };
+        @memcpy(words[0..16], &head);
+        for (spec.requests, spec.extra_blocks, 0..) |r, extra, i| {
+            place_list.hostSlice(i32).?[i] = @intCast(r.place);
+            pos.hostSlice(i32).?[i] = @intCast(r.pos);
+            const line = [8]i32{ @intCast(r.row0), @intCast(r.rows), KB, @intCast(r.pos / 4 + extra), 1, 0, 0, 0 };
+            @memcpy(words[16 + i * 8 ..][0..8], &line);
+        }
+        const dep_in = try arena.allocTensor(&.{1}, .int32);
+        dep_in.hostSlice(i32).?[0] = 0;
+        return .{
+            .parts_ins = .{ spec.q, spec.k_new, spec.v_new, spec.ids, spec.ancestors, kv, place_list, pos, meta, dep_in },
+            .pacc = try arena.allocTensor(&.{ HQ, @intCast(m_tot), @intCast(n_splits), HD }, .float32),
+            .pml = try arena.allocTensor(&.{ HQ, @intCast(m_tot), @intCast(n_splits), 2 }, .float32),
+            .out = try arena.allocTensor(&.{ 1, HQ, @intCast(m_tot), HD }, .bfloat16),
+            .shares = shares,
+            .n_splits = n_splits,
+            .n_requests = n,
+            .m_tot = m_tot,
+        };
+    }
+
+    /// Fails when v1 skipped work. It sums in another order, so the last bits may differ.
+    fn expectSameWork(self: V1Step, c: AttentionCase) !void {
+        var largest: f32 = 0.0;
+        for (0..self.m_tot) |row| {
+            for (0..HQ) |h| {
+                const want = c.want.hostSlice(u16).?[(row * HQ + h) * HD ..][0..HD];
+                const got = self.out.hostSlice(u16).?[(h * self.m_tot + row) * HD ..][0..HD];
+                for (want, got) |a, b| {
+                    const w = harness.bf16BitsToF32(a);
+                    largest = @max(largest, @abs(w));
+                    try std.testing.expectApproxEqAbs(w, harness.bf16BitsToF32(b), 2e-4 + @abs(w) / 64.0);
+                }
+            }
+        }
+        try std.testing.expect(largest > 0.02);
+    }
+};
+
+const V1Launches = struct {
+    parts: commit.V1Kernel,
+    merge: commit.V1Kernel,
+
+    /// The kernels' names hold `tag`, so two tags are two programs of one kernel.
+    fn init(gpa: std.mem.Allocator, ctx: *qs.Context, step: V1Step, tag: []const u8) !V1Launches {
+        const Binding = @import("quickmlx").custom_kernel.TemplateBinding;
+        // MLX compiled v1's kernels with its default, fast math.
+        var parts_name: [64]u8 = undefined;
+        const bindings = [_]Binding{
+            .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+            .{ .name = "GQA", .value = .{ .int = 8 } },
+            .{ .name = "CH", .value = .{ .int = 32 } },
+        };
+        var parts = try commit.V1Kernel.initOuts(gpa, ctx, .{
+            .name = try std.fmt.bufPrint(&parts_name, "tnx_qsa_tree_dec_pooled_{s}", .{tag}),
+            .input_names = &.{ "qb", "nkb", "nvb", "blkb", "ancb", "kv_pool", "slot_rows", "hist_lens", "metab", "dep_in" },
+            .output_names = &.{ "pacc", "pml" },
+            .source = if (step.shares) "#define QSA_KERNEL 40\n#define K40_MULTIQ 1\n" ++ v1_qsa_src else "#define QSA_KERNEL 40\n#define K40_MULTIQ 0\n" ++ v1_qsa_src,
+            .header = "#define QSA_HEADER_STD\n" ++ v1_qsa_src,
+            .atomic_outputs = false,
+            .math_mode = .fast,
+        }, &step.parts_ins, &.{ step.pacc, step.pml }, if (step.shares) bindings[0..2] else &bindings);
+        errdefer parts.gen.deinit(gpa);
+        var merge_name: [64]u8 = undefined;
+        return .{ .parts = parts, .merge = try commit.V1Kernel.init(gpa, ctx, .{
+            .name = try std.fmt.bufPrint(&merge_name, "tnx_qsa_small_s_merge_{s}", .{tag}),
+            .input_names = &.{ "pacc", "pml" },
+            .output_names = &.{"out"},
+            .source = "#define QSA_KERNEL 10\n" ++ v1_qsa_src,
+            .header = "#define QSA_HEADER_STD\n" ++ v1_qsa_src,
+            .atomic_outputs = false,
+            .math_mode = .fast,
+        }, &.{ step.pacc, step.pml }, step.out, bindings[0..1]) };
+    }
+
+    fn deinit(self: *V1Launches, gpa: std.mem.Allocator) void {
+        self.parts.gen.deinit(gpa);
+        self.merge.gen.deinit(gpa);
+    }
+
+    fn encode(self: *const V1Launches, ctx: *qs.Context, enc: *qs.Encoder, step: *const V1Step) !void {
+        const outs = [_]qs.Tensor{ step.pacc, step.pml };
+        try self.parts.encodeOuts(ctx, enc, &step.parts_ins, &outs, .{ step.n_splits * 256, HKV, if (step.shares) step.n_requests else step.m_tot }, 256);
+        enc.memoryBarrierBuffers();
+        try self.merge.encode(ctx, enc, &outs, step.out, .{ HD, step.m_tot, HQ }, HD);
+    }
+};
+
+const Race = struct {
+    label: []const u8,
+    shape: Shape,
+    /// Time one launch per request in place of the new launches.
+    solo: bool = false,
+};
+
+fn even(comptime n: usize, comptime rows: u32) Shape {
+    return .{ .label = "race", .n_requests = n, .places = n, .nb_max = 4096, .max_rows = rows, .even = true };
+}
+
+const RACES = [_]Race{
+    .{ .label = "n1_r1", .shape = even(1, 1) },
+    .{ .label = "n4_r1", .shape = even(4, 1) },
+    .{ .label = "n16_r1", .shape = even(16, 1) },
+    .{ .label = "n64_r1", .shape = even(64, 1) },
+    .{ .label = "n1_r4", .shape = even(1, 4) },
+    .{ .label = "n4_r4", .shape = even(4, 4) },
+    .{ .label = "n16_r4", .shape = even(16, 4) },
+    .{ .label = "n64_r4", .shape = even(64, 4) },
+    .{ .label = "n4_r1_solo", .shape = even(4, 1), .solo = true },
+    .{ .label = "n16_r1_solo", .shape = even(16, 1), .solo = true },
+    .{ .label = "n4_r4_solo", .shape = even(4, 4), .solo = true },
+    .{ .label = "n16_r4_solo", .shape = even(16, 4), .solo = true },
+};
+const RACE_SEED = 0x5EED;
+
+fn raceArena(ctx: *qs.Context, s: Shape) !qs.Arena {
+    return ctx.createArena(2 * s.arenaBytes());
+}
+
+test "gpu-qsa-requests-attention-parity: v1 does the same work in the speed gate" {
+    const gpa = std.testing.allocator;
+    var ctx = try qs.Context.init(gpa);
+    defer ctx.deinit();
+    for (RACES) |race| {
+        if (race.solo) continue;
+        var arena = try raceArena(&ctx, race.shape);
+        defer arena.deinit();
+        var case = try AttentionCase.init(gpa, &ctx, &arena, race.shape, RACE_SEED);
+        defer case.deinit(gpa);
+        const step = try V1Step.init(&arena, case);
+        var v1 = try V1Launches.init(gpa, &ctx, step, "parity");
+        defer v1.deinit(gpa);
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try v1.encode(&ctx, &enc, &step);
+        enc.end();
+        _ = try cb.commitAndWait();
+        errdefer std.debug.print("{s}: v1 differs from the reference\n", .{race.label});
+        try step.expectSameWork(case);
+    }
+}
+
+const SpeedArm = struct {
+    ctx: *qs.Context,
+    case: AttentionCase,
+    solo: bool,
+    v1_step: V1Step,
+    v1_a: ?V1Launches = null,
+    v1_b: ?V1Launches = null,
+    parts: ?qs.Pipeline = null,
+    merge: ?qs.Pipeline = null,
+
+    fn makeOldA(a: *@This()) anyerror!void {
+        a.v1_a = try V1Launches.init(std.testing.allocator, a.ctx, a.v1_step, "a");
+    }
+
+    fn makeOldB(a: *@This()) anyerror!void {
+        a.v1_b = try V1Launches.init(std.testing.allocator, a.ctx, a.v1_step, "b");
+    }
+
+    fn makeNew(a: *@This()) anyerror!void {
+        a.parts = try requests_mod.prewarmAttentionRequests(a.ctx.dev, &a.ctx.pipelines);
+        a.merge = try a.case.prewarmMerge(a.ctx);
+    }
+
+    fn runV1(a: *@This(), v1: *const V1Launches, batch: usize) !void {
+        var cb = try a.ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        for (0..batch) |i| {
+            if (i > 0) enc.memoryBarrierBuffers();
+            try v1.encode(a.ctx, &enc, &a.v1_step);
+        }
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    fn runOldA(a: *@This(), batch: usize) anyerror!void {
+        return a.runV1(&a.v1_a.?, batch);
+    }
+
+    fn runOldB(a: *@This(), batch: usize) anyerror!void {
+        return a.runV1(&a.v1_b.?, batch);
+    }
+
+    fn runNew(a: *@This(), batch: usize) anyerror!void {
+        var cb = try a.ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        for (0..batch) |i| {
+            if (i > 0) enc.memoryBarrierBuffers();
+            if (a.solo) try encodeSolos(a.ctx, &enc, a.case.solos) else try a.case.encode(&enc, a.parts.?, a.merge.?);
+        }
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+};
+
+test "gpu-qsa-requests-attention-paired: attention of many requests against v1" {
+    if (comptime !harness.has_microbench) return error.MicrobenchRequired;
+    try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (!speed_done) harness.unwindSpeedGate();
+
+    const gpa = std.testing.allocator;
+    var ctx = try qs.Context.init(gpa);
+    defer ctx.deinit();
+    const race = try harness.pairedCase(Race, &RACES);
+    var arena = try raceArena(&ctx, race.shape);
+    defer arena.deinit();
+    var case = try AttentionCase.init(gpa, &ctx, &arena, race.shape, RACE_SEED);
+    defer case.deinit(gpa);
+    var arm: SpeedArm = .{ .ctx = &ctx, .case = case, .solo = race.solo, .v1_step = try V1Step.init(&arena, case) };
+    defer if (arm.v1_a) |*v| v.deinit(gpa);
+    defer if (arm.v1_b) |*v| v.deinit(gpa);
+
+    // No retries: the paired gate counts a noisy row too, and averages over its processes.
+    const cfg: mb.GateConfig = .{ .rounds = 11, .min_cb_ns = 8_000_000.0, .max_noise_retries = 0 };
+    var gate: mb.PairedGate = .{};
+    try gate.build(&arm, &.{
+        .{ .name = "v1", .make = SpeedArm.makeOldA },
+        .{ .name = "copy", .make = SpeedArm.makeOldB },
+        .{ .name = "new", .make = SpeedArm.makeNew },
+    });
+    _ = try gate.time(gpa, .control, race.label, &arm, SpeedArm.runOldA, SpeedArm.runOldB, &.{}, cfg);
+    _ = try gate.time(gpa, .pair, race.label, &arm, SpeedArm.runOldA, SpeedArm.runNew, &.{}, cfg);
+    try gate.finish(1, "qsa_requests_attention");
+    try harness.doneSpeedGate();
+    speed_done = true;
 }
