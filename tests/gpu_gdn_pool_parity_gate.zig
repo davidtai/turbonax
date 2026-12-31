@@ -1164,6 +1164,177 @@ test "gpu-gdn-pool-parity: neighbor invariance and NaN isolation across rot, qua
         try expectSliceBitsEq(u16, co_nan.hostSlice(u16).?[p_idx * CONV_ELEMS .. (p_idx + 1) * CONV_ELEMS], co_base.hostSlice(u16).?[p_idx * CONV_ELEMS .. (p_idx + 1) * CONV_ELEMS], "nan_iso.conv");
         try expectSliceBitsEq(u16, so_nan.hostSlice(u16).?[p_idx * STATE_ELEMS .. (p_idx + 1) * STATE_ELEMS], so_base.hostSlice(u16).?[p_idx * STATE_ELEMS .. (p_idx + 1) * STATE_ELEMS], "nan_iso.state");
     }
+
+    // 3) Pooled commit (`encodeDecodeReplayPool`) NaN isolation + encoder req_table overwrite proof:
+    //    Pre-fill `rt_t` with stale bogus lines (never call `req_table.write`) and verify every GDN
+    //    pooled encoder overwrites `req_table` from its validated `requests`; plant NaN in place 1's
+    //    `state_in`, `pk`, `pv`, `pg` and verify place 1 propagates NaN while places {3, 0, 2} stay
+    //    0-ULP bit-equal to baseline.
+    {
+        const tl: usize = 4;
+        const r_reqs = [_]req_table.Request{
+            .{ .place = 3, .row0 = 0, .rows = 4, .pos = 10 },
+            .{ .place = 1, .row0 = 4, .rows = 4, .pos = 20 }, // poisoned place
+            .{ .place = 0, .row0 = 8, .rows = 4, .pos = 30 },
+            .{ .place = 2, .row0 = 12, .rows = 4, .pos = 40 },
+        };
+        var r_arena = try ctx.createArena(64 * 1024 * 1024);
+        defer r_arena.deinit();
+
+        const r_si = try r_arena.allocTensor(&.{ @intCast(batch), @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16);
+        const r_pk = try r_arena.allocTensor(&.{ @intCast(batch), @intCast(tl), @intCast(HK), @intCast(DK) }, .bfloat16);
+        const r_pv = try r_arena.allocTensor(&.{ @intCast(batch), @intCast(tl), @intCast(HV), @intCast(DV) }, .bfloat16);
+        const r_pg = try r_arena.allocTensor(&.{ @intCast(batch), @intCast(tl), @intCast(HV), 2 }, .float32);
+        const r_ci = try r_arena.allocTensor(&.{ @intCast(batch), @intCast(3 + tl), @intCast(C_DIM) }, .bfloat16);
+        const r_al = try r_arena.allocTensor(&.{@intCast(batch)}, .int32);
+        const r_pa = try r_arena.allocTensor(&.{@intCast(batch * tl)}, .int32);
+        const r_rt = try r_arena.allocTensor(&.{ @intCast(batch), @intCast(req_table.WORDS) }, .uint32);
+        const r_so_base = try r_arena.allocTensor(&.{ @intCast(batch), @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16);
+        const r_co_base = try r_arena.allocTensor(&.{ @intCast(batch), 3, @intCast(C_DIM) }, .bfloat16);
+        const r_so_nan = try r_arena.allocTensor(&.{ @intCast(batch), @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16);
+        const r_co_nan = try r_arena.allocTensor(&.{ @intCast(batch), 3, @intCast(C_DIM) }, .bfloat16);
+
+        fillBf16Rand(r_si.hostSlice(u16).?, 4101, 0.35);
+        fillBf16Rand(r_pk.hostSlice(u16).?, 4102, 0.4);
+        fillBf16Rand(r_pv.hostSlice(u16).?, 4103, 0.4);
+        fillF32Range(r_pg.hostSlice(f32).?, 4104, 0.2, 0.85);
+        fillBf16Rand(r_ci.hostSlice(u16).?, 4105, 0.5);
+        for (0..batch) |b| {
+            r_al.hostSlice(i32).?[b] = @intCast((b % tl) + 1);
+            for (0..tl) |t| r_pa.hostSlice(i32).?[b * tl + t] = @intCast(t);
+        }
+
+        // Pre-fill `r_rt` with bogus lines; encoder MUST overwrite with validated `r_reqs`.
+        @memset(r_rt.hostSlice(u32).?, 0xDEADBEEF);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try gdn.encodeDecodeReplayPool(ctx.dev, &ctx.pipelines, &enc, .{
+                .state_in = r_si,
+                .pk = r_pk,
+                .pv = r_pv,
+                .pg = r_pg,
+                .conv_in = r_ci,
+                .req_table = r_rt,
+                .acc_lens = r_al,
+                .path = r_pa,
+                .state_out = r_so_base,
+                .conv_out = r_co_base,
+                .requests = &r_reqs,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const expected_words: []const u32 = @ptrCast(&r_reqs);
+        try std.testing.expectEqualSlices(u32, expected_words, r_rt.hostSlice(u32).?[0..expected_words.len]);
+
+        // Also confirm Rot & Quant encoders overwrite stale `rt_t` themselves.
+        const d_expected: []const u32 = @ptrCast(&requests);
+        @memset(rt_t.hostSlice(u32).?, 0xCAFEBABE);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try gdn.encodeDecode1DispPoolRot(ctx.dev, &ctx.pipelines, &enc, .{
+                .qkv = qkvz,
+                .a_in = ab,
+                .b_in = ab,
+                .conv_state = cs,
+                .state_in = si,
+                .conv_w = conv_w,
+                .a_log = a_log,
+                .dt_bias = dt_bias,
+                .q_scale = q_scale,
+                .k_scale = k_scale,
+                .z_buf = qkvz,
+                .norm_w = norm_w,
+                .req_table = rt_t,
+                .x_rot = xr_nan,
+                .conv_out = co_nan,
+                .state_out = so_nan,
+                .requests = &requests,
+                .a_off = 0,
+                .b_off = 32,
+                .z_off = 8192,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try std.testing.expectEqualSlices(u32, d_expected, rt_t.hostSlice(u32).?[0..d_expected.len]);
+
+        @memset(rt_t.hostSlice(u32).?, 0xFEEDFACE);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try gdn.encodeDecode1DispPoolQuant(ctx.dev, &ctx.pipelines, &enc, .{
+                .qkv = qkvz,
+                .a_in = ab,
+                .b_in = ab,
+                .conv_state = cs,
+                .state_in = si,
+                .conv_w = conv_w,
+                .a_log = a_log,
+                .dt_bias = dt_bias,
+                .q_scale = q_scale,
+                .k_scale = k_scale,
+                .z_buf = qkvz,
+                .norm_w = norm_w,
+                .req_table = rt_t,
+                .xq = xq_nan,
+                .xs = xs_nan,
+                .conv_out = co_nan,
+                .state_out = so_nan,
+                .requests = &requests,
+                .a_off = 0,
+                .b_off = 32,
+                .z_off = 8192,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try std.testing.expectEqualSlices(u32, d_expected, rt_t.hostSlice(u32).?[0..d_expected.len]);
+
+        // Poison place 1 (`r_reqs[1]`) in `state_in`, `pk`, `pv`, `pg` and re-run pooled commit.
+        r_si.hostSlice(u16).?[1 * STATE_ELEMS + 5] = BF16_QNAN;
+        r_pk.hostSlice(u16).?[1 * tl * HK * DK + 3] = BF16_QNAN;
+        r_pv.hostSlice(u16).?[1 * tl * HV * DV + 9] = BF16_QNAN;
+        r_pg.hostSlice(f32).?[1 * tl * HV * 2 + 1] = std.math.nan(f32);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try gdn.encodeDecodeReplayPool(ctx.dev, &ctx.pipelines, &enc, .{
+                .state_in = r_si,
+                .pk = r_pk,
+                .pv = r_pv,
+                .pg = r_pg,
+                .conv_in = r_ci,
+                .req_table = r_rt,
+                .acc_lens = r_al,
+                .path = r_pa,
+                .state_out = r_so_nan,
+                .conv_out = r_co_nan,
+                .requests = &r_reqs,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        // Poisoned place 1 MUST propagate NaN in `state_out`.
+        var replay_has_nan = false;
+        for (r_so_nan.hostSlice(u16).?[1 * STATE_ELEMS .. 2 * STATE_ELEMS]) |bits| {
+            if ((bits & 0x7FFF) > 0x7F80) {
+                replay_has_nan = true;
+                break;
+            }
+        }
+        try std.testing.expect(replay_has_nan);
+
+        // Healthy places {3, 0, 2} MUST be 0-ULP bit-equal to baseline on both `state_out` and `conv_out`!
+        for ([_]usize{ 0, 2, 3 }) |b| {
+            const p_idx: usize = r_reqs[b].place;
+            try expectSliceBitsEq(u16, r_so_nan.hostSlice(u16).?[p_idx * STATE_ELEMS .. (p_idx + 1) * STATE_ELEMS], r_so_base.hostSlice(u16).?[p_idx * STATE_ELEMS .. (p_idx + 1) * STATE_ELEMS], "nan_iso.replay.state");
+            try expectSliceBitsEq(u16, r_co_nan.hostSlice(u16).?[p_idx * CONV_ELEMS .. (p_idx + 1) * CONV_ELEMS], r_co_base.hostSlice(u16).?[p_idx * CONV_ELEMS .. (p_idx + 1) * CONV_ELEMS], "nan_iso.replay.conv");
+        }
+    }
 }
 
 // ============================================================================
@@ -1757,10 +1928,9 @@ const DecodeSpeedArm = struct {
     fn compileSoloCopy(a: *@This(), cache: *qs.PipelineCache, comptime tag: []const u8) !qs.Pipeline {
         if (comptime !harness.has_microbench) return error.MicrobenchRequired;
         const base = gdn.decode1DispTl1Bundle();
-        const target = base.sourceFor(.metal) orelse return error.UnsupportedOperation;
         const src = comptime mb.copyMsl(fusion_gen.gdn_decode_1disp_tl1_fwht256_rot_bf16_metal_msl, tag);
         const fc = try gdn.buildDecode1DispTl1FnConstants(solo_fc_key);
-        return cache.getOrCompileStaticFc(a.ctx.dev, target.lang, src, base.fn_name_z, base.math_mode, &fc);
+        return harness.compileRuntimeMslWithCache(a.ctx.dev, cache, src, base.fn_name_z, base.math_mode, &fc);
     }
 
     fn makeOldA(a: *@This()) anyerror!void {
