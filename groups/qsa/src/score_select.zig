@@ -227,10 +227,10 @@ pub const SelectPackedPolicy = enum {
 
     pub fn smemBytes(self: SelectPackedPolicy) u32 {
         return switch (self) {
-            .f16_t512_k512_d8 => comptime graphs.selectSmemBytes(graphs.SELECT_F16_T512_K512_D8.tgs, graphs.SELECT_F16_T512_K512_D8.digits),
-            .f32_t512_k512_d11 => comptime graphs.selectSmemBytes(graphs.SELECT_F32_T512_K512_D11.tgs, graphs.SELECT_F32_T512_K512_D11.digits),
-            .f16_t128_k512_d8 => comptime graphs.selectSmemBytes(graphs.SELECT_F16_T128_K512_D8.tgs, graphs.SELECT_F16_T128_K512_D8.digits),
-            .f16_t512_k512_d11 => comptime graphs.selectSmemBytes(graphs.SELECT_F16_T512_K512_D11.tgs, graphs.SELECT_F16_T512_K512_D11.digits),
+            .f16_t512_k512_d8 => comptime graphs.selectSmemBytes(graphs.SELECT_F16_T512_K512_D8.tgs, graphs.SELECT_F16_T512_K512_D8.digits, true),
+            .f32_t512_k512_d11 => comptime graphs.selectSmemBytes(graphs.SELECT_F32_T512_K512_D11.tgs, graphs.SELECT_F32_T512_K512_D11.digits, false),
+            .f16_t128_k512_d8 => comptime graphs.selectSmemBytes(graphs.SELECT_F16_T128_K512_D8.tgs, graphs.SELECT_F16_T128_K512_D8.digits, true),
+            .f16_t512_k512_d11 => comptime graphs.selectSmemBytes(graphs.SELECT_F16_T512_K512_D11.tgs, graphs.SELECT_F16_T512_K512_D11.digits, true),
         };
     }
 

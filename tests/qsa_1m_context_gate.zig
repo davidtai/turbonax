@@ -987,3 +987,233 @@ test "qsa-1m: encodeQsaScore BF16 at nb=262144 and KvStats+KvPrep256+Prefill >25
         }
     }
 }
+
+fn cpuOrdF16(bits: u16) u16 {
+    if ((bits & 0x7fff) > 0x7c00) return 0xffff;
+    if ((bits & 0x7fff) == 0) return 0x8000;
+    return if ((bits & 0x8000) != 0) ~bits else (bits | 0x8000);
+}
+
+fn cpuRefSelectTopK(alloc: std.mem.Allocator, row_f16: []const u16, vb: usize, out_ids: []i32) !void {
+    const ktop = out_ids.len;
+    const SENTINEL: i32 = 2147483647;
+    if (vb <= ktop) {
+        for (0..ktop) |i| out_ids[i] = if (i < vb) @intCast(i) else SENTINEL;
+        return;
+    }
+    const counts = try alloc.alloc(u32, 65536);
+    defer alloc.free(counts);
+    @memset(counts, 0);
+    for (row_f16[0..vb]) |h| counts[cpuOrdF16(h)] += 1;
+    var rem: u32 = @intCast(ktop);
+    var thresh: u16 = 0;
+    var need_eq: u32 = 0;
+    var o: usize = 65536;
+    while (o > 0) {
+        o -= 1;
+        const c = counts[o];
+        if (c == 0) continue;
+        if (c >= rem) {
+            thresh = @intCast(o);
+            need_eq = rem;
+            break;
+        }
+        rem -= c;
+    }
+    var pos: usize = 0;
+    var eq_taken: u32 = 0;
+    for (row_f16[0..vb], 0..) |h, idx| {
+        const u = cpuOrdF16(h);
+        if (u > thresh) {
+            out_ids[pos] = @intCast(idx);
+            pos += 1;
+        } else if (u == thresh and eq_taken < need_eq) {
+            out_ids[pos] = @intCast(idx);
+            pos += 1;
+            eq_taken += 1;
+        }
+    }
+    std.debug.assert(pos == ktop);
+}
+
+fn runSelectTauCase(
+    ctx: *qs.Context,
+    alloc: std.mem.Allocator,
+    nb: u32,
+    q_offset: i32,
+    rows: []const []const u16,
+) !void {
+    const testing = std.testing;
+    const seq_len: u32 = @intCast(rows.len);
+    const sc_bytes: usize = @as(usize, seq_len) * @as(usize, nb) * 2;
+    const id_bytes: usize = @as(usize, seq_len) * 512 * 4;
+    var arena = try ctx.createArena(@max(sc_bytes + id_bytes + 4 * 1024 * 1024, 16 * 1024 * 1024));
+    defer arena.deinit();
+
+    const sc_t = try arena.allocTensor(&.{ 1, @intCast(seq_len), @intCast(nb) }, .float16);
+    const ids_t = try arena.allocTensor(&.{ 1, @intCast(seq_len), 512 }, .int32);
+    const sc_sl = sc_t.hostSlice(u16).?;
+    for (rows, 0..) |r, ri| {
+        @memcpy(sc_sl[ri * nb .. (ri + 1) * nb], r);
+    }
+
+    var cb = try ctx.beginCommandBuffer(false);
+    var enc = try cb.beginCompute();
+    _ = try qsa.encodeSelectPacked(ctx.dev, &ctx.pipelines, &enc, .{
+        .scores = sc_t,
+        .ids = ids_t,
+        .q_offset = q_offset,
+        .ratio = 4,
+        .policy = .f16_t512_k512_d11,
+    });
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    const got_all = ids_t.hostSlice(i32).?;
+    var exp: [512]i32 = undefined;
+    for (rows, 0..) |r, ri| {
+        const q_pos: i32 = q_offset + @as(i32, @intCast(ri));
+        const vbi: i32 = if (q_pos + 1 > 0) @min(@divTrunc(q_pos + 1, 4), @as(i32, @intCast(nb))) else 0;
+        const vb: usize = if (vbi > 0) @intCast(vbi) else 0;
+        try cpuRefSelectTopK(alloc, r, vb, &exp);
+        try testing.expectEqualSlices(i32, &exp, got_all[ri * 512 .. (ri + 1) * 512]);
+    }
+}
+
+test "qsa-select-tau: 0-ULP bit parity across size borders, ties at raised T', rising, 1025-surv, NaN, +-0, -inf" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+
+    // 1. Cross-slab ties at a raised threshold T' > tau (Merge A, Merge B, kept-saturates-need_eq,
+    //    plus lv=0 cnt_d==need early-exit followed by same-top-8-bit bin item in Slab 1).
+    {
+        const nb: u32 = 16_384;
+        const n_rows: usize = 7;
+        const buf = try alloc.alloc(u16, n_rows * nb);
+        defer alloc.free(buf);
+        var row_slices: [n_rows][]const u16 = undefined;
+        for (0..n_rows) |ri| row_slices[ri] = buf[ri * nb .. (ri + 1) * nb];
+
+        const h_0 = f32ToF16Bits(0.0);
+        const h_m0: u16 = 0x8000;
+        const h_1 = f32ToF16Bits(1.0);
+        const h_2 = f32ToF16Bits(2.0);
+        const h_3 = f32ToF16Bits(3.0);
+        const h_ninf: u16 = 0xfc00;
+        const h_pinf: u16 = 0x7c00;
+        const h_nan1: u16 = 0x7e00;
+        const h_nan2: u16 = 0xfe01;
+
+        // Row 0 (Merge A tie at T'=2.0 > tau=1.0): Slab 0 has 300 @ 2.0 + 212 @ 1.0; Slab 1 has 200 @ 3.0 + 250 @ 2.0 (450 surv <= 1024).
+        {
+            const r = buf[0 * nb .. 1 * nb];
+            @memset(r, h_0);
+            for (0..300) |i| r[i * 19 + 3] = h_2;
+            for (0..212) |i| r[6000 + i * 7] = h_1;
+            for (0..200) |i| r[8192 + i * 17] = h_3;
+            for (0..250) |i| r[12000 + i * 11] = h_2;
+        }
+        // Row 1 (Merge B tie at T'=2.0 > tau=1.0): Slab 0 has 250 @ 2.0 + 262 @ 1.0; Slab 1 has 150 @ 3.0 + 1200 @ 2.0 (1350 surv > 1024).
+        {
+            const r = buf[1 * nb .. 2 * nb];
+            @memset(r, h_0);
+            for (0..250) |i| r[i * 23 + 5] = h_2;
+            for (0..262) |i| r[6000 + i * 5] = h_1;
+            for (0..150) |i| r[8192 + i * 13] = h_3;
+            for (0..1200) |i| r[10500 + i * 4] = h_2;
+        }
+        // Row 2 (Kept alone saturates need_eq at T'=2.0 > tau=1.0): Slab 0 has 400 @ 2.0 + 112 @ 1.0; Slab 1 has 300 @ 3.0 + 1000 @ 2.0.
+        {
+            const r = buf[2 * nb .. 3 * nb];
+            @memset(r, h_0);
+            for (0..400) |i| r[i * 17 + 1] = h_2;
+            for (0..112) |i| r[7000 + i * 3] = h_1;
+            for (0..300) |i| r[8192 + i * 11] = h_3;
+            for (0..1000) |i| r[12000 + i * 3] = h_2;
+        }
+        // Row 3 (Constant / all equal): 0% survival on Slab 1, must pick 0..511.
+        @memset(buf[3 * nb .. 4 * nb], h_1);
+        // Row 4 (All -inf): must pick 0..511.
+        @memset(buf[4 * nb .. 5 * nb], h_ninf);
+        // Row 5 (NaN + +inf + +-0 ties across slabs): NaNs > +inf > finite > (+0 == -0) > negative > -inf.
+        {
+            const r = buf[5 * nb .. 6 * nb];
+            @memset(r, h_ninf);
+            for (0..400) |i| r[i * 13] = if ((i & 1) == 0) h_0 else h_m0;
+            for (0..400) |i| r[8192 + i * 13] = if ((i & 1) == 0) h_m0 else h_0;
+            for (0..50) |i| r[100 + i * 101] = h_pinf;
+            for (0..50) |i| r[8300 + i * 97] = h_pinf;
+            for (0..30) |i| r[200 + i * 199] = h_nan1;
+            for (0..30) |i| r[9000 + i * 193] = h_nan2;
+        }
+        // Row 6 (lv=0 early-exit cnt_d==need on Slab 0: 510 @ 0x4C00, 2 @ 0x4B50; Slab 1 has 10 @ 0x4B20 in same top-8 bin 0x4B).
+        {
+            const r = buf[6 * nb .. 7 * nb];
+            @memset(r, h_0);
+            for (0..510) |i| r[i * 11] = 0x4c00;
+            r[7000] = 0x4b50;
+            r[7100] = 0x4b50;
+            for (0..10) |i| r[8192 + i * 100] = 0x4b20;
+            r[15000] = 0x4b60; // beats 0x4b50!
+        }
+
+        try runSelectTauCase(&ctx, alloc, nb, @intCast(nb * 4), &row_slices);
+    }
+
+    // 2. Size borders (512, 513, 8191, 8192, 8193, 16383, 16384, 16385, 32768, 65536, 131073, 262144)
+    //    plus vb < 512 (vb = 0, 1, 511, 512 via causal q_offset), covering random, synthetic
+    //    real-like (sinks+recency), monotonically rising, and 1025-survivor-per-slab.
+    const border_nbs = [_]u32{ 512, 513, 8191, 8192, 8193, 16383, 16384, 16385, 32768, 65536, 131073, 262144 };
+    var rng: u64 = 0x7a05_e1ec_7100_0001;
+    for (border_nbs) |nb| {
+        const n_rows: usize = 4;
+        const buf = try alloc.alloc(u16, n_rows * nb);
+        defer alloc.free(buf);
+        var row_slices: [n_rows][]const u16 = undefined;
+        for (0..n_rows) |ri| row_slices[ri] = buf[ri * nb .. (ri + 1) * nb];
+
+        // Row 0: Uniform random finite + occasional +-0/NaN/-inf
+        for (buf[0 * nb .. 1 * nb]) |*x| {
+            const r32 = splitmix32(&rng);
+            if ((r32 & 0x3fff) == 0) {
+                x.* = 0x7e00;
+            } else if ((r32 & 0x3fff) == 1) {
+                x.* = 0x8000;
+            } else {
+                x.* = f32ToF16Bits(randUniform(&rng, -8.0, 8.0));
+            }
+        }
+        // Row 1: Synthetic real-like (attention sinks at 0..63, quiet middle, strong recency tail near nb-1)
+        for (0..nb) |j| {
+            const base_v: f32 = if (j < 64) 9.0 else if (j + 1024 >= nb) 8.5 else 0.0;
+            buf[1 * nb + j] = f32ToF16Bits(base_v + randUniform(&rng, -2.0, 2.0));
+        }
+        // Row 2: Monotonically rising (100% survival on every slab -> Merge B on every slab)
+        for (0..nb) |j| {
+            const frac: f32 = @as(f32, @floatFromInt(j)) / @as(f32, @floatFromInt(@max(nb, 1)));
+            buf[2 * nb + j] = f32ToF16Bits(-10.0 + 20.0 * frac);
+        }
+        // Row 3: 1025-survivor-per-slab adversarial (forces overflow Merge B on every slab with high intra-slab entropy)
+        for (0..nb) |j| {
+            const slab: u32 = @intCast(j / 8192);
+            const loc: u32 = @intCast(j % 8192);
+            const lo_v: f32 = if (loc < 1025) @as(f32, @floatFromInt(slab + 1)) * 2.0 else -5.0;
+            buf[3 * nb + j] = f32ToF16Bits(lo_v + randUniform(&rng, 0.0, 1.5));
+        }
+
+        // Test full visibility (`vb == nb`) AND causal boundaries (`vb < 512`, `vb = 8192/8193`).
+        try runSelectTauCase(&ctx, alloc, nb, @intCast(nb * 4), &row_slices);
+        if (nb == 512) {
+            try runSelectTauCase(&ctx, alloc, nb, 0, &row_slices); // vb = 0, 0, 0, 1
+            try runSelectTauCase(&ctx, alloc, nb, 2, &row_slices); // vb = 0, 1, 1, 1
+            try runSelectTauCase(&ctx, alloc, nb, 2043, &row_slices); // vb = 511, 511, 511, 511
+            try runSelectTauCase(&ctx, alloc, nb, 2046, &row_slices); // vb = 511, 512, 512, 512
+        }
+        if (nb == 16385) {
+            try runSelectTauCase(&ctx, alloc, nb, 2045, &row_slices); // vb = 511, 511, 512, 512
+            try runSelectTauCase(&ctx, alloc, nb, 32767, &row_slices); // vb = 8192, 8192, 8192, 8193
+        }
+    }
+}

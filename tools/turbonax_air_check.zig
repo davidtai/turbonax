@@ -201,7 +201,6 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "qsa_select_packed_f16_t512_k512_d8", 1 },
     .{ "qsa_select_packed_f32_t512_k512_d11", 1 },
     .{ "qsa_select_packed_f16_t128_k512_d8", 1 },
-    .{ "qsa_select_packed_f16_t512_k512_d11", 1 },
     .{ "qsa_prefill_nax_i8_paired_m11_bf16", 1 },
     // Prefill NAX i8 router verbatim-v1-matched single mid-end `float acc[CAP]` allocas
     // (indexed inside `TNX_FOR_ALL_IN`/`TNX_FOR_HELD_IN`, promoted by AGX backend;

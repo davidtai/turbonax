@@ -790,7 +790,15 @@ pub const node_qsa_select_f32_t512_k512_d11_loader = makeSelectLoader("qsa_selec
 pub const node_qsa_select_f16_t128_k512_d8_loader = makeSelectLoader("qsa_select_f16_t128_k512_d8_loader", "QsaSelectHalf128K512D8Loader", VT_F16);
 pub const node_qsa_select_f16_t512_k512_d11_loader = makeSelectLoader("qsa_select_f16_t512_k512_d11_loader", "QsaSelectHalf512K512D11Loader", VT_F16);
 
-pub fn selectSmemBytes(comptime tgs: u32, comptime digits: u32) u32 {
+pub fn selectSmemBytes(comptime tgs: u32, comptime digits: u32, comptime is_half: bool) u32 {
+    if (is_half and tgs == 512 and digits == 11) {
+        const hist_b: u32 = 2 * 2 * 256 * 4;
+        const nsimd: u32 = tgs / 32;
+        const sgs_b: u32 = ((2 * nsimd * 4) + 15) & ~@as(u32, 15);
+        const kept_b: u32 = 512 * (4 + 2);
+        const surv_b: u32 = 1024 * (4 + 2);
+        return hist_b + sgs_b + 32 + kept_b + surv_b;
+    }
     const bins: u32 = if (digits == 8) 256 else 2048;
     const nbanks: u32 = if (digits == 8) 2 else 1;
     const hist_db: u32 = if (digits == 8 and tgs >= 64) 2 else 1;
@@ -834,7 +842,7 @@ fn makeSelectGraph(
                     .cpp_header = "qsa/qsa_select_packed_core.qkh.hpp",
                 },
                 ROOT_OPERAND_CONSTRAINTS,
-                selectSmemBytes(tgs, digits),
+                selectSmemBytes(tgs, digits, std.meta.eql(in_vt, VT_F16)),
                 makeRef("qsa_select_packed_core"),
                 METAL_ONLY_BACKEND,
                 .{ .in = loader, .store = &node_qsa_select_id_store },
