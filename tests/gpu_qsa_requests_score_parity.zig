@@ -296,12 +296,31 @@ const ScoreCase = struct {
         return n;
     }
 
+    /// A server reuses the scratch of the split with old ids in it. Every entry of a row gets the row's best block here:
+    /// one that the first stage leaves out then wins again in the second stage and changes the result.
+    fn fillWithBestBlocks(self: ScoreCase, local_ids: []i32) void {
+        const w_max: usize = @intCast(self.want_scores.shape[1]);
+        const nb_max: usize = @intCast(self.want_scores.shape[2]);
+        const scores = self.want_scores.hostSlice(f32).?;
+        for (self.spec.requests, self.spec.extra_blocks, 0..) |r, extra, line| {
+            for (0..r.rows) |row| {
+                var best: usize = 0;
+                const own = scores[(line * w_max + row) * nb_max ..][0 .. r.pos / 4 + extra];
+                for (own, 0..) |score, block| {
+                    // NaN ranks above every number.
+                    if (std.math.isNan(own[best])) break;
+                    if (std.math.isNan(score) or score > own[best]) best = block;
+                }
+                @memset(local_ids[(r.row0 + row) * requests_mod.SELECT_LOCAL_IDS ..][0..requests_mod.SELECT_LOCAL_IDS], @intCast(best));
+            }
+        }
+    }
+
     /// Differing scores and block ids with `psos`.
     fn run(self: ScoreCase, ctx: *qs.Context, psos: requests_mod.ScoreSelectRequestsPsos) ![2]usize {
         @memset(self.spec.scores.hostSlice(u32).?, UNTOUCHED);
         @memset(self.spec.ids.hostSlice(i32).?, -1);
-        // A server reuses this scratch: an entry that the first stage of the split leaves out must show up as block 0.
-        if (self.spec.local_ids) |t| @memset(t.hostSlice(i32).?, 0);
+        if (self.spec.local_ids) |t| self.fillWithBestBlocks(t.hostSlice(i32).?);
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try requests_mod.encodeScoreRequestsWithPso(&enc, psos.score, self.spec);
@@ -390,6 +409,7 @@ test "gpu-qsa-requests-score-parity: broken score and select kernels are caught"
         .{ .kernel = .select_local, .name = "split: scores of the wrong request", .needle = "Loader::row_ptr(b, line * p.qs__op_w_max + row", .replacement = "Loader::row_ptr(b, req.row0 + row" },
         .{ .kernel = .select_local, .name = "split: slices of the wrong row", .needle = "Store::slice_ptr(b, req.row0 + row, g, G, KTOP)", .replacement = "Store::slice_ptr(b, line + row, g, G, KTOP)" },
         .{ .kernel = .select_local, .name = "split: new blocks never selected", .needle = " + b.qs__op_extra_blocks[line];", .replacement = ";" },
+        .{ .kernel = .select_local, .name = "split: empty entries of a short slice not written", .needle = "Store::write_id(outp, i, (i < nsl) ? int(lo + i) : SENTINEL);", .replacement = "if (i < nsl) Store::write_id(outp, i, int(lo + i));" },
         .{ .kernel = .select_merge, .name = "split: merge scores of the wrong request", .needle = "Loader::scores_row_ptr(b, QS_BLOCK_IDX_Z() * p.qs__op_w_max + row", .replacement = "Loader::scores_row_ptr(b, req.row0 + row" },
         .{ .kernel = .select_merge, .name = "split: merge slices of the wrong row", .needle = "Loader::local_ids_row_ptr(b, req.row0 + row, NC)", .replacement = "Loader::local_ids_row_ptr(b, QS_BLOCK_IDX_Z() + row, NC)" },
         .{ .kernel = .select_merge, .name = "split: ids of the wrong row", .needle = "Store::row_ptr(b, req.row0 + row, KTOP)", .replacement = "Store::row_ptr(b, QS_BLOCK_IDX_Z() + row, KTOP)" },

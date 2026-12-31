@@ -62,5 +62,5 @@ flowchart LR
 
 - Contract & switch-rule unit tests in `groups/qsa/src/score_select.zig`.
 - Live GPU 0-ULP parity + dropped-slice and merge-order shader mutants in `tests/gpu_qsa_split_select_parity.zig` (`zig build gpu-qsa-split-select-parity`).
-- Many requests: `gpu-qsa-requests-score-parity` in `tests/gpu_qsa_requests_score_parity.zig`, against `encodeSelectPackedFc` and against the split of one request, with six broken kernels.
+- Many requests: `gpu-qsa-requests-score-parity` in `tests/gpu_qsa_requests_score_parity.zig`, against `encodeSelectPackedFc` and against the split of one request, with seven broken kernels and old ids in the scratch.
 - Metal 4.0 AIR zero-overhead proof (`allocas = 0`, `dag == direct`, mutant catch) in `tools/turbonax_air_check.zig` (`zig build v2-test`).
