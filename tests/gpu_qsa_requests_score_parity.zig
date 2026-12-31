@@ -39,6 +39,11 @@ const Shape = struct {
     max_rows: u32 = 8,
     /// Every request has `max_rows` rows, and no key or query is NaN.
     even: bool = false,
+    /// Whatever the seed, the first request has `nb_min` blocks and the second one has one row. A NaN tail key puts the
+    /// new block of the first request before its many old ones, so every row must select it.
+    uneven: bool = false,
+    /// The group takes the split select.
+    split: bool = false,
 };
 
 /// One request on the served kernels: its own slices, scores and block ids.
@@ -163,9 +168,9 @@ const ScoreCase = struct {
         var m_tot: u32 = 0;
         var nb_max: u32 = 0;
         for (requests, extra_blocks, 0..) |*r, *extra, i| {
-            const rows = if (i == 0 or s.even) s.max_rows else rand.intRangeAtMost(u32, 1, s.max_rows);
+            const rows = if (i == 0 or s.even) s.max_rows else if (i == 1 and s.uneven) 1 else rand.intRangeAtMost(u32, 1, s.max_rows);
             // The last request has the longest history, so the others leave threadgroups without work.
-            const nb = if (i + 1 == s.n_requests) s.pool_cap else rand.intRangeAtMost(u32, s.nb_min, s.pool_cap);
+            const nb = if (i + 1 == s.n_requests) s.pool_cap else if (i == 0 and s.uneven) s.nb_min else rand.intRangeAtMost(u32, s.nb_min, s.pool_cap);
             const tail: u32 = @intCast((i + 3) % 4);
             // Even requests draft a chain, odd ones a tree.
             var depths: [requests_mod.MAX_ROWS]u32 = undefined;
@@ -205,6 +210,7 @@ const ScoreCase = struct {
                 .gids = try arena.allocTensor(&.{ m, MAX_EXTRA, 4 }, .int32),
                 .scores = try arena.allocTensor(&.{ n, @intCast(s.max_rows), @intCast(nb_max) }, .float32),
                 .ids = try arena.allocTensor(&.{ m, TOPK }, .int32),
+                .local_ids = if (requests_mod.selectRequestsSplit(requests, extra_blocks)) try arena.allocTensor(&.{ m, requests_mod.SELECT_LOCAL_IDS }, .int32) else null,
                 .eps = EPS,
                 .rope_theta = THETA,
             },
@@ -218,6 +224,7 @@ const ScoreCase = struct {
             spec.q.hostSlice(u16).?[(@as(usize, m_tot) + requests[1].row0) * IDX + 9] = 0x7FC0;
             spec.idx_pool.hostSlice(u16).?[(@as(usize, requests[2].place) * pool_cap + 17) * IDX + 3] = 0x7FC0;
         }
+        if (s.uneven) spec.raw_tail.hostSlice(u16).?[@as(usize, requests[0].place) * TAIL_CAP * IDX + 5] = 0x7FC0;
         @memset(spec.vflags.hostSlice(i32).?, 1);
         @memset(spec.gids.hostSlice(i32).?, 0);
         @memset(case.want_scores.hostSlice(u32).?, UNTOUCHED);
@@ -295,15 +302,36 @@ const ScoreCase = struct {
         return n;
     }
 
+    /// A server reuses the scratch of the split with old ids in it. Every entry of a row gets the row's best block here:
+    /// one that the first stage leaves out then wins again in the second stage and changes the result.
+    fn fillWithBestBlocks(self: ScoreCase, local_ids: []i32) void {
+        const w_max: usize = @intCast(self.want_scores.shape[1]);
+        const nb_max: usize = @intCast(self.want_scores.shape[2]);
+        const scores = self.want_scores.hostSlice(f32).?;
+        for (self.spec.requests, self.spec.extra_blocks, 0..) |r, extra, line| {
+            for (0..r.rows) |row| {
+                var best: usize = 0;
+                const own = scores[(line * w_max + row) * nb_max ..][0 .. r.pos / 4 + extra];
+                for (own, 0..) |score, block| {
+                    // NaN ranks above every number.
+                    if (std.math.isNan(own[best])) break;
+                    if (std.math.isNan(score) or score > own[best]) best = block;
+                }
+                @memset(local_ids[(r.row0 + row) * requests_mod.SELECT_LOCAL_IDS ..][0..requests_mod.SELECT_LOCAL_IDS], @intCast(best));
+            }
+        }
+    }
+
     /// Differing scores and block ids with `psos`.
     fn run(self: ScoreCase, ctx: *qs.Context, psos: requests_mod.ScoreSelectRequestsPsos) ![2]usize {
         @memset(self.spec.scores.hostSlice(u32).?, UNTOUCHED);
         @memset(self.spec.ids.hostSlice(i32).?, -1);
+        if (self.spec.local_ids) |t| self.fillWithBestBlocks(t.hostSlice(i32).?);
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try requests_mod.encodeScoreRequestsWithPso(&enc, psos.score, self.spec);
         enc.memoryBarrierBuffers();
-        try requests_mod.encodeSelectRequestsWithPso(&enc, psos.select, self.spec);
+        try requests_mod.encodeSelectRequestsWithPsos(&enc, psos, self.spec);
         enc.end();
         _ = try cb.commitAndWait();
         var diff = [2]usize{ 0, 0 };
@@ -328,10 +356,14 @@ test "gpu-qsa-requests-score-parity: score and select of many requests equal sin
         .{ .label = "17 requests, 12 rows", .n_requests = 17, .places = 17, .max_rows = 12 },
         .{ .label = "64 requests, 512 to 4500 blocks", .n_requests = 64, .places = 80, .pool_cap = 4500 },
         .{ .label = "256 requests", .n_requests = 256, .places = 256, .max_rows = 4 },
-        // One request alone splits its select from 16384 blocks on.
-        .{ .label = "8 requests, 16000 to 17000 blocks", .n_requests = 8, .places = 9, .nb_min = 16_000, .pool_cap = 17_000 },
         // One threadgroup of the select reads up to 8192 blocks at once and streams more.
-        .{ .label = "2 requests at 1M tokens", .n_requests = 2, .places = 2, .nb_min = 8190, .pool_cap = 262_144 - MAX_EXTRA, .max_rows = 4 },
+        .{ .label = "8 requests, 8000 to 10000 blocks", .n_requests = 8, .places = 9, .nb_min = 8000, .pool_cap = 10_000 },
+        .{ .label = "24 requests, 512 to 17000 blocks", .n_requests = 24, .places = 25, .pool_cap = 17_000 },
+        // One short request keeps the group from the split.
+        .{ .label = "4 requests, 512 to 65536 blocks", .n_requests = 4, .places = 5, .pool_cap = 65_536, .max_rows = 4, .uneven = true },
+        .{ .label = "4 requests, 65536 to 70000 blocks", .n_requests = 4, .places = 5, .nb_min = 65_536, .pool_cap = 70_000, .max_rows = 4, .uneven = true, .split = true },
+        // A slice of the split has up to 16384 blocks here; it streams more than 8192.
+        .{ .label = "2 requests at 1M tokens", .n_requests = 2, .places = 2, .nb_min = 65_536, .pool_cap = 262_144 - MAX_EXTRA, .max_rows = 4, .split = true },
     };
     for (shapes, 0..) |s, i| {
         const pool_bytes = s.places * (@as(usize, s.pool_cap) + 8) * IDX * 2;
@@ -343,6 +375,7 @@ test "gpu-qsa-requests-score-parity: score and select of many requests equal sin
             try arena.reset();
             var case = try ScoreCase.init(gpa, &ctx, &arena, s, 0x5C0 + i * 16 + round);
             defer case.deinit(gpa);
+            try std.testing.expectEqual(s.split, case.spec.local_ids != null);
             const diff = try case.run(&ctx, psos);
             errdefer std.debug.print("{s}, round {d}: differing scores {d}, ids {d}\n", .{ s.label, round, diff[0], diff[1] });
             try std.testing.expectEqual(SAME, diff);
@@ -365,8 +398,12 @@ test "gpu-qsa-requests-score-parity: broken score and select kernels are caught"
     var case = try ScoreCase.init(gpa, &ctx, &arena, .{ .label = "mutants", .n_requests = 24, .places = 30 }, 0xBAD);
     defer case.deinit(gpa);
     try std.testing.expectEqual(SAME, try case.run(&ctx, good));
+    var long = try ScoreCase.init(gpa, &ctx, &arena, .{ .label = "mutants of the split", .n_requests = 4, .places = 5, .nb_min = 65_536, .pool_cap = 70_000, .max_rows = 4, .uneven = true }, 0xBAD);
+    defer long.deinit(gpa);
+    try std.testing.expect(long.spec.local_ids != null);
+    try std.testing.expectEqual(SAME, try long.run(&ctx, good));
 
-    const Kernel = enum { score, select };
+    const Kernel = enum { score, select, select_local, select_merge };
     const Mutant = struct { kernel: Kernel, name: []const u8, needle: []const u8, replacement: []const u8 };
     for ([_]Mutant{
         .{ .kernel = .score, .name = "history of the wrong place", .needle = "pool_buf += size_t(req.place)", .replacement = "pool_buf += size_t(line)" },
@@ -379,10 +416,18 @@ test "gpu-qsa-requests-score-parity: broken score and select kernels are caught"
         .{ .kernel = .select, .name = "scores of the wrong request", .needle = "Loader::row_ptr(b, line * p.qs__op_w_max + row", .replacement = "Loader::row_ptr(b, req.row0 + row" },
         .{ .kernel = .select, .name = "ids of the wrong row", .needle = "Store::row_ptr(b, req.row0 + row, KTOP)", .replacement = "Store::row_ptr(b, line + row, KTOP)" },
         .{ .kernel = .select, .name = "new blocks never selected", .needle = " + b.qs__op_extra_blocks[line];", .replacement = ";" },
+        .{ .kernel = .select_local, .name = "split: scores of the wrong request", .needle = "Loader::row_ptr(b, line * p.qs__op_w_max + row", .replacement = "Loader::row_ptr(b, req.row0 + row" },
+        .{ .kernel = .select_local, .name = "split: slices of the wrong row", .needle = "Store::slice_ptr(b, req.row0 + row, g, G, KTOP)", .replacement = "Store::slice_ptr(b, line + row, g, G, KTOP)" },
+        .{ .kernel = .select_local, .name = "split: new blocks never selected", .needle = " + b.qs__op_extra_blocks[line];", .replacement = ";" },
+        .{ .kernel = .select_merge, .name = "split: merge scores of the wrong request", .needle = "Loader::scores_row_ptr(b, QS_BLOCK_IDX_Z() * p.qs__op_w_max + row", .replacement = "Loader::scores_row_ptr(b, req.row0 + row" },
+        .{ .kernel = .select_merge, .name = "split: merge slices of the wrong row", .needle = "Loader::local_ids_row_ptr(b, req.row0 + row, NC)", .replacement = "Loader::local_ids_row_ptr(b, QS_BLOCK_IDX_Z() + row, NC)" },
+        .{ .kernel = .select_merge, .name = "split: ids of the wrong row", .needle = "Store::row_ptr(b, req.row0 + row, KTOP)", .replacement = "Store::row_ptr(b, QS_BLOCK_IDX_Z() + row, KTOP)" },
     }) |m| {
         const bundle = switch (m.kernel) {
             .score => requests_mod.SCORE_REQUESTS_BUNDLE,
             .select => requests_mod.SELECT_REQUESTS_BUNDLE,
+            .select_local => requests_mod.SELECT_LOCAL_REQUESTS_BUNDLE,
+            .select_merge => requests_mod.SELECT_MERGE_REQUESTS_BUNDLE,
         };
         const pso = try harness.compileMutatedMslWithCache(
             gpa,
@@ -391,14 +436,17 @@ test "gpu-qsa-requests-score-parity: broken score and select kernels are caught"
             bundle.fn_name_z,
             bundle.msl_source.?,
             bundle.math_mode,
-            if (m.kernel == .score) &.none else &select_fc,
+            if (m.kernel == .select) &select_fc else &.none,
             .{ .name = m.name, .site_class = .bounds, .needle = m.needle, .replacement = m.replacement },
         );
         var psos = good;
         switch (m.kernel) {
             inline else => |k| @field(psos, @tagName(k)) = pso,
         }
-        const diff = try case.run(&ctx, psos);
+        const diff = try switch (m.kernel) {
+            .score, .select => case,
+            .select_local, .select_merge => long,
+        }.run(&ctx, psos);
         errdefer std.debug.print("not caught: {s}\n", .{m.name});
         try std.testing.expect(!std.meta.eql(SAME, diff));
     }
@@ -616,7 +664,7 @@ const SpeedArm = struct {
         if (!a.solo) {
             try requests_mod.encodeScoreRequestsWithPso(enc, a.psos.?.score, a.case.spec);
             enc.memoryBarrierBuffers();
-            return requests_mod.encodeSelectRequestsWithPso(enc, a.psos.?.select, a.case.spec);
+            return requests_mod.encodeSelectRequestsWithPsos(enc, a.psos.?, a.case.spec);
         }
         for (a.case.solos) |solo| try solo.encodeScore(a.ctx, enc);
         enc.memoryBarrierBuffers();

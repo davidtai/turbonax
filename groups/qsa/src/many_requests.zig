@@ -16,6 +16,7 @@ const prep = @import("prep.zig");
 
 const fusion = @import("quickgroup_fusion");
 const graphs = @import("graphs.zig");
+const score_select = @import("score_select.zig");
 const verify_score_decode = @import("verify_score_decode.zig");
 
 const op_contract = qs.op_contract;
@@ -312,11 +313,78 @@ pub const SELECT_REQUESTS_BUNDLE: qs.KernelBundle = .{
     .msl_source = gen.qsa_select_packed_requests_f32_metal_msl,
     .math_mode = gen.qsa_select_packed_requests_f32_metal_math_mode,
 };
+pub const SELECT_LOCAL_REQUESTS_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = gen.qsa_select_split_local_requests_f32_metal_fn,
+    .msl_source = gen.qsa_select_split_local_requests_f32_metal_msl,
+    .math_mode = gen.qsa_select_split_local_requests_f32_metal_math_mode,
+};
+pub const SELECT_MERGE_REQUESTS_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = gen.qsa_select_split_merge_requests_f32_metal_fn,
+    .msl_source = gen.qsa_select_split_merge_requests_f32_metal_msl,
+    .math_mode = gen.qsa_select_split_merge_requests_f32_metal_math_mode,
+};
 const SCORE_ROOT = graphs.graph_qsa_score_decode_requests_bf16.single;
 const SELECT_ROOT = graphs.graph_qsa_select_packed_requests_f32.single;
+const SELECT_LOCAL_ROOT = graphs.graph_qsa_select_split_local_requests_f32.single;
+const SELECT_MERGE_ROOT = graphs.graph_qsa_select_split_merge_requests_f32.single;
 const SELECT_TOPK = graphs.SELECT_F32_T512_K512_D11.topk;
 const SELECT_TG = graphs.SELECT_F32_T512_K512_D11.tgs;
 const SCORE_TG = verify_score_decode.TG_THREADS;
+
+/// Columns of `ScoreSelectRequestsSpec.local_ids`.
+pub const SELECT_LOCAL_IDS: u32 = graphs.SELECT_SPLIT_G * graphs.SELECT_SPLIT_TOPK;
+
+/// The groups for which the split select won on an M5 Ultra: 4 requests with 4 rows each and 65,536 blocks (256K tokens)
+/// took 0.79 times the time of one threadgroup per row. With 16 requests of 16,384 blocks or of mixed lengths, 64 rows
+/// already keep the GPU busy, and the split was 4 and 5 % slower. Groups between the two are not measured.
+pub const SPLIT_MAX_REQUESTS: usize = 4;
+pub const SPLIT_MAX_STEP_ROWS: u32 = 16;
+/// Blocks of each request.
+pub const SPLIT_MIN_BLOCKS: u32 = 65_536;
+
+/// Whether the select of these requests splits each row over several threadgroups; it then needs `local_ids`. The ids
+/// are the same either way. For groups of two or more: one request alone is faster on `encodeSelectPackedFc` and
+/// `shouldUseSplitSelect`, which split from 16,384 blocks on.
+pub fn selectRequestsSplit(requests: []const Request, extra_blocks: []const u32) bool {
+    if (requests.len > SPLIT_MAX_REQUESTS) return false;
+    var step_rows: u32 = 0;
+    for (requests, extra_blocks) |r, extra| {
+        const blocks = r.pos / RATIO +| extra;
+        step_rows +|= r.rows;
+        if (blocks < SPLIT_MIN_BLOCKS or !score_select.shouldUseSplitSelect(.float32, r.rows, blocks, SELECT_TOPK)) return false;
+    }
+    return step_rows <= SPLIT_MAX_STEP_ROWS;
+}
+
+test "qsa/many_requests: only a small group of long requests splits the select" {
+    const Group = struct { n: usize, rows: u32, others: u32 = SPLIT_MIN_BLOCKS, blocks: u32, extra: u32 = 0, split: bool };
+    for ([_]Group{
+        .{ .n = 4, .rows = 4, .blocks = SPLIT_MIN_BLOCKS, .split = true },
+        .{ .n = 2, .rows = 1, .blocks = 262_143, .split = true },
+        .{ .n = 4, .rows = 4, .blocks = SPLIT_MIN_BLOCKS - 1, .split = false },
+        .{ .n = 4, .rows = 4, .blocks = SPLIT_MIN_BLOCKS - 1, .extra = 1, .split = true },
+        .{ .n = 5, .rows = 1, .blocks = SPLIT_MIN_BLOCKS, .split = false },
+        .{ .n = 3, .rows = 6, .blocks = SPLIT_MIN_BLOCKS, .split = false },
+        .{ .n = 4, .rows = 4, .others = 16_384, .blocks = SPLIT_MIN_BLOCKS, .split = false },
+        // One request alone belongs on the launches for one request, which split from 16,384 blocks on.
+        .{ .n = 1, .rows = 4, .blocks = 16_384, .split = false },
+        .{ .n = 1, .rows = 4, .blocks = SPLIT_MIN_BLOCKS, .split = true },
+        // The limits of the split for one request still hold.
+        .{ .n = 1, .rows = score_select.SELECT_SPLIT_MAX_ROWS + 1, .blocks = SPLIT_MIN_BLOCKS, .split = false },
+        .{ .n = 2, .rows = 1, .blocks = score_select.SELECT_SPLIT_MAX_NB + 1, .split = false },
+        .{ .n = 16, .rows = 4, .others = 16_384, .blocks = 16_384, .split = false },
+    }) |g| {
+        var requests: [16]Request = undefined;
+        for (&requests, 0..) |*r, i| {
+            const at: u32 = @intCast(i);
+            r.* = .{ .place = at, .row0 = at * g.rows, .rows = g.rows, .pos = g.others * RATIO };
+        }
+        requests[g.n - 1].pos = g.blocks * RATIO;
+        var extra_blocks: [16]u32 = @splat(0);
+        extra_blocks[g.n - 1] = g.extra;
+        try std.testing.expectEqual(g.split, selectRequestsSplit(requests[0..g.n], extra_blocks[0..g.n]));
+    }
+}
 
 pub const ScoreSelectRequestsSpec = struct {
     /// Each request has at least one pooled block, and `SELECT_TOPK` blocks with its new ones.
@@ -347,6 +415,8 @@ pub const ScoreSelectRequestsSpec = struct {
     scores: Tensor,
     /// `[m_tot, SELECT_TOPK]` i32, the blocks of every row in rising order.
     ids: Tensor,
+    /// `[m_tot, SELECT_LOCAL_IDS]` i32 scratch, required when `selectRequestsSplit` is true.
+    local_ids: ?Tensor = null,
     rope_dims: u32 = 64,
     eps: f32,
     rope_theta: f32,
@@ -364,6 +434,7 @@ pub const ScoreSelectRequestsArg = enum(u8) {
     gids,
     scores,
     ids,
+    local_ids,
 };
 pub const ScoreSelectRequestsMeta = struct {
     requests: []const Request,
@@ -382,6 +453,7 @@ pub const ScoreSelectRequestsDims = struct {
     nb_max: u32,
     max_rows: u32,
     max_score_tgs: u32,
+    split: bool,
 };
 
 fn validateScoreSelectRequests(
@@ -436,6 +508,10 @@ fn validateScoreSelectRequests(
         max_rows = @max(max_rows, r.rows);
         max_score_tgs = @max(max_score_tgs, prep.ceilDiv(nb_hist, 16) + extra);
     }
+    const split = selectRequestsSplit(meta.requests, meta.extra_blocks);
+    if (facts.get(.local_ids) != null) {
+        if (!std.mem.eql(u32, &try dimsOf(facts, .local_ids, 2), &.{ m_tot, SELECT_LOCAL_IDS })) return error.InvalidShape;
+    } else if (split) return error.InvalidShape;
 
     return .{
         .dims = .{
@@ -448,6 +524,7 @@ fn validateScoreSelectRequests(
             .nb_max = nb_max,
             .max_rows = max_rows,
             .max_score_tgs = max_score_tgs,
+            .split = split,
         },
         .elems = .init(.{
             .table = try elemsOf(&table),
@@ -461,6 +538,7 @@ fn validateScoreSelectRequests(
             .gids = try elemsOf(&gids),
             .scores = try elemsOf(&scores),
             .ids = try elemsOf(&ids),
+            .local_ids = try op_contract.checkedMulU64(m_tot, SELECT_LOCAL_IDS),
         }),
     };
 }
@@ -478,12 +556,28 @@ pub const SCORE_SELECT_REQUESTS_CONTRACT: op_contract.OpContract(ScoreSelectRequ
         .gids = argSpec(.buffer_ro, 3, .int32),
         .scores = argSpec(.buffer_rw, 3, .float32),
         .ids = argSpec(.buffer_wo, 2, .int32),
+        .local_ids = blk: {
+            var a = argSpec(.buffer_rw, 2, .int32);
+            a.required = false;
+            break :blk a;
+        },
     }),
-    .kernels = .init(.{ .metal = &.{ SCORE_REQUESTS_BUNDLE.fn_name_z, SELECT_REQUESTS_BUNDLE.fn_name_z } }),
+    .kernels = .init(.{ .metal = &.{
+        SCORE_REQUESTS_BUNDLE.fn_name_z,
+        SELECT_REQUESTS_BUNDLE.fn_name_z,
+        SELECT_LOCAL_REQUESTS_BUNDLE.fn_name_z,
+        SELECT_MERGE_REQUESTS_BUNDLE.fn_name_z,
+    } }),
     .dims = validateScoreSelectRequests,
 };
 
-pub const ScoreSelectRequestsPsos = struct { score: qs.Pipeline, select: qs.Pipeline };
+pub const ScoreSelectRequestsPsos = struct {
+    score: qs.Pipeline,
+    select: qs.Pipeline,
+    /// The two stages of the select with several threadgroups per row.
+    select_local: qs.Pipeline,
+    select_merge: qs.Pipeline,
+};
 
 pub fn selectFnConstants() qs.Error!qs.FnConstants {
     var fc: qs.FnConstants = .{};
@@ -496,6 +590,8 @@ pub fn prewarmScoreSelectRequests(dev: qs.Device, cache: *qs.PipelineCache) Disp
     return .{
         .score = try fc_pipeline.compileStaticFc(dev, cache, SCORE_REQUESTS_BUNDLE, &.none),
         .select = try fc_pipeline.compileStaticFc(dev, cache, SELECT_REQUESTS_BUNDLE, &fc),
+        .select_local = try fc_pipeline.compileStaticFc(dev, cache, SELECT_LOCAL_REQUESTS_BUNDLE, &.none),
+        .select_merge = try fc_pipeline.compileStaticFc(dev, cache, SELECT_MERGE_REQUESTS_BUNDLE, &.none),
     };
 }
 
@@ -512,6 +608,7 @@ fn validatedScoreSelect(spec: ScoreSelectRequestsSpec) DispatchError!op_contract
         .gids = spec.gids.facts(),
         .scores = spec.scores.facts(),
         .ids = spec.ids.facts(),
+        .local_ids = if (spec.local_ids) |t| t.facts() else null,
     });
     return op_contract.validate(&SCORE_SELECT_REQUESTS_CONTRACT, .metal, &facts, .{
         .requests = spec.requests,
@@ -559,12 +656,35 @@ pub fn encodeScoreRequestsWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: Scor
 }
 
 /// Selects the best blocks of every row from the scores of `encodeScoreRequestsWithPso` with the same `spec`. The caller
-/// puts a buffer barrier between the two.
-pub fn encodeSelectRequestsWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: ScoreSelectRequestsSpec) DispatchError!void {
+/// puts a buffer barrier between the two. A group for which `selectRequestsSplit` is true runs in two launches.
+pub fn encodeSelectRequestsWithPsos(enc: *qs.Encoder, psos: ScoreSelectRequestsPsos, spec: ScoreSelectRequestsSpec) DispatchError!void {
     const v = try validatedScoreSelect(spec);
     const d = v.dims;
+    if (d.split) {
+        const local_ids = spec.local_ids orelse return error.InvalidShape;
+        const local_tg = graphs.SELECT_SPLIT_LOCAL_TGS;
+        try fc_pipeline.bindChecked(enc, v.ticket(), SELECT_LOCAL_REQUESTS_BUNDLE, psos.select_local, &.none, local_tg);
+        try enc.setTensorReadOnly(spec.scores, comptime prep.bufSlot(SELECT_LOCAL_ROOT, "scores"));
+        try enc.setTensorReadOnly(spec.table, comptime prep.bufSlot(SELECT_LOCAL_ROOT, "requests"));
+        try enc.setTensorReadOnly(spec.extra_table, comptime prep.bufSlot(SELECT_LOCAL_ROOT, "extra_blocks"));
+        try enc.setTensor(local_ids, comptime prep.bufSlot(SELECT_LOCAL_ROOT, "local_ids"));
+        const local_params: graphs.SelectSplitLocalRequestsParams = .{ .w_max = d.w_max, .nb_max = d.nb_max, .ratio = RATIO };
+        try enc.setValue(graphs.SelectSplitLocalRequestsParams, &local_params, comptime prep.paramsSlot(SELECT_LOCAL_ROOT));
+        try enc.launchThreadgroups(v.ticket(), .{ graphs.SELECT_SPLIT_G, d.max_rows, d.n_requests }, .{ local_tg, 1, 1 });
+        enc.memoryBarrierBuffers();
+
+        const merge_tg = graphs.SELECT_SPLIT_MERGE_TGS;
+        try fc_pipeline.bindChecked(enc, v.ticket(), SELECT_MERGE_REQUESTS_BUNDLE, psos.select_merge, &.none, merge_tg);
+        try enc.setTensorReadOnly(spec.scores, comptime prep.bufSlot(SELECT_MERGE_ROOT, "scores"));
+        try enc.setTensorReadOnly(local_ids, comptime prep.bufSlot(SELECT_MERGE_ROOT, "local_ids"));
+        try enc.setTensorReadOnly(spec.table, comptime prep.bufSlot(SELECT_MERGE_ROOT, "requests"));
+        try enc.setTensor(spec.ids, comptime prep.bufSlot(SELECT_MERGE_ROOT, "ids"));
+        const merge_params: graphs.SelectSplitMergeRequestsParams = .{ .w_max = d.w_max, .nb_max = d.nb_max };
+        try enc.setValue(graphs.SelectSplitMergeRequestsParams, &merge_params, comptime prep.paramsSlot(SELECT_MERGE_ROOT));
+        return enc.launchThreadgroups(v.ticket(), .{ 1, d.max_rows, d.n_requests }, .{ merge_tg, 1, 1 });
+    }
     const fc = try selectFnConstants();
-    try fc_pipeline.bindChecked(enc, v.ticket(), SELECT_REQUESTS_BUNDLE, pso, &fc, SELECT_TG);
+    try fc_pipeline.bindChecked(enc, v.ticket(), SELECT_REQUESTS_BUNDLE, psos.select, &fc, SELECT_TG);
     try enc.setTensorReadOnly(spec.scores, comptime prep.bufSlot(SELECT_ROOT, "scores"));
     try enc.setTensorReadOnly(spec.table, comptime prep.bufSlot(SELECT_ROOT, "requests"));
     try enc.setTensorReadOnly(spec.extra_table, comptime prep.bufSlot(SELECT_ROOT, "extra_blocks"));
@@ -594,6 +714,7 @@ test "qsa/many_requests: score and select refuse requests and tensors that do no
                 .gids = prep.makeFakeFacts(&.{ M, E, RATIO }, .int32, 9),
                 .scores = prep.makeFakeFacts(&.{ P, 8, NB }, .float32, 10),
                 .ids = prep.makeFakeFacts(&.{ M, SELECT_TOPK }, .int32, 11),
+                .local_ids = null,
             });
         }
         fn check(f: op_contract.Facts(ScoreSelectRequestsArg), requests: []const Request, extra_blocks: []const u32) op_contract.Error!ScoreSelectRequestsDims {
@@ -646,6 +767,22 @@ test "qsa/many_requests: score and select refuse requests and tensors that do no
         f.set(bad.arg, prep.makeFakeFacts(bad.shape, bad.dtype, 20));
         try std.testing.expectError(error.InvalidShape, Case.check(f, &ok, &.{ 0, 2 }));
     }
+
+    // Long requests, with their new blocks, switch the group to the split select, which needs its scratch.
+    try std.testing.expect(!d.split);
+    var long = Case.facts();
+    long.set(.idx_pool, prep.makeFakeFacts(&.{ P, 66_000, IDX_DIM }, .bfloat16, 20));
+    long.set(.scores, prep.makeFakeFacts(&.{ P, 8, 66_000 }, .float32, 21));
+    const requests = [_]Request{
+        .{ .place = 3, .row0 = 0, .rows = 1, .pos = SPLIT_MIN_BLOCKS * RATIO },
+        .{ .place = 1, .row0 = 1, .rows = 8, .pos = (SPLIT_MIN_BLOCKS - 2) * RATIO },
+    };
+    try std.testing.expect(!(try Case.check(long, &requests, &.{ 0, 1 })).split);
+    try std.testing.expectError(error.InvalidShape, Case.check(long, &requests, &.{ 0, 2 }));
+    long.set(.local_ids, prep.makeFakeFacts(&.{ M, SELECT_LOCAL_IDS }, .int32, 22));
+    try std.testing.expect((try Case.check(long, &requests, &.{ 0, 2 })).split);
+    long.set(.local_ids, prep.makeFakeFacts(&.{ M - 1, SELECT_LOCAL_IDS }, .int32, 22));
+    try std.testing.expectError(error.InvalidShape, Case.check(long, &requests, &.{ 0, 2 }));
 }
 
 test "qsa/many_requests: commit refuses pools and step tensors that do not fit" {

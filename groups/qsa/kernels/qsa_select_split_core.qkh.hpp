@@ -20,6 +20,10 @@
 //   - Reads all `G * K = 8,192` local candidates ONCE into 2x`int4` + 2x`Ord4` registers (8 items per
 //     thread across 1,024 threads, ZERO stack allocas, zero re-reads of `scores` across radix passes)
 //     and emits the exact global top-512 block IDs in ascending order.
+//
+// Many requests (`QsaSelectSplitLocalF32RequestsLoader`, `QsaSelectSplitMergeF32RequestsLoader`): grids
+// `(16, most rows of a request, requests)` and `(1, most rows of a request, requests)`, the launch form of v1's
+// `QSA_SELECT_BATCH 1`. Every block that has a score takes part, as in a decode step of one request.
 
 #ifndef QS_QSA_SELECT_SPLIT_CORE_QKH_HPP
 #define QS_QSA_SELECT_SPLIT_CORE_QKH_HPP
@@ -28,6 +32,8 @@
 #include <metal_stdlib>
 #include <metal_atomic>
 #endif
+
+#include "common/request_table.qkh.hpp"
 
 namespace qs_qsa_split_detail {
 
@@ -264,11 +270,12 @@ QS_DEVICE QS_FORCEINLINE uint Helpers::ord_val32<half>(half v) {
 namespace qs_hooks {
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-#define QS_DEFINE_QSA_SPLIT_LOCAL_LOADER(NAME, ELEM_T, HOST_T, IS_HALF_V, SPLIT_G_V, TGS_V, K_V) \
+#define QS_DEFINE_QSA_SPLIT_LOCAL_LOADER(NAME, ELEM_T, HOST_T, IS_HALF_V, SPLIT_G_V, TGS_V, K_V, REQUESTS_V) \
 struct NAME { \
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true; \
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false; \
     typedef ELEM_T ElemT; \
+    QS_STATIC_CONSTEXPR bool request_table = (REQUESTS_V); \
     QS_STATIC_CONSTEXPR bool kIsHalf = (IS_HALF_V); \
     QS_STATIC_CONSTEXPR qs_u32 kSplitG = (SPLIT_G_V); \
     QS_STATIC_CONSTEXPR qs_u32 kTgs = (TGS_V); \
@@ -300,11 +307,12 @@ struct NAME { \
     } \
 }
 
-#define QS_DEFINE_QSA_SPLIT_MERGE_LOADER(NAME, ELEM_T, HOST_T, IS_HALF_V, SPLIT_G_V, TGS_V, K_V) \
+#define QS_DEFINE_QSA_SPLIT_MERGE_LOADER(NAME, ELEM_T, HOST_T, IS_HALF_V, SPLIT_G_V, TGS_V, K_V, REQUESTS_V) \
 struct NAME { \
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true; \
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false; \
     typedef ELEM_T ElemT; \
+    QS_STATIC_CONSTEXPR bool request_table = (REQUESTS_V); \
     QS_STATIC_CONSTEXPR bool kIsHalf = (IS_HALF_V); \
     QS_STATIC_CONSTEXPR qs_u32 kSplitG = (SPLIT_G_V); \
     QS_STATIC_CONSTEXPR qs_u32 kTgs = (TGS_V); \
@@ -339,10 +347,11 @@ struct NAME { \
     } \
 }
 #else
-#define QS_DEFINE_QSA_SPLIT_LOCAL_LOADER(NAME, ELEM_T, HOST_T, IS_HALF_V, SPLIT_G_V, TGS_V, K_V) \
+#define QS_DEFINE_QSA_SPLIT_LOCAL_LOADER(NAME, ELEM_T, HOST_T, IS_HALF_V, SPLIT_G_V, TGS_V, K_V, REQUESTS_V) \
 struct NAME { \
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true; \
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false; \
+    QS_STATIC_CONSTEXPR bool request_table = (REQUESTS_V); \
     QS_STATIC_CONSTEXPR bool kIsHalf = (IS_HALF_V); \
     QS_STATIC_CONSTEXPR qs_u32 kSplitG = (SPLIT_G_V); \
     QS_STATIC_CONSTEXPR qs_u32 kTgs = (TGS_V); \
@@ -353,10 +362,11 @@ struct NAME { \
     } \
 }
 
-#define QS_DEFINE_QSA_SPLIT_MERGE_LOADER(NAME, ELEM_T, HOST_T, IS_HALF_V, SPLIT_G_V, TGS_V, K_V) \
+#define QS_DEFINE_QSA_SPLIT_MERGE_LOADER(NAME, ELEM_T, HOST_T, IS_HALF_V, SPLIT_G_V, TGS_V, K_V, REQUESTS_V) \
 struct NAME { \
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true; \
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false; \
+    QS_STATIC_CONSTEXPR bool request_table = (REQUESTS_V); \
     QS_STATIC_CONSTEXPR bool kIsHalf = (IS_HALF_V); \
     QS_STATIC_CONSTEXPR qs_u32 kSplitG = (SPLIT_G_V); \
     QS_STATIC_CONSTEXPR qs_u32 kTgs = (TGS_V); \
@@ -368,11 +378,13 @@ struct NAME { \
 }
 #endif
 
-QS_DEFINE_QSA_SPLIT_LOCAL_LOADER(QsaSelectSplitLocalF32G16T512K512D8Loader, float, float,  false, 16u, 512u, 512u);
-QS_DEFINE_QSA_SPLIT_LOCAL_LOADER(QsaSelectSplitLocalF16G16T512K512D8Loader, half,  qs_f16, true,  16u, 512u, 512u);
+QS_DEFINE_QSA_SPLIT_LOCAL_LOADER(QsaSelectSplitLocalF32G16T512K512D8Loader, float, float,  false, 16u, 512u, 512u, false);
+QS_DEFINE_QSA_SPLIT_LOCAL_LOADER(QsaSelectSplitLocalF16G16T512K512D8Loader, half,  qs_f16, true,  16u, 512u, 512u, false);
+QS_DEFINE_QSA_SPLIT_LOCAL_LOADER(QsaSelectSplitLocalF32RequestsLoader,      float, float,  false, 16u, 512u, 512u, true);
 
-QS_DEFINE_QSA_SPLIT_MERGE_LOADER(QsaSelectSplitMergeF32G16T1024K512D8Loader, float, float,  false, 16u, 1024u, 512u);
-QS_DEFINE_QSA_SPLIT_MERGE_LOADER(QsaSelectSplitMergeF16G16T1024K512D8Loader, half,  qs_f16, true,  16u, 1024u, 512u);
+QS_DEFINE_QSA_SPLIT_MERGE_LOADER(QsaSelectSplitMergeF32G16T1024K512D8Loader, float, float,  false, 16u, 1024u, 512u, false);
+QS_DEFINE_QSA_SPLIT_MERGE_LOADER(QsaSelectSplitMergeF16G16T1024K512D8Loader, half,  qs_f16, true,  16u, 1024u, 512u, false);
+QS_DEFINE_QSA_SPLIT_MERGE_LOADER(QsaSelectSplitMergeF32RequestsLoader,       float, float,  false, 16u, 1024u, 512u, true);
 
 #undef QS_DEFINE_QSA_SPLIT_LOCAL_LOADER
 #undef QS_DEFINE_QSA_SPLIT_MERGE_LOADER
@@ -471,22 +483,43 @@ struct QsaSelectSplitLocalCore {
 
         const uint g = QS_BLOCK_IDX_X();
         const uint row = QS_BLOCK_IDX_Y();
-        if (g >= G || row >= p.qs__op_seq_len) return;
+        ::tnx_requests::Request req;
+        if constexpr (Loader::request_table) {
+            req = ::tnx_requests::load_request(b.qs__op_requests, QS_BLOCK_IDX_Z());
+            if (g >= G || row >= req.rows) return;
+        } else {
+            if (g >= G || row >= p.qs__op_seq_len) return;
+        }
         const uint sg = QS_HW_WARP_ID();
         const uint lane = QS_HW_LANE_ID();
         const uint tid = sg * 32u + lane;
 
-        const uint nb = p.qs__op_nb;
-        const int q_pos = p.qs__op_q_offset + int(row);
-        const int ratio_v = int(p.qs__op_ratio);
-        const int vbi = (q_pos + 1 > 0) ? metal::min((q_pos + 1) / ratio_v, int(nb)) : 0;
-        const uint vb = (vbi > 0) ? uint(vbi) : 0u;
+        const uint line = QS_BLOCK_IDX_Z();
+        uint nb;
+        uint vb;
+        if constexpr (Loader::request_table) {
+            nb = p.qs__op_nb_max;
+            vb = req.pos / uint(p.qs__op_ratio) + b.qs__op_extra_blocks[line];
+        } else {
+            nb = p.qs__op_nb;
+            const int q_pos = p.qs__op_q_offset + int(row);
+            const int ratio_v = int(p.qs__op_ratio);
+            const int vbi = (q_pos + 1 > 0) ? metal::min((q_pos + 1) / ratio_v, int(nb)) : 0;
+            vb = (vbi > 0) ? uint(vbi) : 0u;
+        }
         const uint lo = uint((ulong(g) * ulong(vb)) / ulong(G));
         const uint hi = uint((ulong(g + 1u) * ulong(vb)) / ulong(G));
         const uint nsl = hi - lo;
 
-        const device ElemT* sc = Loader::row_ptr(b, row, nb);
-        device int* outp = Store::slice_ptr(b, row, g, G, KTOP);
+        const device ElemT* sc;
+        device int* outp;
+        if constexpr (Loader::request_table) {
+            sc = Loader::row_ptr(b, line * p.qs__op_w_max + row, nb);
+            outp = Store::slice_ptr(b, req.row0 + row, g, G, KTOP);
+        } else {
+            sc = Loader::row_ptr(b, row, nb);
+            outp = Store::slice_ptr(b, row, g, G, KTOP);
+        }
 
         if (nsl <= KTOP) {
             for (uint i = tid; i < KTOP; i += TGN) {
@@ -850,15 +883,29 @@ struct QsaSelectSplitMergeCore {
         threadgroup uint* sh_flat = reinterpret_cast<threadgroup uint*>(smem + hist_bytes<Binding>() + sgs_bytes<Binding>());
 
         const uint row = QS_BLOCK_IDX_Y();
-        if (row >= p.qs__op_seq_len) return;
+        ::tnx_requests::Request req;
+        if constexpr (Loader::request_table) {
+            req = ::tnx_requests::load_request(b.qs__op_requests, QS_BLOCK_IDX_Z());
+            if (row >= req.rows) return;
+        } else {
+            if (row >= p.qs__op_seq_len) return;
+        }
         const uint sg = QS_HW_WARP_ID();
         const uint lane = QS_HW_LANE_ID();
         const uint tid = sg * 32u + lane;
 
-        const uint nb = p.qs__op_nb;
-        const device ElemT* sc = Loader::scores_row_ptr(b, row, nb);
-        const device int* loc = Loader::local_ids_row_ptr(b, row, NC);
-        device int* outp = Store::row_ptr(b, row, KTOP);
+        const device ElemT* sc;
+        const device int* loc;
+        device int* outp;
+        if constexpr (Loader::request_table) {
+            sc = Loader::scores_row_ptr(b, QS_BLOCK_IDX_Z() * p.qs__op_w_max + row, p.qs__op_nb_max);
+            loc = Loader::local_ids_row_ptr(b, req.row0 + row, NC);
+            outp = Store::row_ptr(b, req.row0 + row, KTOP);
+        } else {
+            sc = Loader::scores_row_ptr(b, row, p.qs__op_nb);
+            loc = Loader::local_ids_row_ptr(b, row, NC);
+            outp = Store::row_ptr(b, row, KTOP);
+        }
 
         using OrdT = metal::conditional_t<IS_HALF, ushort, uint>;
         using Ord4 = metal::vec<OrdT, 4>;
