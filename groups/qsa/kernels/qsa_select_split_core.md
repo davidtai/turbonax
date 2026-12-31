@@ -49,7 +49,7 @@ flowchart LR
 - Grids: `(16, most rows of a request, requests)` and `(1, most rows of a request, requests)`. The threadgroups are those of one request.
 - `scores` is `[requests, w_max, nb_max]`, `local_ids` is `[m_tot, 8192]` and `ids` is `[m_tot, 512]`: row `r` of a request uses row `row0 + r` of both id buffers.
 - A request with `pos` tokens and `extra_blocks` new blocks takes part with its first `pos / 4 + extra_blocks` columns, as in a decode step of one request.
-- Zig dispatch: `encodeSelectRequestsWithPsos` in `groups/qsa/src/many_requests.zig`, with the buffer barrier between the stages. `selectRequestsSplit` asks `shouldUseSplitSelect` with the most rows and the most blocks of a request, so the longest request switches the whole group. The [packed select](qsa_select_packed_core.md#many-requests) gives the same ids for all other groups.
+- Zig dispatch: `encodeSelectRequestsWithPsos` in `groups/qsa/src/many_requests.zig`, with the buffer barrier between the stages. `selectRequestsSplit` switches a whole group: at most 4 requests with at most 16 rows together, and at least 65,536 blocks (256K tokens) in the longest one. Larger groups already keep the GPU busy with one threadgroup per row. The [packed select](qsa_select_packed_core.md#many-requests) gives the same ids for all other groups.
 - **Main model only**, as the [score](qsa_score_decode_core.md#many-requests) that it reads.
 
 ## Exactness

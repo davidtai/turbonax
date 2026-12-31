@@ -39,6 +39,10 @@ const Shape = struct {
     max_rows: u32 = 8,
     /// Every request has `max_rows` rows, and no key or query is NaN.
     even: bool = false,
+    /// The first request has only `nb_min` blocks and the second one only one row, whatever the seed.
+    uneven: bool = false,
+    /// The group takes the split select.
+    split: bool = false,
 };
 
 /// One request on the served kernels: its own slices, scores and block ids.
@@ -163,9 +167,9 @@ const ScoreCase = struct {
         var m_tot: u32 = 0;
         var nb_max: u32 = 0;
         for (requests, extra_blocks, 0..) |*r, *extra, i| {
-            const rows = if (i == 0 or s.even) s.max_rows else rand.intRangeAtMost(u32, 1, s.max_rows);
+            const rows = if (i == 0 or s.even) s.max_rows else if (i == 1 and s.uneven) 1 else rand.intRangeAtMost(u32, 1, s.max_rows);
             // The last request has the longest history, so the others leave threadgroups without work.
-            const nb = if (i + 1 == s.n_requests) s.pool_cap else rand.intRangeAtMost(u32, s.nb_min, s.pool_cap);
+            const nb = if (i + 1 == s.n_requests) s.pool_cap else if (i == 0 and s.uneven) s.nb_min else rand.intRangeAtMost(u32, s.nb_min, s.pool_cap);
             const tail: u32 = @intCast((i + 3) % 4);
             // Even requests draft a chain, odd ones a tree.
             var depths: [requests_mod.MAX_ROWS]u32 = undefined;
@@ -352,10 +356,11 @@ test "gpu-qsa-requests-score-parity: score and select of many requests equal sin
         .{ .label = "256 requests", .n_requests = 256, .places = 256, .max_rows = 4 },
         // One threadgroup of the select reads up to 8192 blocks at once and streams more.
         .{ .label = "8 requests, 8000 to 10000 blocks", .n_requests = 8, .places = 9, .nb_min = 8000, .pool_cap = 10_000 },
-        // From 16384 blocks on the select splits its rows, those of the short requests too.
         .{ .label = "24 requests, 512 to 17000 blocks", .n_requests = 24, .places = 25, .pool_cap = 17_000 },
+        // The split takes the rows of the short requests too.
+        .{ .label = "4 requests, 512 to 65536 blocks", .n_requests = 4, .places = 5, .pool_cap = 65_536, .max_rows = 4, .uneven = true, .split = true },
         // A slice of the split has up to 16384 blocks here; it streams more than 8192.
-        .{ .label = "2 requests at 1M tokens", .n_requests = 2, .places = 2, .nb_min = 8190, .pool_cap = 262_144 - MAX_EXTRA, .max_rows = 4 },
+        .{ .label = "2 requests at 1M tokens", .n_requests = 2, .places = 2, .nb_min = 8190, .pool_cap = 262_144 - MAX_EXTRA, .max_rows = 4, .split = true },
     };
     for (shapes, 0..) |s, i| {
         const pool_bytes = s.places * (@as(usize, s.pool_cap) + 8) * IDX * 2;
@@ -367,6 +372,7 @@ test "gpu-qsa-requests-score-parity: score and select of many requests equal sin
             try arena.reset();
             var case = try ScoreCase.init(gpa, &ctx, &arena, s, 0x5C0 + i * 16 + round);
             defer case.deinit(gpa);
+            try std.testing.expectEqual(s.split, case.spec.local_ids != null);
             const diff = try case.run(&ctx, psos);
             errdefer std.debug.print("{s}, round {d}: differing scores {d}, ids {d}\n", .{ s.label, round, diff[0], diff[1] });
             try std.testing.expectEqual(SAME, diff);
@@ -389,8 +395,9 @@ test "gpu-qsa-requests-score-parity: broken score and select kernels are caught"
     var case = try ScoreCase.init(gpa, &ctx, &arena, .{ .label = "mutants", .n_requests = 24, .places = 30 }, 0xBAD);
     defer case.deinit(gpa);
     try std.testing.expectEqual(SAME, try case.run(&ctx, good));
-    var long = try ScoreCase.init(gpa, &ctx, &arena, .{ .label = "mutants of the split", .n_requests = 12, .places = 13, .pool_cap = 17_000 }, 0xBAD);
+    var long = try ScoreCase.init(gpa, &ctx, &arena, .{ .label = "mutants of the split", .n_requests = 4, .places = 5, .pool_cap = 65_536, .max_rows = 4, .uneven = true }, 0xBAD);
     defer long.deinit(gpa);
+    try std.testing.expect(long.spec.local_ids != null);
     try std.testing.expectEqual(SAME, try long.run(&ctx, good));
 
     const Kernel = enum { score, select, select_local, select_merge };

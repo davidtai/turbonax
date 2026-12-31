@@ -334,16 +334,49 @@ const SCORE_TG = verify_score_decode.TG_THREADS;
 /// Columns of `ScoreSelectRequestsSpec.local_ids`.
 pub const SELECT_LOCAL_IDS: u32 = graphs.SELECT_SPLIT_G * graphs.SELECT_SPLIT_TOPK;
 
+/// The groups for which the split select won on an M5 Ultra: 4 requests with 4 rows each and 65,536 blocks (256K tokens)
+/// took 0.79 times the time of one threadgroup per row. With 16 requests of 16,384 blocks or of mixed lengths, 64 rows
+/// already keep the GPU busy, and the split was 4 and 5 % slower. Groups between the two are not measured.
+pub const SPLIT_MAX_REQUESTS: usize = 4;
+pub const SPLIT_MAX_STEP_ROWS: u32 = 16;
+pub const SPLIT_MIN_BLOCKS: u32 = 65_536;
+
 /// Whether the select of these requests splits each row over several threadgroups; it then needs `local_ids`. The
 /// longest request decides for all of them. The ids are the same either way.
 pub fn selectRequestsSplit(requests: []const Request, extra_blocks: []const u32) bool {
     var rows: u32 = 0;
+    var step_rows: u32 = 0;
     var blocks: u32 = 0;
     for (requests, extra_blocks) |r, extra| {
         rows = @max(rows, r.rows);
+        step_rows +|= r.rows;
         blocks = @max(blocks, r.pos / RATIO +| extra);
     }
-    return score_select.shouldUseSplitSelect(.float32, rows, blocks, SELECT_TOPK);
+    return requests.len <= SPLIT_MAX_REQUESTS and step_rows <= SPLIT_MAX_STEP_ROWS and blocks >= SPLIT_MIN_BLOCKS and
+        score_select.shouldUseSplitSelect(.float32, rows, blocks, SELECT_TOPK);
+}
+
+test "qsa/many_requests: only a small group with a long request splits the select" {
+    const Group = struct { n: usize, rows: u32, blocks: u32, extra: u32 = 0, split: bool };
+    for ([_]Group{
+        .{ .n = 4, .rows = 4, .blocks = SPLIT_MIN_BLOCKS, .split = true },
+        .{ .n = 2, .rows = 1, .blocks = 262_143, .split = true },
+        .{ .n = 4, .rows = 4, .blocks = SPLIT_MIN_BLOCKS - 1, .split = false },
+        .{ .n = 4, .rows = 4, .blocks = SPLIT_MIN_BLOCKS - 1, .extra = 1, .split = true },
+        .{ .n = 5, .rows = 1, .blocks = SPLIT_MIN_BLOCKS, .split = false },
+        .{ .n = 3, .rows = 6, .blocks = SPLIT_MIN_BLOCKS, .split = false },
+        .{ .n = 16, .rows = 4, .blocks = 16_384, .split = false },
+    }) |g| {
+        var requests: [16]Request = undefined;
+        for (&requests, 0..) |*r, i| {
+            const at: u32 = @intCast(i);
+            r.* = .{ .place = at, .row0 = at * g.rows, .rows = g.rows, .pos = 512 * RATIO };
+        }
+        requests[g.n - 1].pos = g.blocks * RATIO;
+        var extra_blocks: [16]u32 = @splat(0);
+        extra_blocks[g.n - 1] = g.extra;
+        try std.testing.expectEqual(g.split, selectRequestsSplit(requests[0..g.n], extra_blocks[0..g.n]));
+    }
 }
 
 pub const ScoreSelectRequestsSpec = struct {
@@ -731,9 +764,9 @@ test "qsa/many_requests: score and select refuse requests and tensors that do no
     // The longest request, with its new blocks, switches the group to the split select, which needs its scratch.
     try std.testing.expect(!d.split);
     var long = Case.facts();
-    long.set(.idx_pool, prep.makeFakeFacts(&.{ P, 17_000, IDX_DIM }, .bfloat16, 20));
-    long.set(.scores, prep.makeFakeFacts(&.{ P, 8, 17_000 }, .float32, 21));
-    const requests = [_]Request{ ok[0], .{ .place = 1, .row0 = 1, .rows = 8, .pos = (score_select.SELECT_SPLIT_MIN_NB - 2) * 4 } };
+    long.set(.idx_pool, prep.makeFakeFacts(&.{ P, 66_000, IDX_DIM }, .bfloat16, 20));
+    long.set(.scores, prep.makeFakeFacts(&.{ P, 8, 66_000 }, .float32, 21));
+    const requests = [_]Request{ ok[0], .{ .place = 1, .row0 = 1, .rows = 8, .pos = (SPLIT_MIN_BLOCKS - 2) * RATIO } };
     try std.testing.expect(!(try Case.check(long, &requests, &.{ 0, 1 })).split);
     try std.testing.expectError(error.InvalidShape, Case.check(long, &requests, &.{ 0, 2 }));
     long.set(.local_ids, prep.makeFakeFacts(&.{ M, SELECT_LOCAL_IDS }, .int32, 22));
