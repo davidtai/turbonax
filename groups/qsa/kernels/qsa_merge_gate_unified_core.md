@@ -1,6 +1,6 @@
 # `qsa_merge_gate_unified_core.qkh.hpp`
 
-Unified attention merge+gate (`M = 1..8` per launch, sliced for `M = 9..16`) and standalone attention gate epilogue (`M` up to `MAX_PREFILL_ROWS = 65536`, unsliced) cores for Qwen 4, plus shared attention output store hooks (`BF16` and fused `FWHT-256` rotation).
+Unified attention merge+gate (`M = 1..8` per launch, sliced for `M = 9..16`; with `many_requests`, up to 2,048 rows of many requests in one launch) and standalone attention gate epilogue (`M` up to `MAX_PREFILL_ROWS = 65536`, unsliced) cores for Qwen 4, plus shared attention output store hooks (`BF16` and fused `FWHT-256` rotation).
 
 ## Overview
 
