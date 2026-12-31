@@ -196,13 +196,11 @@ pub const L2DispatchPolicy = struct {
 };
 
 /// Max rows served by a single L2 kernel launch for `quant`:
-/// - HINT (`hint8`, `hint4v2`, `hint5v2`, `hint6v2`): `16` (`1..8` on `HcL2UnifiedCore`, `9..16` on `HcL2Unified16Core`).
-/// - oQ4e (`q8g64`): `8` (unchanged; `9..16` keeps 8-row chunking so `M = 11` and `M = 14` preserve `8 + 3/6 pre243`).
+/// - All formats (`hint8`, `hint4v2`, `hint5v2`, `hint6v2`, `q8g64`): `8` (side-by-side 8-row launches for `9..16`).
+/// - Native `9..16` (`HcL2Unified16Core`) is not served, slower than two launches at 16 rows, see #384.
 pub fn l2MaxKernelRows(quant: HcQuant) u32 {
-    return switch (quant) {
-        .hint8, .hint4v2, .hint5v2, .hint6v2 => MAX_M_ROWS,
-        .q8g64 => MAX_KERNEL_M_ROWS,
-    };
+    _ = quant;
+    return MAX_KERNEL_M_ROWS;
 }
 
 /// Single owner for Unified HC L2 dispatch, FC prewarm, and schedule selection.
@@ -1069,7 +1067,7 @@ const L2_ROOTS = [_]fusion.tree.Root{
 const L2_KERNELS = kernelsFrom(L2Row, &L2_TABLE);
 
 pub fn findL2Row(quant: HcQuant, with_inj: bool, m_rows: u32) ?usize {
-    const want_native16 = (quant != .q8g64 and m_rows > MAX_KERNEL_M_ROWS and m_rows <= MAX_M_ROWS);
+    const want_native16 = (m_rows > MAX_KERNEL_M_ROWS and m_rows <= l2MaxKernelRows(quant));
     const want_pre243 = (quant == .q8g64 and l2Q8G64Pre243No(m_rows) != null);
     for (L2_TABLE, 0..) |row, idx| {
         if (row.quant == quant and row.with_inj == with_inj and row.pre243 == want_pre243 and row.native16 == want_native16) {
@@ -1775,39 +1773,42 @@ test "hc_unified L2 contract: validates HINT8 and oQ4e across M=1..16 (128 TGs f
     const s2_v = try op_contract.validate(&HC_L2_UNIFIED_CONTRACT, .metal, &s2_facts, .{ .quant = .q8g64 });
     try std.testing.expectEqual(@as(u32, 4), s2_v.dims.m_rows);
 
-    // Single-owner L2 policy pins across M = 1..16 (HINT8/HINTv2 1..8 -> 128 TG / NSG=8;
-    // 9..16 -> native16 256 TG / NSG=4; q8g64 3/6 -> pre243, all other 1..16 -> single-launch grid.z=M).
+    // Single-owner L2 policy pins across M = 1..16 (all formats serve 1..8 per launch and use
+    // side-by-side 8-row launches for 9..16; `l2Policy` strictly serves 1..l2MaxKernelRows(q)).
     try std.testing.expectError(error.InvalidShape, l2Policy(.hint8, 0));
     try std.testing.expectError(error.InvalidShape, l2Policy(.hint8, 17));
     try std.testing.expectError(error.InvalidShape, l2Policy(.q8g64, 0));
     try std.testing.expectError(error.InvalidShape, l2Policy(.q8g64, 17));
     for ([_]HcQuant{ .hint8, .hint4v2, .hint5v2, .hint6v2 }) |q| {
-        for (1..17) |m_u| {
+        try std.testing.expectEqual(MAX_KERNEL_M_ROWS, l2MaxKernelRows(q));
+        for (1..9) |m_u| {
             const m: u32 = @intCast(m_u);
             const pol = try l2Policy(q, m);
             const row_ni = L2_TABLE[findL2Row(q, false, m).?];
             const row_in = L2_TABLE[findL2Row(q, true, m).?];
             const fc = try buildL2FnConstants(q, m);
             try std.testing.expectEqual(@as(u8, 1), fc.len);
-            if (m <= 8) {
-                try std.testing.expect(!pol.use_native16);
-                try std.testing.expect(!row_ni.native16 and !row_in.native16);
-                try std.testing.expectEqual([3]u32{ 128, 1, 1 }, pol.grid);
-                try std.testing.expectEqual([3]u32{ 256, 1, 1 }, pol.tg);
-            } else {
-                try std.testing.expect(pol.use_native16);
-                try std.testing.expect(row_ni.native16 and row_in.native16);
-                try std.testing.expectEqual([3]u32{ 256, 1, 1 }, pol.grid);
-                try std.testing.expectEqual([3]u32{ 128, 1, 1 }, pol.tg);
-            }
+            try std.testing.expect(!pol.use_native16);
+            try std.testing.expect(!row_ni.native16 and !row_in.native16);
+            try std.testing.expectEqual([3]u32{ 128, 1, 1 }, pol.grid);
+            try std.testing.expectEqual([3]u32{ 256, 1, 1 }, pol.tg);
             try std.testing.expectEqual(@as(u32, 4096), pol.smem_bytes);
+        }
+        for (9..17) |m_u| {
+            const m: u32 = @intCast(m_u);
+            try std.testing.expectError(error.InvalidShape, l2Policy(q, m));
+            try std.testing.expectError(error.InvalidShape, buildL2FnConstants(q, m));
+            const row_ni = L2_TABLE[findL2Row(q, false, m).?];
+            const row_in = L2_TABLE[findL2Row(q, true, m).?];
+            try std.testing.expect(!row_ni.native16 and !row_in.native16);
         }
     }
     // oQ4e `.q8g64` keeps 8-row chunking unchanged for M = 9..16 (`l2Policy` strictly serves 1..8).
+    try std.testing.expectEqual(MAX_KERNEL_M_ROWS, l2MaxKernelRows(.q8g64));
     try std.testing.expectError(error.InvalidShape, l2Policy(.q8g64, 9));
     try std.testing.expectError(error.InvalidShape, buildL2FnConstants(.q8g64, 9));
 
-    // L1 FC builders strictly enforce 1..8 (8-row chunking); HINT L2 FC builders enforce 1..16 (native single-launch).
+    // L1 and L2 FC builders strictly enforce 1..8 (8-row side-by-side launches for 9..16).
     try std.testing.expectError(error.InvalidShape, buildRowsFnConstants(0));
     try std.testing.expectError(error.InvalidShape, buildRowsFnConstants(9));
     _ = try buildRowsFnConstants(1);
@@ -1816,8 +1817,8 @@ test "hc_unified L2 contract: validates HINT8 and oQ4e across M=1..16 (128 TGs f
     try std.testing.expectError(error.InvalidShape, buildL1FnConstants(.q8g64, 9));
     try std.testing.expectError(error.InvalidShape, buildL2FnConstants(.q8g64, 0));
     try std.testing.expectError(error.InvalidShape, buildL2FnConstants(.hint8, 17));
-    _ = try buildL2FnConstants(.hint8, 9);
-    _ = try buildL2FnConstants(.hint8, 16);
+    try std.testing.expectError(error.InvalidShape, buildL2FnConstants(.hint8, 9));
+    try std.testing.expectError(error.InvalidShape, buildL2FnConstants(.hint8, 16));
 }
 
 test "hc_unified TG floor: unified_tgs >= main_tgs across every (pack, stage, M in 1..8) except explicitly listed M5 Ultra weight-hoist wins" {

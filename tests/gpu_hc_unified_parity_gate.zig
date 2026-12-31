@@ -2532,11 +2532,11 @@ test "gpu-hc-unified-parity: native 9..16-row HcL2Unified16Core (NSG=4, 256 TGs)
             _ = try cb.commitAndWait();
 
             // Single-owner schedule + occupancy floor + zero late FC compilations.
-            const pol = try hc.hc_unified.l2Policy(.hint8, m);
+            const max_k = hc.hc_unified.l2MaxKernelRows(.hint8);
+            const last_slice_m: u32 = if (m <= max_k) m else ((m - 1) % hc.hc_unified.MAX_KERNEL_M_ROWS) + 1;
+            const pol = try hc.hc_unified.l2Policy(.hint8, last_slice_m);
             try std.testing.expectEqual(pol.grid, res.grid);
             try std.testing.expectEqual(pol.tg, res.tg);
-            try std.testing.expectEqual([3]u32{ 256, 1, 1 }, res.grid);
-            try std.testing.expectEqual([3]u32{ 128, 1, 1 }, res.tg);
             try std.testing.expect(res.metrics.max_total_threads_per_threadgroup >= h8_m8_occ);
             try std.testing.expectEqual(cached_after_prewarm, ctx.pipelines.map.count());
 
@@ -2583,59 +2583,61 @@ test "gpu-hc-unified-parity: native 9..16-row HcL2Unified16Core (NSG=4, 256 TGs)
             .expect_unchanged_mask = 0b0001, // mixed
         },
     };
-    for ([_]u32{ 9, 16 }) |m| {
-        const mi: i32 = @intCast(m);
-        const m_us: usize = @intCast(m);
-        const bundle = l2BundleFor(.hint8, true, m);
-        const fc = try hc.hc_unified.buildL2FnConstants(.hint8, m);
-        const l2_spec: hc.HcL2UnifiedSpec = .{
-            .quant = .hint8,
-            .down_part = try viewSlice(h8_dp, &.{ mi, HC, R }, .float32),
-            .up_w = h8_up_q,
-            .up_s = h8_up_s,
-            .n4 = try viewSlice(h8_n4, &.{ mi, HC, H }, .bfloat16),
-            .inj_part = try viewSlice(h8_ip, &.{ mi, HC, HC }, .float32),
-            .mixed = try viewSlice(got_mx, &.{ mi, H }, .bfloat16),
-            .inj = try viewSlice(got_ij, &.{ mi, HC }, .bfloat16),
-        };
-        const ctrl_pso = try harness.compileRuntimeMslFc(&ctx, bundle.msl_source.?, bundle.fn_name_z, bundle.math_mode, &fc);
-        for ([_]u16{ SENTINEL_BF16, SENTINEL_BF16_ALT }) |sent_bf| {
-            resetGuardedBf16Val(got_mx, sent_bf);
-            resetGuardedBf16Val(got_ij, sent_bf);
-            var cb = try ctx.beginCommandBuffer(false);
-            defer cb.release();
-            var enc = try cb.beginCompute();
-            _ = try hc.hc_unified.encodeHcL2UnifiedWithPso(&enc, ctrl_pso, l2_spec);
-            enc.end();
-            _ = try cb.commitAndWait();
-            const c = CheckCtx{ .phase = "L2-16-mut-ctrl", .quant = .hint8, .m = m, .with_write = false, .with_inj = true, .output = "ctrl" };
-            try expectBitsEqU16(c, got_mx.hostSlice(u16).?[0 .. m_us * H], ref_mx.hostSlice(u16).?[0 .. m_us * H]);
-            try expectBitsEqU16(c, got_ij.hostSlice(u16).?[0 .. m_us * HC], ref_ij.hostSlice(u16).?[0 .. m_us * HC]);
-            try checkTailAndUnwrittenBf16(c, got_mx, m_us * H, sent_bf);
-            try checkTailAndUnwrittenBf16(c, got_ij, m_us * HC, sent_bf);
-        }
-        for (l2_16_mutants) |mut| {
-            const patched = try applyUniqueMslPatch(allocator, bundle.msl_source.?, mut.name, mut.needle, mut.replacement);
-            defer allocator.free(patched);
-            const mut_pso = try harness.compileRuntimeMslFc(&ctx, patched, bundle.fn_name_z, bundle.math_mode, &fc);
-            resetGuardedBf16Val(got_mx, SENTINEL_BF16);
-            resetGuardedBf16Val(got_ij, SENTINEL_BF16);
-            var cb = try ctx.beginCommandBuffer(false);
-            defer cb.release();
-            var enc = try cb.beginCompute();
-            _ = try hc.hc_unified.encodeHcL2UnifiedWithPso(&enc, mut_pso, l2_spec);
-            enc.end();
-            _ = try cb.commitAndWait();
-            const c = CheckCtx{ .phase = mut.name, .quant = .hint8, .m = m, .with_write = false, .with_inj = true, .output = "guard" };
-            try checkTailAndUnwrittenBf16(c, got_mx, m_us * H, SENTINEL_BF16);
-            try checkTailAndUnwrittenBf16(c, got_ij, m_us * HC, SENTINEL_BF16);
-            const k_mx = countStrictKillsU16(ref_mx.hostSlice(u16).?[0 .. m_us * H], got_mx.hostSlice(u16).?[0 .. m_us * H], SENTINEL_BF16);
-            const k_ij = countStrictKillsU16(ref_ij.hostSlice(u16).?[0 .. m_us * HC], got_ij.hostSlice(u16).?[0 .. m_us * HC], SENTINEL_BF16);
-            const kills = [2]usize{ k_mx, k_ij };
-            for (0..2) |bi| {
-                const bit = @as(u4, 1) << @intCast(bi);
-                if ((mut.expect_killed_mask & bit) != 0 and kills[bi] == 0) return error.MutantSurvived;
-                if ((mut.expect_unchanged_mask & bit) != 0 and kills[bi] != 0) return error.UnexpectedMutantSideEffect;
+    if (hc.hc_unified.l2MaxKernelRows(.hint8) > hc.hc_unified.MAX_KERNEL_M_ROWS) {
+        for ([_]u32{ 9, 16 }) |m| {
+            const mi: i32 = @intCast(m);
+            const m_us: usize = @intCast(m);
+            const bundle = l2BundleFor(.hint8, true, m);
+            const fc = try hc.hc_unified.buildL2FnConstants(.hint8, m);
+            const l2_spec: hc.HcL2UnifiedSpec = .{
+                .quant = .hint8,
+                .down_part = try viewSlice(h8_dp, &.{ mi, HC, R }, .float32),
+                .up_w = h8_up_q,
+                .up_s = h8_up_s,
+                .n4 = try viewSlice(h8_n4, &.{ mi, HC, H }, .bfloat16),
+                .inj_part = try viewSlice(h8_ip, &.{ mi, HC, HC }, .float32),
+                .mixed = try viewSlice(got_mx, &.{ mi, H }, .bfloat16),
+                .inj = try viewSlice(got_ij, &.{ mi, HC }, .bfloat16),
+            };
+            const ctrl_pso = try harness.compileRuntimeMslFc(&ctx, bundle.msl_source.?, bundle.fn_name_z, bundle.math_mode, &fc);
+            for ([_]u16{ SENTINEL_BF16, SENTINEL_BF16_ALT }) |sent_bf| {
+                resetGuardedBf16Val(got_mx, sent_bf);
+                resetGuardedBf16Val(got_ij, sent_bf);
+                var cb = try ctx.beginCommandBuffer(false);
+                defer cb.release();
+                var enc = try cb.beginCompute();
+                _ = try hc.hc_unified.encodeHcL2UnifiedWithPso(&enc, ctrl_pso, l2_spec);
+                enc.end();
+                _ = try cb.commitAndWait();
+                const c = CheckCtx{ .phase = "L2-16-mut-ctrl", .quant = .hint8, .m = m, .with_write = false, .with_inj = true, .output = "ctrl" };
+                try expectBitsEqU16(c, got_mx.hostSlice(u16).?[0 .. m_us * H], ref_mx.hostSlice(u16).?[0 .. m_us * H]);
+                try expectBitsEqU16(c, got_ij.hostSlice(u16).?[0 .. m_us * HC], ref_ij.hostSlice(u16).?[0 .. m_us * HC]);
+                try checkTailAndUnwrittenBf16(c, got_mx, m_us * H, sent_bf);
+                try checkTailAndUnwrittenBf16(c, got_ij, m_us * HC, sent_bf);
+            }
+            for (l2_16_mutants) |mut| {
+                const patched = try applyUniqueMslPatch(allocator, bundle.msl_source.?, mut.name, mut.needle, mut.replacement);
+                defer allocator.free(patched);
+                const mut_pso = try harness.compileRuntimeMslFc(&ctx, patched, bundle.fn_name_z, bundle.math_mode, &fc);
+                resetGuardedBf16Val(got_mx, SENTINEL_BF16);
+                resetGuardedBf16Val(got_ij, SENTINEL_BF16);
+                var cb = try ctx.beginCommandBuffer(false);
+                defer cb.release();
+                var enc = try cb.beginCompute();
+                _ = try hc.hc_unified.encodeHcL2UnifiedWithPso(&enc, mut_pso, l2_spec);
+                enc.end();
+                _ = try cb.commitAndWait();
+                const c = CheckCtx{ .phase = mut.name, .quant = .hint8, .m = m, .with_write = false, .with_inj = true, .output = "guard" };
+                try checkTailAndUnwrittenBf16(c, got_mx, m_us * H, SENTINEL_BF16);
+                try checkTailAndUnwrittenBf16(c, got_ij, m_us * HC, SENTINEL_BF16);
+                const k_mx = countStrictKillsU16(ref_mx.hostSlice(u16).?[0 .. m_us * H], got_mx.hostSlice(u16).?[0 .. m_us * H], SENTINEL_BF16);
+                const k_ij = countStrictKillsU16(ref_ij.hostSlice(u16).?[0 .. m_us * HC], got_ij.hostSlice(u16).?[0 .. m_us * HC], SENTINEL_BF16);
+                const kills = [2]usize{ k_mx, k_ij };
+                for (0..2) |bi| {
+                    const bit = @as(u4, 1) << @intCast(bi);
+                    if ((mut.expect_killed_mask & bit) != 0 and kills[bi] == 0) return error.MutantSurvived;
+                    if ((mut.expect_unchanged_mask & bit) != 0 and kills[bi] != 0) return error.UnexpectedMutantSideEffect;
+                }
             }
         }
     }
