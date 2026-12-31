@@ -801,6 +801,7 @@ fn makePleV2Graph(
         roBuf("norm_query", VT_BF16),
         roBuf("norm_conv", VT_BF16),
         roBuf("conv_w", VT_BF16),
+        roBuf("prev_state", VT_BF16),
     };
     const ops_write = ops_base ++ [_]c.OperandDecl{
         roBuf("prev_out", VT_BF16),
@@ -871,7 +872,7 @@ fn makePleV2Graph(
                     .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
                     .width_ratio = RATIO_1_1,
                     .output_transform = .none,
-                    .operands = &.{scalarU32("seq_len")},
+                    .operands = &.{ scalarU32("seq_len"), scalarU32("has_prev") },
                     .needs_context = c.ContextMask.empty,
                     .load_schedule = .default,
                     .block_m = 1,

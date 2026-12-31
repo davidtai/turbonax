@@ -539,6 +539,7 @@ fn compileV1PleV2(
     ctx: *qs.Context,
     row: table.DispatchRow,
     has_write: bool,
+    has_prev: bool,
     ins: []const qs.Tensor,
     outs: []const qs.Tensor,
 ) !CompiledV1 {
@@ -554,14 +555,26 @@ fn compileV1PleV2(
         .{ .name = "K_SIZE", .value = .{ .int = @intCast(ps.k_size) } },
         .{ .name = "DILATION", .value = .{ .int = @intCast(ps.dilation) } },
     };
+    const v1_name: []const u8 = if (!has_prev)
+        row.base_name
+    else if (has_write)
+        "tnx_ple_gate_norm_conv_add_v2_write_prev"
+    else
+        "tnx_ple_gate_norm_conv_add_v2_prev";
+    const v1_hdr: []const u8 = if (!has_prev)
+        ps.v1_defines
+    else if (has_write)
+        "#define PLE_MODE 5\n#define HAS_WRITE 1\n#define HAS_PREV 1\n"
+    else
+        "#define PLE_MODE 5\n#define HAS_WRITE 0\n#define HAS_PREV 1\n";
     var gen = try qmlx.custom_kernel.generateSource(
         allocator,
         .{
-            .name = row.base_name,
+            .name = v1_name,
             .input_names = if (has_write) &in_names_wr else &in_names_nw,
             .output_names = &out_names,
             .source = v1_ple_src,
-            .header = ps.v1_defines,
+            .header = v1_hdr,
             .atomic_outputs = false,
         },
         ins,
@@ -569,7 +582,7 @@ fn compileV1PleV2(
         &tmpls,
     );
     errdefer gen.deinit(allocator);
-    try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
+    if (!has_prev) try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
     const pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, toQsMathMode(row.math_mode));
     return .{ .gen = gen, .pso = pso };
 }
@@ -1077,7 +1090,7 @@ fn verifyPleFamily(
                     const v1_ins_wr = [_]qs.Tensor{ stream_in, j_out, stream_in, nk, nq, nc, conv_w, po_opt orelse stream_in, pi_opt orelse stream_in };
                     const v1_ins: []const qs.Tensor = if (has_write) &v1_ins_wr else &v1_ins_nw;
                     const v1_outs = [_]qs.Tensor{ out1.view, ns1.view };
-                    var v1 = try compileV1PleV2(allocator, ctx, row, has_write, v1_ins, &v1_outs);
+                    var v1 = try compileV1PleV2(allocator, ctx, row, has_write, false, v1_ins, &v1_outs);
                     defer v1.deinit(allocator);
 
                     const n_blk = (s_len + ple.T_TILE * ple.DILATION - 1) / (ple.T_TILE * ple.DILATION);
@@ -1177,6 +1190,192 @@ fn verifyPleFamily(
                             .c = ctx, .v1p = &v1, .ins = v1_ins, .outs = &v1_outs, .grid = v1_grid, .tg = v1_tg, .pso = pso_v2, .spec = v2_spec,
                         }, Arm.encOld, Arm.encNew, &.{}, .{});
                     }
+                }
+
+                // Continuation-chunk (`prev_state != null`, `has_prev == 1`) 0-ULP parity vs v1 `HAS_PREV=1`,
+                // NaN propagation through `prev_state`, GPU mutant dropping `has_prev`, and 2-chunk invariance.
+                for ([_]u32{ ple.V2_MIN_S, 64, 96, 128 }, 0..) |s_len, pi| {
+                    try arena.reset();
+                    const s_i: i32 = @intCast(s_len);
+                    const prev_st = try arena.allocTensor(&.{ 1, @intCast(ple.STATE_LEN), @intCast(ple.SUPPORTED_K) }, .bfloat16);
+                    const j_out = try arena.allocTensor(&.{ 1, s_i, @intCast(ple.JOINED_COLS) }, .bfloat16);
+                    const stream_in = try arena.allocTensor(&.{ 1, s_i, @intCast(ple.SUPPORTED_K) }, .bfloat16);
+                    const nk = try arena.allocTensor(&.{@intCast(ple.SUPPORTED_K)}, .bfloat16);
+                    const nq = try arena.allocTensor(&.{@intCast(ple.SUPPORTED_K)}, .bfloat16);
+                    const nc = try arena.allocTensor(&.{@intCast(ple.SUPPORTED_K)}, .bfloat16);
+                    const conv_w = try arena.allocTensor(&.{ @intCast(ple.SUPPORTED_K), @intCast(ple.K_SIZE) }, .bfloat16);
+                    const po_opt: ?qs.Tensor = if (has_write) try arena.allocTensor(&.{ 1, s_i, @intCast(ple.SUPPORTED_HIDDEN) }, .bfloat16) else null;
+                    const pi_opt: ?qs.Tensor = if (has_write) try arena.allocTensor(&.{ 1, s_i, @intCast(ple.SUPPORTED_HC) }, .bfloat16) else null;
+                    const out1 = try allocGuardedTensor(arena, &.{ 1, s_i, @intCast(ple.SUPPORTED_K) }, .bfloat16, false);
+                    const ns1 = try allocGuardedTensor(arena, &.{ 1, @intCast(ple.STATE_LEN), @intCast(ple.SUPPORTED_K) }, .bfloat16, false);
+                    const out2 = try allocGuardedTensor(arena, &.{ 1, s_i, @intCast(ple.SUPPORTED_K) }, .bfloat16, true);
+                    const ns2 = try allocGuardedTensor(arena, &.{ 1, @intCast(ple.STATE_LEN), @intCast(ple.SUPPORTED_K) }, .bfloat16, true);
+
+                    fillBf16(prev_st.hostSlice(u16).?, 0xB100 + pi, 0.9);
+                    fillBf16(j_out.hostSlice(u16).?, 0xB200 + pi, 0.8);
+                    fillBf16(stream_in.hostSlice(u16).?, 0xB300 + pi, 0.8);
+                    fillBf16(nk.hostSlice(u16).?, 0xB400 + pi, 1.1);
+                    fillBf16(nq.hostSlice(u16).?, 0xB500 + pi, 1.1);
+                    fillBf16(nc.hostSlice(u16).?, 0xB600 + pi, 1.1);
+                    fillBf16(conv_w.hostSlice(u16).?, 0xB700 + pi, 0.5);
+                    if (po_opt) |po| fillBf16(po.hostSlice(u16).?, 0xB800 + pi, 0.7);
+                    if (pi_opt) |pij| fillBf16(pij.hostSlice(u16).?, 0xB900 + pi, 0.6);
+                    // Inject quiet NaN in `prev_state` at S=64 to prove NaN propagates through `prev_state` taps.
+                    if (s_len == 64) prev_st.hostSlice(u16).?[0] = 0x7FC0;
+
+                    const v1_ins_nw = [_]qs.Tensor{ prev_st, j_out, stream_in, nk, nq, nc, conv_w };
+                    const v1_ins_wr = [_]qs.Tensor{ prev_st, j_out, stream_in, nk, nq, nc, conv_w, po_opt orelse stream_in, pi_opt orelse stream_in };
+                    const v1_ins: []const qs.Tensor = if (has_write) &v1_ins_wr else &v1_ins_nw;
+                    const v1_outs = [_]qs.Tensor{ out1.view, ns1.view };
+                    var v1p = try compileV1PleV2(allocator, ctx, row, has_write, true, v1_ins, &v1_outs);
+                    defer v1p.deinit(allocator);
+
+                    const n_blk = (s_len + ple.T_TILE * ple.DILATION - 1) / (ple.T_TILE * ple.DILATION);
+                    const v1_grid: [3]u32 = .{ ple.SUPPORTED_HC * ple.TG_THREADS, ple.DILATION * n_blk, 1 };
+                    const v1_tg: [3]u32 = .{ ple.TG_THREADS, 1, 1 };
+                    const v2_spec = ple.PleGateNormConvAddV2Spec{
+                        .j_out = j_out,
+                        .stream_in = stream_in,
+                        .norm_key = nk,
+                        .norm_query = nq,
+                        .norm_conv = nc,
+                        .conv_w = conv_w,
+                        .prev_state = prev_st,
+                        .prev_out = po_opt,
+                        .prev_inj = pi_opt,
+                        .out = out2.view,
+                        .new_state = ns2.view,
+                    };
+
+                    try dispatchV1Custom(ctx, &v1p, v1_ins, &v1_outs, v1_grid, v1_tg);
+                    _ = try dispatchPleV2(ctx, pso_v2, v2_spec);
+
+                    const outs = [_]harness.OutputPair{
+                        .{ .name = "out", .v1 = out1, .v2 = out2 },
+                        .{ .name = "new_state", .v1 = ns1, .v2 = ns2 },
+                    };
+                    try harness.verifyAllOutputsExact(&outs, if (has_write) "ple_v2_write_prev" else "ple_v2_prev");
+                    if (s_len == 64) {
+                        const out_bits = out2.view.hostSlice(u16).?[0];
+                        try std.testing.expect((out_bits & 0x7FFF) > 0x7F80);
+                    }
+
+                    if (has_write and s_len == 128) {
+                        const MutCtx = struct { spec: ple.PleGateNormConvAddV2Spec };
+                        const m_dispatch = struct {
+                            fn run(c_ptr: *qs.Context, pso: qs.Pipeline, mc: MutCtx) anyerror!void {
+                                _ = try dispatchPleV2(c_ptr, pso, mc.spec);
+                            }
+                        }.run;
+                        const muts = [_]harness.MutantExpectation{
+                            .{
+                                .patch = .{
+                                    .name = "ple_v2_drop_prev_state",
+                                    .site_class = .bounds,
+                                    .needle = "if (p.qs__op_has_prev != 0u) {",
+                                    .replacement = "if (false) {",
+                                },
+                                .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 64 }},
+                                .unchanged_outputs = &.{1},
+                            },
+                        };
+                        const v2_bundle = ple.pleGateNormConvAddV2Bundle(true);
+                        try harness.runGpuMutantSuite(
+                            MutCtx,
+                            allocator,
+                            ctx,
+                            "PR13-PLE-V2-PREV",
+                            v2_bundle.fn_name_z,
+                            v2_bundle.msl_source.?,
+                            v2_bundle.math_mode,
+                            &outs,
+                            &muts,
+                            MutCtx{ .spec = v2_spec },
+                            m_dispatch,
+                        );
+                    }
+                }
+
+                // 0-ULP monolithic vs 2-chunk invariance across aligned and unaligned cuts.
+                for ([_]struct { s0: u32, s1: u32 }{
+                    .{ .s0 = 128, .s1 = 128 },
+                    .{ .s0 = 100, .s1 = 156 },
+                    .{ .s0 = 64, .s1 = 65 },
+                    .{ .s0 = ple.V2_MIN_S, .s1 = 119 },
+                }, 0..) |cut, ci| {
+                    try arena.reset();
+                    const s_tot = cut.s0 + cut.s1;
+                    const s_tot_i: i32 = @intCast(s_tot);
+
+                    const j_all = try arena.allocTensor(&.{ s_tot_i, @intCast(ple.JOINED_COLS) }, .bfloat16);
+                    const st_all = try arena.allocTensor(&.{ s_tot_i, @intCast(ple.SUPPORTED_K) }, .bfloat16);
+                    const nk = try arena.allocTensor(&.{@intCast(ple.SUPPORTED_K)}, .bfloat16);
+                    const nq = try arena.allocTensor(&.{@intCast(ple.SUPPORTED_K)}, .bfloat16);
+                    const nc = try arena.allocTensor(&.{@intCast(ple.SUPPORTED_K)}, .bfloat16);
+                    const cw = try arena.allocTensor(&.{ @intCast(ple.SUPPORTED_K), @intCast(ple.K_SIZE) }, .bfloat16);
+                    const po_all: ?qs.Tensor = if (has_write) try arena.allocTensor(&.{ s_tot_i, @intCast(ple.SUPPORTED_HIDDEN) }, .bfloat16) else null;
+                    const pi_all: ?qs.Tensor = if (has_write) try arena.allocTensor(&.{ s_tot_i, @intCast(ple.SUPPORTED_HC) }, .bfloat16) else null;
+                    const out_mono = try allocGuardedTensor(arena, &.{ s_tot_i, @intCast(ple.SUPPORTED_K) }, .bfloat16, false);
+                    const ns_mono = try allocGuardedTensor(arena, &.{ 1, @intCast(ple.STATE_LEN), @intCast(ple.SUPPORTED_K) }, .bfloat16, false);
+                    const out_chk = try allocGuardedTensor(arena, &.{ s_tot_i, @intCast(ple.SUPPORTED_K) }, .bfloat16, true);
+                    const ns_mid = try arena.allocTensor(&.{ 1, @intCast(ple.STATE_LEN), @intCast(ple.SUPPORTED_K) }, .bfloat16);
+                    const ns_chk = try allocGuardedTensor(arena, &.{ 1, @intCast(ple.STATE_LEN), @intCast(ple.SUPPORTED_K) }, .bfloat16, true);
+
+                    fillBf16(j_all.hostSlice(u16).?, 0xC100 + ci, 0.8);
+                    fillBf16(st_all.hostSlice(u16).?, 0xC200 + ci, 0.8);
+                    fillBf16(nk.hostSlice(u16).?, 0xC300 + ci, 1.1);
+                    fillBf16(nq.hostSlice(u16).?, 0xC400 + ci, 1.1);
+                    fillBf16(nc.hostSlice(u16).?, 0xC500 + ci, 1.1);
+                    fillBf16(cw.hostSlice(u16).?, 0xC600 + ci, 0.5);
+                    if (po_all) |po| fillBf16(po.hostSlice(u16).?, 0xC700 + ci, 0.7);
+                    if (pi_all) |pij| fillBf16(pij.hostSlice(u16).?, 0xC800 + ci, 0.6);
+
+                    _ = try dispatchPleV2(ctx, pso_v2, .{
+                        .j_out = j_all,
+                        .stream_in = st_all,
+                        .norm_key = nk,
+                        .norm_query = nq,
+                        .norm_conv = nc,
+                        .conv_w = cw,
+                        .prev_state = null,
+                        .prev_out = po_all,
+                        .prev_inj = pi_all,
+                        .out = out_mono.view,
+                        .new_state = ns_mono.view,
+                    });
+
+                    _ = try dispatchPleV2(ctx, pso_v2, .{
+                        .j_out = try j_all.sliceDim0(0, cut.s0),
+                        .stream_in = try st_all.sliceDim0(0, cut.s0),
+                        .norm_key = nk,
+                        .norm_query = nq,
+                        .norm_conv = nc,
+                        .conv_w = cw,
+                        .prev_state = null,
+                        .prev_out = if (po_all) |po| try po.sliceDim0(0, cut.s0) else null,
+                        .prev_inj = if (pi_all) |pij| try pij.sliceDim0(0, cut.s0) else null,
+                        .out = try out_chk.view.sliceDim0(0, cut.s0),
+                        .new_state = ns_mid,
+                    });
+                    _ = try dispatchPleV2(ctx, pso_v2, .{
+                        .j_out = try j_all.sliceDim0(cut.s0, cut.s1),
+                        .stream_in = try st_all.sliceDim0(cut.s0, cut.s1),
+                        .norm_key = nk,
+                        .norm_query = nq,
+                        .norm_conv = nc,
+                        .conv_w = cw,
+                        .prev_state = ns_mid,
+                        .prev_out = if (po_all) |po| try po.sliceDim0(cut.s0, cut.s1) else null,
+                        .prev_inj = if (pi_all) |pij| try pij.sliceDim0(cut.s0, cut.s1) else null,
+                        .out = try out_chk.view.sliceDim0(cut.s0, cut.s1),
+                        .new_state = ns_chk.view,
+                    });
+
+                    const chunk_outs = [_]harness.OutputPair{
+                        .{ .name = "chunk_out", .v1 = out_mono, .v2 = out_chk },
+                        .{ .name = "chunk_new_state", .v1 = ns_mono, .v2 = ns_chk },
+                    };
+                    try harness.verifyAllOutputsExact(&chunk_outs, if (has_write) "ple_v2_write_chunk" else "ple_v2_chunk");
                 }
             },
         }

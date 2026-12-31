@@ -516,31 +516,66 @@ test "hint trunk hc parity: L2 all 6 HINT4/5/6v2 pipelines zero-JHS 0-ULP vs JHS
         }
         try std.testing.expectEqual(compiles_after_prewarm, ctx.dev.runtimeCompileCount());
 
-        // Row invariance: row 0 of M = 16 equals freshly poisoned M = 1 bit-for-bit across mixed AND inj!
-        const mix16_row0 = try a.dupe(u8, b_mix_got.bytes().?[0 .. HIDDEN * 2]);
-        defer a.free(mix16_row0);
-        const inj16_row0 = try a.dupe(u8, b_inj_got.bytes().?[0 .. HC_N * 2]);
-        defer a.free(inj16_row0);
-        @memset(b_mix_got.bytes().?, 0xC3);
-        @memset(b_inj_got.bytes().?, 0xC3);
-        {
+        // Row invariance across ALL rows of native16 M = 9 and M = 16 vs row-by-row M = 1 (mixed AND inj)!
+        const mix_m1_all = try a.alloc(u8, max_m * HIDDEN * 2);
+        defer a.free(mix_m1_all);
+        const inj_m1_all = try a.alloc(u8, max_m * HC_N * 2);
+        defer a.free(inj_m1_all);
+        const t_dp_full = try b_dp.asTensor(&.{ @intCast(max_m), HC_N, N_DOWN }, .float32);
+        const t_ip_full = try b_ip.asTensor(&.{ @intCast(max_m), HC_N, HC_N }, .float32);
+        const t_n4_full = try b_n4.asTensor(&.{ 1, @intCast(max_m), HC_N, HIDDEN }, .bfloat16);
+        for (0..max_m) |row_i| {
+            @memset(b_mix_got.bytes().?, 0xC3);
+            @memset(b_inj_got.bytes().?, 0xC3);
+            var t_dp_r = try qs.Tensor.initContiguous(t_dp_full.mtlBuf(), row_i * HC_N * N_DOWN * 4, @ptrCast(b_dp.bytes().?.ptr + row_i * HC_N * N_DOWN * 4), &.{ 1, HC_N, N_DOWN }, .float32);
+            t_dp_r.owner = t_dp_full.owner;
+            var t_ip_r = try qs.Tensor.initContiguous(t_ip_full.mtlBuf(), row_i * HC_N * HC_N * 4, @ptrCast(b_ip.bytes().?.ptr + row_i * HC_N * HC_N * 4), &.{ 1, HC_N, HC_N }, .float32);
+            t_ip_r.owner = t_ip_full.owner;
+            var t_n4_r = try qs.Tensor.initContiguous(t_n4_full.mtlBuf(), row_i * K_DIM * 2, @ptrCast(b_n4.bytes().?.ptr + row_i * K_DIM * 2), &.{ 1, 1, HC_N, HIDDEN }, .bfloat16);
+            t_n4_r.owner = t_n4_full.owner;
             var cb = try ctx.beginCommandBuffer(true);
+            defer cb.release();
             var enc = try cb.beginCompute();
             _ = try hc.encodeHcL2Unified(ctx.dev, &ctx.pipelines, &enc, .{
                 .quant = quant,
-                .down_part = try b_dp.asTensor(&.{ 1, HC_N, N_DOWN }, .float32),
+                .down_part = t_dp_r,
                 .up_w = try b_up_w.asTensor(&.{ K_DIM, @intCast(w_cols) }, .uint8),
                 .up_ms = try b_up_ms.asTensor(&.{ K_DIM, @intCast(ms_cols) }, .uint8),
                 .up_s = try b_up_s_std.asTensor(&.{ 1, K_DIM }, .float32),
-                .n4 = try b_n4.asTensor(&.{ 1, 1, HC_N, HIDDEN }, .bfloat16),
-                .inj_part = try b_ip.asTensor(&.{ 1, HC_N, HC_N }, .float32),
+                .n4 = t_n4_r,
+                .inj_part = t_ip_r,
                 .mixed = try b_mix_got.asTensor(&.{ 1, 1, HIDDEN }, .bfloat16),
                 .inj = try b_inj_got.asTensor(&.{ 1, 1, HC_N, 1 }, .bfloat16),
             });
             enc.end();
             _ = try cb.commitAndWait();
-            try std.testing.expectEqualSlices(u8, mix16_row0, b_mix_got.bytes().?[0 .. HIDDEN * 2]);
-            try std.testing.expectEqualSlices(u8, inj16_row0, b_inj_got.bytes().?[0 .. HC_N * 2]);
+            @memcpy(mix_m1_all[row_i * HIDDEN * 2 .. (row_i + 1) * HIDDEN * 2], b_mix_got.bytes().?[0 .. HIDDEN * 2]);
+            @memcpy(inj_m1_all[row_i * HC_N * 2 .. (row_i + 1) * HC_N * 2], b_inj_got.bytes().?[0 .. HC_N * 2]);
+        }
+        for ([_]u32{ 9, 16 }) |m_nat| {
+            const m_i: i32 = @intCast(m_nat);
+            const m_u: usize = @intCast(m_nat);
+            @memset(b_mix_got.bytes().?, 0xD4);
+            @memset(b_inj_got.bytes().?, 0xD4);
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            const r_nat = try hc.encodeHcL2Unified(ctx.dev, &ctx.pipelines, &enc, .{
+                .quant = quant,
+                .down_part = try b_dp.asTensor(&.{ m_i, HC_N, N_DOWN }, .float32),
+                .up_w = try b_up_w.asTensor(&.{ K_DIM, @intCast(w_cols) }, .uint8),
+                .up_ms = try b_up_ms.asTensor(&.{ K_DIM, @intCast(ms_cols) }, .uint8),
+                .up_s = try b_up_s_std.asTensor(&.{ 1, K_DIM }, .float32),
+                .n4 = try b_n4.asTensor(&.{ 1, m_i, HC_N, HIDDEN }, .bfloat16),
+                .inj_part = try b_ip.asTensor(&.{ m_i, HC_N, HC_N }, .float32),
+                .mixed = try b_mix_got.asTensor(&.{ 1, m_i, HIDDEN }, .bfloat16),
+                .inj = try b_inj_got.asTensor(&.{ 1, m_i, HC_N, 1 }, .bfloat16),
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+            try std.testing.expectEqual([3]u32{ 256, 1, 1 }, r_nat.grid);
+            try std.testing.expectEqual([3]u32{ 128, 1, 1 }, r_nat.tg);
+            try std.testing.expectEqualSlices(u8, mix_m1_all[0 .. m_u * HIDDEN * 2], b_mix_got.bytes().?[0 .. m_u * HIDDEN * 2]);
+            try std.testing.expectEqualSlices(u8, inj_m1_all[0 .. m_u * HC_N * 2], b_inj_got.bytes().?[0 .. m_u * HC_N * 2]);
         }
         try std.testing.expectEqual(compiles_after_prewarm, ctx.dev.runtimeCompileCount());
     }

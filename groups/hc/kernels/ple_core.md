@@ -14,7 +14,7 @@ Each of the three cores is the only core of its graph. Graph `ple_gate_norm_conv
 ```mermaid
 flowchart LR
   subgraph G["graph ple_gate_norm_conv_add_v2_write_bf16"]
-    inp["j_out, stream_in, norm_key, norm_query, norm_conv, conv_w, prev_out, prev_inj"]
+    inp["j_out, stream_in, norm_key, norm_query, norm_conv, conv_w, prev_state, prev_out, prev_inj"]
     act["in slot<br/>PleV2WriteLoader"]
     core["MapCore<br/>PleGateNormConvAddV2Core"]
     st["store slot<br/>PleV2Store"]
@@ -54,7 +54,7 @@ Shapes from the specs and contracts in `groups/hc/src/ple.zig`. All buffers are 
 | `new_state` | BF16 | `[9, 8192]` or `[1, 9, 8192]` | Conv state for the next call. |
 
 Params: `PleGateNormParams { m_rows }`, `PleDilatedConvAddParams { seq_len }`,
-`PleGateNormConvAddV2Params { seq_len }` (`groups/hc/src/graphs.zig`).
+`PleGateNormConvAddV2Params { seq_len, has_prev }` (`groups/hc/src/graphs.zig`).
 
 ## Parts that can be swapped
 
