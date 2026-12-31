@@ -26,6 +26,7 @@ A step packs the rows of all requests behind each other. The caches lie in pools
 | Function | Result |
 |---|---|
 | `load_request(table, req)` | Line `req` of the table |
+| `line_of_row(table, n, row)` | The request of packed step row `row`, for launches with one threadgroup per row. `n` when the row lies behind all requests; a row between two requests gives the later one, so the caller checks `row0` |
 | `accepted(acc_lens, req, rows)` | Accepted rows, at least 0 and at most `rows` |
 | `path_row(path, r, j)` | Row of accepted token `j`. An entry outside the request gives its first row |
 
@@ -38,4 +39,5 @@ A step packs the rows of all requests behind each other. The caches lie in pools
 ## Verification
 
 - `request_table: a request must fit its limits and own its place` in `groups/common/request_table.zig` (host).
+- `gpu-qsa-requests-attention-parity`: a broken `line_of_row` that gives a row to the request before it.
 - `gpu-qsa-requests-parity`: negative and too large `acc_lens`, `path` entries outside the request, and broken kernels that ignore either.

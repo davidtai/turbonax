@@ -16,6 +16,7 @@ const prep = @import("prep.zig");
 
 const fusion = @import("quickgroup_fusion");
 const graphs = @import("graphs.zig");
+const decode = @import("decode.zig");
 const score_select = @import("score_select.zig");
 const verify_score_decode = @import("verify_score_decode.zig");
 
@@ -619,15 +620,19 @@ fn validatedScoreSelect(spec: ScoreSelectRequestsSpec) DispatchError!op_contract
     });
 }
 
+fn writeRequests(table: Tensor, extra_table: Tensor, requests: []const Request, extra_blocks: []const u32) error{InvalidShape}!void {
+    const extra_words = extra_table.hostSlice(u32) orelse return error.InvalidShape;
+    try request_table.write(table, requests);
+    @memcpy(extra_words[0..extra_blocks.len], extra_blocks);
+}
+
 /// Scores the pooled blocks and the new blocks of every request. Columns of `scores` past the blocks of a request keep
 /// their old values. The caller puts a buffer barrier after the launches of the same encoder that write `q`, `k_raw`,
 /// `idx_pool` or `raw_tail`.
 pub fn encodeScoreRequestsWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: ScoreSelectRequestsSpec) DispatchError!void {
     const v = try validatedScoreSelect(spec);
     const d = v.dims;
-    try request_table.write(spec.table, spec.requests);
-    const extra_words = spec.extra_table.hostSlice(u32) orelse return error.InvalidShape;
-    @memcpy(extra_words[0..spec.extra_blocks.len], spec.extra_blocks);
+    try writeRequests(spec.table, spec.extra_table, spec.requests, spec.extra_blocks);
 
     try fc_pipeline.bindChecked(enc, v.ticket(), SCORE_REQUESTS_BUNDLE, pso, &.none, SCORE_TG);
     try enc.setTensorReadOnly(spec.q, comptime prep.bufSlot(SCORE_ROOT, "q"));
@@ -692,6 +697,269 @@ pub fn encodeSelectRequestsWithPsos(enc: *qs.Encoder, psos: ScoreSelectRequestsP
     const p: graphs.SelectPackedRequestsParams = .{ .w_max = d.w_max, .nb_max = d.nb_max, .ratio = RATIO };
     try enc.setValue(graphs.SelectPackedRequestsParams, &p, comptime prep.paramsSlot(SELECT_ROOT));
     try enc.launchThreadgroups(v.ticket(), .{ 1, d.max_rows, d.n_requests }, .{ SELECT_TG, 1, 1 });
+}
+
+// ── Attention of every row over its request's history and the step's own rows ─
+
+pub const ATTENTION_REQUESTS_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = gen.qsa_decode_parts_requests_bf16_metal_fn,
+    .msl_source = gen.qsa_decode_parts_requests_bf16_metal_msl,
+    .math_mode = gen.qsa_decode_parts_requests_bf16_metal_math_mode,
+};
+const ATTENTION_ROOT = graphs.graph_qsa_decode_parts_requests_bf16.single;
+const ATTENTION_TG = graphs.GQA_SERVED * prep.SIMD_WIDTH;
+const N_SPLITS = graphs.DECODE_NS_65;
+const HQ = HKV * graphs.GQA_SERVED;
+
+pub const AttentionRequestsSpec = struct {
+    /// Each request has 1 to 8 rows and at least `SELECT_TOPK` blocks with its new ones.
+    requests: []const Request,
+    extra_blocks: []const u32,
+    /// As in `ScoreSelectRequestsSpec`; this encoder writes them too.
+    table: Tensor,
+    extra_table: Tensor,
+    /// `[1, 16, m_tot, 256]` bf16 queries, 16-byte aligned.
+    q: Tensor,
+    /// `[1, 2, m_tot, 256]` bf16 K and V of the step, 16-byte aligned.
+    k_new: Tensor,
+    v_new: Tensor,
+    /// `[places, 2, kv_cap, 256]` bf16, 16-byte aligned.
+    k_pool: Tensor,
+    v_pool: Tensor,
+    /// `[m_tot, SELECT_TOPK]` i32 from the select.
+    ids: Tensor,
+    /// `[m_tot]` u32: bit `j` of a row is set when it sees row `j` of its request. A row sees itself, and a row it sees
+    /// has a lower number.
+    ancestors: Tensor,
+    /// `[m_tot, 16, 65, 256]` and `[m_tot, 16, 65, 2]` f32, the parts that `encodeDecodeMergeGate` merges.
+    pacc: Tensor,
+    pml: Tensor,
+    scale: f32,
+};
+
+pub const AttentionRequestsArg = enum(u8) { table, extra_table, q, k_new, v_new, k_pool, v_pool, ids, ancestors, pacc, pml };
+pub const AttentionRequestsMeta = struct { requests: []const Request, extra_blocks: []const u32, scale: f32 };
+pub const AttentionRequestsDims = struct { n_requests: u32, m_tot: u32, kv_cap: u32, place_stride: u32 };
+
+fn validateAttentionRequests(
+    facts: *const op_contract.Facts(AttentionRequestsArg),
+    meta: AttentionRequestsMeta,
+) op_contract.Error!op_contract.Need(AttentionRequestsArg, AttentionRequestsDims) {
+    if (!std.math.isFinite(meta.scale) or meta.scale <= 0.0) return error.InvalidShape;
+    if (meta.extra_blocks.len != meta.requests.len) return error.InvalidShape;
+
+    const table = try dimsOf(facts, .table, 2);
+    const extra_table = try dimsOf(facts, .extra_table, 1);
+    const q = try dimsOf(facts, .q, 4);
+    const k_new = try dimsOf(facts, .k_new, 4);
+    const v_new = try dimsOf(facts, .v_new, 4);
+    const k_pool = try dimsOf(facts, .k_pool, 4);
+    const v_pool = try dimsOf(facts, .v_pool, 4);
+    const ids = try dimsOf(facts, .ids, 2);
+    const ancestors = try dimsOf(facts, .ancestors, 1);
+    const pacc = try dimsOf(facts, .pacc, 4);
+    const pml = try dimsOf(facts, .pml, 4);
+
+    const m_tot = q[2];
+    const kv_cap = k_pool[2];
+    if (!std.mem.eql(u32, &q, &.{ 1, HQ, m_tot, HEAD_DIM })) return error.InvalidShape;
+    if (!std.mem.eql(u32, &k_new, &.{ 1, HKV, m_tot, HEAD_DIM }) or !std.mem.eql(u32, &v_new, &k_new)) return error.InvalidShape;
+    if (k_pool[1] != HKV or k_pool[3] != HEAD_DIM or !std.mem.eql(u32, &v_pool, &k_pool)) return error.InvalidShape;
+    if (!std.mem.eql(u32, &ids, &.{ m_tot, SELECT_TOPK }) or ancestors[0] != m_tot) return error.InvalidShape;
+    if (!std.mem.eql(u32, &pacc, &.{ m_tot, HQ, N_SPLITS, HEAD_DIM })) return error.InvalidShape;
+    if (!std.mem.eql(u32, &pml, &.{ m_tot, HQ, N_SPLITS, 2 })) return error.InvalidShape;
+    const place_stride = std.math.mul(u32, HKV * HEAD_DIM, kv_cap) catch return error.InvalidShape;
+
+    try request_table.check(meta.requests, .{ .m_tot = m_tot, .places = k_pool[0], .cap = kv_cap });
+    const n = meta.requests.len;
+    if (table[0] < n or table[1] != REQUEST_WORDS or extra_table[0] < n) return error.InvalidShape;
+    for (meta.requests, meta.extra_blocks) |r, extra| {
+        // The limits of one request alone.
+        const blocks = std.math.add(u32, r.pos / RATIO, extra) catch return error.InvalidShape;
+        _ = try decode.QsaDecodeTreeSplitPlan.init(r.pos, r.rows, r.rows, blocks, true, SELECT_TOPK, RATIO);
+    }
+    for ([_]AttentionRequestsArg{ .q, .k_new, .v_new, .k_pool, .v_pool, .pacc }) |arg| {
+        if (!op_contract.isByteOffsetAligned(facts.get(arg).?, 16)) return error.InvalidShape;
+    }
+    return .{
+        .dims = .{ .n_requests = @intCast(n), .m_tot = m_tot, .kv_cap = kv_cap, .place_stride = place_stride },
+        .elems = .init(.{
+            .table = try elemsOf(&table),
+            .extra_table = extra_table[0],
+            .q = try elemsOf(&q),
+            .k_new = try elemsOf(&k_new),
+            .v_new = try elemsOf(&v_new),
+            .k_pool = try elemsOf(&k_pool),
+            .v_pool = try elemsOf(&v_pool),
+            .ids = try elemsOf(&ids),
+            .ancestors = ancestors[0],
+            .pacc = try elemsOf(&pacc),
+            .pml = try elemsOf(&pml),
+        }),
+    };
+}
+
+pub const ATTENTION_REQUESTS_CONTRACT: op_contract.OpContract(AttentionRequestsArg, Route, AttentionRequestsMeta, AttentionRequestsDims) = .{
+    .args = .init(.{
+        .table = argSpec(.buffer_ro, 2, .uint32),
+        .extra_table = argSpec(.buffer_ro, 1, .uint32),
+        .q = argSpec(.buffer_ro, 4, .bfloat16),
+        .k_new = argSpec(.buffer_ro, 4, .bfloat16),
+        .v_new = argSpec(.buffer_ro, 4, .bfloat16),
+        .k_pool = argSpec(.buffer_ro, 4, .bfloat16),
+        .v_pool = argSpec(.buffer_ro, 4, .bfloat16),
+        .ids = argSpec(.buffer_ro, 2, .int32),
+        .ancestors = argSpec(.buffer_ro, 1, .uint32),
+        .pacc = argSpec(.buffer_wo, 4, .float32),
+        .pml = argSpec(.buffer_wo, 4, .float32),
+    }),
+    .kernels = .init(.{ .metal = &.{ATTENTION_REQUESTS_BUNDLE.fn_name_z} }),
+    .dims = validateAttentionRequests,
+};
+
+pub fn prewarmAttentionRequests(dev: qs.Device, cache: *qs.PipelineCache) DispatchError!qs.Pipeline {
+    return fc_pipeline.compileStaticFc(dev, cache, ATTENTION_REQUESTS_BUNDLE, &.none);
+}
+
+/// Attends every row to the blocks in `ids`, the unpooled tail of its request and the rows it sees in this step. The
+/// caller puts a buffer barrier before it, when launches of the same encoder write its inputs, and another one before
+/// `encodeDecodeMergeGateWithPso` with `many_requests`, which turns the parts into the output. Parts of rows that belong
+/// to no request keep their old values.
+pub fn encodeAttentionRequestsWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: AttentionRequestsSpec) DispatchError!void {
+    const facts: op_contract.Facts(AttentionRequestsArg) = .init(.{
+        .table = spec.table.facts(),
+        .extra_table = spec.extra_table.facts(),
+        .q = spec.q.facts(),
+        .k_new = spec.k_new.facts(),
+        .v_new = spec.v_new.facts(),
+        .k_pool = spec.k_pool.facts(),
+        .v_pool = spec.v_pool.facts(),
+        .ids = spec.ids.facts(),
+        .ancestors = spec.ancestors.facts(),
+        .pacc = spec.pacc.facts(),
+        .pml = spec.pml.facts(),
+    });
+    const v = try op_contract.validate(&ATTENTION_REQUESTS_CONTRACT, .metal, &facts, .{
+        .requests = spec.requests,
+        .extra_blocks = spec.extra_blocks,
+        .scale = spec.scale,
+    });
+    const d = v.dims;
+    try writeRequests(spec.table, spec.extra_table, spec.requests, spec.extra_blocks);
+
+    try fc_pipeline.bindChecked(enc, v.ticket(), ATTENTION_REQUESTS_BUNDLE, pso, &.none, ATTENTION_TG);
+    try enc.setTensorReadOnly(spec.q, comptime prep.bufSlot(ATTENTION_ROOT, "q"));
+    try enc.setTensorReadOnly(spec.k_pool, comptime prep.bufSlot(ATTENTION_ROOT, "k"));
+    try enc.setTensorReadOnly(spec.v_pool, comptime prep.bufSlot(ATTENTION_ROOT, "v"));
+    try enc.setTensorReadOnly(spec.k_new, comptime prep.bufSlot(ATTENTION_ROOT, "nk"));
+    try enc.setTensorReadOnly(spec.v_new, comptime prep.bufSlot(ATTENTION_ROOT, "nv"));
+    try enc.setTensorReadOnly(spec.ids, comptime prep.bufSlot(ATTENTION_ROOT, "blocks"));
+    try enc.setTensorReadOnly(spec.ancestors, comptime prep.bufSlot(ATTENTION_ROOT, "ancb"));
+    try enc.setTensorReadOnly(spec.table, comptime prep.bufSlot(ATTENTION_ROOT, "requests"));
+    try enc.setTensorReadOnly(spec.extra_table, comptime prep.bufSlot(ATTENTION_ROOT, "extra_blocks"));
+    try enc.setTensor(spec.pacc, comptime prep.bufSlot(ATTENTION_ROOT, "pacc"));
+    try enc.setTensor(spec.pml, comptime prep.bufSlot(ATTENTION_ROOT, "pml"));
+    const kv_stride = d.kv_cap * HEAD_DIM;
+    const step_stride = d.m_tot * HEAD_DIM;
+    const p: graphs.DecodePartsRequestsParams = .{
+        .ratio = RATIO,
+        .n_requests = d.n_requests,
+        .kb = SELECT_TOPK,
+        .scale = spec.scale,
+        .ns = N_SPLITS,
+        .m_rows = d.m_tot,
+        .hq = HQ,
+        .bl_s1 = SELECT_TOPK,
+        .bl_s2 = 1,
+        .q_s1 = step_stride,
+        .q_s2 = HEAD_DIM,
+        .q_s3 = 1,
+        .k_s0 = d.place_stride,
+        .k_s1 = kv_stride,
+        .k_s2 = HEAD_DIM,
+        .k_s3 = 1,
+        .v_s0 = d.place_stride,
+        .v_s1 = kv_stride,
+        .v_s2 = HEAD_DIM,
+        .v_s3 = 1,
+        .nk_s1 = step_stride,
+        .nk_s2 = HEAD_DIM,
+        .nk_s3 = 1,
+        .nv_s1 = step_stride,
+        .nv_s2 = HEAD_DIM,
+        .nv_s3 = 1,
+    };
+    try enc.setValue(graphs.DecodePartsRequestsParams, &p, comptime prep.paramsSlot(ATTENTION_ROOT));
+    try enc.launchThreadgroups(v.ticket(), .{ N_SPLITS, HKV, d.m_tot }, .{ ATTENTION_TG, 1, 1 });
+}
+
+test "qsa/many_requests: attention refuses requests and tensors that do not fit" {
+    const M: usize = 9;
+    const P: usize = 4;
+    const CAP: usize = 2100;
+    const Case = struct {
+        fn facts() op_contract.Facts(AttentionRequestsArg) {
+            return .init(.{
+                .table = prep.makeFakeFacts(&.{ P, REQUEST_WORDS }, .uint32, 1),
+                .extra_table = prep.makeFakeFacts(&.{P}, .uint32, 2),
+                .q = prep.makeFakeFacts(&.{ 1, HQ, M, HEAD_DIM }, .bfloat16, 3),
+                .k_new = prep.makeFakeFacts(&.{ 1, HKV, M, HEAD_DIM }, .bfloat16, 4),
+                .v_new = prep.makeFakeFacts(&.{ 1, HKV, M, HEAD_DIM }, .bfloat16, 5),
+                .k_pool = prep.makeFakeFacts(&.{ P, HKV, CAP, HEAD_DIM }, .bfloat16, 6),
+                .v_pool = prep.makeFakeFacts(&.{ P, HKV, CAP, HEAD_DIM }, .bfloat16, 7),
+                .ids = prep.makeFakeFacts(&.{ M, SELECT_TOPK }, .int32, 8),
+                .ancestors = prep.makeFakeFacts(&.{M}, .uint32, 9),
+                .pacc = prep.makeFakeFacts(&.{ M, HQ, N_SPLITS, HEAD_DIM }, .float32, 10),
+                .pml = prep.makeFakeFacts(&.{ M, HQ, N_SPLITS, 2 }, .float32, 11),
+            });
+        }
+        fn check(f: op_contract.Facts(AttentionRequestsArg), requests: []const Request, extra_blocks: []const u32, scale: f32) op_contract.Error!AttentionRequestsDims {
+            const v = try op_contract.validate(&ATTENTION_REQUESTS_CONTRACT, .metal, &f, .{ .requests = requests, .extra_blocks = extra_blocks, .scale = scale });
+            return v.dims;
+        }
+    };
+    const ok = [_]Request{
+        .{ .place = 3, .row0 = 0, .rows = 1, .pos = 512 * 4 },
+        .{ .place = 1, .row0 = 1, .rows = 8, .pos = 522 * 4 + 3 },
+    };
+    const d = try Case.check(Case.facts(), &ok, &.{ 0, 2 }, 0.0625);
+    try std.testing.expectEqual(@as(u32, 2 * CAP * HEAD_DIM), d.place_stride);
+
+    const Bad = struct { rows: u32 = 1, pos: u32, extra: u32 = 0 };
+    for ([_]Bad{
+        .{ .pos = 511 * 4 }, // fewer blocks than the select returns
+        .{ .pos = 520 * 4, .extra = 1 }, // one row completes no block
+        .{ .rows = 9, .pos = 520 * 4 }, // more rows than one request alone may have
+        .{ .rows = 8, .pos = 2093 }, // past the place
+    }) |bad| {
+        try std.testing.expectError(error.InvalidShape, Case.check(Case.facts(), &.{.{ .place = 0, .row0 = 0, .rows = bad.rows, .pos = bad.pos }}, &.{bad.extra}, 0.0625));
+    }
+    try std.testing.expectError(error.InvalidShape, Case.check(Case.facts(), &ok, &.{0}, 0.0625));
+    try std.testing.expectError(error.InvalidShape, Case.check(Case.facts(), &ok, &.{ 0, 2 }, std.math.nan(f32)));
+
+    const Shape = struct { arg: AttentionRequestsArg, shape: []const usize, dtype: qs.DType };
+    for ([_]Shape{
+        .{ .arg = .table, .shape = &.{ 1, REQUEST_WORDS }, .dtype = .uint32 },
+        .{ .arg = .extra_table, .shape = &.{1}, .dtype = .uint32 },
+        .{ .arg = .k_new, .shape = &.{ 1, HKV, M + 1, HEAD_DIM }, .dtype = .bfloat16 },
+        .{ .arg = .v_new, .shape = &.{ 1, HKV, M + 1, HEAD_DIM }, .dtype = .bfloat16 },
+        .{ .arg = .v_pool, .shape = &.{ P, HKV, CAP - 1, HEAD_DIM }, .dtype = .bfloat16 },
+        .{ .arg = .ids, .shape = &.{ M, SELECT_TOPK - 1 }, .dtype = .int32 },
+        .{ .arg = .ancestors, .shape = &.{M - 1}, .dtype = .uint32 },
+        .{ .arg = .pacc, .shape = &.{ M, HQ, N_SPLITS - 1, HEAD_DIM }, .dtype = .float32 },
+        .{ .arg = .pml, .shape = &.{ M - 1, HQ, N_SPLITS, 2 }, .dtype = .float32 },
+    }) |bad| {
+        var f = Case.facts();
+        f.set(bad.arg, prep.makeFakeFacts(bad.shape, bad.dtype, 20));
+        try std.testing.expectError(error.InvalidShape, Case.check(f, &ok, &.{ 0, 2 }, 0.0625));
+    }
+    for ([_]AttentionRequestsArg{ .q, .k_new, .v_new, .k_pool, .v_pool, .pacc }) |arg| {
+        var f = Case.facts();
+        var shifted = f.get(arg).?;
+        shifted.byte_offset = 8;
+        f.set(arg, shifted);
+        try std.testing.expectError(error.InvalidShape, Case.check(f, &ok, &.{ 0, 2 }, 0.0625));
+    }
 }
 
 test "qsa/many_requests: score and select refuse requests and tensors that do not fit" {

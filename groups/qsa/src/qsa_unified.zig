@@ -18,6 +18,7 @@ const qs = @import("quicksilver");
 const fusion = @import("quickgroup_fusion");
 const gen = @import("turbonax_fusion_generated");
 const fc_pipeline = @import("fc_pipeline");
+const request_table = @import("request_table");
 const ug = @import("unified_graphs.zig");
 const prep = @import("prep.zig");
 
@@ -40,6 +41,7 @@ pub const STANDALONE_Q_STRIDE: u32 = ug.STANDALONE_Q_STRIDE;
 pub const JOINED_Q_STRIDE: u32 = ug.JOINED_Q_STRIDE;
 pub const MAX_VERIFY_ROWS: u32 = ug.MAX_VERIFY_ROWS;
 pub const MAX_SLICED_PROMPT_M: u32 = 16;
+pub const MAX_REQUESTS_M: u32 = request_table.MAX_REQUESTS * MAX_VERIFY_ROWS;
 pub const DENSE_SDPA_TWO_PASS_KEYS: u32 = ug.DENSE_SDPA_TWO_PASS_KEYS;
 pub const DENSE_SDPA_MAX_KEYS: u32 = ug.DENSE_SDPA_MAX_KEYS;
 pub const DENSE_SDPA_P1_BLOCKS: u32 = ug.DENSE_SDPA_P1_BLOCKS;
@@ -190,6 +192,8 @@ pub const DecodeMergeGateSpec = struct {
     epilogue: OutEpilogueKind,
     gate_mode: GateMode,
     slot_layout: PartialSlotLayout = .row_major_m_hq,
+    /// The rows are those of many requests (`many_requests.zig`): up to `MAX_REQUESTS_M`, in one launch.
+    many_requests: bool = false,
 };
 
 pub const DecodeMergeGateArg = enum(u8) { pacc, pml, gate_in, out, x_rot };
@@ -197,6 +201,7 @@ pub const DecodeMergeGateMeta = struct {
     epilogue: OutEpilogueKind,
     gate_mode: GateMode,
     slot_layout: PartialSlotLayout,
+    many_requests: bool = false,
 };
 pub const DecodeMergeGateDims = struct {
     m_rows: u32,
@@ -216,7 +221,7 @@ fn validateDecodeMergeGateDims(
     const gf = facts.get(.gate_in) orelse return error.InvalidShape;
 
     const m_rows = try op_contract.checkedPosDimU32(gf.shape[0]);
-    if (m_rows == 0 or m_rows > MAX_SLICED_PROMPT_M) return error.InvalidShape;
+    if (m_rows == 0 or m_rows > @as(u32, if (meta.many_requests) MAX_REQUESTS_M else MAX_SLICED_PROMPT_M)) return error.InvalidShape;
     const q_stride = try op_contract.checkedPosDimU32(gf.shape[1]);
     try validateGateStride(meta.gate_mode, q_stride);
     if (!op_contract.isByteOffsetAligned(gf, 8) or
@@ -356,6 +361,7 @@ pub fn encodeDecodeMergeGateWithPso(
         .epilogue = spec.epilogue,
         .gate_mode = spec.gate_mode,
         .slot_layout = spec.slot_layout,
+        .many_requests = spec.many_requests,
     });
     const d = v.dims;
     const epi_idx: usize = @intFromEnum(d.epilogue);
@@ -366,7 +372,8 @@ pub fn encodeDecodeMergeGateWithPso(
     var slice_specs: [MAX_MG_SLICES]DecodeMergeGateSpec = undefined;
     var slice_ms: [MAX_MG_SLICES]u32 = undefined;
     var n_slices: usize = 0;
-    if (d.m_rows > MAX_VERIFY_ROWS) {
+    const one_launch = spec.many_requests or d.m_rows <= MAX_VERIFY_ROWS;
+    if (!one_launch) {
         var m0: u32 = 0;
         while (m0 < d.m_rows) : (n_slices += 1) {
             const slice_m: u32 = @min(MAX_VERIFY_ROWS, d.m_rows - m0);
@@ -394,7 +401,7 @@ pub fn encodeDecodeMergeGateWithPso(
 
     const grid = [3]u32{ HQ, d.m_rows, 1 };
     const tg = [3]u32{ MERGE_GATE_TG_THREADS, 1, 1 };
-    if (d.m_rows <= MAX_VERIFY_ROWS) {
+    if (one_launch) {
         const p: ug.DecodeMergeGateParams = .{ .m_rows = d.m_rows };
         switch (epi_idx) {
             0 => try bindMergeGateVariant(0, enc, spec, &p),
@@ -443,6 +450,7 @@ pub fn encodeDecodeMergeGate(
         .epilogue = spec.epilogue,
         .gate_mode = spec.gate_mode,
         .slot_layout = spec.slot_layout,
+        .many_requests = spec.many_requests,
     });
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
     const d = v.dims;
@@ -2276,6 +2284,23 @@ test "qsa_unified: 14 served graphs registry, 2 dropped FC modes, and MergeGate 
         .gate_mode = .pre_sigmoid_bf16,
         .slot_layout = .row_major_m_hq,
     }));
+    // The rows of many requests have their own limit.
+    for ([_]usize{ 17, MAX_REQUESTS_M, MAX_REQUESTS_M + 1 }) |m| {
+        const f: op_contract.Facts(DecodeMergeGateArg) = .init(.{
+            .pacc = prep.makeFakeFacts(&.{ m, HQ, 65, HEAD_DIM }, .float32, 1),
+            .pml = prep.makeFakeFacts(&.{ m, HQ, 65, 2 }, .float32, 2),
+            .gate_in = prep.makeFakeFacts(&.{ m, OUT_DIM }, .bfloat16, 3),
+            .out = prep.makeFakeFacts(&.{ m, OUT_DIM }, .bfloat16, 4),
+            .x_rot = null,
+        });
+        const got = op_contract.validate(&DECODE_MERGE_GATE_CONTRACT, .metal, &f, .{
+            .epilogue = .bf16,
+            .gate_mode = .pre_sigmoid_bf16,
+            .slot_layout = .row_major_m_hq,
+            .many_requests = true,
+        });
+        if (m > MAX_REQUESTS_M) try std.testing.expectError(error.InvalidShape, got) else _ = try got;
+    }
     try std.testing.expectError(error.InvalidShape, encodeDecodeMergeGate(dummy_dev, &dummy_cache, &dummy_enc, .{
         .pacc = makeDummyTensorOff(&.{ 17, HQ, 65, HEAD_DIM }, .float32, 1, 0),
         .pml = makeDummyTensorOff(&.{ 17, HQ, 65, 2 }, .float32, 2, 0),
