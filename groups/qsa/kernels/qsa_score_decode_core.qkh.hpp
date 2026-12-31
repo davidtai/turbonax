@@ -275,20 +275,23 @@ struct QsaScoreDecodeCore {
 
             static_assert(RATIO == 4, "QsaScoreDecodeCore extra path requires RATIO == 4");
             int n_htail;
-            int abs_blk0;
             uint table_row0 = 0u;
             if constexpr (Loader::request_table) {
                 n_htail = int(req.pos % uint(RATIO));
-                abs_blk0 = int(nb_hist) * RATIO;
                 table_row0 = req.row0 * p.qs__op_max_extra;
                 tail_buf += size_t(req.place) * size_t(p.qs__op_tail_cap) * 128ul;
                 kraw_buf += size_t(req.row0) * 128ul;
             } else {
                 (void)p.qs__op_ratio;
                 n_htail = int(p.qs__op_n_htail);
-                abs_blk0 = int(p.qs__op_abs_blk0);
             }
             const uint rope_dims = p.qs__op_rope_dims;
+            int abs_blk0;
+            if constexpr (Loader::request_table) {
+                abs_blk0 = int(nb_hist) * RATIO;
+            } else {
+                abs_blk0 = int(p.qs__op_abs_blk0);
+            }
             const float rope_theta = as_type<float>(p.qs__op_rope_theta_bits);
             const float eps = as_type<float>(p.qs__op_eps_bits);
             const size_t h_stride = size_t(head_rows) * 128u;
