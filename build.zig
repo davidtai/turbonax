@@ -487,6 +487,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
             .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
+            .{ .name = "request_table", .module = request_table_mod },
         },
     });
     const gemm_gather_mod = b.addModule("turbonax_gemm_gather", .{
@@ -2931,6 +2932,42 @@ pub fn build(b: *std.Build) void {
     const run_gdn_lazy_verify_paired = b.addRunArtifact(gdn_lazy_verify_paired_test);
     run_gdn_lazy_verify_paired.has_side_effects = true;
     gpu_gdn_lazy_verify_gate_step.dependOn(&run_gdn_lazy_verify_paired.step);
+
+    // Pooled / Packed-Ragged Multi-Request DFlash2 PR 1 (Draft Forward + Selector) Parity, Mutant & PairedGate
+    const dflash2_pool_parity_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_dflash2_pool_parity_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_dflash2", .module = dflash2_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "microbench_core", .module = mb_core_mod },
+        },
+    });
+    const dflash2_pool_parity_test = addStrictTest(b, .{
+        .name = "turbonax-dflash2-pool-parity",
+        .root_module = dflash2_pool_parity_mod,
+        .filters = &.{"gpu-dflash2-pool-parity:"},
+    });
+    const dflash2_pool_paired_test = addStrictTest(b, .{
+        .name = "turbonax-dflash2-pool-paired",
+        .root_module = dflash2_pool_parity_mod,
+        .filters = &.{"gpu-dflash2-pool-paired:"},
+    });
+    const gpu_dflash2_pool_compile_step = b.step("gpu-dflash2-pool-compile", "Compile pooled multi-request DFlash2 PR 1 parity gate and PairedGate");
+    gpu_dflash2_pool_compile_step.dependOn(&b.addInstallArtifact(dflash2_pool_parity_test, .{}).step);
+    gpu_dflash2_pool_compile_step.dependOn(&b.addInstallArtifact(dflash2_pool_paired_test, .{}).step);
+
+    const gpu_dflash2_pool_parity_step = b.step("gpu-dflash2-pool-parity", "Run pooled multi-request DFlash2 PR 1 0-ULP parity, NaN-isolation, and mutant gate");
+    const run_dflash2_pool_parity = b.addRunArtifact(dflash2_pool_parity_test);
+    run_dflash2_pool_parity.has_side_effects = true;
+    gpu_dflash2_pool_parity_step.dependOn(&run_dflash2_pool_parity.step);
+
+    const gpu_dflash2_pool_gate_step = b.step("gpu-dflash2-pool-gate", "Run one process of the DFlash2 PR 1 PairedGate, case TNX_PAIRED_CASE (verdict needs paired.py)");
+    const run_dflash2_pool_paired = b.addRunArtifact(dflash2_pool_paired_test);
+    run_dflash2_pool_paired.has_side_effects = true;
+    gpu_dflash2_pool_gate_step.dependOn(&run_dflash2_pool_paired.step);
 
     // Qwen4 Staging-Retirement Ports GPU Parity, Oracle & Core-Math Mutant Gate (8 functions + generic DET5)
     const staging_ports_gate_mod = b.createModule(.{

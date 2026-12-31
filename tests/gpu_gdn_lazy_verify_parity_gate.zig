@@ -546,6 +546,7 @@ test "gpu-gdn-lazy-verify-parity: TL4, TL8 & B=256 0-ULP vs N solo runs (holes, 
             .cur_conv_in = cur_ci_rot,
             .x_rot = x_rot,
             .requests = &requests,
+            .verify_shape = .linear,
         });
         const expected_rt_1a: []const u32 = @ptrCast(&requests);
         try std.testing.expectEqualSlices(u32, expected_rt_1a, rt_t.hostSlice(u32).?[0..expected_rt_1a.len]);
@@ -577,6 +578,7 @@ test "gpu-gdn-lazy-verify-parity: TL4, TL8 & B=256 0-ULP vs N solo runs (holes, 
             .xq = xq,
             .xs = xs,
             .requests = &requests,
+            .verify_shape = .linear,
         });
         try std.testing.expectEqualSlices(u32, expected_rt_1a, rt_t.hostSlice(u32).?[0..expected_rt_1a.len]);
         enc.end();
@@ -762,6 +764,7 @@ test "gpu-gdn-lazy-verify-parity: TL4, TL8 & B=256 0-ULP vs N solo runs (holes, 
             .cur_conv_in = cur_ci,
             .x_rot = x_rot,
             .requests = &requests,
+            .verify_shape = .linear,
             .z_off = 0,
         });
         _ = try gdn.encodeLazyVerifyPoolQuantFc(ctx.dev, &ctx.pipelines, &enc, .{
@@ -791,6 +794,7 @@ test "gpu-gdn-lazy-verify-parity: TL4, TL8 & B=256 0-ULP vs N solo runs (holes, 
             .xq = xq,
             .xs = xs,
             .requests = &requests,
+            .verify_shape = .linear,
             .z_off = 0,
         });
         enc.end();
@@ -945,6 +949,7 @@ test "gpu-gdn-lazy-verify-parity: TL4, TL8 & B=256 0-ULP vs N solo runs (holes, 
             .xq = xq,
             .xs = xs,
             .requests = &requests,
+            .verify_shape = .linear,
             .linear_prev_path = true,
         });
         enc.end();
@@ -1107,6 +1112,7 @@ test "gpu-gdn-lazy-verify-parity: multi-round lazy-commit chain (Round 0 -> 1 ->
             .cur_conv_in = ci_b,
             .x_rot = r0_xrot,
             .requests = &r0_reqs,
+            .verify_shape = .linear,
         });
         enc.end();
         _ = try cb.commitAndWait();
@@ -1157,6 +1163,7 @@ test "gpu-gdn-lazy-verify-parity: multi-round lazy-commit chain (Round 0 -> 1 ->
             .xq = r1_xq,
             .xs = r1_xs,
             .requests = &r1_reqs,
+            .verify_shape = .linear,
         });
         _ = try gdn.encodeDecodeReplayPool(ctx.dev, &ctx.pipelines, &enc, .{
             .state_in = st_io,
@@ -1646,6 +1653,7 @@ test "gpu-gdn-lazy-verify-parity: neighbor invariance & NaN isolation across Rot
             .cur_conv_in = cur_ci,
             .x_rot = xrot_clean,
             .requests = &requests,
+            .verify_shape = .linear,
         });
         _ = try gdn.encodeLazyVerifyPoolQuant(ctx.dev, &ctx.pipelines, &enc, .{
             .qkv = qkvz,
@@ -1674,6 +1682,7 @@ test "gpu-gdn-lazy-verify-parity: neighbor invariance & NaN isolation across Rot
             .xq = xq_clean,
             .xs = xs_clean,
             .requests = &requests,
+            .verify_shape = .linear,
         });
         enc.end();
         _ = try cb.commitAndWait();
@@ -1712,6 +1721,7 @@ test "gpu-gdn-lazy-verify-parity: neighbor invariance & NaN isolation across Rot
             .cur_conv_in = cur_ci,
             .x_rot = xrot_nan,
             .requests = &requests,
+            .verify_shape = .linear,
         });
         _ = try gdn.encodeLazyVerifyPoolQuant(ctx.dev, &ctx.pipelines, &enc, .{
             .qkv = qkvz,
@@ -1740,6 +1750,7 @@ test "gpu-gdn-lazy-verify-parity: neighbor invariance & NaN isolation across Rot
             .xq = xq_nan,
             .xs = xs_nan,
             .requests = &requests,
+            .verify_shape = .linear,
         });
         enc.end();
         _ = try cb.commitAndWait();
@@ -1855,6 +1866,7 @@ test "gpu-gdn-lazy-verify-parity: live GPU kernel-source mutants caught (RED pro
             .xq = xq_good,
             .xs = xs_good,
             .requests = &requests,
+            .verify_shape = .linear,
         });
         enc.end();
         _ = try cb.commitAndWait();
@@ -1930,6 +1942,7 @@ test "gpu-gdn-lazy-verify-parity: live GPU kernel-source mutants caught (RED pro
         });
         const mv = try qs.op_contract.validate(&gdn.lazy_verify_dispatch.LAZY_VERIFY_POOL_QUANT_CONTRACT, .metal, &facts, .{
             .requests = &requests,
+            .verify_shape = .linear,
         });
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
@@ -2262,6 +2275,7 @@ const LazyV1SpeedArm = struct {
                 .xq = a.xq,
                 .xs = a.xs,
                 .requests = a.requests,
+                .verify_shape = .linear,
                 .linear_prev_path = true,
             });
         }

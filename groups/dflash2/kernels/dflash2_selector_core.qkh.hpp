@@ -12,6 +12,7 @@
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 #include <metal_stdlib>
 #include <metal_simdgroup>
+#include "common/request_table.qkh.hpp"
 
 // Optional Metal 4.0 function constants for `Dflash2SampledSelectCore` (specialized via
 // `fc_pipeline`, with `is_function_constant_defined` fallback to `Params` for unspecialized warm-up).
@@ -28,6 +29,17 @@ namespace qs_hooks {
 struct Dflash2EdgesProbsLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool kBatched = false;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_unary[(size_t)ctx.row_idx * 16u + (size_t)ctx.col_idx];
+    }
+};
+
+struct Dflash2EdgesProbsBatchLoader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool kBatched = true;
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
         return ctx.qs__op_unary[(size_t)ctx.row_idx * 16u + (size_t)ctx.col_idx];
@@ -130,21 +142,33 @@ struct Dflash2EdgesProbsCore {
     ) {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         using namespace metal;
+        typedef typename Binding::in_t InLoader;
         constexpr int RANK = 256;
         const int K = int(p.qs__op_k_sel);
         const bool true_mass = (p.qs__op_true_mass != 0u);
         const uint vocab_size = p.qs__op_vocab_size;
         const int lane = int(QS_HW_LANE_ID());
         const int i = int(QS_BLOCK_IDX_X());
-        const int t = int(QS_BLOCK_IDX_Y());
+        const int t_local = int(QS_BLOCK_IDX_Y());
         if (i >= K) return;
 
+        int t = t_local;
+        uint bi = 0u;
+        if constexpr (InLoader::kBatched) {
+            bi = uint(QS_BLOCK_IDX_Z());
+            const tnx_requests::Request req = tnx_requests::load_request(b.qs__op_req_table, bi);
+            if (uint(t_local) >= req.rows) return;
+            t = int(req.row0) + t_local;
+        }
+
         const size_t out_base = (size_t(t) * size_t(K) + size_t(i)) * size_t(K);
-        if (t == 0 && i > 0) {
+        if (t_local == 0 && i > 0) {
             for (int j = lane; j < K; j += 32) b.qs__op_probs[out_base + size_t(j)] = 0.0f;
             return;
         }
-        const int prev_tok = (t == 0) ? b.qs__op_anchor[0] : b.qs__op_cands[(t - 1) * K + i];
+        const int prev_tok = (t_local == 0)
+            ? (InLoader::kBatched ? b.qs__op_anchor[bi] : b.qs__op_anchor[0])
+            : b.qs__op_cands[(t - 1) * K + i];
         const uint prev_row = Dflash2SelectorHelpers::boundCodebookRow(prev_tok, vocab_size);
         const device bfloat* p_row = reinterpret_cast<const device bfloat*>(b.qs__op_pred) + size_t(prev_row) * size_t(RANK);
         const device bfloat* h_row = reinterpret_cast<const device bfloat*>(b.qs__op_hp) + size_t(t) * size_t(RANK);

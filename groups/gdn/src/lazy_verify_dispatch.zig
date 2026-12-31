@@ -187,10 +187,10 @@ pub const LazyVerifyPoolRotDims = struct {
 
 pub const LazyVerifyPoolRotConfig = struct {
     requests: []const req_table.Request,
+    verify_shape: LazyVerifyShape,
     z_off: u32 = graphs.SUPPORTED_Z_OFF,
     eps: f32 = DEFAULT_EPS,
     flags: u32 = 0,
-    verify_shape: LazyVerifyShape = .linear,
 };
 
 pub const LazyVerifyPoolRotSpec = struct {
@@ -227,8 +227,8 @@ pub const LazyVerifyPoolRotSpec = struct {
     /// silently commits the wrong rows. Set only from the single round planner that knows chain
     /// vs tree (DFlash2 tree rounds are NOT linear), never as a default at a call site.
     linear_prev_path: bool = false,
-    /// Linear verify rows only; passing `.tree` is refused fail-closed (`error.InvalidShape`).
-    verify_shape: LazyVerifyShape = .linear,
+    /// Required: linear verify rows only; passing `.tree` is refused fail-closed (`error.InvalidShape`).
+    verify_shape: LazyVerifyShape,
 };
 
 pub const LazyVerifyPoolRotFcKey = struct {
@@ -745,11 +745,11 @@ pub const LazyVerifyPoolQuantDims = struct {
 
 pub const LazyVerifyPoolQuantConfig = struct {
     requests: []const req_table.Request,
+    verify_shape: LazyVerifyShape,
     z_off: u32 = graphs.SUPPORTED_Z_OFF,
     eps: f32 = DEFAULT_EPS,
     scale_floor: f32 = DEFAULT_QUANT_SCALE_FLOOR,
     flags: u32 = 0,
-    verify_shape: LazyVerifyShape = .linear,
 };
 
 pub const LazyVerifyPoolQuantSpec = struct {
@@ -788,8 +788,8 @@ pub const LazyVerifyPoolQuantSpec = struct {
     /// silently commits the wrong rows. Set only from the single round planner that knows chain
     /// vs tree (DFlash2 tree rounds are NOT linear), never as a default at a call site.
     linear_prev_path: bool = false,
-    /// Linear verify rows only; passing `.tree` is refused fail-closed (`error.InvalidShape`).
-    verify_shape: LazyVerifyShape = .linear,
+    /// Required: linear verify rows only; passing `.tree` is refused fail-closed (`error.InvalidShape`).
+    verify_shape: LazyVerifyShape,
 };
 
 pub const LazyVerifyPoolQuantFcKey = struct {
@@ -1148,7 +1148,7 @@ test "lazy_verify_dispatch: bucket selection, contract validation, aliasing & fa
         .{ .place = 0, .row0 = 4, .rows = 2, .pos = 20 },
     };
     const f4 = validRotFacts(4, 2, 6, 4, 4);
-    const v4 = try op_contract.validate(&LAZY_VERIFY_POOL_ROT_CONTRACT, .metal, &f4, .{ .requests = &reqs, .flags = 0 });
+    const v4 = try op_contract.validate(&LAZY_VERIFY_POOL_ROT_CONTRACT, .metal, &f4, .{ .requests = &reqs, .verify_shape = .linear, .flags = 0 });
     try std.testing.expectEqual(LazyVerifyTlBucket.tl4, v4.dims.tl_bucket);
 
     // Exact in-place `state_out == state_in` accepted by OpContract `.in_place_with`
@@ -1156,12 +1156,13 @@ test "lazy_verify_dispatch: bucket selection, contract validation, aliasing & fa
     f_ip.set(.state_out, f4.get(.state_in).?);
     const v_ip = try op_contract.validate(&LAZY_VERIFY_POOL_ROT_CONTRACT, .metal, &f_ip, .{
         .requests = &reqs,
+        .verify_shape = .linear,
         .flags = lazy_graphs.LAZY_VERIFY_FLAG_INPLACE | lazy_graphs.LAZY_VERIFY_FLAG_LINEAR_PREV_PATH,
     });
     try std.testing.expectEqual(lazy_graphs.LAZY_VERIFY_FLAG_INPLACE | lazy_graphs.LAZY_VERIFY_FLAG_LINEAR_PREV_PATH, v_ip.dims.flags);
     try std.testing.expectError(
         error.InvalidShape,
-        op_contract.validate(&LAZY_VERIFY_POOL_ROT_CONTRACT, .metal, &f4, .{ .requests = &reqs, .flags = 4 }),
+        op_contract.validate(&LAZY_VERIFY_POOL_ROT_CONTRACT, .metal, &f4, .{ .requests = &reqs, .verify_shape = .linear, .flags = 4 }),
     );
 
     // Overlapping `cur_pk == prev_pk` refused fail-closed by OpContract aliasing check!
@@ -1169,7 +1170,7 @@ test "lazy_verify_dispatch: bucket selection, contract validation, aliasing & fa
     f_alias.set(.cur_pk, f4.get(.prev_pk).?);
     try std.testing.expectError(
         error.InvalidShape,
-        op_contract.validate(&LAZY_VERIFY_POOL_ROT_CONTRACT, .metal, &f_alias, .{ .requests = &reqs }),
+        op_contract.validate(&LAZY_VERIFY_POOL_ROT_CONTRACT, .metal, &f_alias, .{ .requests = &reqs, .verify_shape = .linear }),
     );
 
     // Request rows exceeding cur_tl bucket (5 > 4)
@@ -1177,7 +1178,7 @@ test "lazy_verify_dispatch: bucket selection, contract validation, aliasing & fa
     const f_one = validRotFacts(4, 1, 6, 4, 4);
     try std.testing.expectError(
         error.InvalidShape,
-        op_contract.validate(&LAZY_VERIFY_POOL_ROT_CONTRACT, .metal, &f_one, .{ .requests = &too_wide }),
+        op_contract.validate(&LAZY_VERIFY_POOL_ROT_CONTRACT, .metal, &f_one, .{ .requests = &too_wide, .verify_shape = .linear }),
     );
     // Duplicate place refused
     const dup = [_]req_table.Request{
@@ -1186,24 +1187,24 @@ test "lazy_verify_dispatch: bucket selection, contract validation, aliasing & fa
     };
     try std.testing.expectError(
         error.InvalidShape,
-        op_contract.validate(&LAZY_VERIFY_POOL_ROT_CONTRACT, .metal, &f4, .{ .requests = &dup }),
+        op_contract.validate(&LAZY_VERIFY_POOL_ROT_CONTRACT, .metal, &f4, .{ .requests = &dup, .verify_shape = .linear }),
     );
     // prev_tl_cap > 16 refused
     const f_bad_prev = validRotFacts(4, 2, 6, 17, 4);
     try std.testing.expectError(
         error.InvalidShape,
-        op_contract.validate(&LAZY_VERIFY_POOL_ROT_CONTRACT, .metal, &f_bad_prev, .{ .requests = &reqs }),
+        op_contract.validate(&LAZY_VERIFY_POOL_ROT_CONTRACT, .metal, &f_bad_prev, .{ .requests = &reqs, .verify_shape = .linear }),
     );
     // cur_tl_cap not in {4, 8} refused
     const f_bad_cur = validRotFacts(4, 2, 6, 4, 6);
     try std.testing.expectError(
         error.InvalidShape,
-        op_contract.validate(&LAZY_VERIFY_POOL_ROT_CONTRACT, .metal, &f_bad_cur, .{ .requests = &reqs }),
+        op_contract.validate(&LAZY_VERIFY_POOL_ROT_CONTRACT, .metal, &f_bad_cur, .{ .requests = &reqs, .verify_shape = .linear }),
     );
     // Non-finite eps refused
     try std.testing.expectError(
         error.InvalidShape,
-        op_contract.validate(&LAZY_VERIFY_POOL_ROT_CONTRACT, .metal, &f4, .{ .requests = &reqs, .eps = std.math.nan(f32) }),
+        op_contract.validate(&LAZY_VERIFY_POOL_ROT_CONTRACT, .metal, &f4, .{ .requests = &reqs, .verify_shape = .linear, .eps = std.math.nan(f32) }),
     );
     // Tree verify refused fail-closed (linear verify rows only)
     try std.testing.expectError(
@@ -1213,6 +1214,6 @@ test "lazy_verify_dispatch: bucket selection, contract validation, aliasing & fa
     // TL8 accepted
     const reqs8 = [_]req_table.Request{.{ .place = 0, .row0 = 0, .rows = 8, .pos = 0 }};
     const f8 = validRotFacts(2, 1, 8, 8, 8);
-    const v8 = try op_contract.validate(&LAZY_VERIFY_POOL_ROT_CONTRACT, .metal, &f8, .{ .requests = &reqs8 });
+    const v8 = try op_contract.validate(&LAZY_VERIFY_POOL_ROT_CONTRACT, .metal, &f8, .{ .requests = &reqs8, .verify_shape = .linear });
     try std.testing.expectEqual(LazyVerifyTlBucket.tl8, v8.dims.tl_bucket);
 }
