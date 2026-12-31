@@ -2218,7 +2218,7 @@ pub fn encodeAttnPrepJoinedDirectKv(
 // =============================================================================
 
 test "qsa_unified: 14 served graphs registry, 2 dropped FC modes, and MergeGate M=1..16 + dropped-form refusals" {
-    try std.testing.expectEqual(@as(usize, 14), ug.GRAPHS.len);
+    try std.testing.expectEqual(@as(usize, 16), ug.GRAPHS.len);
     try std.testing.expectEqual(@as(usize, 2), @typeInfo(OutEpilogueKind).@"enum".field_names.len);
     try std.testing.expectEqual(@as(usize, 3), @typeInfo(GateMode).@"enum".field_names.len);
     try std.testing.expectEqual(@as(usize, 1), @typeInfo(PartialSlotLayout).@"enum".field_names.len);

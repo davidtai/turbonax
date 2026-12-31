@@ -360,6 +360,13 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
     });
 
+    const request_table_mod = b.createModule(.{
+        .root_source_file = b.path("groups/common/request_table.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+    });
+
     const quant_decoder_hooks_mod = b.createModule(.{
         .root_source_file = b.path("groups/quant/src/decoder_hooks.zig"),
         .target = target,
@@ -403,6 +410,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
             .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
             .{ .name = "quant_decoder_hooks", .module = quant_decoder_hooks_mod },
+            .{ .name = "request_table", .module = request_table_mod },
         },
     });
     const gdn_mod = b.addModule("turbonax_gdn", .{
@@ -510,6 +518,7 @@ pub fn build(b: *std.Build) void {
     inline for (.{
         .{ "sign_lut", sign_lut_mod },
         .{ "fc_pipeline", fc_pipeline_mod },
+        .{ "request_table", request_table_mod },
         .{ "dense_rf_rules", dense_rf_rules_mod },
         .{ "hint8_format", hint8_format_mod },
         .{ "quant_decoder_hooks", quant_decoder_hooks_mod },
@@ -2572,6 +2581,40 @@ pub fn build(b: *std.Build) void {
     const run_qsa_decode_tree_parity = b.addRunArtifact(qsa_decode_tree_parity_test);
     run_qsa_decode_tree_parity.has_side_effects = true;
     gpu_qsa_decode_tree_parity_step.dependOn(&run_qsa_decode_tree_parity.step);
+
+    // QSA launches for many requests against single requests on the served kernels
+    const qsa_requests_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_qsa_requests_parity.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+            .{ .name = "microbench_core", .module = mb_core_mod },
+        },
+    });
+    const qsa_requests_parity_test = addStrictTest(b, .{
+        .name = "turbonax-qsa-requests-parity",
+        .root_module = qsa_requests_mod,
+        .filters = &.{"gpu-qsa-requests-parity:"},
+    });
+    const qsa_requests_paired_test = addStrictTest(b, .{
+        .name = "turbonax-qsa-requests-paired",
+        .root_module = qsa_requests_mod,
+        .filters = &.{"gpu-qsa-requests-paired:"},
+    });
+    const gpu_qsa_requests_compile_step = b.step("gpu-qsa-requests-compile", "Compile the QSA many-requests parity test and PairedGate without touching the GPU");
+    gpu_qsa_requests_compile_step.dependOn(&b.addInstallArtifact(qsa_requests_parity_test, .{}).step);
+    gpu_qsa_requests_compile_step.dependOn(&b.addInstallArtifact(qsa_requests_paired_test, .{}).step);
+    const gpu_qsa_requests_parity_step = b.step("gpu-qsa-requests-parity", "Run QSA launches for many requests against single requests, bit for bit");
+    const run_qsa_requests_parity = b.addRunArtifact(qsa_requests_parity_test);
+    run_qsa_requests_parity.has_side_effects = true;
+    gpu_qsa_requests_parity_step.dependOn(&run_qsa_requests_parity.step);
+    const gpu_qsa_requests_gate_step = b.step("gpu-qsa-requests-gate", "Run one process of the QSA many-requests PairedGate, case TNX_PAIRED_CASE (a verdict needs paired.py)");
+    const run_qsa_requests_paired = b.addRunArtifact(qsa_requests_paired_test);
+    run_qsa_requests_paired.has_side_effects = true;
+    gpu_qsa_requests_gate_step.dependOn(&run_qsa_requests_paired.step);
 
     // Unified QSA (Epic qwen4#208 Slice 3b: MergeGate + GateEpi + DenseVerifyCoop + PoolKWithTail + DirectKvPrep) 0-ULP Parity Gate
     const qsa_unified_parity_mod = b.createModule(.{
