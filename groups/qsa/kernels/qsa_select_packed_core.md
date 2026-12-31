@@ -57,7 +57,7 @@ A new policy is a new `SelectPolicyConfig` and loader struct; the core body need
 - A request with `pos` tokens and `extra_blocks` new blocks takes part with its first `pos / 4 + extra_blocks` columns, as in a decode step of one request. Hidden blocks have the score `-inf`.
 - `ratio` is a function constant; `w_max` and `nb_max` are in `SelectPackedRequestsParams`.
 - **Main model only**, as the [score](qsa_score_decode_core.md#many-requests) that it reads.
-- Zig dispatch: `encodeSelectRequestsWithPso` in `groups/qsa/src/many_requests.zig`. It has no split over several threadgroups; for one request, `encodeSelectAuto` splits from 16,384 blocks on.
+- Zig dispatch: `encodeSelectRequestsWithPsos` in `groups/qsa/src/many_requests.zig`. For a few very long requests, it launches the [split over several threadgroups](qsa_select_split_core.md#many-requests) instead.
 
 ## Exactness
 

@@ -940,7 +940,7 @@ pub fn selectSplitMergeSmemBytes() u32 {
     return hist_b + sgs_b + 32;
 }
 
-fn makeSelectSplitLocalLoader(comptime id: []const u8, comptime sym: []const u8, comptime vt: c.ValueType) tree.KernelNode {
+fn makeSelectSplitLoader(comptime id: []const u8, comptime sym: []const u8, comptime vt: c.ValueType, comptime operands: []const c.OperandDecl) tree.KernelNode {
     return tree.KernelNode.init(
         id,
         .{
@@ -952,37 +952,7 @@ fn makeSelectSplitLocalLoader(comptime id: []const u8, comptime sym: []const u8,
             .type_pairs = &.{.{ .in = vt, .out = vt }},
             .width_ratio = RATIO_1_1,
             .output_transform = .none,
-            .operands = &.{bufRo("scores", vt)},
-            .needs_context = COL_CONTEXT,
-            .load_schedule = .default,
-            .block_m = 1,
-            .block_k = IDX_DIM,
-            .cpp_symbol = sym,
-            .cpp_header = "qsa/qsa_select_split_core.qkh.hpp",
-        },
-        makeRef(id),
-        METAL_ONLY_BACKEND,
-        null,
-        null,
-    );
-}
-
-fn makeSelectSplitMergeLoader(comptime id: []const u8, comptime sym: []const u8, comptime vt: c.ValueType) tree.KernelNode {
-    return tree.KernelNode.init(
-        id,
-        .{
-            .role = .source_loader,
-            .in_arity = 0,
-            .out_arity = 1,
-            .granularity = .row_segment,
-            .supported_tiles = &TILES_QSA,
-            .type_pairs = &.{.{ .in = vt, .out = vt }},
-            .width_ratio = RATIO_1_1,
-            .output_transform = .none,
-            .operands = &.{
-                bufRo("scores", vt),
-                bufRo("local_ids", VT_I32),
-            },
+            .operands = operands,
             .needs_context = COL_CONTEXT,
             .load_schedule = .default,
             .block_m = 1,
@@ -998,14 +968,20 @@ fn makeSelectSplitMergeLoader(comptime id: []const u8, comptime sym: []const u8,
 }
 
 pub const node_qsa_select_split_local_f32_g16_t512_k512_d8_loader =
-    makeSelectSplitLocalLoader("qsa_select_split_local_f32_g16_t512_k512_d8_loader", "QsaSelectSplitLocalF32G16T512K512D8Loader", VT_F32);
+    makeSelectSplitLoader("qsa_select_split_local_f32_g16_t512_k512_d8_loader", "QsaSelectSplitLocalF32G16T512K512D8Loader", VT_F32, &.{bufRo("scores", VT_F32)});
 pub const node_qsa_select_split_local_f16_g16_t512_k512_d8_loader =
-    makeSelectSplitLocalLoader("qsa_select_split_local_f16_g16_t512_k512_d8_loader", "QsaSelectSplitLocalF16G16T512K512D8Loader", VT_F16);
+    makeSelectSplitLoader("qsa_select_split_local_f16_g16_t512_k512_d8_loader", "QsaSelectSplitLocalF16G16T512K512D8Loader", VT_F16, &.{bufRo("scores", VT_F16)});
 
 pub const node_qsa_select_split_merge_f32_g16_t1024_k512_d8_loader =
-    makeSelectSplitMergeLoader("qsa_select_split_merge_f32_g16_t1024_k512_d8_loader", "QsaSelectSplitMergeF32G16T1024K512D8Loader", VT_F32);
+    makeSelectSplitLoader("qsa_select_split_merge_f32_g16_t1024_k512_d8_loader", "QsaSelectSplitMergeF32G16T1024K512D8Loader", VT_F32, &.{ bufRo("scores", VT_F32), bufRo("local_ids", VT_I32) });
 pub const node_qsa_select_split_merge_f16_g16_t1024_k512_d8_loader =
-    makeSelectSplitMergeLoader("qsa_select_split_merge_f16_g16_t1024_k512_d8_loader", "QsaSelectSplitMergeF16G16T1024K512D8Loader", VT_F16);
+    makeSelectSplitLoader("qsa_select_split_merge_f16_g16_t1024_k512_d8_loader", "QsaSelectSplitMergeF16G16T1024K512D8Loader", VT_F16, &.{ bufRo("scores", VT_F16), bufRo("local_ids", VT_I32) });
+
+/// The f32 split for many requests in one launch per stage (`many_requests.zig`).
+pub const node_qsa_select_split_local_requests_loader =
+    makeSelectSplitLoader("qsa_select_split_local_requests_loader", "QsaSelectSplitLocalF32RequestsLoader", VT_F32, &.{ bufRo("scores", VT_F32), bufRo("requests", VT_U32), bufRo("extra_blocks", VT_U32) });
+pub const node_qsa_select_split_merge_requests_loader =
+    makeSelectSplitLoader("qsa_select_split_merge_requests_loader", "QsaSelectSplitMergeF32RequestsLoader", VT_F32, &.{ bufRo("scores", VT_F32), bufRo("local_ids", VT_I32), bufRo("requests", VT_U32) });
 
 pub const node_qsa_select_split_local_store: tree.KernelNode = tree.KernelNode.init(
     "qsa_select_split_local_store",
@@ -1057,10 +1033,22 @@ pub const node_qsa_select_split_merge_store: tree.KernelNode = tree.KernelNode.i
     null,
 );
 
+const SELECT_SPLIT_LOCAL_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "seq_len", .spec = .scalar_u32, .required = true },
+    .{ .name = "nb", .spec = .scalar_u32, .required = true },
+    .{ .name = "q_offset", .spec = .scalar_i32, .required = true },
+    .{ .name = "ratio", .spec = .scalar_u32, .required = true },
+};
+const SELECT_SPLIT_MERGE_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "seq_len", .spec = .scalar_u32, .required = true },
+    .{ .name = "nb", .spec = .scalar_u32, .required = true },
+};
+
 fn makeSelectSplitLocalGraph(
     comptime id: []const u8,
     comptime loader: *const tree.KernelNode,
     comptime in_vt: c.ValueType,
+    comptime operands: []const c.OperandDecl,
 ) tree.Graph {
     return .{
         .single = .{
@@ -1075,12 +1063,7 @@ fn makeSelectSplitLocalGraph(
                     .type_pairs = &.{.{ .in = in_vt, .out = VT_I32 }},
                     .width_ratio = RATIO_1_1,
                     .output_transform = .none,
-                    .operands = &.{
-                        .{ .name = "seq_len", .spec = .scalar_u32, .required = true },
-                        .{ .name = "nb", .spec = .scalar_u32, .required = true },
-                        .{ .name = "q_offset", .spec = .scalar_i32, .required = true },
-                        .{ .name = "ratio", .spec = .scalar_u32, .required = true },
-                    },
+                    .operands = operands,
                     .needs_context = c.ContextMask.empty,
                     .load_schedule = .default,
                     .block_m = 1,
@@ -1103,6 +1086,7 @@ fn makeSelectSplitMergeGraph(
     comptime id: []const u8,
     comptime loader: *const tree.KernelNode,
     comptime in_vt: c.ValueType,
+    comptime operands: []const c.OperandDecl,
 ) tree.Graph {
     return .{
         .single = .{
@@ -1117,10 +1101,7 @@ fn makeSelectSplitMergeGraph(
                     .type_pairs = &.{.{ .in = in_vt, .out = VT_I32 }},
                     .width_ratio = RATIO_1_1,
                     .output_transform = .none,
-                    .operands = &.{
-                        .{ .name = "seq_len", .spec = .scalar_u32, .required = true },
-                        .{ .name = "nb", .spec = .scalar_u32, .required = true },
-                    },
+                    .operands = operands,
                     .needs_context = c.ContextMask.empty,
                     .load_schedule = .default,
                     .block_m = 1,
@@ -1140,13 +1121,25 @@ fn makeSelectSplitMergeGraph(
 }
 
 pub const graph_qsa_select_split_local_f32_g16_t512_k512_d8 =
-    makeSelectSplitLocalGraph("qsa_select_split_local_f32_g16_t512_k512_d8", &node_qsa_select_split_local_f32_g16_t512_k512_d8_loader, VT_F32);
+    makeSelectSplitLocalGraph("qsa_select_split_local_f32_g16_t512_k512_d8", &node_qsa_select_split_local_f32_g16_t512_k512_d8_loader, VT_F32, &SELECT_SPLIT_LOCAL_OPERANDS);
 pub const graph_qsa_select_split_local_f16_g16_t512_k512_d8 =
-    makeSelectSplitLocalGraph("qsa_select_split_local_f16_g16_t512_k512_d8", &node_qsa_select_split_local_f16_g16_t512_k512_d8_loader, VT_F16);
+    makeSelectSplitLocalGraph("qsa_select_split_local_f16_g16_t512_k512_d8", &node_qsa_select_split_local_f16_g16_t512_k512_d8_loader, VT_F16, &SELECT_SPLIT_LOCAL_OPERANDS);
 pub const graph_qsa_select_split_merge_f32_g16_t1024_k512_d8 =
-    makeSelectSplitMergeGraph("qsa_select_split_merge_f32_g16_t1024_k512_d8", &node_qsa_select_split_merge_f32_g16_t1024_k512_d8_loader, VT_F32);
+    makeSelectSplitMergeGraph("qsa_select_split_merge_f32_g16_t1024_k512_d8", &node_qsa_select_split_merge_f32_g16_t1024_k512_d8_loader, VT_F32, &SELECT_SPLIT_MERGE_OPERANDS);
 pub const graph_qsa_select_split_merge_f16_g16_t1024_k512_d8 =
-    makeSelectSplitMergeGraph("qsa_select_split_merge_f16_g16_t1024_k512_d8", &node_qsa_select_split_merge_f16_g16_t1024_k512_d8_loader, VT_F16);
+    makeSelectSplitMergeGraph("qsa_select_split_merge_f16_g16_t1024_k512_d8", &node_qsa_select_split_merge_f16_g16_t1024_k512_d8_loader, VT_F16, &SELECT_SPLIT_MERGE_OPERANDS);
+
+pub const graph_qsa_select_split_local_requests_f32 =
+    makeSelectSplitLocalGraph("qsa_select_split_local_requests_f32", &node_qsa_select_split_local_requests_loader, VT_F32, &.{
+        .{ .name = "w_max", .spec = .scalar_u32, .required = true },
+        .{ .name = "nb_max", .spec = .scalar_u32, .required = true },
+        .{ .name = "ratio", .spec = .scalar_u32, .required = true },
+    });
+pub const graph_qsa_select_split_merge_requests_f32 =
+    makeSelectSplitMergeGraph("qsa_select_split_merge_requests_f32", &node_qsa_select_split_merge_requests_loader, VT_F32, &.{
+        .{ .name = "w_max", .spec = .scalar_u32, .required = true },
+        .{ .name = "nb_max", .spec = .scalar_u32, .required = true },
+    });
 
 // ── 5. QsaPrefillNaxI8PairedCore (L258, K21_MODE=11) ─────────────────────────
 
@@ -2535,6 +2528,8 @@ const SERVED_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qsa_score_decode_extra_bf16, .served_base_name = "tnx_qsa_score_decode_extra" },
     .{ .graph = graph_qsa_score_decode_requests_bf16, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_qsa_select_packed_requests_f32, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_select_split_local_requests_f32, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_select_split_merge_requests_f32, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_qsa_small_s_merge_bf16, .served_base_name = "tnx_qsa_small_s_merge" },
     .{ .graph = graph_qsa_tree_dec_solo_multiq_w2_bf16, .served_base_name = "tnx_qsa_tree_dec_solo_multiq" },
     .{ .graph = graph_qsa_tree_dec_solo_multiq_w3_bf16, .served_base_name = "tnx_qsa_tree_dec_solo_multiq" },
@@ -2604,6 +2599,8 @@ pub const ScoreDecodeParams = params.HostParamsType(graph_qsa_score_decode_bf16.
 pub const ScoreDecodeExtraParams = params.HostParamsType(graph_qsa_score_decode_extra_bf16.single);
 pub const ScoreDecodeRequestsParams = params.HostParamsType(graph_qsa_score_decode_requests_bf16.single);
 pub const SelectPackedRequestsParams = params.HostParamsType(graph_qsa_select_packed_requests_f32.single);
+pub const SelectSplitLocalRequestsParams = params.HostParamsType(graph_qsa_select_split_local_requests_f32.single);
+pub const SelectSplitMergeRequestsParams = params.HostParamsType(graph_qsa_select_split_merge_requests_f32.single);
 pub const SmallSMergeParams = params.HostParamsType(graph_qsa_small_s_merge_bf16.single);
 pub const TreeDecSoloMultiqParams = params.HostParamsType(graph_qsa_tree_dec_solo_multiq_w2_bf16.single);
 
@@ -2637,6 +2634,8 @@ comptime {
         .{ .g = graph_qsa_score_decode_extra_bf16, .sz = @sizeOf(ScoreDecodeExtraParams) },
         .{ .g = graph_qsa_score_decode_requests_bf16, .sz = @sizeOf(ScoreDecodeRequestsParams) },
         .{ .g = graph_qsa_select_packed_requests_f32, .sz = @sizeOf(SelectPackedRequestsParams) },
+        .{ .g = graph_qsa_select_split_local_requests_f32, .sz = @sizeOf(SelectSplitLocalRequestsParams) },
+        .{ .g = graph_qsa_select_split_merge_requests_f32, .sz = @sizeOf(SelectSplitMergeRequestsParams) },
         .{ .g = graph_qsa_small_s_merge_bf16, .sz = @sizeOf(SmallSMergeParams) },
         .{ .g = graph_qsa_tree_dec_solo_multiq_w2_bf16, .sz = @sizeOf(TreeDecSoloMultiqParams) },
         .{ .g = graph_qsa_tree_dec_solo_multiq_w3_bf16, .sz = @sizeOf(TreeDecSoloMultiqParams) },
