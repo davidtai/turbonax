@@ -2,6 +2,8 @@
 //! Attention of many requests in one launch per stage, against single requests on the served kernels, bit for bit.
 //!
 //! The reference runs `encodeDecodePartsTree` and `encodeDecodeMergeGate` once per request, on that request's slices.
+//! A request with one row must also equal the plain decode step of one request, which appends first and then reads the
+//! pool through `encodeDecodePartsFc`.
 //!
 //! The speed gate runs against v1's launches for many requests: `QSA_KERNEL` 40 as the plugin served it
 //! (`TNX_QSA_TREE_MULTIQ=2`: the rows of a request share the tokens they read) and its merge, `QSA_KERNEL` 10. The new
@@ -285,6 +287,66 @@ const AttentionCase = struct {
         return diff;
     }
 
+    const PlainSteps = struct { n: usize = 0, with_64_splits: usize = 0, diff: usize = 0 };
+
+    /// Runs every request with one row as a model serves a plain decode step of one request: its K and V go into the
+    /// pool first, then `encodeDecodePartsFc` reads the pool alone, with 64 or 65 splits. Returns the output values that
+    /// differ from the tree form. Without `append` the pool misses the new row.
+    fn plainSteps(self: AttentionCase, ctx: *qs.Context, append: bool) !PlainSteps {
+        var got: PlainSteps = .{};
+        @memset(self.out.hostSlice(u16).?, 0x1234);
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        for (self.spec.requests, self.solos) |r, solo| {
+            if (r.rows != 1) continue;
+            const t = solo.parts;
+            if (append) {
+                const kv_cap: usize = @intCast(t.k.shape[2]);
+                for ([_][2]qs.Tensor{ .{ t.nk, t.k }, .{ t.nv, t.v } }) |pair| {
+                    for (0..HKV) |h| @memcpy(pair[1].hostSlice(u16).?[(h * kv_cap + r.pos) * HD ..][0..HD], pair[0].hostSlice(u16).?[h * HD ..][0..HD]);
+                }
+            }
+            const plan = try qsa.QsaDecodeSplitPlan.init(r.pos + 1, KB, 4);
+            got.n += 1;
+            got.with_64_splits += @intFromBool(plan.n_splits == 64);
+            const splits: i32 = @intCast(plan.n_splits);
+            const pacc = try view(t.pacc, 0, &.{ HQ, splits, HD });
+            const pml = try view(t.pml, 0, &.{ HQ, splits, 2 });
+            _ = try qsa.prewarmDecodePartsFc(ctx.dev, &ctx.pipelines, .{
+                .ratio = plan.ratio,
+                .kb = plan.kb,
+                .bl_s2 = @intCast(t.blocks.strides[2]),
+                .q_s1 = @intCast(t.q.strides[1]),
+                .q_s3 = @intCast(t.q.strides[3]),
+                .k_s2 = @intCast(t.k.strides[2]),
+                .k_s3 = @intCast(t.k.strides[3]),
+                .v_s2 = @intCast(t.v.strides[2]),
+                .v_s3 = @intCast(t.v.strides[3]),
+            });
+            _ = try qsa.encodeDecodePartsFc(ctx.dev, &ctx.pipelines, &enc, .{
+                .q = t.q,
+                .k = t.k,
+                .v = t.v,
+                .blocks = t.blocks,
+                .pacc = pacc,
+                .pml = pml,
+                .scale = SCALE,
+                .plan = plan,
+            });
+            enc.memoryBarrierBuffers();
+            const out = try view(self.out, r.row0 * OUT, &.{ 1, OUT });
+            _ = try qsa.encodeDecodeMergeGate(ctx.dev, &ctx.pipelines, &enc, self.mergeSpec(pacc, pml, solo.merge.gate_in, out, false));
+        }
+        enc.end();
+        _ = try cb.commitAndWait();
+        for (self.spec.requests) |r| {
+            if (r.rows != 1) continue;
+            const at = r.row0 * OUT;
+            for (self.want.hostSlice(u16).?[at..][0..OUT], self.out.hostSlice(u16).?[at..][0..OUT]) |a, b| got.diff += @intFromBool(a != b);
+        }
+        return got;
+    }
+
     fn nanRows(self: AttentionCase, r: Request) usize {
         var n: usize = 0;
         for (r.row0..r.row0 + r.rows) |row| {
@@ -309,6 +371,7 @@ test "gpu-qsa-requests-attention-parity: attention of many requests equals singl
         .{ .label = "1 request, 1 place", .n_requests = 1, .places = 1 },
         .{ .label = "2 requests", .n_requests = 2, .places = 5, .epilogue = .fwht256_rot },
         .{ .label = "17 requests, plain decode", .n_requests = 17, .places = 20, .max_rows = 1, .epilogue = .fwht256_rot },
+        .{ .label = "17 requests, plain decode, 64K tokens", .n_requests = 17, .places = 17, .max_rows = 1, .nb_max = 16_384 },
         .{ .label = "17 requests, up to 8 rows, 64K tokens", .n_requests = 17, .places = 17, .nb_max = 16_384 },
         .{ .label = "64 requests, up to 4 rows", .n_requests = 64, .places = 80, .max_rows = 4, .epilogue = .fwht256_rot },
         .{ .label = "256 requests, up to 2 rows", .n_requests = 256, .places = 256, .max_rows = 2 },
@@ -324,6 +387,14 @@ test "gpu-qsa-requests-attention-parity: attention of many requests equals singl
         if (s.n_requests > 2) {
             // The NaN values reach their own request and no other.
             for (case.spec.requests, 0..) |r, line| try std.testing.expectEqual(line == 1 or line == 2, case.nanRows(r) > 0);
+        }
+        if (s.max_rows == 1) try std.testing.expect((try case.plainSteps(&ctx, false)).diff > 0);
+        const plain = try case.plainSteps(&ctx, true);
+        errdefer std.debug.print("{s}: {d} plain steps, {d} with 64 splits, {d} differing values\n", .{ s.label, plain.n, plain.with_64_splits, plain.diff });
+        try std.testing.expectEqual(@as(usize, 0), plain.diff);
+        if (s.max_rows == 1) {
+            try std.testing.expectEqual(s.n_requests, plain.n);
+            try std.testing.expect(plain.with_64_splits > 0 and plain.with_64_splits < plain.n);
         }
     }
 }

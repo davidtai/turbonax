@@ -723,7 +723,8 @@ pub const AttentionRequestsSpec = struct {
     /// `[1, 2, m_tot, 256]` bf16 K and V of the step, 16-byte aligned.
     k_new: Tensor,
     v_new: Tensor,
-    /// `[places, 2, kv_cap, 256]` bf16, 16-byte aligned.
+    /// `[places, 2, kv_cap, 256]` bf16, 16-byte aligned. A place is a multiple of 512 values, so every place keeps the
+    /// alignment of the pool, and the kernel only looks at the start of the pool before it loads vectors.
     k_pool: Tensor,
     v_pool: Tensor,
     /// `[m_tot, SELECT_TOPK]` i32 from the select.
