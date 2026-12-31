@@ -1120,6 +1120,8 @@ test "qsa-1m: score tiles of 64, 128 and 192 rows match one untiled run at nb=13
             const sc_tile = sc_tile_t.hostSlice(u16).?;
             // +inf: a block that is not visible yet would win every selection.
             @memset(sc_tile, 0x7c00);
+            // Blocks 0..511: a row that a tile does not write keeps a valid but wrong list.
+            for (ids_tile_t.hostSlice(i32).?, 0..) |*id, i| id.* = @intCast(i % 512);
             try run(&ctx, inputs, sc_tile_t, ids_tile_t, nb, causal_off, tile_m);
             try testing.expectEqualSlices(i32, ids_ref, ids_tile_t.hostSlice(i32).?);
             for (0..q_tot) |r| {
