@@ -1064,6 +1064,10 @@ fn validateSelectStripMergeDims(
         try op_contract.checkedPosDimU32(ordf.shape[2]) != in_w) return error.InvalidShape;
     if (try op_contract.checkedPosDimU32(of.shape[1]) != seq_len or
         try op_contract.checkedPosDimU32(of.shape[2]) != SELECT_SPLIT_TOPK) return error.InvalidShape;
+    // Direct-ord merge loads `int4` ids (16 B) and `ushort4` ords (8 B).
+    if (!op_contract.isByteOffsetAligned(idf, 16) or !op_contract.isByteOffsetAligned(ordf, 8)) {
+        return error.InvalidShape;
+    }
     const in_elems = try op_contract.checkedMulU64(seq_len, in_w);
     return .{
         .dims = .{ .seq_len = seq_len },
@@ -1178,6 +1182,14 @@ fn validateSelectStripMergeCarryDims(
         try op_contract.checkedPosDimU32(cidf.shape[2]) != out_w) return error.InvalidShape;
     if (try op_contract.checkedPosDimU32(cordf.shape[1]) != seq_len or
         try op_contract.checkedPosDimU32(cordf.shape[2]) != out_w) return error.InvalidShape;
+    // Direct-ord carry merge loads `int4` ids (16 B) and `ushort4` ords (8 B), and writes carry lists.
+    if (!op_contract.isByteOffsetAligned(idf, 16) or
+        !op_contract.isByteOffsetAligned(ordf, 8) or
+        !op_contract.isByteOffsetAligned(cidf, 16) or
+        !op_contract.isByteOffsetAligned(cordf, 8))
+    {
+        return error.InvalidShape;
+    }
     const in_elems = try op_contract.checkedMulU64(seq_len, in_w);
     const out_elems = try op_contract.checkedMulU64(seq_len, out_w);
     return .{
@@ -1280,6 +1292,137 @@ pub const ScoreSelectStripedSpec = struct {
     kv_pos: u32,
 };
 
+fn isFactsRowContiguous(f: op_contract.ArgFacts) bool {
+    if (f.ndim == 0 or f.ndim > op_contract.MAX_DIMS) return false;
+    var expect: i64 = 1;
+    var d: usize = f.ndim;
+    while (d > 0) {
+        d -= 1;
+        if (f.shape[d] <= 0) return false;
+        if (f.shape[d] > 1 and f.strides[d] != expect) return false;
+        expect *= @as(i64, f.shape[d]);
+    }
+    return true;
+}
+
+fn factsElemCount(f: op_contract.ArgFacts) op_contract.Error!u64 {
+    if (f.ndim == 0 or f.ndim > op_contract.MAX_DIMS) return error.InvalidShape;
+    var n: u64 = 1;
+    for (0..f.ndim) |d| {
+        const dim: u64 = try op_contract.checkedPosDimU32(f.shape[d]);
+        n = try op_contract.checkedMulU64(n, dim);
+    }
+    return n;
+}
+
+fn factsByteRangeOverlap(a: op_contract.ArgFacts, a_bytes: u64, b: op_contract.ArgFacts, b_bytes: u64) bool {
+    if (a.buffer_id == 0 or a.buffer_id != b.buffer_id) return false;
+    const a_end = std.math.add(u64, a.byte_offset, a_bytes) catch return true;
+    const b_end = std.math.add(u64, b.byte_offset, b_bytes) catch return true;
+    return a.byte_offset < b_end and b.byte_offset < a_end;
+}
+
+const StripedPlan = struct {
+    rows: u32,
+    nb_total: u32,
+    total_strips: u32,
+    num_batches: u32,
+};
+
+const ScoreSelectStripedFacts = struct {
+    pool_q: op_contract.ArgFacts,
+    pool_s: op_contract.ArgFacts,
+    scores_strip_buf: op_contract.ArgFacts,
+    strip_ids: op_contract.ArgFacts,
+    strip_ords: op_contract.ArgFacts,
+    carry_ids: ?op_contract.ArgFacts = null,
+    carry_ords: ?op_contract.ArgFacts = null,
+    ids: op_contract.ArgFacts,
+    kv_pos: u32,
+};
+
+fn validateScoreSelectStripedFacts(f: ScoreSelectStripedFacts) op_contract.Error!StripedPlan {
+    // Validate original un-sliced buffers BEFORE creating any strip views.
+    if (f.ids.dtype != .int32) return error.InvalidDType;
+    if (f.pool_q.dtype != .int8) return error.InvalidDType;
+    if (f.pool_s.dtype != .float32) return error.InvalidDType;
+    if (f.scores_strip_buf.dtype != .float16) return error.InvalidDType;
+    if (!isFactsRowContiguous(f.ids) or
+        !isFactsRowContiguous(f.pool_q) or
+        !isFactsRowContiguous(f.pool_s) or
+        !isFactsRowContiguous(f.scores_strip_buf))
+    {
+        return error.InvalidShape;
+    }
+
+    if (f.ids.ndim != 3 or f.ids.shape[0] != 1 or f.ids.shape[2] != SELECT_SPLIT_TOPK) {
+        return error.InvalidShape;
+    }
+    if (f.pool_q.ndim != 3 or f.pool_q.shape[0] != 1 or f.pool_q.shape[2] != graphs.IDX_DIM) {
+        return error.InvalidShape;
+    }
+    if (!op_contract.isByteOffsetAligned(f.pool_q, 16)) return error.InvalidShape;
+    const rows: u32 = try op_contract.checkedPosDimU32(f.ids.shape[1]);
+    const nb_total: u32 = try op_contract.checkedPosDimU32(f.pool_q.shape[1]);
+    if (nb_total > SELECT_STRIP_MAX_NB) return error.InvalidShape;
+    if (f.pool_s.ndim != 1 or try op_contract.checkedPosDimU32(f.pool_s.shape[0]) != nb_total) {
+        return error.InvalidShape;
+    }
+
+    const need_strip_elems = try op_contract.checkedMulU64(rows, @min(nb_total, SELECT_STRIP_WIDTH));
+    const have_strip_elems = try factsElemCount(f.scores_strip_buf);
+    if (have_strip_elems < need_strip_elems) return error.InvalidShape;
+
+    const max_vis_tok: u64 = @as(u64, f.kv_pos) + @as(u64, rows);
+    const max_vis_blks: u32 = @intCast(@min(@as(u64, nb_total), max_vis_tok / graphs.RATIO_SERVED));
+    const max_possible_strips: u32 = prep.ceilDiv(nb_total, SELECT_STRIP_WIDTH);
+    const total_strips: u32 = @min(max_possible_strips, @max(@as(u32, 1), prep.ceilDiv(max_vis_blks, SELECT_STRIP_WIDTH)));
+    const num_batches: u32 = prep.ceilDiv(total_strips, SELECT_STRIP_MAX_SLOTS);
+    if (num_batches > SELECT_STRIP_CARRY_SLOTS) return error.InvalidShape;
+    if (num_batches > 1 and (f.carry_ids == null or f.carry_ords == null)) return error.InvalidShape;
+
+    // Cross-stage alias checks: `scores_strip_buf` must not overlap strip/carry/output scratch.
+    const sc_bytes = try op_contract.checkedMulU64(need_strip_elems, 2);
+    const strip_list_elems = try op_contract.checkedMulU64(rows, SELECT_STRIP_MAX_SLOTS * SELECT_SPLIT_TOPK);
+    const strip_ids_bytes = try op_contract.checkedMulU64(strip_list_elems, 4);
+    const strip_ords_bytes = try op_contract.checkedMulU64(strip_list_elems, 2);
+    const out_ids_bytes = try op_contract.checkedMulU64(try op_contract.checkedMulU64(rows, SELECT_SPLIT_TOPK), 4);
+    if (factsByteRangeOverlap(f.scores_strip_buf, sc_bytes, f.strip_ids, strip_ids_bytes) or
+        factsByteRangeOverlap(f.scores_strip_buf, sc_bytes, f.strip_ords, strip_ords_bytes) or
+        factsByteRangeOverlap(f.scores_strip_buf, sc_bytes, f.ids, out_ids_bytes))
+    {
+        return error.InvalidShape;
+    }
+    if (f.carry_ids) |cid| {
+        const carry_elems = try op_contract.checkedMulU64(rows, SELECT_STRIP_CARRY_SLOTS * SELECT_SPLIT_TOPK);
+        const carry_ids_bytes = try op_contract.checkedMulU64(carry_elems, 4);
+        if (factsByteRangeOverlap(f.scores_strip_buf, sc_bytes, cid, carry_ids_bytes) or
+            factsByteRangeOverlap(f.strip_ids, strip_ids_bytes, cid, carry_ids_bytes) or
+            factsByteRangeOverlap(f.strip_ords, strip_ords_bytes, cid, carry_ids_bytes) or
+            factsByteRangeOverlap(f.ids, out_ids_bytes, cid, carry_ids_bytes))
+        {
+            return error.InvalidShape;
+        }
+    }
+    if (f.carry_ords) |cord| {
+        const carry_elems = try op_contract.checkedMulU64(rows, SELECT_STRIP_CARRY_SLOTS * SELECT_SPLIT_TOPK);
+        const carry_ords_bytes = try op_contract.checkedMulU64(carry_elems, 2);
+        if (factsByteRangeOverlap(f.scores_strip_buf, sc_bytes, cord, carry_ords_bytes) or
+            factsByteRangeOverlap(f.strip_ids, strip_ids_bytes, cord, carry_ords_bytes) or
+            factsByteRangeOverlap(f.strip_ords, strip_ords_bytes, cord, carry_ords_bytes) or
+            factsByteRangeOverlap(f.ids, out_ids_bytes, cord, carry_ords_bytes))
+        {
+            return error.InvalidShape;
+        }
+    }
+    return .{
+        .rows = rows,
+        .nb_total = nb_total,
+        .total_strips = total_strips,
+        .num_batches = num_batches,
+    };
+}
+
 fn sliceStripView(base: qs.Tensor, byte_delta: usize, shape: []const i32, dtype: qs.DType) prep.DispatchError!qs.Tensor {
     const adv = try base.advanceBytes(byte_delta);
     var t = try qs.Tensor.initContiguous(adv.mtlBuf(), adv.byteOffset(), adv.hostPtr(), shape, dtype);
@@ -1296,24 +1439,21 @@ pub fn encodeScoreSelectStriped(
     enc: *qs.Encoder,
     spec: ScoreSelectStripedSpec,
 ) prep.DispatchError!void {
-    if (spec.ids.ndim != 3 or spec.ids.shape[0] != 1 or spec.ids.shape[2] != SELECT_SPLIT_TOPK) {
-        return error.InvalidShape;
-    }
-    if (spec.pool_q.ndim != 3 or spec.pool_q.shape[0] != 1 or spec.pool_q.shape[2] != graphs.IDX_DIM) {
-        return error.InvalidShape;
-    }
-    const rows: u32 = try op_contract.checkedPosDimU32(spec.ids.shape[1]);
-    const nb_total: u32 = try op_contract.checkedPosDimU32(spec.pool_q.shape[1]);
-    if (nb_total > SELECT_STRIP_MAX_NB) return error.InvalidShape;
-
-    const max_vis_tok: u64 = @as(u64, spec.kv_pos) + @as(u64, rows);
-    const max_vis_blks: u32 = @intCast(@min(@as(u64, nb_total), max_vis_tok / graphs.RATIO_SERVED));
-    const max_possible_strips: u32 = prep.ceilDiv(nb_total, SELECT_STRIP_WIDTH);
-    const total_strips: u32 = @min(max_possible_strips, @max(@as(u32, 1), prep.ceilDiv(max_vis_blks, SELECT_STRIP_WIDTH)));
-
-    const num_batches: u32 = prep.ceilDiv(total_strips, SELECT_STRIP_MAX_SLOTS);
-    if (num_batches > SELECT_STRIP_CARRY_SLOTS) return error.InvalidShape;
-    if (num_batches > 1 and (spec.carry_ids == null or spec.carry_ords == null)) return error.InvalidShape;
+    const plan = try validateScoreSelectStripedFacts(.{
+        .pool_q = spec.pool_q.facts(),
+        .pool_s = spec.pool_s.facts(),
+        .scores_strip_buf = spec.scores_strip_buf.facts(),
+        .strip_ids = spec.strip_ids.facts(),
+        .strip_ords = spec.strip_ords.facts(),
+        .carry_ids = if (spec.carry_ids) |t| t.facts() else null,
+        .carry_ords = if (spec.carry_ords) |t| t.facts() else null,
+        .ids = spec.ids.facts(),
+        .kv_pos = spec.kv_pos,
+    });
+    const rows = plan.rows;
+    const nb_total = plan.nb_total;
+    const total_strips = plan.total_strips;
+    const num_batches = plan.num_batches;
 
     var batch: u32 = 0;
     while (batch < num_batches) : (batch += 1) {
@@ -1645,4 +1785,133 @@ test "qsa/score_select: striped score+select+merge contracts, negative causal_of
     });
     _ = try op_contract.validate(&SELECT_STRIP_MERGE_CARRY_CONTRACT, .metal, &f_mc, .{ .active_strips = 16, .in_num_slots = 16, .out_slot = 0, .out_num_slots = 2 });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_STRIP_MERGE_CARRY_CONTRACT, .metal, &f_mc, .{ .active_strips = 16, .in_num_slots = 16, .out_slot = 2, .out_num_slots = 2 }));
+
+    // F1: alignment refusals for int4 (16 B) ids and ushort4 (8 B) ords in both merge contracts.
+    {
+        var bad_sid = prep.makeFakeFacts(&.{ 1, 64, 16 * 512 }, .int32, 1);
+        bad_sid.byte_offset = 4;
+        var bad_sord = prep.makeFakeFacts(&.{ 1, 64, 16 * 512 }, .float16, 2);
+        bad_sord.byte_offset = 2;
+        var bad_cid = prep.makeFakeFacts(&.{ 1, 64, 2 * 512 }, .int32, 3);
+        bad_cid.byte_offset = 8;
+        var bad_cord = prep.makeFakeFacts(&.{ 1, 64, 2 * 512 }, .float16, 4);
+        bad_cord.byte_offset = 4;
+
+        const m_bad_id: op_contract.Facts(SelectStripMergeArg) = .init(.{
+            .strip_ids = bad_sid,
+            .strip_ords = prep.makeFakeFacts(&.{ 1, 64, 16 * 512 }, .float16, 2),
+            .ids = prep.makeFakeFacts(&.{ 1, 64, 512 }, .int32, 3),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_STRIP_MERGE_CONTRACT, .metal, &m_bad_id, .{ .active_strips = 16, .in_num_slots = 16 }));
+
+        const m_bad_ord: op_contract.Facts(SelectStripMergeArg) = .init(.{
+            .strip_ids = prep.makeFakeFacts(&.{ 1, 64, 16 * 512 }, .int32, 1),
+            .strip_ords = bad_sord,
+            .ids = prep.makeFakeFacts(&.{ 1, 64, 512 }, .int32, 3),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_STRIP_MERGE_CONTRACT, .metal, &m_bad_ord, .{ .active_strips = 16, .in_num_slots = 16 }));
+
+        const c_bad_sid: op_contract.Facts(SelectStripMergeCarryArg) = .init(.{
+            .strip_ids = bad_sid,
+            .strip_ords = prep.makeFakeFacts(&.{ 1, 64, 16 * 512 }, .float16, 2),
+            .carry_ids = prep.makeFakeFacts(&.{ 1, 64, 2 * 512 }, .int32, 3),
+            .carry_ords = prep.makeFakeFacts(&.{ 1, 64, 2 * 512 }, .float16, 4),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_STRIP_MERGE_CARRY_CONTRACT, .metal, &c_bad_sid, .{ .active_strips = 16, .in_num_slots = 16, .out_slot = 0, .out_num_slots = 2 }));
+
+        const c_bad_sord: op_contract.Facts(SelectStripMergeCarryArg) = .init(.{
+            .strip_ids = prep.makeFakeFacts(&.{ 1, 64, 16 * 512 }, .int32, 1),
+            .strip_ords = bad_sord,
+            .carry_ids = prep.makeFakeFacts(&.{ 1, 64, 2 * 512 }, .int32, 3),
+            .carry_ords = prep.makeFakeFacts(&.{ 1, 64, 2 * 512 }, .float16, 4),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_STRIP_MERGE_CARRY_CONTRACT, .metal, &c_bad_sord, .{ .active_strips = 16, .in_num_slots = 16, .out_slot = 0, .out_num_slots = 2 }));
+
+        const c_bad_cid: op_contract.Facts(SelectStripMergeCarryArg) = .init(.{
+            .strip_ids = prep.makeFakeFacts(&.{ 1, 64, 16 * 512 }, .int32, 1),
+            .strip_ords = prep.makeFakeFacts(&.{ 1, 64, 16 * 512 }, .float16, 2),
+            .carry_ids = bad_cid,
+            .carry_ords = prep.makeFakeFacts(&.{ 1, 64, 2 * 512 }, .float16, 4),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_STRIP_MERGE_CARRY_CONTRACT, .metal, &c_bad_cid, .{ .active_strips = 16, .in_num_slots = 16, .out_slot = 0, .out_num_slots = 2 }));
+
+        const c_bad_cord: op_contract.Facts(SelectStripMergeCarryArg) = .init(.{
+            .strip_ids = prep.makeFakeFacts(&.{ 1, 64, 16 * 512 }, .int32, 1),
+            .strip_ords = prep.makeFakeFacts(&.{ 1, 64, 16 * 512 }, .float16, 2),
+            .carry_ids = prep.makeFakeFacts(&.{ 1, 64, 2 * 512 }, .int32, 3),
+            .carry_ords = bad_cord,
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_STRIP_MERGE_CARRY_CONTRACT, .metal, &c_bad_cord, .{ .active_strips = 16, .in_num_slots = 16, .out_slot = 0, .out_num_slots = 2 }));
+    }
+
+    // F2: original-buffer validation in `encodeScoreSelectStriped` (dtype, layout, pool_s length,
+    // scores_strip_buf size, and cross-stage overlap with strip/carry buffers).
+    {
+        const ok_spec: ScoreSelectStripedFacts = .{
+            .pool_q = prep.makeFakeFacts(&.{ 1, 131_104, 128 }, .int8, 1),
+            .pool_s = prep.makeFakeFacts(&.{131_104}, .float32, 2),
+            .scores_strip_buf = prep.makeFakeFacts(&.{ 1, 64, 8192 }, .float16, 3),
+            .strip_ids = prep.makeFakeFacts(&.{ 1, 64, 16 * 512 }, .int32, 4),
+            .strip_ords = prep.makeFakeFacts(&.{ 1, 64, 16 * 512 }, .float16, 5),
+            .carry_ids = prep.makeFakeFacts(&.{ 1, 64, 2 * 512 }, .int32, 6),
+            .carry_ords = prep.makeFakeFacts(&.{ 1, 64, 2 * 512 }, .float16, 7),
+            .ids = prep.makeFakeFacts(&.{ 1, 64, 512 }, .int32, 8),
+            .kv_pos = 524_256,
+        };
+        const p_ok = try validateScoreSelectStripedFacts(ok_spec);
+        try std.testing.expectEqual(@as(u32, 17), p_ok.total_strips);
+        try std.testing.expectEqual(@as(u32, 2), p_ok.num_batches);
+
+        // Wrong dtypes
+        var bad = ok_spec;
+        bad.pool_q = prep.makeFakeFacts(&.{ 1, 131_104, 128 }, .float16, 1);
+        try std.testing.expectError(error.InvalidDType, validateScoreSelectStripedFacts(bad));
+        bad = ok_spec;
+        bad.pool_s = prep.makeFakeFacts(&.{131_104}, .float16, 2);
+        try std.testing.expectError(error.InvalidDType, validateScoreSelectStripedFacts(bad));
+        bad = ok_spec;
+        bad.scores_strip_buf = prep.makeFakeFacts(&.{ 1, 64, 8192 }, .float32, 3);
+        try std.testing.expectError(error.InvalidDType, validateScoreSelectStripedFacts(bad));
+
+        // Non-contiguous layouts
+        bad = ok_spec;
+        bad.pool_q.strides[1] = 256;
+        try std.testing.expectError(error.InvalidShape, validateScoreSelectStripedFacts(bad));
+        bad = ok_spec;
+        bad.pool_s.strides[0] = 2;
+        try std.testing.expectError(error.InvalidShape, validateScoreSelectStripedFacts(bad));
+        bad = ok_spec;
+        bad.scores_strip_buf.strides[1] = 8200;
+        try std.testing.expectError(error.InvalidShape, validateScoreSelectStripedFacts(bad));
+
+        // Short pool_s
+        bad = ok_spec;
+        bad.pool_s = prep.makeFakeFacts(&.{131_103}, .float32, 2);
+        try std.testing.expectError(error.InvalidShape, validateScoreSelectStripedFacts(bad));
+
+        // Undersized scores_strip_buf (< rows * min(nb_total, 8192))
+        bad = ok_spec;
+        bad.scores_strip_buf = prep.makeFakeFacts(&.{ 1, 64, 8191 }, .float16, 3);
+        try std.testing.expectError(error.InvalidShape, validateScoreSelectStripedFacts(bad));
+
+        // Overlaps with carry_ids, carry_ords, strip_ids, strip_ords (shared arena buffer_id)
+        bad = ok_spec;
+        bad.carry_ids = prep.makeFakeFacts(&.{ 1, 64, 2 * 512 }, .int32, 3);
+        try std.testing.expectError(error.InvalidShape, validateScoreSelectStripedFacts(bad));
+        bad = ok_spec;
+        bad.carry_ords = prep.makeFakeFacts(&.{ 1, 64, 2 * 512 }, .float16, 3);
+        try std.testing.expectError(error.InvalidShape, validateScoreSelectStripedFacts(bad));
+        bad = ok_spec;
+        bad.strip_ids = prep.makeFakeFacts(&.{ 1, 64, 16 * 512 }, .int32, 3);
+        try std.testing.expectError(error.InvalidShape, validateScoreSelectStripedFacts(bad));
+        bad = ok_spec;
+        bad.strip_ords = prep.makeFakeFacts(&.{ 1, 64, 16 * 512 }, .float16, 3);
+        try std.testing.expectError(error.InvalidShape, validateScoreSelectStripedFacts(bad));
+
+        // Disjoint ranges inside the same arena buffer_id are accepted.
+        bad = ok_spec;
+        bad.carry_ids = prep.makeFakeFacts(&.{ 1, 64, 2 * 512 }, .int32, 3);
+        bad.carry_ids.?.byte_offset = 64 * 8192 * 2;
+        _ = try validateScoreSelectStripedFacts(bad);
+    }
 }

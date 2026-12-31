@@ -76,6 +76,12 @@ fn checkAdversarialScoresBitExact(
 
     @memset(ids_ref.hostSlice(i32).?, -999);
     @memset(ids_strip.hostSlice(i32).?, -888);
+    // Poison strip and carry scratch with valid-looking IDs and near-max ords (0xFFFE) so any
+    // stale slot read past `active_strips` or stale carry would immediately win top-512.
+    for (strip_ids.hostSlice(i32).?, 0..) |*v, idx| v.* = @intCast(idx % nb);
+    @memset(strip_ords.hostSlice(u16).?, 0xFFFE);
+    for (carry_ids.hostSlice(i32).?, 0..) |*v, idx| v.* = @intCast(idx % nb);
+    @memset(carry_ords.hostSlice(u16).?, 0xFFFE);
 
     const ref_policy: turbonax_qsa.SelectPackedPolicy = if (nb <= 8192) .f16_t512_k512_d8 else .f16_t512_k512_d11;
     var cb = try ctx.beginCommandBuffer(false);
@@ -206,6 +212,12 @@ fn checkEndToEndStripedBitExact(
 
     @memset(ids_ref.hostSlice(i32).?, -999);
     @memset(ids_strip.hostSlice(i32).?, -888);
+    // Poison strip and carry scratch with valid-looking IDs and near-max ords (0xFFFE) so any
+    // stale slot read past `active_strips` or stale carry would immediately win top-512.
+    for (strip_ids.hostSlice(i32).?, 0..) |*v, idx| v.* = @intCast(idx % nb);
+    @memset(strip_ords.hostSlice(u16).?, 0xFFFE);
+    for (carry_ids.hostSlice(i32).?, 0..) |*v, idx| v.* = @intCast(idx % nb);
+    @memset(carry_ords.hostSlice(u16).?, 0xFFFE);
 
     const ref_policy: turbonax_qsa.SelectPackedPolicy = if (nb <= 8192) .f16_t512_k512_d8 else .f16_t512_k512_d11;
     var cb = try ctx.beginCommandBuffer(false);
@@ -362,6 +374,94 @@ test "gpu-qsa-strip-select-parity: negative causal_off, all -inf <512, special I
             const kv_pos: u32 = c.nb * RATIO - c.rows;
             try checkEndToEndStripedBitExact(&ctx, &arena, c.nb, c.q_tot, c.q_off, c.rows, kv_pos, c.seed, c.name);
         }
+    }
+
+    // 3b. Served 2,048-row tile height across carry border (`nb = 131,104`, 17 strips, `kv_pos = 524,000`,
+    //     negative causal_off on strip 16, stale-poisoned strip/carry scratch) vs 128-row tiled single-pass.
+    {
+        var arena = try ctx.createArena(256 * 1024 * 1024);
+        defer arena.deinit();
+        const nb: u32 = 131_104;
+        const rows: u32 = 2048;
+        const kv_pos: u32 = 524_000;
+        const tile_rows: u32 = 128;
+        const q_q = try arena.allocTensor(&.{ 1, 4, @intCast(rows), 128 }, .int8);
+        const q_s = try arena.allocTensor(&.{@intCast(4 * rows)}, .float32);
+        const pool_q = try arena.allocTensor(&.{ 1, @intCast(nb), 128 }, .int8);
+        const pool_s = try arena.allocTensor(&.{@intCast(nb)}, .float32);
+        const scores_tile = try arena.allocTensor(&.{ 1, @intCast(tile_rows), @intCast(nb) }, .float16);
+        const scores_strip_buf = try arena.allocTensor(&.{ 1, @intCast(rows), @intCast(STRIP_W) }, .float16);
+        const ids_ref = try arena.allocTensor(&.{ 1, @intCast(rows), @intCast(TOPK) }, .int32);
+        const ids_strip = try arena.allocTensor(&.{ 1, @intCast(rows), @intCast(TOPK) }, .int32);
+        const strip_ids = try arena.allocTensor(&.{ 1, @intCast(rows), @intCast(MAX_SLOTS * TOPK) }, .int32);
+        const strip_ords = try arena.allocTensor(&.{ 1, @intCast(rows), @intCast(MAX_SLOTS * TOPK) }, .float16);
+        const carry_ids = try arena.allocTensor(&.{ 1, @intCast(rows), @intCast(CARRY_SLOTS * TOPK) }, .int32);
+        const carry_ords = try arena.allocTensor(&.{ 1, @intCast(rows), @intCast(CARRY_SLOTS * TOPK) }, .float16);
+
+        var prng = std.Random.DefaultPrng.init(0x2048);
+        const rand = prng.random();
+        for (q_q.hostSlice(i8).?) |*v| v.* = rand.intRangeAtMost(i8, -127, 127);
+        for (q_s.hostSlice(f32).?) |*v| v.* = 0.004 + 0.02 * rand.float(f32);
+        for (pool_q.hostSlice(i8).?, 0..) |*v, idx| {
+            const s: u32 = @truncate((idx *% 2654435761) ^ (idx >> 7) ^ 0x2048);
+            v.* = @as(i8, @intCast(@as(i32, @intCast(s & 0xFF)) - 128));
+        }
+        for (pool_s.hostSlice(f32).?, 0..) |*v, idx| {
+            v.* = 0.003 + 0.015 * @as(f32, @floatFromInt(idx & 63)) / 63.0;
+        }
+        @memset(ids_ref.hostSlice(i32).?, -999);
+        @memset(ids_strip.hostSlice(i32).?, -888);
+        for (strip_ids.hostSlice(i32).?, 0..) |*v, idx| v.* = @intCast(idx % nb);
+        @memset(strip_ords.hostSlice(u16).?, 0xFFFE);
+        for (carry_ids.hostSlice(i32).?, 0..) |*v, idx| v.* = @intCast(idx % nb);
+        @memset(carry_ords.hostSlice(u16).?, 0xFFFE);
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        var r0: u32 = 0;
+        while (r0 < rows) : (r0 += tile_rows) {
+            const adv = try ids_ref.advanceBytes(@as(usize, r0) * TOPK * @sizeOf(i32));
+            var ids_t = try qs.Tensor.initContiguous(adv.mtlBuf(), adv.byteOffset(), adv.hostPtr(), &.{ 1, @intCast(tile_rows), @intCast(TOPK) }, .int32);
+            ids_t.owner = ids_ref.owner;
+            _ = try turbonax_qsa.encodeScoreI8(ctx.dev, &ctx.pipelines, &enc, .{
+                .q_q = q_q,
+                .q_s = q_s,
+                .pool_q = pool_q,
+                .pool_s = pool_s,
+                .out = scores_tile,
+                .q_row_off = r0,
+                .causal_off = @intCast(kv_pos + r0),
+                .causal_ratio = @intCast(RATIO),
+            });
+            enc.memoryBarrierBuffers();
+            _ = try turbonax_qsa.encodeSelectPacked(ctx.dev, &ctx.pipelines, &enc, .{
+                .scores = scores_tile,
+                .ids = ids_t,
+                .q_offset = @intCast(kv_pos + r0),
+                .ratio = RATIO,
+                .policy = .f16_t512_k512_d11,
+            });
+            enc.memoryBarrierBuffers();
+        }
+        try turbonax_qsa.encodeScoreSelectStriped(ctx.dev, &ctx.pipelines, &enc, .{
+            .q_q = q_q,
+            .q_s = q_s,
+            .pool_q = pool_q,
+            .pool_s = pool_s,
+            .scores_strip_buf = scores_strip_buf,
+            .strip_ids = strip_ids,
+            .strip_ords = strip_ords,
+            .carry_ids = carry_ids,
+            .carry_ords = carry_ords,
+            .ids = ids_strip,
+            .q_row_off = 0,
+            .kv_pos = kv_pos,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqualSlices(i32, ids_ref.hostSlice(i32).?, ids_strip.hostSlice(i32).?);
+        std.debug.print("[gpu-qsa-strip-select-parity] PASS rows2048-carry-poisoned: nb={d} rows={d} kv_pos={d} (0-ULP bit-exact)\n", .{ nb, rows, kv_pos });
     }
 
     // 4. Live planted merge-order mutant: reverses strip order (`strip_idx` reversed -> breaks lowest-ID tie-break).
