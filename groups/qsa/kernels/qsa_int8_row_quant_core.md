@@ -58,7 +58,7 @@ Production, qwen4 e7d3741f, all in `encodeForwardStepIntoEncoder` (`src/routes/f
 No production caller in turbonax main 7ce97898.
 
 Tests:
-- turbonax: `tests/gpu_pkg_a_attn_gate.zig:1767` (`encodeInt8RowQuant`), `tests/qsa_1m_context_gate.zig:938` (`encodeInt8RowQuantD256`).
+- turbonax: `tests/gpu_pkg_a_attn_gate.zig:1767` (`encodeInt8RowQuant`), `tests/qsa_1m_context_gate.zig:932` (`encodeInt8RowQuantD256`).
 - qwen4: `tests/gpu_qwen4_model_parity_test.zig:3301`, `:3306`, `:11212`, `:11217` (`encodeInt8RowQuant`); `:3336` (`encodeInt8RowQuantD256`).
 
 ## Exactness

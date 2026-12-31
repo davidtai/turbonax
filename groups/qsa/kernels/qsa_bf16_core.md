@@ -72,7 +72,7 @@ Production, qwen4 e7d3741f:
 No production caller in turbonax main 7ce97898.
 
 Tests:
-- turbonax: `tests/gpu_qsa_relu_nonfinite_test.zig:245`, `:257`; `tests/qsa_1m_context_gate.zig:845` (score). `tests/gpu_attn_nonfinite_test.zig:471`, `:485`, `:503` (gather).
+- turbonax: `tests/gpu_qsa_relu_nonfinite_test.zig:245`, `:257`; `tests/qsa_1m_context_gate.zig:846` (score). `tests/gpu_attn_nonfinite_test.zig:471`, `:485`, `:503` (gather).
 - qwen4: `tests/gpu_qwen4_model_parity_test.zig:3375` (gather, as the BF16 reference); `:11133` and `:11151` call `encodeQsaScoreSelectTiledBf16Fallback`.
 
 ## Exactness
