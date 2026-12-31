@@ -398,6 +398,88 @@ struct CommonMath {
         accum += xv.v1.w * float(b1.w);
         return scale * accum + sum * bias;
     }
+
+    static QS_DEVICE QS_FORCEINLINE void s1_shared_accum_row(
+        const device bfloat* x_ptr,
+        metal::float4 w0,
+        metal::float4 w1,
+        metal::float4 w2,
+        metal::float4 w3,
+        float ws,
+        thread float& acc
+    ) {
+        const device uint4* xu = reinterpret_cast<const device uint4*>(x_ptr);
+        const uint4 u0 = xu[0];
+        const metal::float4 x0 = metal::float4(as_type<metal::vec<bfloat, 4>>(u0.xy));
+        const metal::float4 x1 = metal::float4(as_type<metal::vec<bfloat, 4>>(u0.zw));
+        float d = metal::dot(w0, x0) + metal::dot(w1, x1);
+        const uint4 u1 = xu[1];
+        const metal::float4 x2 = metal::float4(as_type<metal::vec<bfloat, 4>>(u1.xy));
+        const metal::float4 x3 = metal::float4(as_type<metal::vec<bfloat, 4>>(u1.zw));
+        d += metal::dot(w2, x2) + metal::dot(w3, x3);
+        acc = metal::fma(d, ws, acc);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void s1_shared_accum_rows_u8(
+        const device bfloat* xk,
+        uint k_dim,
+        uint r_cnt,
+        metal::float4 w0,
+        metal::float4 w1,
+        metal::float4 w2,
+        metal::float4 w3,
+        float ws,
+        thread float& a0,
+        thread float& a1,
+        thread float& a2,
+        thread float& a3,
+        thread float& a4,
+        thread float& a5,
+        thread float& a6,
+        thread float& a7
+    ) {
+        s1_shared_accum_row(xk, w0, w1, w2, w3, ws, a0);
+        if (r_cnt > 1u) s1_shared_accum_row(xk + size_t(k_dim), w0, w1, w2, w3, ws, a1);
+        if (r_cnt > 2u) s1_shared_accum_row(xk + size_t(k_dim) * 2u, w0, w1, w2, w3, ws, a2);
+        if (r_cnt > 3u) s1_shared_accum_row(xk + size_t(k_dim) * 3u, w0, w1, w2, w3, ws, a3);
+        if (r_cnt > 4u) s1_shared_accum_row(xk + size_t(k_dim) * 4u, w0, w1, w2, w3, ws, a4);
+        if (r_cnt > 5u) s1_shared_accum_row(xk + size_t(k_dim) * 5u, w0, w1, w2, w3, ws, a5);
+        if (r_cnt > 6u) s1_shared_accum_row(xk + size_t(k_dim) * 6u, w0, w1, w2, w3, ws, a6);
+        if (r_cnt > 7u) s1_shared_accum_row(xk + size_t(k_dim) * 7u, w0, w1, w2, w3, ws, a7);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void s1_shared_finish_row(
+        device float* sw_out,
+        size_t col_off,
+        uint lane,
+        float ag,
+        float au
+    ) {
+        const float g_val = metal::simd_sum(ag);
+        const float u_val = metal::simd_sum(au);
+        if (lane == 0u) {
+            sw_out[col_off] = swiglu_f32_hint(g_val, u_val);
+        }
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void s1_shared_finish_rows_u8(
+        device float* sw_out,
+        size_t base_col_off,
+        uint ns,
+        uint r_cnt,
+        uint lane,
+        float ag0, float ag1, float ag2, float ag3, float ag4, float ag5, float ag6, float ag7,
+        float au0, float au1, float au2, float au3, float au4, float au5, float au6, float au7
+    ) {
+        s1_shared_finish_row(sw_out, base_col_off, lane, ag0, au0);
+        if (r_cnt > 1u) s1_shared_finish_row(sw_out, base_col_off + size_t(ns), lane, ag1, au1);
+        if (r_cnt > 2u) s1_shared_finish_row(sw_out, base_col_off + size_t(ns) * 2u, lane, ag2, au2);
+        if (r_cnt > 3u) s1_shared_finish_row(sw_out, base_col_off + size_t(ns) * 3u, lane, ag3, au3);
+        if (r_cnt > 4u) s1_shared_finish_row(sw_out, base_col_off + size_t(ns) * 4u, lane, ag4, au4);
+        if (r_cnt > 5u) s1_shared_finish_row(sw_out, base_col_off + size_t(ns) * 5u, lane, ag5, au5);
+        if (r_cnt > 6u) s1_shared_finish_row(sw_out, base_col_off + size_t(ns) * 6u, lane, ag6, au6);
+        if (r_cnt > 7u) s1_shared_finish_row(sw_out, base_col_off + size_t(ns) * 7u, lane, ag7, au7);
+    }
 #endif
 };
 
@@ -1257,6 +1339,94 @@ struct MoeHint4lSharedI8Decoder {
         out_u = metal::simd_sum(acc_u);
     }
 
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void s1_gate_up_mtok(
+        QS_CONST_REF(Bindings) b,
+        uint col,
+        uint ns,
+        uint k_dim,
+        uint m_rows,
+        const device bfloat* x_base,
+        device float* sw_out,
+        size_t shared_col_off,
+        uint lane
+    ) {
+        const uint nb = k_dim >> 8u;
+        const uint n_tot = ns << 1u;
+        const uint half_sg = lane >> 4u;
+        const uint sub = lane & 15u;
+        const device int8_t* w_base = reinterpret_cast<const device int8_t*>(b.qs__op_w_sgu);
+        const device float* s_base = reinterpret_cast<const device float*>(b.qs__op_ws_sgu);
+        const device int8_t* wg_row = w_base + size_t(col) * size_t(k_dim);
+        const device int8_t* wu_row = wg_row + size_t(ns) * size_t(k_dim);
+        const device float* sg_col = s_base + size_t(col);
+        const device float* su_col = sg_col + size_t(ns);
+        const uint k0_init = (half_sg << 8u) + (sub << 4u);
+
+        for (uint r_base = 0u; r_base < m_rows; r_base += 8u) {
+            const uint rem = m_rows - r_base;
+            const uint r_cnt = (rem < 8u) ? rem : 8u;
+            const device bfloat* x_grp = x_base + size_t(r_base) * size_t(k_dim);
+
+            uint4 wqg_cur = *reinterpret_cast<const device uint4*>(wg_row + k0_init);
+            uint4 wqu_cur = *reinterpret_cast<const device uint4*>(wu_row + k0_init);
+            float wsg_cur = sg_col[half_sg * n_tot];
+            float wsu_cur = su_col[half_sg * n_tot];
+
+            float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
+            float ag4 = 0.0f, ag5 = 0.0f, ag6 = 0.0f, ag7 = 0.0f;
+            float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
+            float au4 = 0.0f, au5 = 0.0f, au6 = 0.0f, au7 = 0.0f;
+
+            for (uint g = half_sg; g < nb; g += 2u) {
+                uint4 wqg_nxt = uint4(0u);
+                uint4 wqu_nxt = uint4(0u);
+                float wsg_nxt = 0.0f;
+                float wsu_nxt = 0.0f;
+                const uint g_nxt = g + 2u;
+                if (g_nxt < nb) {
+                    const uint k0_nxt = (g_nxt << 8u) + (sub << 4u);
+                    wqg_nxt = *reinterpret_cast<const device uint4*>(wg_row + k0_nxt);
+                    wqu_nxt = *reinterpret_cast<const device uint4*>(wu_row + k0_nxt);
+                    const uint s_nxt = g_nxt * n_tot;
+                    wsg_nxt = sg_col[s_nxt];
+                    wsu_nxt = su_col[s_nxt];
+                }
+
+                const device bfloat* xk = x_grp + ((g << 8u) + (sub << 4u));
+                ::qs_moeu_detail::CommonMath::s1_shared_accum_rows_u8(
+                    xk, k_dim, r_cnt,
+                    metal::float4(as_type<char4>(wqg_cur.x)),
+                    metal::float4(as_type<char4>(wqg_cur.y)),
+                    metal::float4(as_type<char4>(wqg_cur.z)),
+                    metal::float4(as_type<char4>(wqg_cur.w)),
+                    wsg_cur,
+                    ag0, ag1, ag2, ag3, ag4, ag5, ag6, ag7
+                );
+                ::qs_moeu_detail::CommonMath::s1_shared_accum_rows_u8(
+                    xk, k_dim, r_cnt,
+                    metal::float4(as_type<char4>(wqu_cur.x)),
+                    metal::float4(as_type<char4>(wqu_cur.y)),
+                    metal::float4(as_type<char4>(wqu_cur.z)),
+                    metal::float4(as_type<char4>(wqu_cur.w)),
+                    wsu_cur,
+                    au0, au1, au2, au3, au4, au5, au6, au7
+                );
+
+                wqg_cur = wqg_nxt;
+                wqu_cur = wqu_nxt;
+                wsg_cur = wsg_nxt;
+                wsu_cur = wsu_nxt;
+            }
+
+            ::qs_moeu_detail::CommonMath::s1_shared_finish_rows_u8(
+                sw_out, shared_col_off + size_t(r_base) * size_t(ns), ns, r_cnt, lane,
+                ag0, ag1, ag2, ag3, ag4, ag5, ag6, ag7,
+                au0, au1, au2, au3, au4, au5, au6, au7
+            );
+        }
+    }
+
     template <typename Bindings, typename ActPtr>
     static QS_DEVICE QS_FORCEINLINE float s2_shared_tot(
         QS_CONST_REF(Bindings) b,
@@ -1403,6 +1573,102 @@ struct MoeHintV2SharedDecoderBase {
         out_u = metal::simd_sum(acc_u);
     }
 
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void s1_gate_up_mtok(
+        QS_CONST_REF(Bindings) b,
+        uint col,
+        uint ns,
+        uint k_dim,
+        uint m_rows,
+        const device bfloat* x_base,
+        device float* sw_out,
+        size_t shared_col_off,
+        uint lane
+    ) {
+        const uint nb = k_dim >> 8u;
+        const uint n_tot = ns << 1u;
+        const uint half_sg = lane >> 4u;
+        const uint sub = lane & 15u;
+        const size_t row_w_stride = size_t(nb) * size_t(Plane::kBlockBytes);
+        const size_t row_ms_stride = size_t(nb << 4u);
+
+        const device uchar* w_base = reinterpret_cast<const device uchar*>(b.qs__op_w_sgu);
+        const device uchar* ms_base = reinterpret_cast<const device uchar*>(b.qs__op_ms_sgu);
+        const device float* s_base = reinterpret_cast<const device float*>(b.qs__op_ws_sgu);
+        const device uchar* wg_row = w_base + size_t(col) * row_w_stride;
+        const device uchar* wu_row = wg_row + size_t(ns) * row_w_stride;
+        const device uchar* msg_row = ms_base + size_t(col) * row_ms_stride;
+        const device uchar* msu_row = msg_row + size_t(ns) * row_ms_stride;
+        const device float* sg_col = s_base + size_t(col);
+        const device float* su_col = sg_col + size_t(ns);
+        const uint ms_init = (half_sg << 4u) + sub;
+
+        for (uint r_base = 0u; r_base < m_rows; r_base += 8u) {
+            const uint rem = m_rows - r_base;
+            const uint r_cnt = (rem < 8u) ? rem : 8u;
+            const device bfloat* x_grp = x_base + size_t(r_base) * size_t(k_dim);
+
+            typename Plane::Pack16 wg_cur = Plane::load16(wg_row, half_sg, sub);
+            typename Plane::Pack16 wu_cur = Plane::load16(wu_row, half_sg, sub);
+            uchar msg_cur = msg_row[ms_init];
+            uchar msu_cur = msu_row[ms_init];
+            float wsg_cur = sg_col[half_sg * n_tot];
+            float wsu_cur = su_col[half_sg * n_tot];
+
+            float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
+            float ag4 = 0.0f, ag5 = 0.0f, ag6 = 0.0f, ag7 = 0.0f;
+            float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
+            float au4 = 0.0f, au5 = 0.0f, au6 = 0.0f, au7 = 0.0f;
+
+            for (uint g = half_sg; g < nb; g += 2u) {
+                typename Plane::Pack16 wg_nxt = Plane::zero16();
+                typename Plane::Pack16 wu_nxt = Plane::zero16();
+                uchar msg_nxt = 0u;
+                uchar msu_nxt = 0u;
+                float wsg_nxt = 0.0f;
+                float wsu_nxt = 0.0f;
+                const uint g_nxt = g + 2u;
+                if (g_nxt < nb) {
+                    wg_nxt = Plane::load16(wg_row, g_nxt, sub);
+                    wu_nxt = Plane::load16(wu_row, g_nxt, sub);
+                    const uint ms_nxt = (g_nxt << 4u) + sub;
+                    msg_nxt = msg_row[ms_nxt];
+                    msu_nxt = msu_row[ms_nxt];
+                    const uint s_nxt = g_nxt * n_tot;
+                    wsg_nxt = sg_col[s_nxt];
+                    wsu_nxt = su_col[s_nxt];
+                }
+
+                const device bfloat* xk = x_grp + ((g << 8u) + (sub << 4u));
+                metal::float4 w0, w1, w2, w3;
+                Plane::decode16_raw_sel(wg_cur, msg_cur, w0, w1, w2, w3);
+                ::qs_moeu_detail::CommonMath::s1_shared_accum_rows_u8(
+                    xk, k_dim, r_cnt, w0, w1, w2, w3, wsg_cur,
+                    ag0, ag1, ag2, ag3, ag4, ag5, ag6, ag7
+                );
+
+                Plane::decode16_raw_sel(wu_cur, msu_cur, w0, w1, w2, w3);
+                ::qs_moeu_detail::CommonMath::s1_shared_accum_rows_u8(
+                    xk, k_dim, r_cnt, w0, w1, w2, w3, wsu_cur,
+                    au0, au1, au2, au3, au4, au5, au6, au7
+                );
+
+                wg_cur = wg_nxt;
+                wu_cur = wu_nxt;
+                msg_cur = msg_nxt;
+                msu_cur = msu_nxt;
+                wsg_cur = wsg_nxt;
+                wsu_cur = wsu_nxt;
+            }
+
+            ::qs_moeu_detail::CommonMath::s1_shared_finish_rows_u8(
+                sw_out, shared_col_off + size_t(r_base) * size_t(ns), ns, r_cnt, lane,
+                ag0, ag1, ag2, ag3, ag4, ag5, ag6, ag7,
+                au0, au1, au2, au3, au4, au5, au6, au7
+            );
+        }
+    }
+
     template <typename Bindings, typename ActPtr>
     static QS_DEVICE QS_FORCEINLINE float s2_shared_tot(
         QS_CONST_REF(Bindings) b,
@@ -1457,6 +1723,11 @@ struct NAME { \
         QS_CONST_REF(Bindings) b, uint col, uint ns, uint k_dim, const device bfloat* x_row, \
         uint lane, thread float& out_g, thread float& out_u \
     ) { Impl::s1_gate_up_1tok(b, col, ns, k_dim, x_row, lane, out_g, out_u); } \
+    template <typename Bindings> \
+    static QS_DEVICE QS_FORCEINLINE void s1_gate_up_mtok( \
+        QS_CONST_REF(Bindings) b, uint col, uint ns, uint k_dim, uint m_rows, \
+        const device bfloat* x_base, device float* sw_out, size_t shared_col_off, uint lane \
+    ) { Impl::s1_gate_up_mtok(b, col, ns, k_dim, m_rows, x_base, sw_out, shared_col_off, lane); } \
     template <typename Bindings, typename ActPtr> \
     static QS_DEVICE QS_FORCEINLINE float s2_shared_tot( \
         QS_CONST_REF(Bindings) b, uint col, uint h_dim, uint ns, ActPtr act_row, \
@@ -1783,6 +2054,46 @@ struct MoeUnifiedDecodeS1Core {
             const uint tok = (m_rows == 1u) ? 0u : QS_BLOCK_IDX_X();
             const uint tile_x = QS_BLOCK_IDX_Y();
             const uint slot = QS_BLOCK_IDX_Z();
+
+            if constexpr (RoutedDecoder::kPack != ::qs_moeu_detail::kPackHint8) {
+                if constexpr (RoutedDecoder::Levels::kMs8Bit) {
+                    if (m_rows >= 4u) {
+                        // HINTv2 at `M >= 4`: read shared expert once (`raw_z == 0`, launched first so multi-row
+                        // shared TGs hide behind routed waves) and map routed experts to `raw_z = 1..8`.
+                        const uint col = (tnx_fc_moeu_s1_h4_cols == 4u) ? ((tile_x << 2u) + sgid) : ((tile_x << 1u) + sgid);
+                        const device bfloat* x_base = reinterpret_cast<const device bfloat*>(b.qs__op_x_in);
+                        device float* sw_out = reinterpret_cast<device float*>(b.qs__op_sw_out);
+                        if (slot == 0u) {
+                            if (tok != 0u || col >= ns) return;
+                            const size_t shared_col_off = size_t(m_rows << 3u) * size_t(inter) + size_t(col);
+                            SharedDecoder::s1_gate_up_mtok(b, col, ns, k_dim, m_rows, x_base, sw_out, shared_col_off, lane);
+                            return;
+                        }
+                        if (col >= inter) return;
+                        const uint r_slot = slot - 1u;
+                        const uint r_pair = (tok << 3u) + r_slot;
+                        const device bfloat* x_row = x_base + size_t(tok) * size_t(k_dim);
+                        const size_t dst_row_off = size_t(r_pair) * size_t(inter);
+                        const uint exp_id = qs_moeu_router_dispatch<RouterPrologue>::resolve_exp_id(
+                            b, tok, r_slot, r_pair, e_dim, lane, (tile_x == 0u && r_slot == 0u && sgid == 0u)
+                        );
+                        if (exp_id >= e_dim) {
+                            if (lane == 0u) sw_out[dst_row_off + size_t(col)] = 0.0f;
+                            return;
+                        }
+                        float g_val = 0.0f, u_val = 0.0f;
+                        const bool no_prefetch = !RoutedDecoder::kS1PrefetchOneRow || (tnx_fc_moeu_s1_h4_cols == 4u);
+                        RoutedDecoder::Impl::s1_gate_up_1tok(
+                            b, exp_id, col, inter, k_dim, x_row, static_cast<threadgroup float*>(nullptr), lane, g_val, u_val, no_prefetch
+                        );
+                        if (lane == 0u) {
+                            sw_out[dst_row_off + size_t(col)] = ::qs_moeu_detail::CommonMath::swiglu_f32_hint(g_val, u_val);
+                        }
+                        return;
+                    }
+                }
+            }
+
             const bool is_shared = (slot >= TOPK);
             const uint pair = (tok << 3u) + slot;
 

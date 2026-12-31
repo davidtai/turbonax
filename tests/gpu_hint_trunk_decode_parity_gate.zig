@@ -1247,8 +1247,8 @@ test "hint trunk decode parity: MoeUnified SharedDecoder 0-ULP on served (H4, H6
                 }
             }
 
-            // B. Verify `M in {2, 4, 8, 16}` (both plain & fused-router)
-            const verify_ms: []const u32 = if (ns == 512) &.{ 2, 4, 8, 16 } else &.{ 2, 4 };
+            // B. Verify `M in {2, 3, 4, 5, 6, 7, 8, 16}` (both plain & fused-router)
+            const verify_ms: []const u32 = if (ns == 512) &.{ 2, 3, 4, 5, 6, 7, 8, 16 } else &.{ 2, 4 };
             for (verify_ms) |m| {
                 for ([_]bool{ false, true }) |fused_r| {
                     var cb = try ctx.beginCommandBuffer(false);
