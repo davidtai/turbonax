@@ -179,6 +179,82 @@ pub fn l2Q8G64Pre243No(m_rows: u32) ?u32 {
     };
 }
 
+pub const L2DispatchPolicy = struct {
+    use_native16: bool,
+    pre243_no: ?u32,
+    grid: [3]u32,
+    tg: [3]u32,
+    smem_bytes: u32,
+
+    pub fn schedule(self: L2DispatchPolicy) L2Schedule {
+        return .{
+            .grid = self.grid,
+            .tg = self.tg,
+            .smem_bytes = self.smem_bytes,
+        };
+    }
+};
+
+/// Max rows served by a single L2 kernel launch for `quant`:
+/// - HINT (`hint8`, `hint4v2`, `hint5v2`, `hint6v2`): `16` (`1..8` on `HcL2UnifiedCore`, `9..16` on `HcL2Unified16Core`).
+/// - oQ4e (`q8g64`): `8` (unchanged; `9..16` keeps 8-row chunking so `M = 11` and `M = 14` preserve `8 + 3/6 pre243`).
+pub fn l2MaxKernelRows(quant: HcQuant) u32 {
+    return switch (quant) {
+        .hint8, .hint4v2, .hint5v2, .hint6v2 => MAX_M_ROWS,
+        .q8g64 => MAX_KERNEL_M_ROWS,
+    };
+}
+
+/// Single owner for Unified HC L2 dispatch, FC prewarm, and schedule selection.
+/// - HINT (`hint8`, `hint4v2`, `hint5v2`, `hint6v2`), `M = 1..16`:
+///   - `M = 1..8`: `HcL2UnifiedCore` (`grid = (128, 1, 1)`, `TG = 256` / `NSG = 8`, `4096 B` SMEM, FC slot 0 = `m_rows`).
+///   - `M = 9..16`: `HcL2Unified16Core` (`grid = (256, 1, 1)`, `TG = 128` / `NSG = 4`, `4096 B` SMEM, FC slot 0 = `m_rows`,
+///     reads `up_q` + `up_s` ONCE across both 8-row halves, zero 8+8 chunk fallback).
+/// - oQ4e (`q8g64`), `M = 1..8` (per-launch; `9..16` keeps 8-row chunking in `encodeHcL2Unified`):
+///   - `M = 3` (`NO = 64`) and `M = 6` (`NO = 128`): verbatim pre-#243 `HcL2UnifiedPre243Core` (`TG = 320`, `17408 B`).
+///   - `M = 1, 2, 4, 5, 7, 8`: `HcL2UnifiedCore` (`grid = (1, 256, M)`, `TG = 256`, `4736 B`, `FnConstants.none`).
+pub fn l2Policy(quant: HcQuant, m_rows: u32) DispatchError!L2DispatchPolicy {
+    if (m_rows == 0 or m_rows > l2MaxKernelRows(quant)) return error.InvalidShape;
+    switch (quant) {
+        .hint8, .hint4v2, .hint5v2, .hint6v2 => {
+            if (m_rows > MAX_KERNEL_M_ROWS) {
+                return .{
+                    .use_native16 = true,
+                    .pre243_no = null,
+                    .grid = .{ ugraphs.L2_16_TGS, 1, 1 },
+                    .tg = .{ ugraphs.L2_16_TG_THREADS, 1, 1 },
+                    .smem_bytes = ugraphs.L2_ID_SMEM_BYTES,
+                };
+            }
+            return .{
+                .use_native16 = false,
+                .pre243_no = null,
+                .grid = .{ ugraphs.L2_ID_TGS, 1, 1 },
+                .tg = .{ TG_THREADS, 1, 1 },
+                .smem_bytes = ugraphs.L2_ID_SMEM_BYTES,
+            };
+        },
+        .q8g64 => {
+            if (l2Q8G64Pre243No(m_rows)) |no| {
+                return .{
+                    .use_native16 = false,
+                    .pre243_no = no,
+                    .grid = .{ 1, SUPPORTED_K / no, m_rows },
+                    .tg = .{ ugraphs.L2_AFFINE_PRE243_TG_THREADS, 1, 1 },
+                    .smem_bytes = ugraphs.L2_AFFINE_PRE243_SMEM_BYTES,
+                };
+            }
+            return .{
+                .use_native16 = false,
+                .pre243_no = null,
+                .grid = .{ 1, ugraphs.L2_AFFINE_TGS_PER_ROW, m_rows },
+                .tg = .{ TG_THREADS, 1, 1 },
+                .smem_bytes = ugraphs.L2_AFFINE_SMEM_BYTES,
+            };
+        },
+    }
+}
+
 pub const L2Schedule = struct {
     grid: [3]u32,
     tg: [3]u32,
@@ -190,27 +266,8 @@ pub const L2Schedule = struct {
 };
 
 pub fn l2Schedule(quant: HcQuant, m_rows: u32) L2Schedule {
-    switch (quant) {
-        .hint8, .hint4v2, .hint5v2, .hint6v2 => return .{
-            .grid = .{ ugraphs.L2_ID_TGS, 1, 1 },
-            .tg = .{ TG_THREADS, 1, 1 },
-            .smem_bytes = ugraphs.L2_ID_SMEM_BYTES,
-        },
-        .q8g64 => {
-            if (l2Q8G64Pre243No(m_rows)) |no| {
-                return .{
-                    .grid = .{ 1, SUPPORTED_K / no, m_rows },
-                    .tg = .{ ugraphs.L2_AFFINE_PRE243_TG_THREADS, 1, 1 },
-                    .smem_bytes = ugraphs.L2_AFFINE_PRE243_SMEM_BYTES,
-                };
-            }
-            return .{
-                .grid = .{ 1, ugraphs.L2_AFFINE_TGS_PER_ROW, m_rows },
-                .tg = .{ TG_THREADS, 1, 1 },
-                .smem_bytes = ugraphs.L2_AFFINE_SMEM_BYTES,
-            };
-        },
-    }
+    const policy = l2Policy(quant, m_rows) catch unreachable;
+    return policy.schedule();
 }
 
 pub fn buildL1FnConstants(quant: HcQuant, m_rows: u32) DispatchError!qs.FnConstants {
@@ -226,12 +283,12 @@ pub fn buildL1FnConstants(quant: HcQuant, m_rows: u32) DispatchError!qs.FnConsta
 }
 
 pub fn buildL2FnConstants(quant: HcQuant, m_rows: u32) DispatchError!qs.FnConstants {
-    if (m_rows == 0 or m_rows > MAX_KERNEL_M_ROWS) return error.InvalidShape;
+    const policy = try l2Policy(quant, m_rows);
     var fc: qs.FnConstants = .none;
     switch (quant) {
         .hint8, .hint4v2, .hint5v2, .hint6v2 => try fc.putInt32(ugraphs.FC_SLOT_ROWS, @intCast(m_rows)),
         .q8g64 => {
-            if (l2Q8G64Pre243No(m_rows)) |no| {
+            if (policy.pre243_no) |no| {
                 try fc.putInt32(ugraphs.FC_SLOT_NO, @intCast(no));
             }
         },
@@ -959,12 +1016,15 @@ pub const L2Row = struct {
     quant: HcQuant,
     with_inj: bool,
     pre243: bool = false,
+    native16: bool = false,
     bundle: qs.KernelBundle,
 };
 
 pub const L2_TABLE = [_]L2Row{
     .{ .quant = .hint8, .with_inj = false, .bundle = bundleFor("hc_unified_l2_hint8_noinj") },
     .{ .quant = .hint8, .with_inj = true, .bundle = bundleFor("hc_unified_l2_hint8_inj") },
+    .{ .quant = .hint8, .with_inj = false, .native16 = true, .bundle = bundleFor("hc_unified_l2_16_hint8_noinj") },
+    .{ .quant = .hint8, .with_inj = true, .native16 = true, .bundle = bundleFor("hc_unified_l2_16_hint8_inj") },
     .{ .quant = .q8g64, .with_inj = false, .bundle = bundleFor("hc_unified_l2_q8g64_noinj") },
     .{ .quant = .q8g64, .with_inj = true, .bundle = bundleFor("hc_unified_l2_q8g64_inj") },
     .{ .quant = .q8g64, .with_inj = false, .pre243 = true, .bundle = bundleFor("hc_unified_l2_q8g64_pre243_noinj") },
@@ -975,11 +1035,19 @@ pub const L2_TABLE = [_]L2Row{
     .{ .quant = .hint5v2, .with_inj = true, .bundle = bundleFor("hc_unified_l2_hint5v2_inj") },
     .{ .quant = .hint6v2, .with_inj = false, .bundle = bundleFor("hc_unified_l2_hint6v2_noinj") },
     .{ .quant = .hint6v2, .with_inj = true, .bundle = bundleFor("hc_unified_l2_hint6v2_inj") },
+    .{ .quant = .hint4v2, .with_inj = false, .native16 = true, .bundle = bundleFor("hc_unified_l2_16_hint4v2_noinj") },
+    .{ .quant = .hint4v2, .with_inj = true, .native16 = true, .bundle = bundleFor("hc_unified_l2_16_hint4v2_inj") },
+    .{ .quant = .hint5v2, .with_inj = false, .native16 = true, .bundle = bundleFor("hc_unified_l2_16_hint5v2_noinj") },
+    .{ .quant = .hint5v2, .with_inj = true, .native16 = true, .bundle = bundleFor("hc_unified_l2_16_hint5v2_inj") },
+    .{ .quant = .hint6v2, .with_inj = false, .native16 = true, .bundle = bundleFor("hc_unified_l2_16_hint6v2_noinj") },
+    .{ .quant = .hint6v2, .with_inj = true, .native16 = true, .bundle = bundleFor("hc_unified_l2_16_hint6v2_inj") },
 };
 
 const L2_ROOTS = [_]fusion.tree.Root{
     ugraphs.graph_hc_unified_l2_hint8_noinj.single,
     ugraphs.graph_hc_unified_l2_hint8_inj.single,
+    ugraphs.graph_hc_unified_l2_16_hint8_noinj.single,
+    ugraphs.graph_hc_unified_l2_16_hint8_inj.single,
     ugraphs.graph_hc_unified_l2_q8g64_noinj.single,
     ugraphs.graph_hc_unified_l2_q8g64_inj.single,
     ugraphs.graph_hc_unified_l2_q8g64_pre243_noinj.single,
@@ -990,14 +1058,23 @@ const L2_ROOTS = [_]fusion.tree.Root{
     ugraphs.graph_hc_unified_l2_hint5v2_inj.single,
     ugraphs.graph_hc_unified_l2_hint6v2_noinj.single,
     ugraphs.graph_hc_unified_l2_hint6v2_inj.single,
+    ugraphs.graph_hc_unified_l2_16_hint4v2_noinj.single,
+    ugraphs.graph_hc_unified_l2_16_hint4v2_inj.single,
+    ugraphs.graph_hc_unified_l2_16_hint5v2_noinj.single,
+    ugraphs.graph_hc_unified_l2_16_hint5v2_inj.single,
+    ugraphs.graph_hc_unified_l2_16_hint6v2_noinj.single,
+    ugraphs.graph_hc_unified_l2_16_hint6v2_inj.single,
 };
 
 const L2_KERNELS = kernelsFrom(L2Row, &L2_TABLE);
 
 pub fn findL2Row(quant: HcQuant, with_inj: bool, m_rows: u32) ?usize {
+    const want_native16 = (quant != .q8g64 and m_rows > MAX_KERNEL_M_ROWS and m_rows <= MAX_M_ROWS);
     const want_pre243 = (quant == .q8g64 and l2Q8G64Pre243No(m_rows) != null);
     for (L2_TABLE, 0..) |row, idx| {
-        if (row.quant == quant and row.with_inj == with_inj and row.pre243 == want_pre243) return idx;
+        if (row.quant == quant and row.with_inj == with_inj and row.pre243 == want_pre243 and row.native16 == want_native16) {
+            return idx;
+        }
     }
     return null;
 }
@@ -1247,18 +1324,18 @@ pub fn prewarmHcL2UnifiedFc(
     m_rows: u32,
 ) DispatchError!qs.Pipeline {
     if (hintFormatFor(quant)) |fmt| try nax_int8.requireServedTrunkDecodeFormat(fmt);
+    const policy = try l2Policy(quant, m_rows);
     const tidx = findL2Row(quant, with_inj, m_rows) orelse return error.InvalidShape;
-    const sched = l2Schedule(quant, m_rows);
     const fc = try buildL2FnConstants(quant, m_rows);
     const pso = try fc_pipeline.compileStaticFc(dev, cache, L2_TABLE[tidx].bundle, &fc);
-    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < sched.tg[0]) return error.OccupancyFloorFailed;
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < policy.tg[0]) return error.OccupancyFloorFailed;
     return pso;
 }
 
 /// Single-owner prewarm of the full served Unified HC pipeline set for `quant` across every
-/// `(with_write, with_inj, m_rows in 1..MAX_KERNEL_M_ROWS)` specialization (`L1` + `L2`), so
-/// downstream engines (`qwen4`) and parity gates cover `M = 1..16` with `rt_jit == 0` without
-/// duplicating the M-to-function-constant map.
+/// L1 (`m_rows in 1..MAX_KERNEL_M_ROWS`) and L2 (`m_rows in 1..MAX_M_ROWS`) specialization, so
+/// downstream engines (`qwen4`) and parity gates cover `M = 1..16` with `rt_jit == 0` and
+/// `prewarm_late_fc == 0` without duplicating the M-to-function-constant map.
 pub fn prewarmHcUnifiedAll(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -1277,7 +1354,7 @@ pub fn prewarmHcUnifiedAll(
     }
     for ([_]bool{ false, true }) |with_inj| {
         var m: u32 = 1;
-        while (m <= MAX_KERNEL_M_ROWS) : (m += 1) {
+        while (m <= l2MaxKernelRows(quant)) : (m += 1) {
             _ = try prewarmHcL2UnifiedFc(dev, cache, quant, with_inj, m);
             count += 1;
         }
@@ -1296,9 +1373,9 @@ pub fn encodeHcL2UnifiedWithPso(
         .inv_hc = spec.inv_hc,
     });
     const d = v.dims;
-    if (d.m_rows > MAX_KERNEL_M_ROWS) return error.InvalidShape;
+    const policy = try l2Policy(d.quant, d.m_rows);
     const row = L2_TABLE[d.table_idx];
-    const sched = l2Schedule(d.quant, d.m_rows);
+    const sched = policy.schedule();
     const expected_fc = try buildL2FnConstants(d.quant, d.m_rows);
     try fc_pipeline.bindChecked(enc, v.ticket(), row.bundle, pso, &expected_fc, sched.tg[0]);
 
@@ -1332,15 +1409,18 @@ pub fn encodeHcL2Unified(
         .inv_hc = spec.inv_hc,
     });
     const d = v.dims;
-    const row = L2_TABLE[d.table_idx];
-    if (d.m_rows <= MAX_KERNEL_M_ROWS) {
+    const max_kernel_rows = l2MaxKernelRows(d.quant);
+    if (d.m_rows <= max_kernel_rows) {
+        const policy = try l2Policy(d.quant, d.m_rows);
+        const row = L2_TABLE[d.table_idx];
         const fc = try buildL2FnConstants(d.quant, d.m_rows);
         const pso = try fc_pipeline.compileStaticFc(dev, cache, row.bundle, &fc);
+        if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < policy.tg[0]) return error.OccupancyFloorFailed;
         return encodeHcL2UnifiedWithPso(enc, pso, spec);
     }
 
-    // M = 9..16: chunk into independent `slice_m = @min(8, m_rows - m0)` launches (ZERO new pipelines).
-    // Validate ALL slice contracts and compile/check ALL slice pipelines BEFORE any GPU launch.
+    // oQ4e `.q8g64` M = 9..16: keep existing 8-row chunking unchanged (preserves `M = 11` = 8 + 3 pre243
+    // and `M = 14` = 8 + 6 pre243). HINT quants have `max_kernel_rows == MAX_M_ROWS (16)` and never enter here.
     const max_chunks = (MAX_M_ROWS + MAX_KERNEL_M_ROWS - 1) / MAX_KERNEL_M_ROWS;
     var slice_specs: [max_chunks]HcL2UnifiedSpec = undefined;
     var slice_psos: [max_chunks]qs.Pipeline = undefined;
@@ -1375,8 +1455,8 @@ pub fn encodeHcL2Unified(
 }
 
 comptime {
-    if (L1_TABLE.len != 20 or L2_TABLE.len != 12 or ugraphs.GRAPHS.len != 32) {
-        @compileError("hc_unified must register exactly 32 served HC graphs (20 L1 + 12 L2)");
+    if (L1_TABLE.len != 20 or L2_TABLE.len != 20 or ugraphs.GRAPHS.len != 40) {
+        @compileError("hc_unified must register exactly 40 unified HC graphs (20 L1 + 20 L2)");
     }
     if (L1_TABLE.len + L2_TABLE.len != ugraphs.GRAPHS.len) {
         @compileError("hc_unified dispatch tables must cover 100% of unified_graphs.GRAPHS");
@@ -1695,7 +1775,39 @@ test "hc_unified L2 contract: validates HINT8 and oQ4e across M=1..16 (128 TGs f
     const s2_v = try op_contract.validate(&HC_L2_UNIFIED_CONTRACT, .metal, &s2_facts, .{ .quant = .q8g64 });
     try std.testing.expectEqual(@as(u32, 4), s2_v.dims.m_rows);
 
-    // Kernel FC builders STILL strictly enforce 1..8 (ZERO new pipelines for 9..16!)
+    // Single-owner L2 policy pins across M = 1..16 (HINT8/HINTv2 1..8 -> 128 TG / NSG=8;
+    // 9..16 -> native16 256 TG / NSG=4; q8g64 3/6 -> pre243, all other 1..16 -> single-launch grid.z=M).
+    try std.testing.expectError(error.InvalidShape, l2Policy(.hint8, 0));
+    try std.testing.expectError(error.InvalidShape, l2Policy(.hint8, 17));
+    try std.testing.expectError(error.InvalidShape, l2Policy(.q8g64, 0));
+    try std.testing.expectError(error.InvalidShape, l2Policy(.q8g64, 17));
+    for ([_]HcQuant{ .hint8, .hint4v2, .hint5v2, .hint6v2 }) |q| {
+        for (1..17) |m_u| {
+            const m: u32 = @intCast(m_u);
+            const pol = try l2Policy(q, m);
+            const row_ni = L2_TABLE[findL2Row(q, false, m).?];
+            const row_in = L2_TABLE[findL2Row(q, true, m).?];
+            const fc = try buildL2FnConstants(q, m);
+            try std.testing.expectEqual(@as(u8, 1), fc.len);
+            if (m <= 8) {
+                try std.testing.expect(!pol.use_native16);
+                try std.testing.expect(!row_ni.native16 and !row_in.native16);
+                try std.testing.expectEqual([3]u32{ 128, 1, 1 }, pol.grid);
+                try std.testing.expectEqual([3]u32{ 256, 1, 1 }, pol.tg);
+            } else {
+                try std.testing.expect(pol.use_native16);
+                try std.testing.expect(row_ni.native16 and row_in.native16);
+                try std.testing.expectEqual([3]u32{ 256, 1, 1 }, pol.grid);
+                try std.testing.expectEqual([3]u32{ 128, 1, 1 }, pol.tg);
+            }
+            try std.testing.expectEqual(@as(u32, 4096), pol.smem_bytes);
+        }
+    }
+    // oQ4e `.q8g64` keeps 8-row chunking unchanged for M = 9..16 (`l2Policy` strictly serves 1..8).
+    try std.testing.expectError(error.InvalidShape, l2Policy(.q8g64, 9));
+    try std.testing.expectError(error.InvalidShape, buildL2FnConstants(.q8g64, 9));
+
+    // L1 FC builders strictly enforce 1..8 (8-row chunking); HINT L2 FC builders enforce 1..16 (native single-launch).
     try std.testing.expectError(error.InvalidShape, buildRowsFnConstants(0));
     try std.testing.expectError(error.InvalidShape, buildRowsFnConstants(9));
     _ = try buildRowsFnConstants(1);
@@ -1703,7 +1815,9 @@ test "hc_unified L2 contract: validates HINT8 and oQ4e across M=1..16 (128 TGs f
     try std.testing.expectError(error.InvalidShape, buildL1FnConstants(.hint8, 0));
     try std.testing.expectError(error.InvalidShape, buildL1FnConstants(.q8g64, 9));
     try std.testing.expectError(error.InvalidShape, buildL2FnConstants(.q8g64, 0));
-    try std.testing.expectError(error.InvalidShape, buildL2FnConstants(.hint8, 9));
+    try std.testing.expectError(error.InvalidShape, buildL2FnConstants(.hint8, 17));
+    _ = try buildL2FnConstants(.hint8, 9);
+    _ = try buildL2FnConstants(.hint8, 16);
 }
 
 test "hc_unified TG floor: unified_tgs >= main_tgs across every (pack, stage, M in 1..8) except explicitly listed M5 Ultra weight-hoist wins" {
