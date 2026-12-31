@@ -1917,6 +1917,71 @@ fn expectHint4PackParity(pack: moe_u.Pack) !void {
         try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_out[0 .. m * H_DIM], out_ver.payload()[0 .. m * H_DIM], "hint4l_ver_s2_out"));
         try out_ver.assertHeadTail(m, CANARY_U16, "hint4l_out_guard");
     }
+
+    // `encodeMoeUnifiedVerifyHalves`: rows 16..31 are rows 15..0, so every row has its M = 1 reference and a row of the
+    // wrong half differs.
+    const max_m = moe_u.VERIFY_HALVES_MAX_M;
+    const row_elems = TOPK * INTER + NS_DIM;
+    const x_two = try arena.allocTensor(&.{ max_m, K_DIM }, .bfloat16);
+    const inds_two = try arena.allocTensor(&.{max_m * TOPK}, .uint32);
+    const scores_two = try arena.allocTensor(&.{max_m * TOPK}, .bfloat16);
+    const gate_two = try arena.allocTensor(&.{max_m}, .bfloat16);
+    const sw_two = try arena.allocTensor(&.{max_m * row_elems}, .float32);
+    const act_two = try Guarded1dBf16.init(&arena, max_m * row_elems);
+    const out_two = try GuardedOutBf16.init(&arena, max_m, H_DIM);
+    for (0..max_m) |r| {
+        const src = if (r < MAX_VERIFY_M) r else max_m - 1 - r;
+        @memcpy(x_two.hostSlice(u16).?[r * K_DIM ..][0..K_DIM], x_all.hostSlice(u16).?[src * K_DIM ..][0..K_DIM]);
+        @memcpy(inds_two.hostSlice(u32).?[r * TOPK ..][0..TOPK], inds_all.hostSlice(u32).?[src * TOPK ..][0..TOPK]);
+        @memcpy(scores_two.hostSlice(u16).?[r * TOPK ..][0..TOPK], scores_all.hostSlice(u16).?[src * TOPK ..][0..TOPK]);
+        gate_two.hostSlice(u16).?[r] = gate_all.hostSlice(u16).?[src];
+    }
+    for ([_]usize{ 16, 17, 18, 24, 31, 32, 33 }) |m| {
+        act_two.poison(CANARY_U16);
+        out_two.poison(CANARY_U16);
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const res = moe_u.encodeMoeUnifiedVerifyHalves(ctx.dev, &ctx.pipelines, &enc, .{
+            .pack = pack,
+            .m_rows = @intCast(m),
+            .k_dim = K_DIM,
+            .h_dim = H_DIM,
+            .inter = INTER,
+            .ns = NS_DIM,
+            .e_dim = E_TEST,
+            .x_in = x_two,
+            .inds = inds_two,
+            .scores = scores_two,
+            .gate = gate_two,
+            .w_gu_q = w_gu,
+            .w_gu_ms = ms_gu,
+            .w_gu_s = ws_gu,
+            .w_sgu = w_sgu,
+            .ws_sgu = ws_sgu,
+            .w_dn_q = w_dn,
+            .w_dn_ms = ms_dn,
+            .w_dn_s = ws_dn,
+            .w_sdn = w_sdn,
+            .ws_sdn = ws_sdn,
+            .sw_scratch_f32 = sw_two,
+            .act_scratch = try act_two.slice(max_m * row_elems),
+            .out = try out_two.slice(max_m),
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+        if (m <= MAX_VERIFY_M or m > max_m) {
+            try std.testing.expectError(error.InvalidShape, res);
+            try out_two.assertHeadTail(0, CANARY_U16, "halves_refused_out");
+            continue;
+        }
+        _ = try res;
+        for (0..m) |r| {
+            const src = if (r < MAX_VERIFY_M) r else max_m - 1 - r;
+            try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_out[src * H_DIM ..][0..H_DIM], out_two.payload()[r * H_DIM ..][0..H_DIM], "halves_out"));
+        }
+        try act_two.assertHeadTail(m * row_elems, CANARY_U16, "halves_act_guard");
+        try out_two.assertHeadTail(m, CANARY_U16, "halves_out_guard");
+    }
 }
 
 test "moe unified parity: oQ4e M=1 == served MlxAffineMoeDecode + M=2..16 verify Form-1 0-ULP + fail-closed M" {

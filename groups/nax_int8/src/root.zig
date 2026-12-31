@@ -214,6 +214,7 @@ pub const encodeMoeUnifiedDecodeS2 = moe_unified.encodeMoeUnifiedDecodeS2;
 pub const MoeUnifiedS2MidFusedSpec = moe_unified.MoeUnifiedS2MidFusedSpec;
 pub const encodeMoeUnifiedDecodeS2MidFused = moe_unified.encodeMoeUnifiedDecodeS2MidFused;
 pub const encodeMoeUnifiedVerify = moe_unified.encodeMoeUnifiedVerify;
+pub const encodeMoeUnifiedVerifyHalves = moe_unified.encodeMoeUnifiedVerifyHalves;
 pub const prewarmMoeUnifiedPack = moe_unified.prewarmMoeUnifiedPack;
 pub const prewarmMoeUnifiedAll = moe_unified.prewarmMoeUnifiedAll;
 pub const FUSED_MID_S2_MAX_DIM = moe_unified.FUSED_MID_S2_MAX_DIM;
