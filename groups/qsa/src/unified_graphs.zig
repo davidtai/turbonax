@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Composable Metal 4.0 Unified QSA KGDAG graph definitions (`groups/qsa`, Epic `qwen4#208` Slice 3b, 13 served graphs):
+//! Composable Metal 4.0 Unified QSA KGDAG graph definitions (`groups/qsa`, Epic `qwen4#208` Slice 3b):
 //!   1. `QsaDecodeMergeGateCore` (2 graphs, `M in 1..8`, swappable `bf16` / `fwht256_rot` stores):
 //!      - `qsa_decode_merge_gate_bf16`
 //!      - `qsa_decode_merge_gate_rot_bf16`
@@ -12,8 +12,9 @@
 //!      - `qsa_dense_sdpa_u_p1_sep_chains_bf16`      (linear causal, separate `k_cand`/`v_cand`)
 //!      - `qsa_dense_sdpa_u_p1_sep_tree_chains_bf16` (DFlash2 tree mask, separate `k_cand`/`v_cand`)
 //!      - `qsa_dense_sdpa_u_p1_combine_{bf16,rot_bf16}` + `qsa_dense_sdpa_u_p2_combine_bf16`
-//!   4. `QsaPoolKPrepWithTailCore` (1 graph, fused pool-K prep + in-place `raw_tail` update):
-//!      - `qsa_pool_k_prep_with_tail_bf16`
+//!   4. `QsaPoolKPrepWithTailCore` (3 graphs, fused pool-K prep + in-place `raw_tail` update):
+//!      - `qsa_pool_k_prep_with_tail{,_dyn}_bf16` (one request)
+//!      - `qsa_pool_k_prep_with_tail_requests_bf16` (many requests, with `qsa_kv_append_requests_bf16`)
 //!   5. `QsaAttnPrepJoinedDirectKvCore` (1 graph, 2D-grid joined QKV prep with direct KV-cache write):
 //!      - `qsa_attn_prep_joined_direct_kv_kraw_idxq_bf16`
 
@@ -186,6 +187,7 @@ fn bufRw(comptime name: []const u8, comptime vt: c.ValueType) c.OperandDecl {
 const MERGE_GATE_HDR = "qsa/qsa_merge_gate_unified_core.qkh.hpp";
 const DENSE_SDPA_UNIFIED_HDR = "qsa/qsa_dense_sdpa_unified_core.qkh.hpp";
 const POOL_K_TAIL_HDR = "qsa/qsa_pool_k_prep_with_tail_core.qkh.hpp";
+const KV_APPEND_REQUESTS_HDR = "qsa/qsa_kv_append_requests_core.qkh.hpp";
 const PREP_DIRECT_KV_HDR = "qsa/qsa_attn_prep_joined_direct_kv_core.qkh.hpp";
 
 // ── Shared Swappable Output Epilogue Store Nodes (2 stores, 1 owner) ─────────
@@ -842,6 +844,170 @@ pub const graph_qsa_pool_k_prep_with_tail_dyn_bf16: tree.Graph = .{
     },
 };
 
+// ── 4b. Commit for many requests in one launch (`many_requests.zig`) ─────────
+
+pub const node_qsa_pool_k_tail_requests_loader: tree.KernelNode = tree.KernelNode.init(
+    "qsa_pool_k_tail_requests_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufRw("raw_tail", VT_BF16),
+            bufRo("k_raw", VT_BF16),
+            bufRo("norm_w", VT_BF16),
+            bufRo("requests", VT_U32),
+            bufRo("acc_lens", VT_I32),
+            bufRo("path", VT_I32),
+        },
+        .needs_context = COL_CTX,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = IDX_DIM,
+        .cpp_symbol = "QsaPoolKPrepWithTailRequestsLoader",
+        .cpp_header = POOL_K_TAIL_HDR,
+    },
+    refStub("QsaPoolKPrepWithTailRequestsLoader"),
+    METAL_ONLY,
+    null,
+    null,
+);
+
+pub const graph_qsa_pool_k_prep_with_tail_requests_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qsa_pool_k_prep_with_tail_requests_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "tail_cap", .spec = .scalar_u32, .required = true },
+                    .{ .name = "pool_cap", .spec = .scalar_u32, .required = true },
+                    .{ .name = "eps_bits", .spec = .scalar_u32, .required = true },
+                    .{ .name = "log2_base_bits", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = IDX_DIM,
+                .cpp_symbol = "QsaPoolKPrepWithTailCore",
+                .cpp_header = POOL_K_TAIL_HDR,
+            },
+            CONSTRAINTS,
+            0,
+            refStub("QsaPoolKPrepWithTailCore"),
+            METAL_ONLY,
+            .{ .in = &node_qsa_pool_k_tail_requests_loader, .store = &node_qsa_pool_k_tail_store },
+            MAP_SLOTS,
+        ),
+    },
+};
+
+pub const node_qsa_kv_append_requests_loader: tree.KernelNode = tree.KernelNode.init(
+    "qsa_kv_append_requests_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufRo("k_new", VT_BF16),
+            bufRo("v_new", VT_BF16),
+            bufRo("requests", VT_U32),
+            bufRo("acc_lens", VT_I32),
+            bufRo("path", VT_I32),
+        },
+        .needs_context = COL_CTX,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "QsaKvAppendRequestsLoader",
+        .cpp_header = KV_APPEND_REQUESTS_HDR,
+    },
+    refStub("QsaKvAppendRequestsLoader"),
+    METAL_ONLY,
+    null,
+    null,
+);
+
+pub const node_qsa_kv_append_requests_store: tree.KernelNode = tree.KernelNode.init(
+    "qsa_kv_append_requests_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufRw("k_pool", VT_BF16),
+            bufRw("v_pool", VT_BF16),
+        },
+        .needs_context = COL_CTX,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "QsaKvAppendRequestsStore",
+        .cpp_header = KV_APPEND_REQUESTS_HDR,
+    },
+    refStub("QsaKvAppendRequestsStore"),
+    METAL_ONLY,
+    null,
+    null,
+);
+
+pub const graph_qsa_kv_append_requests_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qsa_kv_append_requests_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES,
+                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "hkv", .spec = .scalar_u32, .required = true },
+                    .{ .name = "m_tot", .spec = .scalar_u32, .required = true },
+                    .{ .name = "kv_cap", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = HEAD_DIM,
+                .cpp_symbol = "QsaKvAppendRequestsCore",
+                .cpp_header = KV_APPEND_REQUESTS_HDR,
+            },
+            CONSTRAINTS,
+            0,
+            refStub("QsaKvAppendRequestsCore"),
+            METAL_ONLY,
+            .{ .in = &node_qsa_kv_append_requests_loader, .store = &node_qsa_kv_append_requests_store },
+            MAP_SLOTS,
+        ),
+    },
+};
+
 // ── 5. `QsaAttnPrepJoinedDirectKvCore` Graph (`kraw_idxq`) ────────────────────
 
 pub const node_qsa_prep_direct_kv_kraw_idxq_loader: tree.KernelNode = tree.KernelNode.init(
@@ -970,6 +1136,8 @@ pub const GRAPHS = [_]UnifiedGraphEntry{
     .{ .graph = graph_qsa_dense_sdpa_u_p2_combine_bf16 },
     .{ .graph = graph_qsa_pool_k_prep_with_tail_bf16 },
     .{ .graph = graph_qsa_pool_k_prep_with_tail_dyn_bf16 },
+    .{ .graph = graph_qsa_pool_k_prep_with_tail_requests_bf16 },
+    .{ .graph = graph_qsa_kv_append_requests_bf16 },
     .{ .graph = graph_qsa_attn_prep_joined_direct_kv_kraw_idxq_bf16 },
 };
 
@@ -979,10 +1147,12 @@ pub const DenseSdpaUnifiedChainsParams = params.HostParamsType(graph_qsa_dense_s
 pub const DenseSdpaUnifiedCombineParams = params.HostParamsType(graph_qsa_dense_sdpa_u_p1_combine_bf16.single);
 pub const PoolKPrepWithTailParams = params.HostParamsType(graph_qsa_pool_k_prep_with_tail_bf16.single);
 pub const PoolKPrepWithTailDynParams = params.HostParamsType(graph_qsa_pool_k_prep_with_tail_dyn_bf16.single);
+pub const PoolKPrepWithTailRequestsParams = params.HostParamsType(graph_qsa_pool_k_prep_with_tail_requests_bf16.single);
+pub const KvAppendRequestsParams = params.HostParamsType(graph_qsa_kv_append_requests_bf16.single);
 pub const AttnPrepJoinedDirectKvParams = params.HostParamsType(graph_qsa_attn_prep_joined_direct_kv_kraw_idxq_bf16.single);
 
 comptime {
-    if (GRAPHS.len != 14) @compileError("unified_graphs.GRAPHS must contain exactly 14 served unified QSA graphs");
+    if (GRAPHS.len != 16) @compileError("unified_graphs.GRAPHS must contain exactly 16 unified QSA graphs");
     const checks = [_]struct { g: tree.Graph, sz: usize }{
         .{ .g = graph_qsa_decode_merge_gate_bf16, .sz = @sizeOf(DecodeMergeGateParams) },
         .{ .g = graph_qsa_decode_merge_gate_rot_bf16, .sz = @sizeOf(DecodeMergeGateParams) },
@@ -997,6 +1167,8 @@ comptime {
         .{ .g = graph_qsa_dense_sdpa_u_p2_combine_bf16, .sz = @sizeOf(DenseSdpaUnifiedCombineParams) },
         .{ .g = graph_qsa_pool_k_prep_with_tail_bf16, .sz = @sizeOf(PoolKPrepWithTailParams) },
         .{ .g = graph_qsa_pool_k_prep_with_tail_dyn_bf16, .sz = @sizeOf(PoolKPrepWithTailDynParams) },
+        .{ .g = graph_qsa_pool_k_prep_with_tail_requests_bf16, .sz = @sizeOf(PoolKPrepWithTailRequestsParams) },
+        .{ .g = graph_qsa_kv_append_requests_bf16, .sz = @sizeOf(KvAppendRequestsParams) },
         .{ .g = graph_qsa_attn_prep_joined_direct_kv_kraw_idxq_bf16, .sz = @sizeOf(AttnPrepJoinedDirectKvParams) },
     };
     for (checks) |ck| {

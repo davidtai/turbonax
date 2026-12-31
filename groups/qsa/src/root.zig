@@ -20,6 +20,7 @@ pub const legacy_qsa_graphs = @import("legacy_qsa_graphs.zig");
 pub const legacy_qsa = @import("legacy_qsa.zig");
 pub const unified_graphs = @import("unified_graphs.zig");
 pub const qsa_unified = @import("qsa_unified.zig");
+pub const many_requests = @import("many_requests.zig");
 
 pub const encodePrepIdxQ = prep.encodePrepIdxQ;
 pub const encodePrepIdxQFc = prep.encodePrepIdxQFc;
@@ -184,4 +185,5 @@ test {
     _ = legacy_qsa;
     _ = unified_graphs;
     _ = qsa_unified;
+    _ = many_requests;
 }
