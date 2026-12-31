@@ -27,7 +27,7 @@ const V1_TAIL_CAP: usize = 3;
 const EPS: f32 = 1e-6;
 const THETA: f32 = 10_000_000.0;
 
-fn randomBf16(rand: std.Random, out: []u16) void {
+pub fn randomBf16(rand: std.Random, out: []u16) void {
     for (out) |*v| {
         const x: f32 = (rand.float(f32) * 2.0 - 1.0) * 1.3;
         v.* = @truncate(@as(u32, @bitCast(x)) >> 16);

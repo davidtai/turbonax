@@ -14,6 +14,10 @@ const ug = @import("unified_graphs.zig");
 const qsa_unified = @import("qsa_unified.zig");
 const prep = @import("prep.zig");
 
+const fusion = @import("quickgroup_fusion");
+const graphs = @import("graphs.zig");
+const verify_score_decode = @import("verify_score_decode.zig");
+
 const op_contract = qs.op_contract;
 const Tensor = qs.Tensor;
 const Route = prep.Route;
@@ -28,6 +32,7 @@ const TG_THREADS: u32 = 32;
 pub const Request = request_table.Request;
 pub const REQUEST_WORDS = request_table.WORDS;
 pub const MAX_REQUESTS = request_table.MAX_REQUESTS;
+pub const MAX_ROWS = request_table.MAX_ROWS;
 
 pub const POOL_K_TAIL_REQUESTS_BUNDLE: qs.KernelBundle = .{
     .fn_name_z = gen.qsa_pool_k_prep_with_tail_requests_bf16_metal_fn,
@@ -110,11 +115,8 @@ fn argSpec(
     };
 }
 
-fn dimsOf(
-    facts: *const op_contract.Facts(CommitRequestsArg),
-    arg: CommitRequestsArg,
-    comptime rank: usize,
-) op_contract.Error![rank]u32 {
+/// `facts` is a pointer to the `Facts` of either contract, `arg` one of its arguments.
+fn dimsOf(facts: anytype, comptime arg: anytype, comptime rank: usize) op_contract.Error![rank]u32 {
     const f = facts.get(arg) orelse return error.InvalidShape;
     var out: [rank]u32 = undefined;
     for (&out, 0..) |*d, i| d.* = try op_contract.checkedPosDimU32(f.shape[i]);
@@ -296,6 +298,353 @@ pub fn encodeCommitRequests(
 ) DispatchError!void {
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
     return encodeCommitRequestsWithPsos(enc, try prewarmCommitRequests(dev, cache), spec);
+}
+
+// ── Score the blocks of every request and select the best ones ───────────────
+
+pub const SCORE_REQUESTS_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = gen.qsa_score_decode_requests_bf16_metal_fn,
+    .msl_source = gen.qsa_score_decode_requests_bf16_metal_msl,
+    .math_mode = gen.qsa_score_decode_requests_bf16_metal_math_mode,
+};
+pub const SELECT_REQUESTS_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = gen.qsa_select_packed_requests_f32_metal_fn,
+    .msl_source = gen.qsa_select_packed_requests_f32_metal_msl,
+    .math_mode = gen.qsa_select_packed_requests_f32_metal_math_mode,
+};
+const SCORE_ROOT = graphs.graph_qsa_score_decode_requests_bf16.single;
+const SELECT_ROOT = graphs.graph_qsa_select_packed_requests_f32.single;
+const SELECT_TOPK = graphs.SELECT_F32_T512_K512_D11.topk;
+const SELECT_TG = graphs.SELECT_F32_T512_K512_D11.tgs;
+const SCORE_TG = verify_score_decode.TG_THREADS;
+
+pub const ScoreSelectRequestsSpec = struct {
+    /// Each request has at least one pooled block, and `SELECT_TOPK` blocks with its new ones.
+    requests: []const Request,
+    /// Blocks per request that the rows of this step can complete.
+    extra_blocks: []const u32,
+    /// `[>= requests, REQUEST_WORDS]` u32 and `[>= requests]` u32, host-visible. `encodeScoreRequests` writes `requests`
+    /// and `extra_blocks` into them, so they must stay untouched until the command buffer has finished.
+    table: Tensor,
+    extra_table: Tensor,
+    /// `[1, 4, m_tot, 128]` bf16 block queries of the step.
+    q: Tensor,
+    /// `[m_tot, 128]` bf16 raw block keys of the step.
+    k_raw: Tensor,
+    /// `[128]` bf16 RMSNorm weight of the block keys.
+    norm_w: Tensor,
+    /// `[places, pool_cap, 128]` bf16.
+    idx_pool: Tensor,
+    /// `[places, >= 4, 128]` bf16.
+    raw_tail: Tensor,
+    /// `[m_tot, max_extra]` i32: the visible new blocks. The entries of a request start at row `row0`; row `r` and new
+    /// block `b` have entry `b * rows + r`, as `encodeScoreDecodeExtra` reads them for one request.
+    vflags: Tensor,
+    /// `[m_tot, max_extra, 4]` i32, in the order of `vflags`: the raw keys of each new block, first the tail, then
+    /// the rows of the request.
+    gids: Tensor,
+    /// `[requests, w_max, nb_max]` f32 scratch. `nb_max` divisible by 4 on 16-byte aligned memory reads faster.
+    scores: Tensor,
+    /// `[m_tot, SELECT_TOPK]` i32, the blocks of every row in rising order.
+    ids: Tensor,
+    rope_dims: u32 = 64,
+    eps: f32,
+    rope_theta: f32,
+};
+
+pub const ScoreSelectRequestsArg = enum(u8) {
+    table,
+    extra_table,
+    q,
+    k_raw,
+    norm_w,
+    idx_pool,
+    raw_tail,
+    vflags,
+    gids,
+    scores,
+    ids,
+};
+pub const ScoreSelectRequestsMeta = struct {
+    requests: []const Request,
+    extra_blocks: []const u32,
+    rope_dims: u32,
+    eps: f32,
+    rope_theta: f32,
+};
+pub const ScoreSelectRequestsDims = struct {
+    n_requests: u32,
+    m_tot: u32,
+    pool_cap: u32,
+    tail_cap: u32,
+    max_extra: u32,
+    w_max: u32,
+    nb_max: u32,
+    max_rows: u32,
+    max_score_tgs: u32,
+};
+
+fn validateScoreSelectRequests(
+    facts: *const op_contract.Facts(ScoreSelectRequestsArg),
+    meta: ScoreSelectRequestsMeta,
+) op_contract.Error!op_contract.Need(ScoreSelectRequestsArg, ScoreSelectRequestsDims) {
+    if (meta.rope_dims != 0 and meta.rope_dims != 64) return error.InvalidShape;
+    if (!std.math.isFinite(meta.eps) or meta.eps < 0.0) return error.InvalidShape;
+    if (!std.math.isFinite(meta.rope_theta) or meta.rope_theta <= 0.0) return error.InvalidShape;
+    if (meta.extra_blocks.len != meta.requests.len) return error.InvalidShape;
+
+    const table = try dimsOf(facts, .table, 2);
+    const extra_table = try dimsOf(facts, .extra_table, 1);
+    const q = try dimsOf(facts, .q, 4);
+    const k_raw = try dimsOf(facts, .k_raw, 2);
+    const norm_w = try dimsOf(facts, .norm_w, 1);
+    const idx_pool = try dimsOf(facts, .idx_pool, 3);
+    const raw_tail = try dimsOf(facts, .raw_tail, 3);
+    const vflags = try dimsOf(facts, .vflags, 2);
+    const gids = try dimsOf(facts, .gids, 3);
+    const scores = try dimsOf(facts, .scores, 3);
+    const ids = try dimsOf(facts, .ids, 2);
+
+    const m_tot = k_raw[0];
+    const places = idx_pool[0];
+    const pool_cap = idx_pool[1];
+    const max_extra = vflags[1];
+    const w_max = scores[1];
+    const nb_max = scores[2];
+    if (!std.mem.eql(u32, &q, &.{ 1, graphs.IDX_HEADS, m_tot, IDX_DIM })) return error.InvalidShape;
+    if (k_raw[1] != IDX_DIM or norm_w[0] != IDX_DIM or idx_pool[2] != IDX_DIM) return error.InvalidShape;
+    if (raw_tail[0] != places or raw_tail[1] < RATIO or raw_tail[2] != IDX_DIM) return error.InvalidShape;
+    if (vflags[0] != m_tot or max_extra > verify_score_decode.MAX_N_EXTRA) return error.InvalidShape;
+    if (!std.mem.eql(u32, &gids, &.{ m_tot, max_extra, RATIO })) return error.InvalidShape;
+    if (!std.mem.eql(u32, &ids, &.{ m_tot, SELECT_TOPK })) return error.InvalidShape;
+
+    try request_table.check(meta.requests, .{
+        .m_tot = m_tot,
+        .places = places,
+        .cap = pool_cap *| RATIO +| (RATIO - 1),
+    });
+    const n = meta.requests.len;
+    if (table[0] < n or table[1] != REQUEST_WORDS or extra_table[0] < n or scores[0] < n) return error.InvalidShape;
+    var max_rows: u32 = 0;
+    var max_score_tgs: u32 = 0;
+    for (meta.requests, meta.extra_blocks) |r, extra| {
+        const nb_hist = r.pos / RATIO;
+        if (nb_hist == 0 or nb_hist > verify_score_decode.MAX_NB_HIST) return error.InvalidShape;
+        if (r.rows > verify_score_decode.MAX_N_Q or r.rows > w_max) return error.InvalidShape;
+        if (extra > max_extra or extra > (r.pos % RATIO + r.rows) / RATIO) return error.InvalidShape;
+        if (nb_hist + extra < SELECT_TOPK or nb_hist + extra > nb_max) return error.InvalidShape;
+        max_rows = @max(max_rows, r.rows);
+        max_score_tgs = @max(max_score_tgs, prep.ceilDiv(nb_hist, 16) + extra);
+    }
+
+    return .{
+        .dims = .{
+            .n_requests = @intCast(n),
+            .m_tot = m_tot,
+            .pool_cap = pool_cap,
+            .tail_cap = raw_tail[1],
+            .max_extra = max_extra,
+            .w_max = w_max,
+            .nb_max = nb_max,
+            .max_rows = max_rows,
+            .max_score_tgs = max_score_tgs,
+        },
+        .elems = .init(.{
+            .table = try elemsOf(&table),
+            .extra_table = extra_table[0],
+            .q = try elemsOf(&q),
+            .k_raw = try elemsOf(&k_raw),
+            .norm_w = norm_w[0],
+            .idx_pool = try elemsOf(&idx_pool),
+            .raw_tail = try elemsOf(&raw_tail),
+            .vflags = try elemsOf(&vflags),
+            .gids = try elemsOf(&gids),
+            .scores = try elemsOf(&scores),
+            .ids = try elemsOf(&ids),
+        }),
+    };
+}
+
+pub const SCORE_SELECT_REQUESTS_CONTRACT: op_contract.OpContract(ScoreSelectRequestsArg, Route, ScoreSelectRequestsMeta, ScoreSelectRequestsDims) = .{
+    .args = .init(.{
+        .table = argSpec(.buffer_ro, 2, .uint32),
+        .extra_table = argSpec(.buffer_ro, 1, .uint32),
+        .q = argSpec(.buffer_ro, 4, .bfloat16),
+        .k_raw = argSpec(.buffer_ro, 2, .bfloat16),
+        .norm_w = argSpec(.buffer_ro, 1, .bfloat16),
+        .idx_pool = argSpec(.buffer_ro, 3, .bfloat16),
+        .raw_tail = argSpec(.buffer_ro, 3, .bfloat16),
+        .vflags = argSpec(.buffer_ro, 2, .int32),
+        .gids = argSpec(.buffer_ro, 3, .int32),
+        .scores = argSpec(.buffer_rw, 3, .float32),
+        .ids = argSpec(.buffer_wo, 2, .int32),
+    }),
+    .kernels = .init(.{ .metal = &.{ SCORE_REQUESTS_BUNDLE.fn_name_z, SELECT_REQUESTS_BUNDLE.fn_name_z } }),
+    .dims = validateScoreSelectRequests,
+};
+
+pub const ScoreSelectRequestsPsos = struct { score: qs.Pipeline, select: qs.Pipeline };
+
+pub fn selectFnConstants() qs.Error!qs.FnConstants {
+    var fc: qs.FnConstants = .{};
+    try fusion.params.putFnConst(SELECT_ROOT, "ratio", &fc, RATIO);
+    return fc;
+}
+
+pub fn prewarmScoreSelectRequests(dev: qs.Device, cache: *qs.PipelineCache) DispatchError!ScoreSelectRequestsPsos {
+    const fc = try selectFnConstants();
+    return .{
+        .score = try fc_pipeline.compileStaticFc(dev, cache, SCORE_REQUESTS_BUNDLE, &.none),
+        .select = try fc_pipeline.compileStaticFc(dev, cache, SELECT_REQUESTS_BUNDLE, &fc),
+    };
+}
+
+fn validatedScoreSelect(spec: ScoreSelectRequestsSpec) DispatchError!op_contract.Validated(Route, ScoreSelectRequestsDims) {
+    const facts: op_contract.Facts(ScoreSelectRequestsArg) = .init(.{
+        .table = spec.table.facts(),
+        .extra_table = spec.extra_table.facts(),
+        .q = spec.q.facts(),
+        .k_raw = spec.k_raw.facts(),
+        .norm_w = spec.norm_w.facts(),
+        .idx_pool = spec.idx_pool.facts(),
+        .raw_tail = spec.raw_tail.facts(),
+        .vflags = spec.vflags.facts(),
+        .gids = spec.gids.facts(),
+        .scores = spec.scores.facts(),
+        .ids = spec.ids.facts(),
+    });
+    return op_contract.validate(&SCORE_SELECT_REQUESTS_CONTRACT, .metal, &facts, .{
+        .requests = spec.requests,
+        .extra_blocks = spec.extra_blocks,
+        .rope_dims = spec.rope_dims,
+        .eps = spec.eps,
+        .rope_theta = spec.rope_theta,
+    });
+}
+
+/// Scores the pooled blocks and the new blocks of every request. Columns of `scores` past the blocks of a request keep
+/// their old values.
+pub fn encodeScoreRequestsWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: ScoreSelectRequestsSpec) DispatchError!void {
+    const v = try validatedScoreSelect(spec);
+    const d = v.dims;
+    try request_table.write(spec.table, spec.requests);
+    const extra_words = spec.extra_table.hostSlice(u32) orelse return error.InvalidShape;
+    @memcpy(extra_words[0..spec.extra_blocks.len], spec.extra_blocks);
+
+    try fc_pipeline.bindChecked(enc, v.ticket(), SCORE_REQUESTS_BUNDLE, pso, &.none, SCORE_TG);
+    try enc.setTensorReadOnly(spec.q, comptime prep.bufSlot(SCORE_ROOT, "q"));
+    try enc.setTensorReadOnly(spec.idx_pool, comptime prep.bufSlot(SCORE_ROOT, "pool"));
+    try enc.setTensorReadOnly(spec.raw_tail, comptime prep.bufSlot(SCORE_ROOT, "tail"));
+    try enc.setTensorReadOnly(spec.k_raw, comptime prep.bufSlot(SCORE_ROOT, "kraw"));
+    try enc.setTensorReadOnly(spec.norm_w, comptime prep.bufSlot(SCORE_ROOT, "knorm"));
+    try enc.setTensorReadOnly(spec.gids, comptime prep.bufSlot(SCORE_ROOT, "gids"));
+    try enc.setTensorReadOnly(spec.vflags, comptime prep.bufSlot(SCORE_ROOT, "vflags"));
+    try enc.setTensorReadOnly(spec.table, comptime prep.bufSlot(SCORE_ROOT, "requests"));
+    try enc.setTensorReadOnly(spec.extra_table, comptime prep.bufSlot(SCORE_ROOT, "extra_blocks"));
+    try enc.setTensor(spec.scores, comptime prep.bufSlot(SCORE_ROOT, "out"));
+    const p: graphs.ScoreDecodeRequestsParams = .{
+        .m_tot = d.m_tot,
+        .w_max = d.w_max,
+        .nb_max = d.nb_max,
+        .pool_cap = d.pool_cap,
+        .tail_cap = d.tail_cap,
+        .max_extra = d.max_extra,
+        .rope_dims = spec.rope_dims,
+        .rope_theta_bits = @bitCast(spec.rope_theta),
+        .eps_bits = @bitCast(spec.eps),
+    };
+    try enc.setValue(graphs.ScoreDecodeRequestsParams, &p, comptime prep.paramsSlot(SCORE_ROOT));
+    try enc.launchThreadgroups(v.ticket(), .{ d.max_score_tgs, d.n_requests, 1 }, .{ SCORE_TG, 1, 1 });
+}
+
+/// Selects the best blocks of every row from the scores of `encodeScoreRequestsWithPso` with the same `spec`. The caller
+/// puts a buffer barrier between the two.
+pub fn encodeSelectRequestsWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: ScoreSelectRequestsSpec) DispatchError!void {
+    const v = try validatedScoreSelect(spec);
+    const d = v.dims;
+    const fc = try selectFnConstants();
+    try fc_pipeline.bindChecked(enc, v.ticket(), SELECT_REQUESTS_BUNDLE, pso, &fc, SELECT_TG);
+    try enc.setTensorReadOnly(spec.scores, comptime prep.bufSlot(SELECT_ROOT, "scores"));
+    try enc.setTensorReadOnly(spec.table, comptime prep.bufSlot(SELECT_ROOT, "requests"));
+    try enc.setTensorReadOnly(spec.extra_table, comptime prep.bufSlot(SELECT_ROOT, "extra_blocks"));
+    try enc.setTensor(spec.ids, comptime prep.bufSlot(SELECT_ROOT, "ids"));
+    const p: graphs.SelectPackedRequestsParams = .{ .w_max = d.w_max, .nb_max = d.nb_max, .ratio = RATIO };
+    try enc.setValue(graphs.SelectPackedRequestsParams, &p, comptime prep.paramsSlot(SELECT_ROOT));
+    try enc.launchThreadgroups(v.ticket(), .{ 1, d.max_rows, d.n_requests }, .{ SELECT_TG, 1, 1 });
+}
+
+test "qsa/many_requests: score and select refuse requests and tensors that do not fit" {
+    const M: usize = 9;
+    const P: usize = 4;
+    const E: usize = 2;
+    const CAP: usize = 700;
+    const NB: usize = 700;
+    const Case = struct {
+        fn facts() op_contract.Facts(ScoreSelectRequestsArg) {
+            return .init(.{
+                .table = prep.makeFakeFacts(&.{ P, REQUEST_WORDS }, .uint32, 1),
+                .extra_table = prep.makeFakeFacts(&.{P}, .uint32, 2),
+                .q = prep.makeFakeFacts(&.{ 1, 4, M, IDX_DIM }, .bfloat16, 3),
+                .k_raw = prep.makeFakeFacts(&.{ M, IDX_DIM }, .bfloat16, 4),
+                .norm_w = prep.makeFakeFacts(&.{IDX_DIM}, .bfloat16, 5),
+                .idx_pool = prep.makeFakeFacts(&.{ P, CAP, IDX_DIM }, .bfloat16, 6),
+                .raw_tail = prep.makeFakeFacts(&.{ P, RATIO, IDX_DIM }, .bfloat16, 7),
+                .vflags = prep.makeFakeFacts(&.{ M, E }, .int32, 8),
+                .gids = prep.makeFakeFacts(&.{ M, E, RATIO }, .int32, 9),
+                .scores = prep.makeFakeFacts(&.{ P, 8, NB }, .float32, 10),
+                .ids = prep.makeFakeFacts(&.{ M, SELECT_TOPK }, .int32, 11),
+            });
+        }
+        fn check(f: op_contract.Facts(ScoreSelectRequestsArg), requests: []const Request, extra_blocks: []const u32) op_contract.Error!ScoreSelectRequestsDims {
+            const v = try op_contract.validate(&SCORE_SELECT_REQUESTS_CONTRACT, .metal, &f, .{
+                .requests = requests,
+                .extra_blocks = extra_blocks,
+                .rope_dims = 64,
+                .eps = 1e-6,
+                .rope_theta = 10_000_000.0,
+            });
+            return v.dims;
+        }
+    };
+    const ok = [_]Request{
+        .{ .place = 3, .row0 = 0, .rows = 1, .pos = 512 * 4 },
+        .{ .place = 1, .row0 = 1, .rows = 8, .pos = 690 * 4 + 3 },
+    };
+    const d = try Case.check(Case.facts(), &ok, &.{ 0, 2 });
+    try std.testing.expectEqual(@as(u32, 8), d.max_rows);
+    try std.testing.expectEqual(@as(u32, 44 + 2), d.max_score_tgs);
+
+    const Bad = struct { rows: u32 = 1, pos: u32, extra: u32 = 0 };
+    for ([_]Bad{
+        .{ .pos = 3 }, // no pooled block
+        .{ .pos = 511 * 4 }, // fewer blocks than the select returns
+        .{ .pos = 600 * 4, .extra = 1 }, // one row completes no block
+        .{ .pos = 600 * 4 + 3, .extra = 2 },
+        .{ .rows = 9, .pos = 600 * 4 }, // more rows than `w_max`
+        .{ .rows = 9, .pos = 600 * 4 + 3, .extra = 3 }, // more than `max_extra`
+        .{ .rows = 8, .pos = 699 * 4, .extra = 2 }, // past `nb_max` and past the place
+    }) |bad| {
+        try std.testing.expectError(error.InvalidShape, Case.check(Case.facts(), &.{.{ .place = 0, .row0 = 0, .rows = bad.rows, .pos = bad.pos }}, &.{bad.extra}));
+    }
+    try std.testing.expectError(error.InvalidShape, Case.check(Case.facts(), &ok, &.{0}));
+
+    const Shape = struct { arg: ScoreSelectRequestsArg, shape: []const usize, dtype: qs.DType };
+    for ([_]Shape{
+        .{ .arg = .extra_table, .shape = &.{1}, .dtype = .uint32 },
+        .{ .arg = .q, .shape = &.{ 1, 4, M + 1, IDX_DIM }, .dtype = .bfloat16 },
+        .{ .arg = .raw_tail, .shape = &.{ P, RATIO - 1, IDX_DIM }, .dtype = .bfloat16 },
+        .{ .arg = .raw_tail, .shape = &.{ P - 1, RATIO, IDX_DIM }, .dtype = .bfloat16 },
+        .{ .arg = .vflags, .shape = &.{ M, E + 1 }, .dtype = .int32 },
+        .{ .arg = .gids, .shape = &.{ M - 1, E, RATIO }, .dtype = .int32 },
+        .{ .arg = .scores, .shape = &.{ 1, 8, NB }, .dtype = .float32 },
+        .{ .arg = .scores, .shape = &.{ P, 7, NB }, .dtype = .float32 },
+        .{ .arg = .scores, .shape = &.{ P, 8, 691 }, .dtype = .float32 },
+        .{ .arg = .ids, .shape = &.{ M, SELECT_TOPK - 1 }, .dtype = .int32 },
+    }) |bad| {
+        var f = Case.facts();
+        f.set(bad.arg, prep.makeFakeFacts(bad.shape, bad.dtype, 20));
+        try std.testing.expectError(error.InvalidShape, Case.check(f, &ok, &.{ 0, 2 }));
+    }
 }
 
 test "qsa/many_requests: commit refuses pools and step tensors that do not fit" {

@@ -7,6 +7,8 @@
 //
 // Runtime `n_q` (`1..12`) covers all served decode/verify widths with 2 graphs total (zero shader explosion).
 // Zero SMEM, zero stack allocas. Grid: `(ceil(nb_hist / 16) + n_extra, 1, 1)`, TG: `(256, 1, 1)`.
+// Many requests (`QsaScoreDecodeRequestsLoader`): grid `(most TGs of a request, requests, 1)`. The launch form is that of
+// `QSA_KERNEL == 43` (v1 `tnx_qsa_score_dec_pooled`); the arithmetic is the one below.
 
 #ifndef TURBONAX_QSA_SCORE_DECODE_CORE_QKH_HPP
 #define TURBONAX_QSA_SCORE_DECODE_CORE_QKH_HPP
@@ -15,12 +17,15 @@
 #include <metal_stdlib>
 #endif
 
+#include "common/request_table.qkh.hpp"
+
 namespace qs_hooks {
 
 struct QsaScoreDecodeLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool kHasExtra = false;
+    QS_STATIC_CONSTEXPR bool request_table = false;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
@@ -32,6 +37,20 @@ struct QsaScoreDecodeExtraLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool kHasExtra = true;
+    QS_STATIC_CONSTEXPR bool request_table = false;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        return qs_bf16_to_f32(ctx.qs__op_q[(size_t)ctx.col_idx]);
+    }
+};
+
+// Many requests in one launch: `grid.y` picks a line of the request table, `place` picks its slices of the pools.
+struct QsaScoreDecodeRequestsLoader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool kHasExtra = true;
+    QS_STATIC_CONSTEXPR bool request_table = true;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
@@ -74,13 +93,35 @@ struct QsaScoreDecodeCore {
         const device bfloat* pool_buf = reinterpret_cast<const device bfloat*>(b.qs__op_pool);
         device float* out_buf = b.qs__op_out;
 
-        const uint n_q = p.qs__op_n_q;
-        const uint nb_hist = p.qs__op_nb_hist;
+        constexpr int RATIO = TNX_QSA_RATIO_SERVED;
+        ::tnx_requests::Request req;
+        uint n_q;
+        uint nb_hist;
         uint n_extra = 0u;
-        if constexpr (Loader::kHasExtra) {
-            n_extra = p.qs__op_n_extra;
+        if constexpr (Loader::request_table) {
+            const uint line = QS_BLOCK_IDX_Y();
+            req = ::tnx_requests::load_request(b.qs__op_requests, line);
+            n_q = req.rows;
+            nb_hist = req.pos / uint(RATIO);
+            n_extra = b.qs__op_extra_blocks[line];
+            q_buf += size_t(req.row0) * 128ul;
+            pool_buf += size_t(req.place) * size_t(p.qs__op_pool_cap) * 128ul;
+            out_buf += size_t(line) * size_t(p.qs__op_w_max) * size_t(p.qs__op_nb_max);
+        } else {
+            n_q = p.qs__op_n_q;
+            nb_hist = p.qs__op_nb_hist;
+            if constexpr (Loader::kHasExtra) {
+                n_extra = p.qs__op_n_extra;
+            }
         }
         const uint nb_tot = nb_hist + n_extra;
+        // Rows of one head in `q`, and scores of one row in `out`.
+        uint head_rows = n_q;
+        uint row_scores = nb_tot;
+        if constexpr (Loader::request_table) {
+            head_rows = p.qs__op_m_tot;
+            row_scores = p.qs__op_nb_max;
+        }
         const uint n_hist_tgs = (nb_hist + 15u) / 16u;
 
         const uint sgid = QS_HW_WARP_ID();
@@ -126,7 +167,7 @@ struct QsaScoreDecodeCore {
             };
 
             const bool q_vec = (reinterpret_cast<ulong>(q_buf) & 15ul) == 0ul;
-            const ulong h_stride = ulong(n_q) * 128ul;
+            const ulong h_stride = ulong(head_rows) * 128ul;
             const ulong h_stride2 = h_stride * 2ul;
             const ulong h_stride3 = h_stride * 3ul;
             const device bfloat* q_r = q_buf + ulong(lk) * 8ul;
@@ -135,7 +176,7 @@ struct QsaScoreDecodeCore {
             if (q_vec) {
                 // The ReLU never gives -0.0, so the first head starts each row sum: `0.0f + relu` has the same
                 // bits, and safe math cannot fold that add.
-                if (n_q == 3u) {
+                if (!Loader::request_table && n_q == 3u) {
                     // Specialized unrolled n_q=3 (L113/L101) fast path: compile-time head strides,
                     // 4 pipelined uint4 loads per row, zero loop overhead.
                     const uint4 r0h0 = *reinterpret_cast<const device uint4*>(q_r);
@@ -167,7 +208,7 @@ struct QsaScoreDecodeCore {
                     s2 += reduce_dot_u4(r2h2);
                     s2 += reduce_dot_u4(r2h3);
                     if (lk == 0u) out_p[ulong(nb_tot) * 2ul] = s2;
-                } else if (n_q == 4u) {
+                } else if (!Loader::request_table && n_q == 4u) {
                     // Specialized unrolled n_q=4 (L89) fast path: compile-time head strides (512/1024/1536).
 #pragma clang loop unroll(full)
                     for (ulong r = 0ul; r < 4ul; ++r) {
@@ -194,7 +235,7 @@ struct QsaScoreDecodeCore {
                         sum_r += reduce_dot_u4(qr3);
                         if (lk == 0u) *out_p = sum_r;
                         q_r += 128ul;
-                        out_p += nb_tot;
+                        out_p += row_scores;
                     }
                 }
             } else {
@@ -216,7 +257,7 @@ struct QsaScoreDecodeCore {
                     }
                     if (lk == 0u) *out_p = sum_r;
                     q_r += 128ul;
-                    out_p += nb_tot;
+                    out_p += row_scores;
                 }
             }
             return;
@@ -232,15 +273,25 @@ struct QsaScoreDecodeCore {
             const device int* gids_buf = b.qs__op_gids;
             const device int* vflags_buf = b.qs__op_vflags;
 
-            constexpr int RATIO = TNX_QSA_RATIO_SERVED;
             static_assert(RATIO == 4, "QsaScoreDecodeCore extra path requires RATIO == 4");
-            (void)p.qs__op_ratio;
-            const int n_htail = int(p.qs__op_n_htail);
+            int n_htail;
+            int abs_blk0;
+            uint table_row0 = 0u;
+            if constexpr (Loader::request_table) {
+                n_htail = int(req.pos % uint(RATIO));
+                abs_blk0 = int(nb_hist) * RATIO;
+                table_row0 = req.row0 * p.qs__op_max_extra;
+                tail_buf += size_t(req.place) * size_t(p.qs__op_tail_cap) * 128ul;
+                kraw_buf += size_t(req.row0) * 128ul;
+            } else {
+                (void)p.qs__op_ratio;
+                n_htail = int(p.qs__op_n_htail);
+                abs_blk0 = int(p.qs__op_abs_blk0);
+            }
             const uint rope_dims = p.qs__op_rope_dims;
-            const int abs_blk0 = int(p.qs__op_abs_blk0);
             const float rope_theta = as_type<float>(p.qs__op_rope_theta_bits);
             const float eps = as_type<float>(p.qs__op_eps_bits);
-            const size_t h_stride = size_t(n_q) * 128u;
+            const size_t h_stride = size_t(head_rows) * 128u;
             const float kn0 = float(knorm_buf[lane]);
             const float kn1 = float(knorm_buf[lane + 32u]);
             const float kn2 = float(knorm_buf[lane + 64u]);
@@ -250,9 +301,9 @@ struct QsaScoreDecodeCore {
             float sn_cached = 0.0f;
 
             for (uint r = sgid; r < n_q; r += 8u) {
-                const uint vis_idx = b_idx * n_q + r;
+                const uint vis_idx = table_row0 + b_idx * n_q + r;
                 if (vflags_buf[vis_idx] == 0) {
-                    if (lane == 0u) out_buf[ulong(r) * ulong(nb_tot) + ulong(nb_hist + b_idx)] = -INFINITY;
+                    if (lane == 0u) out_buf[ulong(r) * ulong(row_scores) +ulong(nb_hist + b_idx)] = -INFINITY;
                     continue;
                 }
 
@@ -367,7 +418,7 @@ struct QsaScoreDecodeCore {
                 accum_head(q_h0 + h_stride * 3u);
 
                 if (lane == 0u) {
-                    out_buf[ulong(r) * ulong(nb_tot) + ulong(nb_hist + b_idx)] = total;
+                    out_buf[ulong(r) * ulong(row_scores) +ulong(nb_hist + b_idx)] = total;
                 }
             }
         }

@@ -194,7 +194,7 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_f5b_s15_gemv_bm8_nolse", 5 },
     .{ "nax_int8_f5b_s15_gemv_wide_nolse", 6 },
     // QSA verbatim-v1-matched single mid-end array allocas (promoted by AGX backend):
-    // - `select_packed` (4 served policies): 1 `OrdT u_fast[ITEMS_THR]` register cache (same as v1; all 5 other temp arrays eliminated).
+    // - `select_packed` (4 served policies, and many requests): 1 `OrdT u_fast[ITEMS_THR]` register cache (same as v1; all 5 other temp arrays eliminated).
     // - `prefill_nax_i8_paired_m11`: 1 `int cached_lowA[5]` for runtime merge loop (all 7 other arrays including `of[32]` eliminated).
     // All other 9 QSA shaders (`prep_idx_q`, `kvstats_part`, `kvstats_merge`, `kvprep_256_blk`,
     // `kvprep_256_flat`, `score_i8`, `decode_parts`, `decode_merge_ns65`, `decode_merge_ns64`) enforce 0 allocas.
@@ -202,6 +202,7 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "qsa_select_packed_f32_t512_k512_d11", 1 },
     .{ "qsa_select_packed_f16_t128_k512_d8", 1 },
     .{ "qsa_select_packed_f16_t512_k512_d11", 1 },
+    .{ "qsa_select_packed_requests_f32", 1 },
     .{ "qsa_prefill_nax_i8_paired_m11_bf16", 1 },
     // Prefill NAX i8 router verbatim-v1-matched single mid-end `float acc[CAP]` allocas
     // (indexed inside `TNX_FOR_ALL_IN`/`TNX_FOR_HELD_IN`, promoted by AGX backend;
