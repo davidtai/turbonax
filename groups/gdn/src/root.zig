@@ -13,6 +13,8 @@ pub const unified_graphs = @import("unified_graphs.zig");
 pub const gdn_unified = @import("gdn_unified.zig");
 pub const pool_graphs = @import("pool_graphs.zig");
 pub const pool_dispatch = @import("pool_dispatch.zig");
+pub const lazy_verify_graphs = @import("lazy_verify_graphs.zig");
+pub const lazy_verify_dispatch = @import("lazy_verify_dispatch.zig");
 pub const request_table = @import("request_table");
 
 pub const encodeDecodeReplay = decode_replay.encodeDecodeReplay;
@@ -126,6 +128,25 @@ pub const encodeDecode1DispPoolRotFc = pool_dispatch.encodeDecode1DispPoolRotFc;
 pub const prewarmDecode1DispPoolRotFc = pool_dispatch.prewarmDecode1DispPoolRotFc;
 pub const encodeDecode1DispPoolQuant = pool_dispatch.encodeDecode1DispPoolQuant;
 pub const encodeDecode1DispPoolQuantFc = pool_dispatch.encodeDecode1DispPoolQuantFc;
+pub const LazyVerifyTlBucket = lazy_verify_dispatch.LazyVerifyTlBucket;
+pub const selectLazyVerifyTlBucket = lazy_verify_dispatch.selectLazyVerifyTlBucket;
+pub const LazyVerifyPoolRotSpec = lazy_verify_dispatch.LazyVerifyPoolRotSpec;
+pub const LazyVerifyPoolRotFcKey = lazy_verify_dispatch.LazyVerifyPoolRotFcKey;
+pub const LazyVerifyPoolQuantSpec = lazy_verify_dispatch.LazyVerifyPoolQuantSpec;
+pub const LazyVerifyPoolQuantFcKey = lazy_verify_dispatch.LazyVerifyPoolQuantFcKey;
+pub const lazyVerifyPoolRotBundle = lazy_verify_dispatch.lazyVerifyPoolRotBundle;
+pub const lazyVerifyPoolQuantBundle = lazy_verify_dispatch.lazyVerifyPoolQuantBundle;
+pub const gdnLazyVerifyAllServedBundles = lazy_verify_dispatch.allServedLazyVerifyBundles;
+pub const prewarmLazyVerifyPoolRotFc = lazy_verify_dispatch.prewarmLazyVerifyPoolRotFc;
+pub const encodeLazyVerifyPoolRot = lazy_verify_dispatch.encodeLazyVerifyPoolRot;
+pub const encodeLazyVerifyPoolRotFc = lazy_verify_dispatch.encodeLazyVerifyPoolRotFc;
+pub const prewarmLazyVerifyPoolQuantFc = lazy_verify_dispatch.prewarmLazyVerifyPoolQuantFc;
+pub const encodeLazyVerifyPoolQuant = lazy_verify_dispatch.encodeLazyVerifyPoolQuant;
+pub const encodeLazyVerifyPoolQuantFc = lazy_verify_dispatch.encodeLazyVerifyPoolQuantFc;
+
+comptime {
+    _ = lazy_verify_dispatch;
+}
 pub const prewarmDecode1DispPoolQuantFc = pool_dispatch.prewarmDecode1DispPoolQuantFc;
 pub const gdnPoolAllServedBundles = pool_dispatch.allServedPoolBundles;
 pub const DispatchResult = common.DispatchResult;
