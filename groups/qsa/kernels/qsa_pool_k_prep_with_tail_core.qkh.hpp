@@ -17,6 +17,8 @@
 //     `raw_tail[0..rem)` from `k_raw[n_blocks*ratio - t_len ..]` -> 100% race-free in-place!
 //
 // Grid: `(max(1, n_blocks), 1, 1)`, TG: `(32, 1, 1)` (1 SG = 32 lanes, 1 block per TG; zero wasted SGs, `unified_tgs >= main_tgs`).
+// Many requests (`QsaPoolKPrepWithTailRequestsLoader`): grid `(max(1, most blocks of a request), requests, 1)`. The
+// launch form is that of `QSA_KERNEL == 42` (v1 `tnx_qsa_pool_commit_tails_blocks`); the arithmetic is the one above.
 // Matches exact H=128 vec8 RMSNorm reduction tree + NeoX RoPE (`rope_dims in {0, 64, 128}`).
 
 #ifndef QS_QSA_POOL_K_PREP_WITH_TAIL_CORE_QKH_HPP
@@ -26,8 +28,10 @@
 #include <metal_stdlib>
 #endif
 
+#include "common/request_table.qkh.hpp"
+
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-constant int tnx_fc_qsa_pk_ratio     [[function_constant(0)]];
+constant int tnx_fc_qsa_pk_ratio    [[function_constant(0)]];
 constant int tnx_fc_qsa_pk_rope_dims [[function_constant(1)]];
 #endif
 
@@ -37,6 +41,7 @@ struct QsaPoolKPrepWithTailLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool device_k_commit = false;
+    QS_STATIC_CONSTEXPR bool request_table = false;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
@@ -48,6 +53,21 @@ struct QsaPoolKPrepWithTailDynLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool device_k_commit = true;
+    QS_STATIC_CONSTEXPR bool request_table = false;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        return qs_bf16_to_f32(ctx.qs__op_k_raw[(size_t)ctx.col_idx]);
+    }
+};
+
+// Many requests in one launch: `grid.y` picks a line of the request table, `place` picks its slices of the pools,
+// and `path` names the accepted rows (`k_commit` comes from the device, as in the Dyn loader).
+struct QsaPoolKPrepWithTailRequestsLoader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool device_k_commit = true;
+    QS_STATIC_CONSTEXPR bool request_table = true;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
@@ -78,7 +98,48 @@ struct QsaPoolKPrepWithTailCore {
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    // What differs between one request (`Params`) and many (`r`, a line of the request table).
+    template <typename Binding, typename Params>
+    static QS_DEVICE QS_FORCEINLINE uint tail_len(QS_PARAM_REF(Params) p, thread const ::tnx_requests::Request& r, uint ratio) {
+        if constexpr (Binding::in_t::request_table) {
+            return r.pos % ratio;
+        } else {
+            return p.qs__op_t_len;
+        }
+    }
+
+    template <typename Binding, typename Params>
+    static QS_DEVICE QS_FORCEINLINE uint blocks_before(QS_PARAM_REF(Params) p, thread const ::tnx_requests::Request& r, uint ratio) {
+        if constexpr (Binding::in_t::request_table) {
+            return r.pos / ratio;
+        } else {
+            return p.qs__op_nb_cached;
+        }
+    }
+
+    template <typename Binding, typename Params>
+    static QS_DEVICE QS_FORCEINLINE uint first_position(QS_PARAM_REF(Params) p) {
+        if constexpr (Binding::in_t::request_table) {
+            return 0u;
+        } else {
+            return p.qs__op_pos_base;
+        }
+    }
+
+    /// Offset of accepted raw key row `j` in `k_raw`.
+    template <typename Binding, typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE size_t accepted_row(QS_CONST_REF(Bindings) b, thread const ::tnx_requests::Request& r, uint j) {
+        if constexpr (Binding::in_t::request_table) {
+            return size_t(::tnx_requests::path_row(b.qs__op_path, r, j)) * 128ul;
+        } else {
+            return size_t(j) * 128ul;
+        }
+    }
+
+    template <typename Binding, typename Bindings>
     static QS_DEVICE QS_FORCEINLINE float load_virtual_elem(
+        QS_CONST_REF(Bindings) b,
+        thread const ::tnx_requests::Request& req,
         const device bfloat* raw_tail,
         const device bfloat* k_raw,
         uint v_row,
@@ -88,7 +149,7 @@ struct QsaPoolKPrepWithTailCore {
         if (v_row < t_len) {
             return float(raw_tail[size_t(v_row) * 128ul + size_t(col)]);
         }
-        return float(k_raw[size_t(v_row - t_len) * 128ul + size_t(col)]);
+        return float(k_raw[accepted_row<Binding>(b, req, v_row - t_len) + size_t(col)]);
     }
 #endif
 
@@ -104,12 +165,23 @@ struct QsaPoolKPrepWithTailCore {
 
         const uint ratio = uint(tnx_fc_qsa_pk_ratio);
         const uint rope_dims = uint(tnx_fc_qsa_pk_rope_dims);
-        const uint t_len = p.qs__op_t_len;
+        ::tnx_requests::Request req;
+        if constexpr (Binding::in_t::request_table) {
+            req = ::tnx_requests::load_request(b.qs__op_requests, QS_BLOCK_IDX_Y());
+        }
+        const uint t_len = tail_len<Binding>(p, req, ratio);
         uint k_commit;
         uint n_blocks_raw;
         uint n_blocks;
         uint rem;
-        if constexpr (Binding::in_t::device_k_commit) {
+        if constexpr (Binding::in_t::request_table) {
+            k_commit = ::tnx_requests::accepted(b.qs__op_acc_lens, QS_BLOCK_IDX_Y(), req.rows);
+            if (k_commit == 0u) return;
+            const uint cat_len = t_len + k_commit;
+            n_blocks_raw = cat_len / ratio;
+            n_blocks = n_blocks_raw; // The host refuses a request whose blocks do not fit its place.
+            rem = cat_len - n_blocks_raw * ratio;
+        } else if constexpr (Binding::in_t::device_k_commit) {
             const int kc_raw = b.qs__op_n_path[0];
             if (kc_raw <= 0) return;
             const uint kc_u = uint(kc_raw);
@@ -129,12 +201,16 @@ struct QsaPoolKPrepWithTailCore {
 
         device bfloat* raw_tail = reinterpret_cast<device bfloat*>(b.qs__op_raw_tail);
         const device bfloat* k_raw = reinterpret_cast<const device bfloat*>(b.qs__op_k_raw);
+        if constexpr (Binding::in_t::request_table) {
+            raw_tail += size_t(req.place) * size_t(p.qs__op_tail_cap) * 128ul;
+            k_raw += size_t(req.row0) * 128ul;
+        }
 
         // Tail-only path (`n_blocks_raw == 0`): only TG 0 SG 0 appends `k_raw[0..k_commit)` to `raw_tail[t_len..)`.
         if (n_blocks_raw == 0u) {
             if (b_idx == 0u) {
                 for (uint r = 0u; r < k_commit; ++r) {
-                    const size_t src_row = size_t(r) * 128ul;
+                    const size_t src_row = accepted_row<Binding>(b, req, r);
                     const size_t dst_row = size_t(t_len + r) * 128ul;
                     raw_tail[dst_row + size_t(lane + 0u)] = k_raw[src_row + size_t(lane + 0u)];
                     raw_tail[dst_row + size_t(lane + 32u)] = k_raw[src_row + size_t(lane + 32u)];
@@ -155,10 +231,10 @@ struct QsaPoolKPrepWithTailCore {
             float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
             for (uint r = 0u; r < ratio; ++r) {
                 const uint v_row = base_vrow + r;
-                s0 += load_virtual_elem(raw_tail, k_raw, v_row, t_len, lane + 0u);
-                s1 += load_virtual_elem(raw_tail, k_raw, v_row, t_len, lane + 32u);
-                s2 += load_virtual_elem(raw_tail, k_raw, v_row, t_len, lane + 64u);
-                s3 += load_virtual_elem(raw_tail, k_raw, v_row, t_len, lane + 96u);
+                s0 += load_virtual_elem<Binding>(b, req, raw_tail, k_raw, v_row, t_len, lane + 0u);
+                s1 += load_virtual_elem<Binding>(b, req, raw_tail, k_raw, v_row, t_len, lane + 32u);
+                s2 += load_virtual_elem<Binding>(b, req, raw_tail, k_raw, v_row, t_len, lane + 64u);
+                s3 += load_virtual_elem<Binding>(b, req, raw_tail, k_raw, v_row, t_len, lane + 96u);
             }
             const float inv_ratio = 1.0f / float(ratio);
             float v0 = float(bfloat(s0 * inv_ratio));
@@ -202,7 +278,7 @@ struct QsaPoolKPrepWithTailCore {
 
             // 3. NeoX RoPE (`pos = pos_base + (nb_cached + b_idx) * ratio`, `rope_dims in {0, 64, 128}`).
             const float log2_base = as_type<float>(p.qs__op_log2_base_bits);
-            const float pos = float(p.qs__op_pos_base + (p.qs__op_nb_cached + b_idx) * ratio);
+            const float pos = float(first_position<Binding>(p) + (blocks_before<Binding>(p, req, ratio) + b_idx) * ratio);
             if (rope_dims == 64u) {
                 const float d_f = float(lane) / 32.0f;
                 const float inv_freq = metal::exp2(-d_f * log2_base);
@@ -237,7 +313,10 @@ struct QsaPoolKPrepWithTailCore {
 
             // 4. Direct BF16 store into `k_pool[nb_cached + b_idx, 0..127]`.
             device bfloat* k_pool = reinterpret_cast<device bfloat*>(b.qs__op_k_pool);
-            const size_t dst_off = size_t(p.qs__op_nb_cached + b_idx) * 128ul;
+            if constexpr (Binding::in_t::request_table) {
+                k_pool += size_t(req.place) * size_t(p.qs__op_pool_cap) * 128ul;
+            }
+            const size_t dst_off = size_t(blocks_before<Binding>(p, req, ratio) + b_idx) * 128ul;
             k_pool[dst_off + size_t(lane + 0u)] = bfloat(v0);
             k_pool[dst_off + size_t(lane + 32u)] = bfloat(v1);
             k_pool[dst_off + size_t(lane + 64u)] = bfloat(v2);
@@ -250,7 +329,7 @@ struct QsaPoolKPrepWithTailCore {
         if (b_idx == 0u && rem > 0u) {
             const uint rem_k_start = n_blocks_raw * ratio - t_len;
             for (uint r = 0u; r < rem; ++r) {
-                const size_t src_row = size_t(rem_k_start + r) * 128ul;
+                const size_t src_row = accepted_row<Binding>(b, req, rem_k_start + r);
                 const size_t dst_row = size_t(r) * 128ul;
                 raw_tail[dst_row + size_t(lane + 0u)] = k_raw[src_row + size_t(lane + 0u)];
                 raw_tail[dst_row + size_t(lane + 32u)] = k_raw[src_row + size_t(lane + 32u)];

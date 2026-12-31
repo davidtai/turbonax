@@ -8,7 +8,8 @@
 //!    - `nb = 24,576` (96K switch point, `M = 1, 5, 15`), `nb = 25,003` (odd unaligned slices),
 //!      `nb = 131,072` (512K exact `nsl == 8192` register fast-path ceiling),
 //!      `nb = 131,088` (exact first streaming fallback `nsl == 8193`),
-//!      `nb = 258,048` (1M context streaming fallback, `M = 1, 5`).
+//!      `nb = 131,073` (slices of 8,192 and 8,193 blocks in one row),
+//!      `nb = 258,048` (1M context streaming fallback, `M = 1, 5`) and `nb = 262,144` (exact 1M).
 //!    - Distributions: random, cross-slice ties (2000+ equal threshold values), all-equal
 //!      (asserting exact lowest-index `0..511`), `-inf` rows, `NaN`, and `-0.0/+0.0`.
 //!    - Causal mask edges: `vb == 0`, `vb < 512` (`0x7fffffff` sentinel padding), `vb == 512`,
@@ -48,6 +49,8 @@ const RowKind = enum {
     all_equal,
     neg_inf,
     signed_zero_and_nan,
+    /// The 300 best blocks are the last ones, up to the end of the row.
+    last_blocks,
 };
 
 fn fillRowF32(row: []f32, kind: RowKind, seed: u64, causal_poison_start: ?usize) void {
@@ -95,6 +98,10 @@ fn fillRowF32(row: []f32, kind: RowKind, seed: u64, causal_poison_start: ?usize)
                 row[row.len / 2] = std.math.nan(f32);
                 row[row.len - 13] = std.math.nan(f32);
             }
+        },
+        .last_blocks => {
+            @memset(row, -1.0);
+            for (row[row.len - 300 ..], 1..) |*v, i| v.* = @floatFromInt(i);
         },
     }
     if (causal_poison_start) |pstart| {
@@ -148,6 +155,10 @@ fn fillRowF16(row: []u16, kind: RowKind, seed: u64, causal_poison_start: ?usize)
                 row[row.len / 2] = 0x7E00;
                 row[row.len - 13] = 0x7E00;
             }
+        },
+        .last_blocks => {
+            @memset(row, f32ToF16(-1.0));
+            for (row[row.len - 300 ..], 1..) |*v, i| v.* = f32ToF16(@floatFromInt(i));
         },
     }
     if (causal_poison_start) |pstart| {
@@ -560,6 +571,9 @@ test "gpu-qsa-split-select-parity: 0-ULP f32+f16 parity, causal/-inf/ties, auto 
         try checkSplitVsPacked(&ctx, dt, 2, 131_088, 131_088 * RATIO, &.{ .random, .cross_slice_tie }, false, 106, null, true);
         try checkSplitVsPacked(&ctx, dt, 1, 258_048, 258_048 * RATIO, &.{.all_equal}, false, 107, 0, true);
         try checkSplitVsPacked(&ctx, dt, 5, 258_048, 258_048 * RATIO, &full_kinds, false, 108, 2, true);
+        // 15 slices of 8,192 blocks (registers) and one of 8,193 (streaming) in every row.
+        try checkSplitVsPacked(&ctx, dt, 6, 131_073, 131_073 * RATIO, &(full_kinds ++ .{.last_blocks}), false, 109, 2, true);
+        try checkSplitVsPacked(&ctx, dt, 6, 262_144, 262_144 * RATIO, &(full_kinds ++ .{.last_blocks}), false, 110, 2, true);
 
         // Causal edge cases with future-block +1000.0 poison:
         // vb == 0..1, vb < 512, vb == 512, vb == 600 (Local fast-exit -> Merge radix),
@@ -570,7 +584,7 @@ test "gpu-qsa-split-select-parity: 0-ULP f32+f16 parity, causal/-inf/ties, auto 
         try checkSplitVsPacked(&ctx, dt, 4, 24_576, 2400, &full_kinds, true, 204, 2, true);
         try checkSplitVsPacked(&ctx, dt, 2, 24_576, 32_768, &.{ .random, .cross_slice_tie }, true, 205, null, true);
         try checkSplitVsPacked(&ctx, dt, 2, 24_576, 32_772, &.{ .random, .cross_slice_tie }, true, 206, null, true);
-        std.debug.print("[qsa-split-select-parity] dt={s}: 14 shape+causal matrices 0-ULP PASS\n", .{@tagName(dt)});
+        std.debug.print("[qsa-split-select-parity] dt={s}: 16 shape+causal matrices 0-ULP PASS\n", .{@tagName(dt)});
     }
 
     // 2. Single-owner `encodeSelectAuto` routing verification:

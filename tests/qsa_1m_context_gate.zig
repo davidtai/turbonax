@@ -4,14 +4,15 @@
 //!   1. `encodeScoreDecode` & `encodeScoreDecodeExtra` at `nb_hist = 65,537` and `262,144` (1M),
 //!      verified element-by-element against pure-Zig CPU reference.
 //!   2. Tiled `encodeScoreI8` (`q_row_off > 0`) + `encodeSelectPacked`:
-//!      - 0-ULP bit-exact identity between tiled and untiled execution;
+//!      - 0-ULP bit-exact identity between tiled and untiled execution, at `nb = 16,384` and, for
+//!        tiles of 64, 128 and 192 rows, at `nb = 131,073` and `262,144`;
 //!      - 1M block count (`nb = 262,144`, `causal_off = 1,048,320`) with bounded scratch and planted
 //!        high-index top-512 blocks verified against CPU reference.
 //!   3. `encodeDecodeParts` + `encodeDecodeMerge` and `encodeTreeDecSoloMultiq` + `encodeSmallSMerge`
 //!      at `kv_len = 1,048,576` (1M), verifying 64-bit KV head/token indexing on both heads (`hk=0,1`).
 //!   4. `SparseBlockScoreCore` 64-bit store offset check + GPU parity at `nb = 262,144`, and
 //!      `encodeKvStatsPart` + `encodeKvStatsMerge` + `encodeKvPrep256` + `encodePrefillNaxI8Paired`
-//!      at `k_len = 262,152` (`nb = 65,538 > 65,536`).
+//!      at `k_len = 1,048,576` (1M).
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -866,15 +867,15 @@ test "qsa-1m: encodeQsaScore BF16 at nb=262144 and KvStats+KvPrep256+Prefill >25
     }
 
     // Part B: `encodeKvStatsPart` + `encodeKvStatsMerge` + `encodeKvPrep256` + `encodePrefillNaxI8Paired`
-    // at `k_len = 262,152` (`nb = 65,538 > 65,536`, proving >256K block IDs in KV quant + NAX prefill!).
+    // at `k_len = 1,048,576` (the longest served history).
     if (!ctx.dev.info.supportsNax()) return error.SkipZigTest;
     {
-        const k_len: u32 = 262_152;
-        const offset: i32 = 262_144;
+        const k_len: u32 = 1_048_576;
         const q_len: u32 = 8;
+        const offset: i32 = k_len - q_len;
         const kv_splits = try qsa.planKvStatsSplits(k_len);
-        // k+v = 512 MiB, kq+vq = 256 MiB -> 864 MiB arena.
-        var arena = try ctx.createArena(864 * 1024 * 1024);
+        // k+v = 2 GiB, kq+vq = 1 GiB, ks = 8 MiB.
+        var arena = try ctx.createArena(3136 * 1024 * 1024);
         defer arena.deinit();
 
         const k_t = try arena.allocTensor(&.{ 1, 2, @intCast(k_len), 256 }, .bfloat16);
@@ -898,7 +899,8 @@ test "qsa-1m: encodeQsaScore BF16 at nb=262144 and KvStats+KvPrep256+Prefill >25
 
         var rng: u64 = 0x262152_a11;
         for (q_bf_t.hostSlice(u16).?) |*x| x.* = f32ToBf16Bits(randUniform(&rng, -0.5, 0.5));
-        const active_blks = [_]i32{ 0, 65_535, 65_536 }; // 65_536 is > 65,535!
+        // Only these blocks hold keys and values; every other token is zero.
+        const active_blks = [_]i32{ 0, 65_535, 65_536, 131_072, 196_608, 262_141, 262_142, 262_143 };
         const head_stride: usize = @as(usize, k_len) * 256;
         for (0..2) |hk| {
             for (active_blks) |bid| {
@@ -911,23 +913,15 @@ test "qsa-1m: encodeQsaScore BF16 at nb=262144 and KvStats+KvPrep256+Prefill >25
                     }
                 }
             }
-            // Also populate tail block 65,537 (`262148..262151`).
-            for (262_148..262_152) |pos| {
-                const off = hk * head_stride + pos * 256;
-                for (0..256) |d| {
-                    k_sl[off + d] = f32ToBf16Bits(randUniform(&rng, -0.5, 0.5));
-                    v_sl[off + d] = f32ToBf16Bits(randUniform(&rng, -1.0, 1.0));
-                }
-            }
         }
         const blks = blks_t.hostSlice(i32).?;
         @memset(blks, 0x7fffffff);
         for (0..q_len) |r| {
-            // Query `r` at `262144 + r`: `c = (262144 + r + 1) / 4`.
-            // For `r = 7`, `c = 65538`, so blocks `0, 65535, 65536` are strictly `< tail_block`.
-            blks[r * 512 + 0] = 0;
-            blks[r * 512 + 1] = 65_535;
-            if (r >= 3) blks[r * 512 + 2] = 65_536;
+            // Row `r` sees the blocks that are complete at token `offset + r`.
+            const complete: i32 = @divTrunc(offset + @as(i32, @intCast(r)) + 1, 4);
+            for (active_blks, 0..) |bid, i| {
+                if (bid < complete) blks[r * 512 + i] = bid;
+            }
         }
 
         const scale: f32 = 1.0 / @sqrt(@as(f32, 256.0));
@@ -957,22 +951,40 @@ test "qsa-1m: encodeQsaScore BF16 at nb=262144 and KvStats+KvPrep256+Prefill >25
         enc.end();
         _ = try cb.commitAndWait();
 
-        // Check row r=7 (`p = 262151`, attends to blocks `0, 65535, 65536` + tail `262148..262151`? Wait:
-        // for `p = 262151`, `(p+1)>>2 == 65538`, `ntail == 0`, so attends to `0, 65535, 65536`!).
-        // Check row r=6 (`p = 262150`, `c = 65537`, `ntail = 3` -> blocks `0, 65535, 65536` + tail `262148..262150`!).
+        // Mean of K and absolute maximum of V over the whole history, per head and channel.
+        const k_mu = k_mu_t.hostSlice(f32).?;
+        const vm = vm_t.hostSlice(f32).?;
+        for (0..2) |hk| {
+            for (0..256) |d| {
+                var k_sum: f64 = 0.0;
+                var v_max: f32 = 0.0;
+                for (active_blks) |bid| {
+                    for (0..4) |j| {
+                        const off = hk * head_stride + (@as(usize, @intCast(bid)) * 4 + j) * 256 + d;
+                        k_sum += bf16BitsToF32(k_sl[off]);
+                        v_max = @max(v_max, @abs(bf16BitsToF32(v_sl[off])));
+                    }
+                }
+                try testing.expectApproxEqAbs(k_sum, @as(f64, k_mu[hk * 256 + d]) * k_len, 1e-4);
+                try testing.expectEqual(v_max, vm[hk * 256 + d]);
+            }
+        }
+
+        // Row 6 ends 3 tokens into block 262,143 and reads them as its tail; row 7 completes that block.
         const q_bf_sl = q_bf_t.hostSlice(u16).?;
         const out_sl = out_t.hostSlice(u16).?;
-        for (0..16) |h| {
+        for ([_]usize{ 6, 7 }) |r| for (0..16) |h| {
             const hk = h / 8;
-            const r: usize = 6;
+            const p_end: usize = k_len - q_len + r + 1;
+            const visible: usize = if (r == 7) active_blks.len else active_blks.len - 1;
             var exp_row: [256]f32 = undefined;
             cpuRefSparseAttentionRow(
                 q_bf_sl[(h * q_len + r) * 256 .. (h * q_len + r + 1) * 256],
                 k_sl[hk * head_stride .. (hk + 1) * head_stride],
                 v_sl[hk * head_stride .. (hk + 1) * head_stride],
-                262_151,
-                &active_blks,
-                262_148,
+                p_end,
+                active_blks[0..visible],
+                p_end / 4 * 4,
                 scale,
                 &exp_row,
             );
@@ -984,6 +996,138 @@ test "qsa-1m: encodeQsaScore BF16 at nb=262144 and KvStats+KvPrep256+Prefill >25
             }
             // INT8 quantized attention has ~0.03-0.05 quantization noise vs exact BF16 reference.
             try testing.expect(max_diff < 0.08);
+        };
+    }
+}
+
+/// The 512 best visible blocks of a row in ascending order; on a tie the lower block number wins.
+/// `scores` are F16 bits of values >= +0, so their order is the order of the values.
+fn cpuRefTopBlocks(scores: []const u16, out: *[512]i32) !void {
+    var count: [0x7c00]u32 = @splat(0);
+    for (scores) |s| {
+        if (s >= count.len) return error.UnexpectedScore;
+        count[s] += 1;
+    }
+    var threshold: usize = count.len;
+    var above: u32 = 0;
+    while (true) {
+        threshold -= 1;
+        if (above + count[threshold] >= 512) break;
+        above += count[threshold];
+    }
+    var ties_left: u32 = 512 - above;
+    var n: usize = 0;
+    for (scores, 0..) |s, blk| {
+        if (s < threshold) continue;
+        if (s == threshold) {
+            if (ties_left == 0) continue;
+            ties_left -= 1;
+        }
+        out[n] = @intCast(blk);
+        n += 1;
+    }
+}
+
+test "qsa-1m: score tiles of 64, 128 and 192 rows match one untiled run at nb=131073 and 262144" {
+    const testing = std.testing;
+    var ctx = try qs.Context.init(testing.allocator);
+    defer ctx.deinit();
+    if (!ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    // Two tiles of 192 rows or three of 128, and a short last one.
+    const q_tot: u32 = 448;
+    for ([_]u32{ 131_073, 262_144 }) |nb| {
+        const causal_off: i32 = @intCast(nb * 4 - q_tot);
+        const score_bytes: usize = @as(usize, q_tot) * nb * 2;
+        var arena = try ctx.createArena(2 * score_bytes + 64 * 1024 * 1024);
+        defer arena.deinit();
+
+        const qq_t = try arena.allocTensor(&.{ 1, 4, @intCast(q_tot), 128 }, .int8);
+        const qs_t = try arena.allocTensor(&.{@intCast(4 * q_tot)}, .float32);
+        const pq_t = try arena.allocTensor(&.{ 1, @intCast(nb), 128 }, .int8);
+        const ps_t = try arena.allocTensor(&.{@intCast(nb)}, .float32);
+        const sc_ref_t = try arena.allocTensor(&.{ 1, @intCast(q_tot), @intCast(nb) }, .float16);
+        const ids_ref_t = try arena.allocTensor(&.{ 1, @intCast(q_tot), 512 }, .int32);
+        const sc_tile_t = try arena.allocTensor(&.{ 1, @intCast(q_tot), @intCast(nb) }, .float16);
+        const ids_tile_t = try arena.allocTensor(&.{ 1, @intCast(q_tot), 512 }, .int32);
+
+        var prng = std.Random.DefaultPrng.init(0x64_128_192 ^ @as(u64, nb));
+        const rand = prng.random();
+        for ([_]qs.Tensor{ qq_t, pq_t }) |t| {
+            rand.bytes(t.hostSlice(u8).?);
+            for (t.hostSlice(i8).?) |*v| v.* = @max(v.*, -127);
+        }
+        for ([_]qs.Tensor{ qs_t, ps_t }) |t| {
+            for (t.hostSlice(f32).?) |*v| v.* = 0.002 + 0.008 * rand.float(f32);
+        }
+
+        // The rows that `tile_m` does not divide go into a last, shorter tile. A tile of `q_tot` rows is the untiled run.
+        const run = struct {
+            fn f(c: *qs.Context, in: [4]qs.Tensor, scores: qs.Tensor, ids: qs.Tensor, blocks: u32, off: i32, tile_m: u32) !void {
+                var cb = try c.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                var r0: u32 = 0;
+                while (r0 < q_tot) : (r0 += tile_m) {
+                    const rows: i32 = @intCast(@min(tile_m, q_tot - r0));
+                    const sc = try viewAs(try scores.advanceBytes(@as(usize, r0) * blocks * 2), &.{ 1, rows, @intCast(blocks) }, .float16);
+                    _ = try qsa.encodeScoreI8(c.dev, &c.pipelines, &enc, .{
+                        .q_q = in[0],
+                        .q_s = in[1],
+                        .pool_q = in[2],
+                        .pool_s = in[3],
+                        .out = sc,
+                        .q_row_off = r0,
+                        .causal_off = off + @as(i32, @intCast(r0)),
+                        .causal_ratio = 4,
+                    });
+                    enc.memoryBarrierBuffers();
+                    _ = try qsa.encodeSelectPacked(c.dev, &c.pipelines, &enc, .{
+                        .scores = sc,
+                        .ids = try viewAs(try ids.advanceBytes(@as(usize, r0) * 512 * 4), &.{ 1, rows, 512 }, .int32),
+                        .q_offset = off + @as(i32, @intCast(r0)),
+                        .ratio = 4,
+                        .policy = .f16_t512_k512_d11,
+                    });
+                    enc.memoryBarrierBuffers();
+                }
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+        }.f;
+        const inputs = [4]qs.Tensor{ qq_t, qs_t, pq_t, ps_t };
+
+        const sc_ref = sc_ref_t.hostSlice(u16).?;
+        const ids_ref = ids_ref_t.hostSlice(i32).?;
+        @memset(sc_ref, 0xfc00); // -inf
+        try run(&ctx, inputs, sc_ref_t, ids_ref_t, nb, causal_off, q_tot);
+
+        // The untiled run itself against the CPU: some scores, and the block lists of both ends.
+        for (0..2000) |_| {
+            const r = rand.uintLessThan(usize, q_tot);
+            const visible = (@as(usize, @intCast(causal_off)) + r + 1) / 4;
+            const blk = rand.uintLessThan(usize, visible);
+            const want = cpuRefScoreI8Elem(qq_t.hostSlice(i8).?, qs_t.hostSlice(f32).?, q_tot, r, pq_t.hostSlice(i8).?, ps_t.hostSlice(f32).?, blk);
+            try testing.expectEqual(want, sc_ref[r * nb + blk]);
+        }
+        for ([_]usize{ 0, 191, q_tot - 1 }) |r| {
+            const visible = (@as(usize, @intCast(causal_off)) + r + 1) / 4;
+            var want: [512]i32 = undefined;
+            try cpuRefTopBlocks(sc_ref[r * nb ..][0..visible], &want);
+            try testing.expectEqualSlices(i32, &want, ids_ref[r * 512 ..][0..512]);
+        }
+
+        for ([_]u32{ 64, 128, 192 }) |tile_m| {
+            const sc_tile = sc_tile_t.hostSlice(u16).?;
+            // +inf: a block that is not visible yet would win every selection.
+            @memset(sc_tile, 0x7c00);
+            // Blocks 0..511: a row that a tile does not write keeps a valid but wrong list.
+            for (ids_tile_t.hostSlice(i32).?, 0..) |*id, i| id.* = @intCast(i % 512);
+            try run(&ctx, inputs, sc_tile_t, ids_tile_t, nb, causal_off, tile_m);
+            try testing.expectEqualSlices(i32, ids_ref, ids_tile_t.hostSlice(i32).?);
+            for (0..q_tot) |r| {
+                const visible = (@as(usize, @intCast(causal_off)) + r + 1) / 4;
+                try testing.expect(std.mem.eql(u16, sc_ref[r * nb ..][0..visible], sc_tile[r * nb ..][0..visible]));
+            }
         }
     }
 }
