@@ -527,10 +527,14 @@ test "hint trunk hc parity: L2 all 6 HINT4/5/6v2 pipelines zero-JHS 0-ULP vs JHS
         for (0..max_m) |row_i| {
             @memset(b_mix_got.bytes().?, 0xC3);
             @memset(b_inj_got.bytes().?, 0xC3);
-            const t_dp_r = try qs.Tensor.initContiguous(t_dp_full.mtlBuf(), row_i * HC_N * N_DOWN * 4, @ptrCast(b_dp.bytes().?.ptr + row_i * HC_N * N_DOWN * 4), &.{ 1, HC_N, N_DOWN }, .float32);
-            const t_ip_r = try qs.Tensor.initContiguous(t_ip_full.mtlBuf(), row_i * HC_N * HC_N * 4, @ptrCast(b_ip.bytes().?.ptr + row_i * HC_N * HC_N * 4), &.{ 1, HC_N, HC_N }, .float32);
-            const t_n4_r = try qs.Tensor.initContiguous(t_n4_full.mtlBuf(), row_i * K_DIM * 2, @ptrCast(b_n4.bytes().?.ptr + row_i * K_DIM * 2), &.{ 1, 1, HC_N, HIDDEN }, .bfloat16);
+            var t_dp_r = try qs.Tensor.initContiguous(t_dp_full.mtlBuf(), row_i * HC_N * N_DOWN * 4, @ptrCast(b_dp.bytes().?.ptr + row_i * HC_N * N_DOWN * 4), &.{ 1, HC_N, N_DOWN }, .float32);
+            t_dp_r.owner = t_dp_full.owner;
+            var t_ip_r = try qs.Tensor.initContiguous(t_ip_full.mtlBuf(), row_i * HC_N * HC_N * 4, @ptrCast(b_ip.bytes().?.ptr + row_i * HC_N * HC_N * 4), &.{ 1, HC_N, HC_N }, .float32);
+            t_ip_r.owner = t_ip_full.owner;
+            var t_n4_r = try qs.Tensor.initContiguous(t_n4_full.mtlBuf(), row_i * K_DIM * 2, @ptrCast(b_n4.bytes().?.ptr + row_i * K_DIM * 2), &.{ 1, 1, HC_N, HIDDEN }, .bfloat16);
+            t_n4_r.owner = t_n4_full.owner;
             var cb = try ctx.beginCommandBuffer(true);
+            defer cb.release();
             var enc = try cb.beginCompute();
             _ = try hc.encodeHcL2Unified(ctx.dev, &ctx.pipelines, &enc, .{
                 .quant = quant,

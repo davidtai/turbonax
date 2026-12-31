@@ -2445,17 +2445,22 @@ test "gpu-hc-unified-parity: native 9..16-row HcL2Unified16Core (NSG=4, 256 TGs)
     const ip_slice = h8_ip.hostSlice(f32).?;
     const n4_slice = h8_n4.hostSlice(u16).?;
 
-    // Plant cancelling sums (+2048.0, -2048.0, +0.0625, -0.03125 across the 4 streams) on rows 0, 8, 15.
-    for ([_]usize{ 0, 8, 15 }) |row| {
-        const cancel_vals = [4]f32{ 2048.0, -2048.0, 0.0625, -0.03125 };
+    // Plant distinct cancelling-sum rows (+2048.0, -2048.0, tiny residual across the 4 streams) on rows 0, 8, 15.
+    // Distinct residuals across row 0 vs row 8 ensure half-1 row_base mutants (`8u -> 0u`) diverge even at M = 9.
+    const cancel_rows = [3]struct { row: usize, vals: [4]f32 }{
+        .{ .row = 0, .vals = .{ 2048.0, -2048.0, 0.0625, -0.03125 } },
+        .{ .row = 8, .vals = .{ 2048.0, -2048.0, -0.5, 0.125 } },
+        .{ .row = 15, .vals = .{ 2048.0, -2048.0, 0.25, -0.0625 } },
+    };
+    for (cancel_rows) |cr| {
         for (0..HC) |s_i| {
-            const base = (row * HC + s_i) * R;
+            const base = (cr.row * HC + s_i) * R;
             for (0..R) |c| {
                 const sign: f32 = if ((c & 1) == 0) 1.0 else -1.0;
-                dp_slice[base + c] = cancel_vals[s_i] * sign;
+                dp_slice[base + c] = cr.vals[s_i] * sign;
             }
-            const ibase = (row * HC + s_i) * HC;
-            for (0..HC) |o| ip_slice[ibase + o] = cancel_vals[s_i];
+            const ibase = (cr.row * HC + s_i) * HC;
+            for (0..HC) |o| ip_slice[ibase + o] = cr.vals[s_i];
         }
     }
     // Plant all -0.0 rows on rows 1, 9, 14 (proves signed-zero preservation across both halves & NSG=4).
