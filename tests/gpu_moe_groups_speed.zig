@@ -38,22 +38,21 @@ const MAX_DISTANCE: f64 = 0.05;
 const Choices = struct {
     label: []const u8,
     rows: usize,
+    /// Rows of one request. One call of today's kernels holds whole requests.
+    per_request: usize,
     experts: usize,
     longest: usize,
 };
 
 const RACES = [_]Choices{
-    // 16 requests with 1 row.
-    .{ .label = "r16", .rows = 16, .experts = 70, .longest = 8 },
-    // 9 requests with 2 rows.
-    .{ .label = "r18", .rows = 18, .experts = 70, .longest = 9 },
-    // 16 requests with 2 rows.
-    .{ .label = "r32", .rows = 32, .experts = 96, .longest = 15 },
-    // 16 requests with 4 rows.
-    .{ .label = "r64", .rows = 64, .experts = 123, .longest = 30 },
+    .{ .label = "r16", .rows = 16, .per_request = 1, .experts = 70, .longest = 8 },
+    // 9 requests: today's calls take 4 and 5 of them, 8 and 10 rows.
+    .{ .label = "r18", .rows = 18, .per_request = 2, .experts = 70, .longest = 9 },
+    .{ .label = "r32", .rows = 32, .per_request = 2, .experts = 96, .longest = 15 },
+    .{ .label = "r64", .rows = 64, .per_request = 4, .experts = 123, .longest = 30 },
 };
 /// An expert with more than 32 rows needs a second tile.
-const HOT: Choices = .{ .label = "hot", .rows = 64, .experts = 100, .longest = 40 };
+const HOT: Choices = .{ .label = "hot", .rows = 64, .per_request = 4, .experts = 100, .longest = 40 };
 
 fn countOf(place: usize, longest: usize, slope: f64) usize {
     const l: f64 = @floatFromInt(longest);
@@ -167,6 +166,7 @@ const Weights = struct {
 /// What the experts of a step read.
 const Rows = struct {
     n: usize,
+    per_request: usize = 1,
     x: qs.Tensor,
     x_rot: qs.Tensor,
     inds: qs.Tensor,
@@ -187,7 +187,8 @@ const Rows = struct {
     }
 
     fn init(ctx: *qs.Context, arena: *qs.Arena, rand: std.Random, c: Choices) !Rows {
-        const r = try alloc(arena, c.rows);
+        var r = try alloc(arena, c.rows);
+        r.per_request = c.per_request;
         for (r.x.hostSlice(u16).?) |*v| v.* = harness.f32ToBf16Bits(rand.float(f32) * 2 - 1);
         for (r.gate.hostSlice(u16).?) |*v| v.* = harness.f32ToBf16Bits(rand.float(f32) * 4 - 2);
         try fillChoices(rand, c, r.inds.hostSlice(u32).?);
@@ -232,17 +233,25 @@ const Today = struct {
     sw: qs.Tensor,
     act: qs.Tensor,
 
+    fn callsFor(rows: usize) usize {
+        return std.math.divCeil(usize, rows, CALL_ROWS) catch unreachable;
+    }
+
     fn init(arena: *qs.Arena) !Today {
         const n: i32 = @intCast(CALL_ROWS * (TOPK + 1) * @as(usize, @intCast(INTER)));
         return .{ .sw = try arena.allocTensor(&.{n}, .float32), .act = try arena.allocTensor(&.{n}, .bfloat16) };
     }
 
-    fn encode(self: Today, dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, w: Weights, r: Rows, out: qs.Tensor) !void {
-        const calls = std.math.divCeil(usize, r.n, CALL_ROWS) catch unreachable;
+    /// Call `i` reads the weight set after the one of call `i - 1`, starting with `first_set`: in service the second call
+    /// of a layer comes a whole forward pass later, when the experts of the first one have left the cache.
+    fn encode(self: Today, dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, sets: []const Weights, first_set: usize, r: Rows, out: qs.Tensor) !void {
+        const calls = callsFor(r.n);
+        const requests = r.n / r.per_request;
         const inter: u32 = @intCast(INTER);
         for (0..calls) |i| {
-            const first = r.n * i / calls;
-            const n = r.n * (i + 1) / calls - first;
+            const w = sets[(first_set + i) % sets.len];
+            const first = requests * i / calls * r.per_request;
+            const n = requests * (i + 1) / calls * r.per_request - first;
             if (i > 0) enc.memoryBarrierBuffers();
             _ = try moe.encodeMoeUnifiedVerify(dev, cache, enc, .{
                 .pack = .hint4l,
@@ -274,8 +283,9 @@ const Today = struct {
     }
 };
 
-/// v1's RegDirect order (`moeRegDirectH4lForward`) on the v2 kernels, all rows at once. The shared expert is the one of
-/// the prompt path and runs beside the experts.
+/// v1's RegDirect order (`moeRegDirectH4lForward`) on the v2 kernels, all rows at once. The quantizer between the stages is
+/// the one that main's rule takes for so few choices, not v1's. The shared expert is the one of the prompt path and runs
+/// beside the experts.
 const RegDirect = struct {
     max_tiles: u32,
     xq: qs.Tensor,
@@ -317,7 +327,9 @@ const RegDirect = struct {
     }
 
     fn encode(self: RegDirect, dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, w: Weights, r: Rows, out: qs.Tensor) !void {
-        _ = try quant.encodeQuantB256(dev, cache, enc, .{ .x = r.x, .q = self.xq, .s = self.xs });
+        // Compiled at the first call, as the server does at load.
+        _ = try quant.prewarmQuantB256GenericFc(dev, cache, @intCast(INTER));
+        _ = try quant.encodeQuantB256Fc(dev, cache, enc, .{ .x = r.x, .q = self.xq, .s = self.xs });
         _ = try route.encodeMoeRouteParFastInv(dev, cache, enc, .{
             .inds = r.inds,
             .sorted_pair = self.sorted_pair,
@@ -348,8 +360,8 @@ const RegDirect = struct {
             .act_s = self.sh_s,
         });
         enc.memoryBarrierBuffers();
-        // `rotQuant256` of v1.
-        _ = try quant.encodeQuantB256(dev, cache, enc, .{ .x = self.act_sw, .q = self.act_q, .s = self.act_s, .variant = .moe_fast2 });
+        // In place of `rotQuant256` of v1.
+        _ = try quant.encodeQuantB256Fc(dev, cache, enc, .{ .x = self.act_sw, .q = self.act_q, .s = self.act_s });
         _ = try dense_int8.encodeDenseFold(dev, cache, enc, .{ .x = self.sh_q, .w = w.sdn_w, .xs = self.sh_s, .ws = w.sdn_s, .y = self.shared });
         enc.memoryBarrierBuffers();
         _ = try legacy.encodeHint4lMoeRegdirectS2(dev, cache, enc, .{
@@ -385,7 +397,7 @@ fn run(ctx: *qs.Context, arena: *qs.Arena, w: Weights, r: Rows, arm: enum { toda
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
     switch (arm) {
-        .today => try (try Today.init(arena)).encode(ctx.dev, &ctx.pipelines, &enc, w, r, out),
+        .today => try (try Today.init(arena)).encode(ctx.dev, &ctx.pipelines, &enc, &.{w}, 0, r, out),
         .regdirect => try (try RegDirect.init(arena, r.n)).encode(ctx.dev, &ctx.pipelines, &enc, w, r, out),
     }
     enc.end();
@@ -555,8 +567,8 @@ const CopyDevice = struct {
     }
 };
 
-/// Weight sets that the calls of a command buffer use in turn, so that the experts of a call come from memory, not from
-/// the cache.
+/// Weight sets. Each launch of the experts in a command buffer uses the next one, today's calls as well as RegDirect's
+/// single pass, so that the experts come from memory, not from the cache.
 const N_LAYERS = 4;
 
 const SpeedArm = struct {
@@ -573,13 +585,13 @@ const SpeedArm = struct {
 
     const Which = enum { today, copy, new };
 
-    fn encode(a: *@This(), comptime which: Which, enc: *qs.Encoder, layer: usize) !void {
-        const w = a.weights[layer];
-        const r = a.rows[layer];
+    fn encode(a: *@This(), comptime which: Which, enc: *qs.Encoder, step: usize) !void {
+        const r = a.rows[step % N_LAYERS];
+        const first_set = step * Today.callsFor(r.n);
         switch (which) {
-            .today => try a.today.encode(a.ctx.dev, &a.today_cache, enc, w, r, a.out),
-            .copy => try a.today.encode(a.copy_dev, &a.copy_cache, enc, w, r, a.out),
-            .new => try a.regdirect.encode(a.ctx.dev, &a.new_cache, enc, w, r, a.out),
+            .today => try a.today.encode(a.ctx.dev, &a.today_cache, enc, &a.weights, first_set, r, a.out),
+            .copy => try a.today.encode(a.copy_dev, &a.copy_cache, enc, &a.weights, first_set, r, a.out),
+            .new => try a.regdirect.encode(a.ctx.dev, &a.new_cache, enc, a.weights[step % N_LAYERS], r, a.out),
         }
     }
 
@@ -599,7 +611,7 @@ const SpeedArm = struct {
                 var enc = try cb.beginCompute();
                 for (0..batch) |i| {
                     if (i > 0) enc.memoryBarrierBuffers();
-                    try a.encode(which, &enc, i % N_LAYERS);
+                    try a.encode(which, &enc, i);
                 }
                 enc.end();
                 _ = try cb.commitAndWait();
