@@ -42,6 +42,16 @@ flowchart LR
 - **Barrier:** `encodeSelectSplit` issues `enc.memoryBarrierBuffers()` between Stage 1 and Stage 2; caller issues barriers before reading `ids` or reusing `scores`/`local_ids`.
 - **Switch rule (`shouldUseSplitSelect` in `groups/qsa/src/score_select.zig`):** selects split iff `dtype == .float32 and topk == 512 and 1 <= seq_len <= 15 and 16,384 <= nb <= 262,144` (64K..1M tokens). Backed by M5 Ultra KGDAG `race: qsa select` (`> 1.0x` at 64K and `1.6x–6.0x` across `128K..1M` for all `M = 1..15`; `< 64K` stays on single-TG `encodeSelectPacked`).
 
+## Many requests
+
+`qsa_select_split_local_requests_f32` and `qsa_select_split_merge_requests_f32` run the two stages for every row of many requests, one launch per stage. The launch form comes from v1's `QSA_SELECT_BATCH 1`; the cores are the same as for one request.
+
+- Grids: `(16, most rows of a request, requests)` and `(1, most rows of a request, requests)`. The threadgroups are those of one request.
+- `scores` is `[requests, w_max, nb_max]`, `local_ids` is `[m_tot, 8192]` and `ids` is `[m_tot, 512]`: row `r` of a request uses row `row0 + r` of both id buffers.
+- A request with `pos` tokens and `extra_blocks` new blocks takes part with its first `pos / 4 + extra_blocks` columns, as in a decode step of one request.
+- Zig dispatch: `encodeSelectRequestsWithPsos` in `groups/qsa/src/many_requests.zig`, with the buffer barrier between the stages. `selectRequestsSplit` asks `shouldUseSplitSelect` with the most rows and the most blocks of a request, so the longest request switches the whole group. The [packed select](qsa_select_packed_core.md#many-requests) gives the same ids for all other groups.
+- **Main model only**, as the [score](qsa_score_decode_core.md#many-requests) that it reads.
+
 ## Exactness
 
 - Math mode: `.mlx_safe` on all 4 graphs.
@@ -52,4 +62,5 @@ flowchart LR
 
 - Contract & switch-rule unit tests in `groups/qsa/src/score_select.zig`.
 - Live GPU 0-ULP parity + dropped-slice and merge-order shader mutants in `tests/gpu_qsa_split_select_parity.zig` (`zig build gpu-qsa-split-select-parity`).
+- Many requests: `gpu-qsa-requests-score-parity` in `tests/gpu_qsa_requests_score_parity.zig`, against `encodeSelectPackedFc` and against the split of one request, with six broken kernels.
 - Metal 4.0 AIR zero-overhead proof (`allocas = 0`, `dag == direct`, mutant catch) in `tools/turbonax_air_check.zig` (`zig build v2-test`).

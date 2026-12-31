@@ -205,6 +205,7 @@ const ScoreCase = struct {
                 .gids = try arena.allocTensor(&.{ m, MAX_EXTRA, 4 }, .int32),
                 .scores = try arena.allocTensor(&.{ n, @intCast(s.max_rows), @intCast(nb_max) }, .float32),
                 .ids = try arena.allocTensor(&.{ m, TOPK }, .int32),
+                .local_ids = if (requests_mod.selectRequestsSplit(requests, extra_blocks)) try arena.allocTensor(&.{ m, requests_mod.SELECT_LOCAL_IDS }, .int32) else null,
                 .eps = EPS,
                 .rope_theta = THETA,
             },
@@ -299,11 +300,13 @@ const ScoreCase = struct {
     fn run(self: ScoreCase, ctx: *qs.Context, psos: requests_mod.ScoreSelectRequestsPsos) ![2]usize {
         @memset(self.spec.scores.hostSlice(u32).?, UNTOUCHED);
         @memset(self.spec.ids.hostSlice(i32).?, -1);
+        // An entry that the first stage of the split leaves out counts as empty.
+        if (self.spec.local_ids) |t| @memset(t.hostSlice(i32).?, std.math.maxInt(i32));
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try requests_mod.encodeScoreRequestsWithPso(&enc, psos.score, self.spec);
         enc.memoryBarrierBuffers();
-        try requests_mod.encodeSelectRequestsWithPso(&enc, psos.select, self.spec);
+        try requests_mod.encodeSelectRequestsWithPsos(&enc, psos, self.spec);
         enc.end();
         _ = try cb.commitAndWait();
         var diff = [2]usize{ 0, 0 };
@@ -328,9 +331,11 @@ test "gpu-qsa-requests-score-parity: score and select of many requests equal sin
         .{ .label = "17 requests, 12 rows", .n_requests = 17, .places = 17, .max_rows = 12 },
         .{ .label = "64 requests, 512 to 4500 blocks", .n_requests = 64, .places = 80, .pool_cap = 4500 },
         .{ .label = "256 requests", .n_requests = 256, .places = 256, .max_rows = 4 },
-        // One request alone splits its select from 16384 blocks on.
-        .{ .label = "8 requests, 16000 to 17000 blocks", .n_requests = 8, .places = 9, .nb_min = 16_000, .pool_cap = 17_000 },
         // One threadgroup of the select reads up to 8192 blocks at once and streams more.
+        .{ .label = "8 requests, 8000 to 10000 blocks", .n_requests = 8, .places = 9, .nb_min = 8000, .pool_cap = 10_000 },
+        // From 16384 blocks on the select splits its rows, those of the short requests too.
+        .{ .label = "24 requests, 512 to 17000 blocks", .n_requests = 24, .places = 25, .pool_cap = 17_000 },
+        // A slice of the split has up to 16384 blocks here; it streams more than 8192.
         .{ .label = "2 requests at 1M tokens", .n_requests = 2, .places = 2, .nb_min = 8190, .pool_cap = 262_144 - MAX_EXTRA, .max_rows = 4 },
     };
     for (shapes, 0..) |s, i| {
@@ -365,8 +370,11 @@ test "gpu-qsa-requests-score-parity: broken score and select kernels are caught"
     var case = try ScoreCase.init(gpa, &ctx, &arena, .{ .label = "mutants", .n_requests = 24, .places = 30 }, 0xBAD);
     defer case.deinit(gpa);
     try std.testing.expectEqual(SAME, try case.run(&ctx, good));
+    var long = try ScoreCase.init(gpa, &ctx, &arena, .{ .label = "mutants of the split", .n_requests = 12, .places = 13, .pool_cap = 17_000 }, 0xBAD);
+    defer long.deinit(gpa);
+    try std.testing.expectEqual(SAME, try long.run(&ctx, good));
 
-    const Kernel = enum { score, select };
+    const Kernel = enum { score, select, select_local, select_merge };
     const Mutant = struct { kernel: Kernel, name: []const u8, needle: []const u8, replacement: []const u8 };
     for ([_]Mutant{
         .{ .kernel = .score, .name = "history of the wrong place", .needle = "pool_buf += size_t(req.place)", .replacement = "pool_buf += size_t(line)" },
@@ -379,10 +387,18 @@ test "gpu-qsa-requests-score-parity: broken score and select kernels are caught"
         .{ .kernel = .select, .name = "scores of the wrong request", .needle = "Loader::row_ptr(b, line * p.qs__op_w_max + row", .replacement = "Loader::row_ptr(b, req.row0 + row" },
         .{ .kernel = .select, .name = "ids of the wrong row", .needle = "Store::row_ptr(b, req.row0 + row, KTOP)", .replacement = "Store::row_ptr(b, line + row, KTOP)" },
         .{ .kernel = .select, .name = "new blocks never selected", .needle = " + b.qs__op_extra_blocks[line];", .replacement = ";" },
+        .{ .kernel = .select_local, .name = "split: scores of the wrong request", .needle = "Loader::row_ptr(b, line * p.qs__op_w_max + row", .replacement = "Loader::row_ptr(b, req.row0 + row" },
+        .{ .kernel = .select_local, .name = "split: slices of the wrong row", .needle = "Store::slice_ptr(b, req.row0 + row, g, G, KTOP)", .replacement = "Store::slice_ptr(b, line + row, g, G, KTOP)" },
+        .{ .kernel = .select_local, .name = "split: new blocks never selected", .needle = " + b.qs__op_extra_blocks[line];", .replacement = ";" },
+        .{ .kernel = .select_merge, .name = "split: merge scores of the wrong request", .needle = "Loader::scores_row_ptr(b, QS_BLOCK_IDX_Z() * p.qs__op_w_max + row", .replacement = "Loader::scores_row_ptr(b, req.row0 + row" },
+        .{ .kernel = .select_merge, .name = "split: merge slices of the wrong row", .needle = "Loader::local_ids_row_ptr(b, req.row0 + row, NC)", .replacement = "Loader::local_ids_row_ptr(b, QS_BLOCK_IDX_Z() + row, NC)" },
+        .{ .kernel = .select_merge, .name = "split: ids of the wrong row", .needle = "Store::row_ptr(b, req.row0 + row, KTOP)", .replacement = "Store::row_ptr(b, QS_BLOCK_IDX_Z() + row, KTOP)" },
     }) |m| {
         const bundle = switch (m.kernel) {
             .score => requests_mod.SCORE_REQUESTS_BUNDLE,
             .select => requests_mod.SELECT_REQUESTS_BUNDLE,
+            .select_local => requests_mod.SELECT_LOCAL_REQUESTS_BUNDLE,
+            .select_merge => requests_mod.SELECT_MERGE_REQUESTS_BUNDLE,
         };
         const pso = try harness.compileMutatedMslWithCache(
             gpa,
@@ -391,14 +407,17 @@ test "gpu-qsa-requests-score-parity: broken score and select kernels are caught"
             bundle.fn_name_z,
             bundle.msl_source.?,
             bundle.math_mode,
-            if (m.kernel == .score) &.none else &select_fc,
+            if (m.kernel == .select) &select_fc else &.none,
             .{ .name = m.name, .site_class = .bounds, .needle = m.needle, .replacement = m.replacement },
         );
         var psos = good;
         switch (m.kernel) {
             inline else => |k| @field(psos, @tagName(k)) = pso,
         }
-        const diff = try case.run(&ctx, psos);
+        const diff = try switch (m.kernel) {
+            .score, .select => case,
+            .select_local, .select_merge => long,
+        }.run(&ctx, psos);
         errdefer std.debug.print("not caught: {s}\n", .{m.name});
         try std.testing.expect(!std.meta.eql(SAME, diff));
     }
@@ -616,7 +635,7 @@ const SpeedArm = struct {
         if (!a.solo) {
             try requests_mod.encodeScoreRequestsWithPso(enc, a.psos.?.score, a.case.spec);
             enc.memoryBarrierBuffers();
-            return requests_mod.encodeSelectRequestsWithPso(enc, a.psos.?.select, a.case.spec);
+            return requests_mod.encodeSelectRequestsWithPsos(enc, a.psos.?, a.case.spec);
         }
         for (a.case.solos) |solo| try solo.encodeScore(a.ctx, enc);
         enc.memoryBarrierBuffers();
