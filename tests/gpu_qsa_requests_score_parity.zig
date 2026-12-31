@@ -85,6 +85,23 @@ const Solo = struct {
             .policy = .f32_t512_k512_d11,
         });
     }
+
+    /// Whether the served select for this request splits a row over several threadgroups.
+    fn splits(self: Solo) bool {
+        return qsa.shouldUseSplitSelect(.float32, @intCast(self.scores.shape[1]), @intCast(self.scores.shape[2]), TOPK);
+    }
+
+    fn allocSplitScratch(self: Solo, arena: *qs.Arena) !qs.Tensor {
+        return arena.allocTensor(&.{ 1, self.scores.shape[1], qsa.SELECT_SPLIT_G * qsa.SELECT_SPLIT_TOPK }, .int32);
+    }
+
+    fn encodeSplitLocal(self: Solo, ctx: *qs.Context, enc: *qs.Encoder, scratch: qs.Tensor) !void {
+        _ = try qsa.encodeSelectSplitLocal(ctx.dev, &ctx.pipelines, enc, .{ .scores = self.scores, .local_ids = scratch, .q_offset = self.scores.shape[2] * 4 });
+    }
+
+    fn encodeSplitMerge(self: Solo, ctx: *qs.Context, enc: *qs.Encoder, scratch: qs.Tensor, ids: qs.Tensor) !void {
+        _ = try qsa.encodeSelectSplitMerge(ctx.dev, &ctx.pipelines, enc, .{ .scores = self.scores, .local_ids = scratch, .ids = ids });
+    }
 };
 
 fn view(base: qs.Tensor, first: usize, shape: []const i32) !qs.Tensor {
@@ -257,6 +274,27 @@ const ScoreCase = struct {
         gpa.free(self.spec.extra_blocks);
     }
 
+    /// Compares the ids of the many-request select, from the last `run`, with the served split select of each long
+    /// request. Returns the number of requests that split.
+    fn expectSplitIds(self: ScoreCase, ctx: *qs.Context, arena: *qs.Arena) !usize {
+        var n: usize = 0;
+        for (self.spec.requests, self.solos) |r, solo| {
+            if (!solo.splits()) continue;
+            n += 1;
+            const scratch = try solo.allocSplitScratch(arena);
+            const ids = try arena.allocTensor(&.{ 1, solo.scores.shape[1], TOPK }, .int32);
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try solo.encodeSplitLocal(ctx, &enc, scratch);
+            enc.memoryBarrierBuffers();
+            try solo.encodeSplitMerge(ctx, &enc, scratch, ids);
+            enc.end();
+            _ = try cb.commitAndWait();
+            try std.testing.expectEqualSlices(i32, ids.hostSlice(i32).?, self.spec.ids.hostSlice(i32).?[r.row0 * TOPK ..][0 .. r.rows * TOPK]);
+        }
+        return n;
+    }
+
     /// Differing scores and block ids with `psos`.
     fn run(self: ScoreCase, ctx: *qs.Context, psos: requests_mod.ScoreSelectRequestsPsos) ![2]usize {
         @memset(self.spec.scores.hostSlice(u32).?, UNTOUCHED);
@@ -290,6 +328,8 @@ test "gpu-qsa-requests-score-parity: score and select of many requests equal sin
         .{ .label = "17 requests, 12 rows", .n_requests = 17, .places = 17, .max_rows = 12 },
         .{ .label = "64 requests, 512 to 4500 blocks", .n_requests = 64, .places = 80, .pool_cap = 4500 },
         .{ .label = "256 requests", .n_requests = 256, .places = 256, .max_rows = 4 },
+        // One request alone splits its select from 16384 blocks on.
+        .{ .label = "8 requests, 16000 to 17000 blocks", .n_requests = 8, .places = 9, .nb_min = 16_000, .pool_cap = 17_000 },
         // One threadgroup of the select reads up to 8192 blocks at once and streams more.
         .{ .label = "2 requests at 1M tokens", .n_requests = 2, .places = 2, .nb_min = 8190, .pool_cap = 262_144 - MAX_EXTRA, .max_rows = 4 },
     };
@@ -306,6 +346,9 @@ test "gpu-qsa-requests-score-parity: score and select of many requests equal sin
             const diff = try case.run(&ctx, psos);
             errdefer std.debug.print("{s}, round {d}: differing scores {d}, ids {d}\n", .{ s.label, round, diff[0], diff[1] });
             try std.testing.expectEqual(SAME, diff);
+            const n_split = try case.expectSplitIds(&ctx, &arena);
+            // The last request of a shape has the longest history.
+            try std.testing.expectEqual(s.pool_cap >= qsa.SELECT_SPLIT_MIN_NB, n_split > 0);
         }
     }
 }
@@ -569,10 +612,6 @@ const SpeedArm = struct {
         try a.encodeNew(&enc);
     }
 
-    fn splits(solo: Solo) bool {
-        return qsa.shouldUseSplitSelect(.float32, @intCast(solo.scores.shape[1]), @intCast(solo.scores.shape[2]), TOPK);
-    }
-
     fn encodeNew(a: *@This(), enc: *qs.Encoder) !void {
         if (!a.solo) {
             try requests_mod.encodeScoreRequestsWithPso(enc, a.psos.?.score, a.case.spec);
@@ -582,20 +621,11 @@ const SpeedArm = struct {
         for (a.case.solos) |solo| try solo.encodeScore(a.ctx, enc);
         enc.memoryBarrierBuffers();
         for (a.case.solos, a.local_ids) |solo, local_ids| {
-            if (!splits(solo)) {
-                try solo.encodeSelect(a.ctx, enc);
-                continue;
-            }
-            _ = try qsa.encodeSelectSplitLocal(a.ctx.dev, &a.ctx.pipelines, enc, .{
-                .scores = solo.scores,
-                .local_ids = local_ids,
-                .q_offset = solo.scores.shape[2] * 4,
-            });
+            if (solo.splits()) try solo.encodeSplitLocal(a.ctx, enc, local_ids) else try solo.encodeSelect(a.ctx, enc);
         }
         enc.memoryBarrierBuffers();
         for (a.case.solos, a.local_ids) |solo, local_ids| {
-            if (!splits(solo)) continue;
-            _ = try qsa.encodeSelectSplitMerge(a.ctx.dev, &a.ctx.pipelines, enc, .{ .scores = solo.scores, .local_ids = local_ids, .ids = solo.ids });
+            if (solo.splits()) try solo.encodeSplitMerge(a.ctx, enc, local_ids, solo.ids);
         }
     }
 
@@ -647,7 +677,7 @@ test "gpu-qsa-requests-score-paired: score and select of many requests against v
     var local_ids: [16]qs.Tensor = undefined;
     const n_local = if (race.solo) case.solos.len else 0;
     for (local_ids[0..n_local], case.solos[0..n_local]) |*t, solo| {
-        t.* = try arena.allocTensor(&.{ 1, solo.scores.shape[1], qsa.SELECT_SPLIT_G * qsa.SELECT_SPLIT_TOPK }, .int32);
+        t.* = try solo.allocSplitScratch(&arena);
     }
     var arm: SpeedArm = .{
         .ctx = &ctx,
