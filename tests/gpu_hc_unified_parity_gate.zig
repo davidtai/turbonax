@@ -2423,9 +2423,8 @@ test "gpu-hc-unified-parity: native 9..16-row HcL2Unified16Core (NSG=4, 256 TGs)
 
     const MAX_M16: usize = 16;
 
-    // Prewarm full M = 1..16 L1 + L2 sets via single owner `prewarmHcUnifiedAll`.
+    // Prewarm full M = 1..16 HINT8 L1 + L2 sets via single owner `prewarmHcUnifiedAll`.
     _ = try hc.hc_unified.prewarmHcUnifiedAll(ctx.dev, &ctx.pipelines, .hint8);
-    _ = try hc.hc_unified.prewarmHcUnifiedAll(ctx.dev, &ctx.pipelines, .q8g64);
     const cached_after_prewarm = ctx.pipelines.map.count();
 
     // Inputs across all 16 rows, planting cancelling-sum rows (rows 0, 8, 15) and all -0.0 rows (rows 1, 9, 14).
@@ -2466,19 +2465,6 @@ test "gpu-hc-unified-parity: native 9..16-row HcL2Unified16Core (NSG=4, 256 TGs)
         @memset(n4_slice[row * K .. (row + 1) * K], neg_zero_bf16);
     }
 
-    const q8_pt = try arena.allocTensor(&.{ MAX_M16, HC, R + HC }, .float32);
-    const q8_up_w = try arena.allocTensor(&.{ K, R / 4 }, .uint32);
-    const q8_up_s = try arena.allocTensor(&.{ K, R / 64 }, .bfloat16);
-    const q8_up_b = try arena.allocTensor(&.{ K, R / 64 }, .bfloat16);
-    fillF32(q8_pt.hostSlice(f32).?, 0xE2001, 0.75);
-    fillU32(q8_up_w.hostSlice(u32).?, 0xE2002);
-    fillBf16(q8_up_s.hostSlice(u16).?, 0xE2003, 0.002);
-    fillBf16BiasCentered(q8_up_b.hostSlice(u16).?, q8_up_s.hostSlice(u16).?, 0xE2004, 0.0005);
-    const pt_slice = q8_pt.hostSlice(f32).?;
-    for ([_]usize{ 1, 9, 14 }) |row| {
-        @memset(pt_slice[row * HC * (R + HC) .. (row + 1) * HC * (R + HC)], neg_zero_f32);
-    }
-
     const ref_mx = try allocGuardedBf16(&arena, &.{ MAX_M16, H });
     const ref_ij = try allocGuardedBf16(&arena, &.{ MAX_M16, HC });
     const got_mx = try allocGuardedBf16(&arena, &.{ MAX_M16, H });
@@ -2488,94 +2474,93 @@ test "gpu-hc-unified-parity: native 9..16-row HcL2Unified16Core (NSG=4, 256 TGs)
     const h8_m8_pso = try hc.hc_unified.prewarmHcL2UnifiedFc(ctx.dev, &ctx.pipelines, .hint8, true, 8);
     const h8_m8_occ = h8_m8_pso.max_tg_threads;
 
-    // 1. Row-by-row M=1 served reference vs single-launch native M=9, 12, 13, 16 across HINT8 and oQ4e Q8-G64.
-    for ([_]hc.HcQuant{ .hint8, .q8g64 }) |quant| {
-        for ([_]bool{ false, true }) |with_inj| {
-            // Compute M=1 reference for all 16 rows once.
-            resetGuardedBf16(ref_mx);
-            resetGuardedBf16(ref_ij);
-            {
-                var cb = try ctx.beginCommandBuffer(false);
-                defer cb.release();
-                var enc = try cb.beginCompute();
-                for (0..MAX_M16) |r| {
-                    const dp_r = if (quant == .q8g64)
-                        try viewRowSliceF32(q8_pt, r, HC * (R + HC), &.{ 1, HC, R + HC })
-                    else
-                        try viewRowSliceF32(h8_dp, r, HC * R, &.{ 1, HC, R });
-                    const ip_r = try viewRowSliceF32(h8_ip, r, HC * HC, &.{ 1, HC, HC });
-                    const n4_r = try viewRowSliceBf16(h8_n4, r, K, &.{ 1, HC, H });
-                    const mx_r = try viewRowSliceBf16(ref_mx, r, H, &.{ 1, H });
-                    const ij_r = try viewRowSliceBf16(ref_ij, r, HC, &.{ 1, HC });
-                    _ = try hc.encodeHcL2Unified(ctx.dev, &ctx.pipelines, &enc, .{
-                        .quant = quant,
-                        .down_part = dp_r,
-                        .up_w = if (quant == .q8g64) q8_up_w else h8_up_q,
-                        .up_s = if (quant == .q8g64) q8_up_s else h8_up_s,
-                        .up_b = if (quant == .q8g64) q8_up_b else null,
-                        .n4 = n4_r,
-                        .inj_part = if (quant == .hint8 and with_inj) ip_r else null,
-                        .mixed = mx_r,
-                        .inj = if (with_inj) ij_r else null,
-                    });
-                }
-                enc.end();
-                _ = try cb.commitAndWait();
-            }
-
-            for ([_]u32{ 9, 12, 13, 16 }) |m| {
-                const mi: i32 = @intCast(m);
-                const m_us: usize = @intCast(m);
-                resetGuardedBf16(got_mx);
-                resetGuardedBf16(got_ij);
-
-                var cb = try ctx.beginCommandBuffer(false);
-                defer cb.release();
-                var enc = try cb.beginCompute();
-                const res = try hc.encodeHcL2Unified(ctx.dev, &ctx.pipelines, &enc, .{
-                    .quant = quant,
-                    .down_part = if (quant == .q8g64) try viewSlice(q8_pt, &.{ mi, HC, R + HC }, .float32) else try viewSlice(h8_dp, &.{ mi, HC, R }, .float32),
-                    .up_w = if (quant == .q8g64) q8_up_w else h8_up_q,
-                    .up_s = if (quant == .q8g64) q8_up_s else h8_up_s,
-                    .up_b = if (quant == .q8g64) q8_up_b else null,
-                    .n4 = try viewSlice(h8_n4, &.{ mi, HC, H }, .bfloat16),
-                    .inj_part = if (quant == .hint8 and with_inj) try viewSlice(h8_ip, &.{ mi, HC, HC }, .float32) else null,
-                    .mixed = try viewSlice(got_mx, &.{ mi, H }, .bfloat16),
-                    .inj = if (with_inj) try viewSlice(got_ij, &.{ mi, HC }, .bfloat16) else null,
+    // 1. Row-by-row M=1 served reference vs single-launch native M=9, 12, 13, 16 on HINT8 (noinj & inj).
+    for ([_]bool{ false, true }) |with_inj| {
+        // Compute M=1 reference for all 16 rows once.
+        resetGuardedBf16(ref_mx);
+        resetGuardedBf16(ref_ij);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginCompute();
+            for (0..MAX_M16) |r| {
+                const dp_r = try viewRowSliceF32(h8_dp, r, HC * R, &.{ 1, HC, R });
+                const ip_r = try viewRowSliceF32(h8_ip, r, HC * HC, &.{ 1, HC, HC });
+                const n4_r = try viewRowSliceBf16(h8_n4, r, K, &.{ 1, HC, H });
+                const mx_r = try viewRowSliceBf16(ref_mx, r, H, &.{ 1, H });
+                const ij_r = try viewRowSliceBf16(ref_ij, r, HC, &.{ 1, HC });
+                _ = try hc.encodeHcL2Unified(ctx.dev, &ctx.pipelines, &enc, .{
+                    .quant = .hint8,
+                    .down_part = dp_r,
+                    .up_w = h8_up_q,
+                    .up_s = h8_up_s,
+                    .n4 = n4_r,
+                    .inj_part = if (with_inj) ip_r else null,
+                    .mixed = mx_r,
+                    .inj = if (with_inj) ij_r else null,
                 });
-                enc.end();
-                _ = try cb.commitAndWait();
+            }
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
 
-                // Single-owner schedule + occupancy floor + zero late FC compilations.
-                const pol = try hc.hc_unified.l2Policy(quant, m);
-                try std.testing.expectEqual(pol.grid, res.grid);
-                try std.testing.expectEqual(pol.tg, res.tg);
-                if (quant == .hint8) {
-                    try std.testing.expectEqual([3]u32{ 256, 1, 1 }, res.grid);
-                    try std.testing.expectEqual([3]u32{ 128, 1, 1 }, res.tg);
-                    try std.testing.expect(res.metrics.max_total_threads_per_threadgroup >= h8_m8_occ);
-                }
-                try std.testing.expectEqual(cached_after_prewarm, ctx.pipelines.map.count());
+        for ([_]u32{ 9, 12, 13, 16 }) |m| {
+            const mi: i32 = @intCast(m);
+            const m_us: usize = @intCast(m);
+            resetGuardedBf16(got_mx);
+            resetGuardedBf16(got_ij);
 
-                const c = CheckCtx{ .phase = "L2-native16", .quant = quant, .m = m, .with_write = false, .with_inj = with_inj, .output = "mixed" };
-                try expectBitsEqU16(c, got_mx.hostSlice(u16).?[0 .. m_us * H], ref_mx.hostSlice(u16).?[0 .. m_us * H]);
-                try checkGuardBf16(c, got_mx);
-                if (with_inj) {
-                    const ci = CheckCtx{ .phase = "L2-native16", .quant = quant, .m = m, .with_write = false, .with_inj = true, .output = "inj" };
-                    try expectBitsEqU16(ci, got_ij.hostSlice(u16).?[0 .. m_us * HC], ref_ij.hostSlice(u16).?[0 .. m_us * HC]);
-                    try checkGuardBf16(ci, got_ij);
-                }
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginCompute();
+            const res = try hc.encodeHcL2Unified(ctx.dev, &ctx.pipelines, &enc, .{
+                .quant = .hint8,
+                .down_part = try viewSlice(h8_dp, &.{ mi, HC, R }, .float32),
+                .up_w = h8_up_q,
+                .up_s = h8_up_s,
+                .n4 = try viewSlice(h8_n4, &.{ mi, HC, H }, .bfloat16),
+                .inj_part = if (with_inj) try viewSlice(h8_ip, &.{ mi, HC, HC }, .float32) else null,
+                .mixed = try viewSlice(got_mx, &.{ mi, H }, .bfloat16),
+                .inj = if (with_inj) try viewSlice(got_ij, &.{ mi, HC }, .bfloat16) else null,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            // Single-owner schedule + occupancy floor + zero late FC compilations.
+            const pol = try hc.hc_unified.l2Policy(.hint8, m);
+            try std.testing.expectEqual(pol.grid, res.grid);
+            try std.testing.expectEqual(pol.tg, res.tg);
+            try std.testing.expectEqual([3]u32{ 256, 1, 1 }, res.grid);
+            try std.testing.expectEqual([3]u32{ 128, 1, 1 }, res.tg);
+            try std.testing.expect(res.metrics.max_total_threads_per_threadgroup >= h8_m8_occ);
+            try std.testing.expectEqual(cached_after_prewarm, ctx.pipelines.map.count());
+
+            const c = CheckCtx{ .phase = "L2-native16", .quant = .hint8, .m = m, .with_write = false, .with_inj = with_inj, .output = "mixed" };
+            try expectBitsEqU16(c, got_mx.hostSlice(u16).?[0 .. m_us * H], ref_mx.hostSlice(u16).?[0 .. m_us * H]);
+            try checkGuardBf16(c, got_mx);
+            if (with_inj) {
+                const ci = CheckCtx{ .phase = "L2-native16", .quant = .hint8, .m = m, .with_write = false, .with_inj = true, .output = "inj" };
+                try expectBitsEqU16(ci, got_ij.hostSlice(u16).?[0 .. m_us * HC], ref_ij.hostSlice(u16).?[0 .. m_us * HC]);
+                try checkGuardBf16(ci, got_ij);
             }
         }
     }
 
-    // 2. Live compiled GPU shader mutants on HcL2Unified16Core at M = 9 and M = 16 (dual-sentinel control).
+    // 2. Live compiled GPU shader mutants on HcL2Unified16Core at M = 9 and M = 16 (dual-sentinel control),
+    // including a dedicated half-1 row-base mutant catching wrong row offsets for rows 8+.
     const l2_16_mutants = [_]HcShaderMutant{
         .{
             .name = "l2_hint8_16_silu_sign_flip",
-            .needle = "const float hsw0 = ha0 / (1.0f + metal::fast::exp(-ha0));",
-            .replacement = "const float hsw0 = ha0 / (1.0f + metal::fast::exp(ha0));",
+            .needle = "const float sw0 = a0 / (1.0f + metal::fast::exp(-a0));",
+            .replacement = "const float sw0 = a0 / (1.0f + metal::fast::exp(a0));",
             .expect_killed_mask = 0b0001, // mixed
+            .expect_unchanged_mask = 0b0010, // inj
+        },
+        .{
+            .name = "l2_hint8_16_half1_wrong_row_base",
+            .needle = "Decoder::prepActsHalf(b, params, 8u, h1_rows, sgid, lane, act_tg);",
+            .replacement = "Decoder::prepActsHalf(b, params, 0u, h1_rows, sgid, lane, act_tg);",
+            .expect_killed_mask = 0b0001, // mixed (rows 8..m-1 diverge while inj is unchanged)
             .expect_unchanged_mask = 0b0010, // inj
         },
         .{
@@ -2593,28 +2578,6 @@ test "gpu-hc-unified-parity: native 9..16-row HcL2Unified16Core (NSG=4, 256 TGs)
             .expect_unchanged_mask = 0b0001, // mixed
         },
     };
-    // Re-generate M=1 HINT8 inj reference (ref_mx/ref_ij currently hold q8g64).
-    resetGuardedBf16(ref_mx);
-    resetGuardedBf16(ref_ij);
-    {
-        var cb = try ctx.beginCommandBuffer(false);
-        defer cb.release();
-        var enc = try cb.beginCompute();
-        for (0..MAX_M16) |r| {
-            _ = try hc.encodeHcL2Unified(ctx.dev, &ctx.pipelines, &enc, .{
-                .quant = .hint8,
-                .down_part = try viewRowSliceF32(h8_dp, r, HC * R, &.{ 1, HC, R }),
-                .up_w = h8_up_q,
-                .up_s = h8_up_s,
-                .n4 = try viewRowSliceBf16(h8_n4, r, K, &.{ 1, HC, H }),
-                .inj_part = try viewRowSliceF32(h8_ip, r, HC * HC, &.{ 1, HC, HC }),
-                .mixed = try viewRowSliceBf16(ref_mx, r, H, &.{ 1, H }),
-                .inj = try viewRowSliceBf16(ref_ij, r, HC, &.{ 1, HC }),
-            });
-        }
-        enc.end();
-        _ = try cb.commitAndWait();
-    }
     for ([_]u32{ 9, 16 }) |m| {
         const mi: i32 = @intCast(m);
         const m_us: usize = @intCast(m);
@@ -2672,7 +2635,7 @@ test "gpu-hc-unified-parity: native 9..16-row HcL2Unified16Core (NSG=4, 256 TGs)
         }
     }
     std.debug.print(
-        "[HC-L2-NATIVE16] PASS M=9,12,13,16 0-ULP vs M=1 (cancelling sums + -0.0 rows), prewarm rt_jit==0 (cache={d}), occ>={d}, 6/6 GPU mutants killed\n",
+        "[HC-L2-NATIVE16] PASS M=9,12,13,16 0-ULP vs M=1 (cancelling sums + -0.0 rows), prewarm rt_jit==0 (cache={d}), occ>={d}, 8/8 GPU mutants killed (incl. half-1 row_base)\n",
         .{ cached_after_prewarm, h8_m8_occ },
     );
 }

@@ -907,6 +907,53 @@ struct HcHintL2DecoderImpl {
         return float(n4[(((m_row << 2u) + h) << 11u) + j]);
     }
 
+// Single owner for the per-row HINT L2 activation prep (down_part sum -> bf16
+// round -> SiLU -> sign mask -> FWHT256 -> act_tg store). Macro-expanded in
+// `prepActs` and `prepActsHalf` so there is zero duplicated math AND zero
+// LLVM inliner basic-block / !alias.scope drift against the pinned Phase 1d
+// `hc_unified_l2_hint8_*` AIR reference.
+#define TNX_HC_HINT_L2_PREP_ACT_ROW(DOWN_PART, M_ROW, DST_LOCAL, SMASK, LANE, ACT_TG) \
+    do {                                                                              \
+        float4 dp0 = float4(0.0f);                                                    \
+        float4 dp1 = float4(0.0f);                                                    \
+        _Pragma("clang loop unroll(full)")                                            \
+        for (uint s_i = 0u; s_i < 4u; ++s_i) {                                        \
+            const uint dp_off = ((((M_ROW) << 2u) + s_i) << 8u) + ((LANE) << 3u);     \
+            dp0 += *reinterpret_cast<const device float4*>((DOWN_PART) + dp_off);     \
+            dp1 += *reinterpret_cast<const device float4*>((DOWN_PART) + dp_off + 4u);\
+        }                                                                             \
+        const float a0 = float(bfloat(dp0[0])), a1 = float(bfloat(dp0[1]));           \
+        const float a2 = float(bfloat(dp0[2])), a3 = float(bfloat(dp0[3]));           \
+        const float a4 = float(bfloat(dp1[0])), a5 = float(bfloat(dp1[1]));           \
+        const float a6 = float(bfloat(dp1[2])), a7 = float(bfloat(dp1[3]));           \
+        const float sw0 = a0 / (1.0f + metal::fast::exp(-a0));                        \
+        const float sw1 = a1 / (1.0f + metal::fast::exp(-a1));                        \
+        const float sw2 = a2 / (1.0f + metal::fast::exp(-a2));                        \
+        const float sw3 = a3 / (1.0f + metal::fast::exp(-a3));                        \
+        const float sw4 = a4 / (1.0f + metal::fast::exp(-a4));                        \
+        const float sw5 = a5 / (1.0f + metal::fast::exp(-a5));                        \
+        const float sw6 = a6 / (1.0f + metal::fast::exp(-a6));                        \
+        const float sw7 = a7 / (1.0f + metal::fast::exp(-a7));                        \
+                                                                                      \
+        float v0 = (((SMASK) & 1u) != 0u) ? -sw0 : sw0;                               \
+        float v1 = ((((SMASK) >> 1u) & 1u) != 0u) ? -sw1 : sw1;                       \
+        float v2 = ((((SMASK) >> 2u) & 1u) != 0u) ? -sw2 : sw2;                       \
+        float v3 = ((((SMASK) >> 3u) & 1u) != 0u) ? -sw3 : sw3;                       \
+        float v4 = ((((SMASK) >> 4u) & 1u) != 0u) ? -sw4 : sw4;                       \
+        float v5 = ((((SMASK) >> 5u) & 1u) != 0u) ? -sw5 : sw5;                       \
+        float v6 = ((((SMASK) >> 6u) & 1u) != 0u) ? -sw6 : sw6;                       \
+        float v7 = ((((SMASK) >> 7u) & 1u) != 0u) ? -sw7 : sw7;                       \
+                                                                                      \
+        HcUnifiedFwht256::runScaled(v0, v1, v2, v3, v4, v5, v6, v7, (LANE));          \
+        const metal::vec<bfloat, 4> ab0 =                                             \
+            metal::vec<bfloat, 4>(bfloat(v0), bfloat(v1), bfloat(v2), bfloat(v3));    \
+        const metal::vec<bfloat, 4> ab1 =                                             \
+            metal::vec<bfloat, 4>(bfloat(v4), bfloat(v5), bfloat(v6), bfloat(v7));    \
+        *reinterpret_cast<threadgroup uint4*>(                                        \
+            (ACT_TG) + ((DST_LOCAL) << 8u) + ((LANE) << 3u)                           \
+        ) = uint4(as_type<uint2>(ab0), as_type<uint2>(ab1));                          \
+    } while (0)
+
     template <typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void prepActs(
         QS_CONST_REF(Bindings) b,
@@ -922,41 +969,7 @@ struct HcHintL2DecoderImpl {
         // NSG == 8 and k_rows <= 8: each warp processes at most 1 row!
         if (sgid < k_rows) {
             const uint m_row = sgid;
-            float4 dp0 = float4(0.0f);
-            float4 dp1 = float4(0.0f);
-            #pragma clang loop unroll(full)
-            for (uint s_i = 0u; s_i < 4u; ++s_i) {
-                const uint dp_off = (((m_row << 2u) + s_i) << 8u) + (lane << 3u);
-                dp0 += *reinterpret_cast<const device float4*>(down_part + dp_off);
-                dp1 += *reinterpret_cast<const device float4*>(down_part + dp_off + 4u);
-            }
-            const float a0 = float(bfloat(dp0[0])), a1 = float(bfloat(dp0[1]));
-            const float a2 = float(bfloat(dp0[2])), a3 = float(bfloat(dp0[3]));
-            const float a4 = float(bfloat(dp1[0])), a5 = float(bfloat(dp1[1]));
-            const float a6 = float(bfloat(dp1[2])), a7 = float(bfloat(dp1[3]));
-            const float sw0 = a0 / (1.0f + metal::fast::exp(-a0));
-            const float sw1 = a1 / (1.0f + metal::fast::exp(-a1));
-            const float sw2 = a2 / (1.0f + metal::fast::exp(-a2));
-            const float sw3 = a3 / (1.0f + metal::fast::exp(-a3));
-            const float sw4 = a4 / (1.0f + metal::fast::exp(-a4));
-            const float sw5 = a5 / (1.0f + metal::fast::exp(-a5));
-            const float sw6 = a6 / (1.0f + metal::fast::exp(-a6));
-            const float sw7 = a7 / (1.0f + metal::fast::exp(-a7));
-
-            float v0 = ((smask & 1u) != 0u) ? -sw0 : sw0;
-            float v1 = (((smask >> 1u) & 1u) != 0u) ? -sw1 : sw1;
-            float v2 = (((smask >> 2u) & 1u) != 0u) ? -sw2 : sw2;
-            float v3 = (((smask >> 3u) & 1u) != 0u) ? -sw3 : sw3;
-            float v4 = (((smask >> 4u) & 1u) != 0u) ? -sw4 : sw4;
-            float v5 = (((smask >> 5u) & 1u) != 0u) ? -sw5 : sw5;
-            float v6 = (((smask >> 6u) & 1u) != 0u) ? -sw6 : sw6;
-            float v7 = (((smask >> 7u) & 1u) != 0u) ? -sw7 : sw7;
-
-            HcUnifiedFwht256::runScaled(v0, v1, v2, v3, v4, v5, v6, v7, lane);
-            const metal::vec<bfloat, 4> ab0 = metal::vec<bfloat, 4>(bfloat(v0), bfloat(v1), bfloat(v2), bfloat(v3));
-            const metal::vec<bfloat, 4> ab1 = metal::vec<bfloat, 4>(bfloat(v4), bfloat(v5), bfloat(v6), bfloat(v7));
-            *reinterpret_cast<threadgroup uint4*>(act_tg + (m_row << 8u) + (lane << 3u)) =
-                uint4(as_type<uint2>(ab0), as_type<uint2>(ab1));
+            TNX_HC_HINT_L2_PREP_ACT_ROW(down_part, m_row, m_row, smask, lane, act_tg);
         }
     }
 
@@ -974,50 +987,18 @@ struct HcHintL2DecoderImpl {
         const device float* down_part = reinterpret_cast<const device float*>(b.qs__op_down_part);
         const uint smask = tnx_sign_mask8_lut(lane << 3u);
         // NSG == 4, half_rows <= 8: each warp processes up to 2 rows (sgid and sgid + 4),
-        // with the exact same per-row down_part sum, bf16 round, SiLU, sign mask, and FWHT256.
+        // sharing `TNX_HC_HINT_L2_PREP_ACT_ROW` with `prepActs`.
         #pragma clang loop unroll(full)
         for (uint pass = 0u; pass < 2u; ++pass) {
             const uint m_local = sgid + (pass << 2u);
             if (m_local < half_rows) {
                 const uint m_row = row_base + m_local;
-                float4 dp0 = float4(0.0f);
-                float4 dp1 = float4(0.0f);
-                #pragma clang loop unroll(full)
-                for (uint s_i = 0u; s_i < 4u; ++s_i) {
-                    const uint dp_off = (((m_row << 2u) + s_i) << 8u) + (lane << 3u);
-                    dp0 += *reinterpret_cast<const device float4*>(down_part + dp_off);
-                    dp1 += *reinterpret_cast<const device float4*>(down_part + dp_off + 4u);
-                }
-                const float ha0 = float(bfloat(dp0[0])), ha1 = float(bfloat(dp0[1]));
-                const float ha2 = float(bfloat(dp0[2])), ha3 = float(bfloat(dp0[3]));
-                const float ha4 = float(bfloat(dp1[0])), ha5 = float(bfloat(dp1[1]));
-                const float ha6 = float(bfloat(dp1[2])), ha7 = float(bfloat(dp1[3]));
-                const float hsw0 = ha0 / (1.0f + metal::fast::exp(-ha0));
-                const float hsw1 = ha1 / (1.0f + metal::fast::exp(-ha1));
-                const float hsw2 = ha2 / (1.0f + metal::fast::exp(-ha2));
-                const float hsw3 = ha3 / (1.0f + metal::fast::exp(-ha3));
-                const float hsw4 = ha4 / (1.0f + metal::fast::exp(-ha4));
-                const float hsw5 = ha5 / (1.0f + metal::fast::exp(-ha5));
-                const float hsw6 = ha6 / (1.0f + metal::fast::exp(-ha6));
-                const float hsw7 = ha7 / (1.0f + metal::fast::exp(-ha7));
-
-                float v0 = ((smask & 1u) != 0u) ? -hsw0 : hsw0;
-                float v1 = (((smask >> 1u) & 1u) != 0u) ? -hsw1 : hsw1;
-                float v2 = (((smask >> 2u) & 1u) != 0u) ? -hsw2 : hsw2;
-                float v3 = (((smask >> 3u) & 1u) != 0u) ? -hsw3 : hsw3;
-                float v4 = (((smask >> 4u) & 1u) != 0u) ? -hsw4 : hsw4;
-                float v5 = (((smask >> 5u) & 1u) != 0u) ? -hsw5 : hsw5;
-                float v6 = (((smask >> 6u) & 1u) != 0u) ? -hsw6 : hsw6;
-                float v7 = (((smask >> 7u) & 1u) != 0u) ? -hsw7 : hsw7;
-
-                HcUnifiedFwht256::runScaled(v0, v1, v2, v3, v4, v5, v6, v7, lane);
-                const metal::vec<bfloat, 4> ab0 = metal::vec<bfloat, 4>(bfloat(v0), bfloat(v1), bfloat(v2), bfloat(v3));
-                const metal::vec<bfloat, 4> ab1 = metal::vec<bfloat, 4>(bfloat(v4), bfloat(v5), bfloat(v6), bfloat(v7));
-                *reinterpret_cast<threadgroup uint4*>(act_tg + (m_local << 8u) + (lane << 3u)) =
-                    uint4(as_type<uint2>(ab0), as_type<uint2>(ab1));
+                TNX_HC_HINT_L2_PREP_ACT_ROW(down_part, m_row, m_local, smask, lane, act_tg);
             }
         }
     }
+
+#undef TNX_HC_HINT_L2_PREP_ACT_ROW
 
     template <typename Store, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void reduceAndStoreInj(
