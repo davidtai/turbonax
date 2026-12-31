@@ -581,6 +581,6 @@ test "qsa-strips-paired: time QSA_STRIPS_NB at M=1024 and M=2048" {
     const p2_label = try std.fmt.bufPrint(&p2_buf, "m2048_nb{d}", .{nb});
     _ = try gate.time(std.testing.allocator, .pair, p2_label, &b, Bench.submit(.old), Bench.submit(.new), &out2048, cfg);
 
-    try gate.finish(1, "qsa prefill score+select striped vs core-floor tiled");
+    try gate.finish(2, "qsa prefill score+select striped vs core-floor tiled");
     try mb.done();
 }
