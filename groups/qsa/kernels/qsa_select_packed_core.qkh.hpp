@@ -137,6 +137,8 @@ QS_DEFINE_QSA_SELECT_LOADER(QsaSelectHalf512K512D11Loader, half,  qs_f16, true, 
 #undef QS_DEFINE_QSA_SELECT_LOADER
 
 struct QsaSelectIdStore {
+    QS_STATIC_CONSTEXPR bool kStripMode = false;
+
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_i32 apply(qs_i32 v, QS_CONST_REF(CtxT) ctx) {
         ctx.qs__op_ids[(size_t)ctx.col_idx] = v;
@@ -153,6 +155,41 @@ struct QsaSelectIdStore {
 
     static QS_DEVICE QS_FORCEINLINE void write_id(device int* outp, uint pos, int val) {
         outp[pos] = val;
+    }
+#endif
+};
+
+struct QsaSelectStripStore {
+    QS_STATIC_CONSTEXPR bool kStripMode = true;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_i32 apply(qs_i32 v, QS_CONST_REF(CtxT) ctx) {
+        ctx.qs__op_ids[(size_t)ctx.col_idx] = v;
+        return v;
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE device int* strip_ids_ptr(
+        QS_CONST_REF(Bindings) b, uint row, uint num_slots, uint slot_idx, uint ktop
+    ) {
+        return reinterpret_cast<device int*>(b.qs__op_ids)
+            + ((ulong)row * (ulong)num_slots + (ulong)slot_idx) * (ulong)ktop;
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE device ushort* strip_ords_ptr(
+        QS_CONST_REF(Bindings) b, uint row, uint num_slots, uint slot_idx, uint ktop
+    ) {
+        return reinterpret_cast<device ushort*>(b.qs__op_strip_ords)
+            + ((ulong)row * (ulong)num_slots + (ulong)slot_idx) * (ulong)ktop;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void write_id_ord(
+        device int* outp, device ushort* ordp, uint pos, int val, ushort ord
+    ) {
+        outp[pos] = val;
+        ordp[pos] = ord;
     }
 #endif
 };
@@ -225,15 +262,41 @@ struct QsaSelectPackedCore {
         const uint nb = p.qs__op_nb;
         const int q_pos = p.qs__op_q_offset + int(row);
         const int ratio_v = (int)p.qs__op_ratio;
-        const int vbi = (q_pos + 1 > 0) ? metal::min((q_pos + 1) / ratio_v, int(nb)) : 0;
-        const uint vb = (vbi > 0) ? uint(vbi) : 0u;
+        uint vb;
+        uint blk_off = 0u;
+        if constexpr (Store::kStripMode) {
+            blk_off = p.qs__op_blk_off;
+            const int vbi_glob = (q_pos + 1 > 0) ? ((q_pos + 1) / ratio_v) : 0;
+            const uint vb_glob = (vbi_glob > 0) ? uint(vbi_glob) : 0u;
+            const uint vb_rem = (vb_glob > blk_off) ? (vb_glob - blk_off) : 0u;
+            vb = (vb_rem < nb) ? vb_rem : nb;
+        } else {
+            const int vbi = (q_pos + 1 > 0) ? metal::min((q_pos + 1) / ratio_v, int(nb)) : 0;
+            vb = (vbi > 0) ? uint(vbi) : 0u;
+        }
 
         const device ElemT* sc = Loader::row_ptr(b, row, nb);
-        device int* outp = Store::row_ptr(b, row, KTOP);
+        device int* outp;
+        device ushort* ordp = nullptr;
+        if constexpr (Store::kStripMode) {
+            outp = Store::strip_ids_ptr(b, row, p.qs__op_num_slots, p.qs__op_slot_idx, KTOP);
+            ordp = Store::strip_ords_ptr(b, row, p.qs__op_num_slots, p.qs__op_slot_idx, KTOP);
+        } else {
+            outp = Store::row_ptr(b, row, KTOP);
+        }
 
         if (vb <= KTOP) {
             for (uint i = tid; i < KTOP; i += TGN) {
-                Store::write_id(outp, i, (i < vb) ? int(i) : SENTINEL);
+                if constexpr (Store::kStripMode) {
+                    if (i < vb) {
+                        const ushort ord_v = ushort(::qs_qsa_select_detail::ord_val32<ElemT>(Loader::load_scalar(sc, i)) >> 16u);
+                        Store::write_id_ord(outp, ordp, i, int(blk_off + i), ord_v);
+                    } else {
+                        Store::write_id_ord(outp, ordp, i, SENTINEL, 0u);
+                    }
+                } else {
+                    Store::write_id(outp, i, (i < vb) ? int(i) : SENTINEL);
+                }
             }
             return;
         }
@@ -488,21 +551,38 @@ struct QsaSelectPackedCore {
                 const uint k = metal::ctz(sel_mask);
                 sel_mask &= (sel_mask - 1u);
                 const uint bit = 1u << k;
-                if ((gt_mask & bit) != 0u) {
-                    const uint pos = gb + metal::min(eb, need_eq);
-                    if (pos < KTOP) Store::write_id(outp, pos, int(base_t + k));
-                    gb += 1u;
-                } else {
-                    if (eb < need_eq) {
-                        const uint pos = gb + eb;
-                        if (pos < KTOP) Store::write_id(outp, pos, int(base_t + k));
+                if constexpr (Store::kStripMode) {
+                    const int gid = int(blk_off + base_t + k);
+                    const ushort ord_v = ushort(u_fast[k]);
+                    if ((gt_mask & bit) != 0u) {
+                        const uint pos = gb + ((eb < need_eq) ? eb : need_eq);
+                        if (pos < KTOP) Store::write_id_ord(outp, ordp, pos, gid, ord_v);
+                        gb += 1u;
+                    } else {
+                        if (eb < need_eq) {
+                            const uint pos = gb + eb;
+                            if (pos < KTOP) Store::write_id_ord(outp, ordp, pos, gid, ord_v);
+                        }
+                        eb += 1u;
                     }
-                    eb += 1u;
+                } else {
+                    if ((gt_mask & bit) != 0u) {
+                        const uint pos = gb + metal::min(eb, need_eq);
+                        if (pos < KTOP) Store::write_id(outp, pos, int(base_t + k));
+                        gb += 1u;
+                    } else {
+                        if (eb < need_eq) {
+                            const uint pos = gb + eb;
+                            if (pos < KTOP) Store::write_id(outp, pos, int(base_t + k));
+                        }
+                        eb += 1u;
+                    }
                 }
             }
             return;
         }
 
+        if constexpr (!Store::kStripMode) {
         // Streaming fallback when `vb > TGN * ITEMS_PER_THR` (exact v1 `else` path).
         const uint my_bank_g = (NBANKS > 1u) ? ((sg & (NBANKS - 1u)) * BINS) : 0u;
         if constexpr (HIST_DB == 2u) {
@@ -707,6 +787,7 @@ struct QsaSelectPackedCore {
             run_gt += tot_g;
             run_eq += tot_e;
             if (run_gt + metal::min(run_eq, need_eq) >= KTOP) break;
+        }
         }
 #else
         (void)b;

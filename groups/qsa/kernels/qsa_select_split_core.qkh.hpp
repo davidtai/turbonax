@@ -304,6 +304,7 @@ struct NAME { \
 struct NAME { \
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true; \
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false; \
+    QS_STATIC_CONSTEXPR bool kDirectOrd = false; \
     typedef ELEM_T ElemT; \
     QS_STATIC_CONSTEXPR bool kIsHalf = (IS_HALF_V); \
     QS_STATIC_CONSTEXPR qs_u32 kSplitG = (SPLIT_G_V); \
@@ -357,6 +358,7 @@ struct NAME { \
 struct NAME { \
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true; \
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false; \
+    QS_STATIC_CONSTEXPR bool kDirectOrd = false; \
     QS_STATIC_CONSTEXPR bool kIsHalf = (IS_HALF_V); \
     QS_STATIC_CONSTEXPR qs_u32 kSplitG = (SPLIT_G_V); \
     QS_STATIC_CONSTEXPR qs_u32 kTgs = (TGS_V); \
@@ -373,6 +375,48 @@ QS_DEFINE_QSA_SPLIT_LOCAL_LOADER(QsaSelectSplitLocalF16G16T512K512D8Loader, half
 
 QS_DEFINE_QSA_SPLIT_MERGE_LOADER(QsaSelectSplitMergeF32G16T1024K512D8Loader, float, float,  false, 16u, 1024u, 512u);
 QS_DEFINE_QSA_SPLIT_MERGE_LOADER(QsaSelectSplitMergeF16G16T1024K512D8Loader, half,  qs_f16, true,  16u, 1024u, 512u);
+
+struct QsaSelectStripMergeF16G16T1024K512D8Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool kDirectOrd = true;
+    QS_STATIC_CONSTEXPR bool kIsHalf = true;
+    QS_STATIC_CONSTEXPR qs_u32 kSplitG = 16u;
+    QS_STATIC_CONSTEXPR qs_u32 kTgs = 1024u;
+    QS_STATIC_CONSTEXPR qs_u32 kTopK = 512u;
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    typedef half ElemT;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_strip_ords[(size_t)ctx.col_idx];
+    }
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE const device int* strip_ids_row_ptr(
+        QS_CONST_REF(Bindings) b, uint row, uint in_num_slots, uint ktop
+    ) {
+        return reinterpret_cast<const device int*>(b.qs__op_strip_ids)
+            + (ulong)row * (ulong)in_num_slots * (ulong)ktop;
+    }
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE const device ushort* strip_ords_row_ptr(
+        QS_CONST_REF(Bindings) b, uint row, uint in_num_slots, uint ktop
+    ) {
+        return reinterpret_cast<const device ushort*>(b.qs__op_strip_ords)
+            + (ulong)row * (ulong)in_num_slots * (ulong)ktop;
+    }
+    static QS_DEVICE QS_FORCEINLINE int4 load_ids4(const device int* loc, uint idx) {
+        return *reinterpret_cast<const device int4*>(loc + idx);
+    }
+    static QS_DEVICE QS_FORCEINLINE ushort4 load_ords4(const device ushort* ords, uint idx) {
+        return *reinterpret_cast<const device ushort4*>(ords + idx);
+    }
+#else
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_strip_ords[(size_t)ctx.col_idx];
+    }
+#endif
+};
 
 #undef QS_DEFINE_QSA_SPLIT_LOCAL_LOADER
 #undef QS_DEFINE_QSA_SPLIT_MERGE_LOADER
@@ -399,6 +443,8 @@ struct QsaSelectSplitLocalStore {
 };
 
 struct QsaSelectSplitMergeStore {
+    QS_STATIC_CONSTEXPR bool kEmitOrds = false;
+
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_i32 apply(qs_i32 v, QS_CONST_REF(CtxT) ctx) {
         ctx.qs__op_ids[(size_t)ctx.col_idx] = v;
@@ -415,6 +461,41 @@ struct QsaSelectSplitMergeStore {
 
     static QS_DEVICE QS_FORCEINLINE void write_id(device int* outp, uint pos, int val) {
         outp[pos] = val;
+    }
+#endif
+};
+
+struct QsaSelectStripCarryStore {
+    QS_STATIC_CONSTEXPR bool kEmitOrds = true;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_i32 apply(qs_i32 v, QS_CONST_REF(CtxT) ctx) {
+        ctx.qs__op_carry_ids[(size_t)ctx.col_idx] = v;
+        return v;
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE device int* carry_ids_ptr(
+        QS_CONST_REF(Bindings) b, uint row, uint out_num_slots, uint out_slot, uint ktop
+    ) {
+        return reinterpret_cast<device int*>(b.qs__op_carry_ids)
+            + ((ulong)row * (ulong)out_num_slots + (ulong)out_slot) * (ulong)ktop;
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE device ushort* carry_ords_ptr(
+        QS_CONST_REF(Bindings) b, uint row, uint out_num_slots, uint out_slot, uint ktop
+    ) {
+        return reinterpret_cast<device ushort*>(b.qs__op_carry_ords)
+            + ((ulong)row * (ulong)out_num_slots + (ulong)out_slot) * (ulong)ktop;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void write_id_ord(
+        device int* outp, device ushort* ordp, uint pos, int val, ushort ord
+    ) {
+        outp[pos] = val;
+        ordp[pos] = ord;
     }
 #endif
 };
@@ -855,53 +936,79 @@ struct QsaSelectSplitMergeCore {
         const uint lane = QS_HW_LANE_ID();
         const uint tid = sg * 32u + lane;
 
-        const uint nb = p.qs__op_nb;
-        const device ElemT* sc = Loader::scores_row_ptr(b, row, nb);
-        const device int* loc = Loader::local_ids_row_ptr(b, row, NC);
-        device int* outp = Store::row_ptr(b, row, KTOP);
-
         using OrdT = metal::conditional_t<IS_HALF, ushort, uint>;
         using Ord4 = metal::vec<OrdT, 4>;
-        auto to_ord = [](ElemT val) __attribute__((always_inline)) -> OrdT {
-            const uint o32 = H::ord_val32<ElemT>(val);
-            if constexpr (IS_HALF) return ushort(o32 >> 16u);
-            else return o32;
-        };
 
-        // Load all 8 candidate IDs and their scores ONCE into zero-alloca registers.
-        const uint base_t = tid * ITEMS_PER_THR;
         int4 id0;
         int4 id1;
-        if (Loader::is_ids16_aligned(loc)) {
-            id0 = Loader::load_ids4(loc, base_t + 0u);
-            id1 = Loader::load_ids4(loc, base_t + 4u);
-        } else {
-            id0 = int4(
-                Loader::load_id_scalar(loc, base_t + 0u),
-                Loader::load_id_scalar(loc, base_t + 1u),
-                Loader::load_id_scalar(loc, base_t + 2u),
-                Loader::load_id_scalar(loc, base_t + 3u));
-            id1 = int4(
-                Loader::load_id_scalar(loc, base_t + 4u),
-                Loader::load_id_scalar(loc, base_t + 5u),
-                Loader::load_id_scalar(loc, base_t + 6u),
-                Loader::load_id_scalar(loc, base_t + 7u));
-        }
-
         uint vmask = 0u;
         Ord4 u0 = Ord4(0);
         Ord4 u1 = Ord4(0);
-#pragma clang loop unroll(full)
-        for (uint k = 0u; k < 4u; ++k) {
-            const int lid0 = id0[k];
-            if (lid0 != SENTINEL) {
-                vmask |= (1u << k);
-                u0[k] = to_ord(Loader::load_score(sc, uint(lid0)));
+        device int* outp;
+        device ushort* out_ordp = nullptr;
+
+        if constexpr (Loader::kDirectOrd) {
+            if constexpr (Store::kEmitOrds) {
+                outp = Store::carry_ids_ptr(b, row, p.qs__op_out_num_slots, p.qs__op_out_slot, KTOP);
+                out_ordp = Store::carry_ords_ptr(b, row, p.qs__op_out_num_slots, p.qs__op_out_slot, KTOP);
+            } else {
+                outp = Store::row_ptr(b, row, KTOP);
             }
-            const int lid1 = id1[k];
-            if (lid1 != SENTINEL) {
-                vmask |= (1u << (4u + k));
-                u1[k] = to_ord(Loader::load_score(sc, uint(lid1)));
+            const uint base_t = tid * ITEMS_PER_THR;
+            id0 = int4(SENTINEL);
+            id1 = int4(SENTINEL);
+            const uint strip_idx = tid >> 6u;
+            if (strip_idx < p.qs__op_active_strips) {
+                const device int* loc = Loader::strip_ids_row_ptr(b, row, p.qs__op_in_num_slots, KTOP);
+                const device ushort* ords = Loader::strip_ords_row_ptr(b, row, p.qs__op_in_num_slots, KTOP);
+                id0 = Loader::load_ids4(loc, base_t + 0u);
+                id1 = Loader::load_ids4(loc, base_t + 4u);
+                u0 = Loader::load_ords4(ords, base_t + 0u);
+                u1 = Loader::load_ords4(ords, base_t + 4u);
+#pragma clang loop unroll(full)
+                for (uint k = 0u; k < 4u; ++k) {
+                    if (id0[k] != SENTINEL) vmask |= (1u << k);
+                    if (id1[k] != SENTINEL) vmask |= (1u << (4u + k));
+                }
+            }
+        } else {
+            const uint nb = p.qs__op_nb;
+            const device ElemT* sc = Loader::scores_row_ptr(b, row, nb);
+            const device int* loc = Loader::local_ids_row_ptr(b, row, NC);
+            outp = Store::row_ptr(b, row, KTOP);
+            auto to_ord = [](ElemT val) __attribute__((always_inline)) -> OrdT {
+                const uint o32 = H::ord_val32<ElemT>(val);
+                if constexpr (IS_HALF) return ushort(o32 >> 16u);
+                else return o32;
+            };
+            const uint base_t = tid * ITEMS_PER_THR;
+            if (Loader::is_ids16_aligned(loc)) {
+                id0 = Loader::load_ids4(loc, base_t + 0u);
+                id1 = Loader::load_ids4(loc, base_t + 4u);
+            } else {
+                id0 = int4(
+                    Loader::load_id_scalar(loc, base_t + 0u),
+                    Loader::load_id_scalar(loc, base_t + 1u),
+                    Loader::load_id_scalar(loc, base_t + 2u),
+                    Loader::load_id_scalar(loc, base_t + 3u));
+                id1 = int4(
+                    Loader::load_id_scalar(loc, base_t + 4u),
+                    Loader::load_id_scalar(loc, base_t + 5u),
+                    Loader::load_id_scalar(loc, base_t + 6u),
+                    Loader::load_id_scalar(loc, base_t + 7u));
+            }
+#pragma clang loop unroll(full)
+            for (uint k = 0u; k < 4u; ++k) {
+                const int lid0 = id0[k];
+                if (lid0 != SENTINEL) {
+                    vmask |= (1u << k);
+                    u0[k] = to_ord(Loader::load_score(sc, uint(lid0)));
+                }
+                const int lid1 = id1[k];
+                if (lid1 != SENTINEL) {
+                    vmask |= (1u << (4u + k));
+                    u1[k] = to_ord(Loader::load_score(sc, uint(lid1)));
+                }
             }
         }
 
@@ -929,11 +1036,20 @@ struct QsaSelectSplitMergeCore {
                 const uint k = metal::ctz(rem);
                 rem &= (rem - 1u);
                 const int bid = (k < 4u) ? id0[k] : id1[k - 4u];
-                if (pos < KTOP) Store::write_id(outp, pos, bid);
+                if constexpr (Store::kEmitOrds) {
+                    const ushort ord_v = ushort((k < 4u) ? u0[k] : u1[k - 4u]);
+                    if (pos < KTOP) Store::write_id_ord(outp, out_ordp, pos, bid, ord_v);
+                } else {
+                    if (pos < KTOP) Store::write_id(outp, pos, bid);
+                }
                 pos += 1u;
             }
             if (tid >= nvalid && tid < KTOP) {
-                Store::write_id(outp, tid, SENTINEL);
+                if constexpr (Store::kEmitOrds) {
+                    Store::write_id_ord(outp, out_ordp, tid, SENTINEL, 0u);
+                } else {
+                    Store::write_id(outp, tid, SENTINEL);
+                }
             }
             return;
         }
@@ -991,6 +1107,27 @@ struct QsaSelectSplitMergeCore {
         uint eb = scan.x >> 16u;
 
         uint sel_mask = gt_mask | ((eb < need_eq) ? eq_mask : 0u);
+        if constexpr (Store::kEmitOrds) {
+            while (sel_mask != 0u) {
+                const uint k = metal::ctz(sel_mask);
+                sel_mask &= (sel_mask - 1u);
+                const uint bit = 1u << k;
+                const int bid = (k < 4u) ? id0[k] : id1[k - 4u];
+                const ushort ord_v = ushort((k < 4u) ? u0[k] : u1[k - 4u]);
+                if ((gt_mask & bit) != 0u) {
+                    const uint pos = gb + ((eb < need_eq) ? eb : need_eq);
+                    if (pos < KTOP) Store::write_id_ord(outp, out_ordp, pos, bid, ord_v);
+                    gb += 1u;
+                } else {
+                    if (eb < need_eq) {
+                        const uint pos = gb + eb;
+                        if (pos < KTOP) Store::write_id_ord(outp, out_ordp, pos, bid, ord_v);
+                    }
+                    eb += 1u;
+                }
+            }
+            return;
+        } else {
         while (sel_mask != 0u) {
             const uint k = metal::ctz(sel_mask);
             sel_mask &= (sel_mask - 1u);
@@ -1007,6 +1144,7 @@ struct QsaSelectSplitMergeCore {
                 }
                 eb += 1u;
             }
+        }
         }
 #else
         (void)b;

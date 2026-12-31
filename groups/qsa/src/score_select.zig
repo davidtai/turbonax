@@ -32,6 +32,9 @@ pub const ScoreI8Spec = struct {
     q_row_off: u32 = 0,
     causal_off: i32 = 0,
     causal_ratio: i32 = @intCast(graphs.RATIO_SERVED),
+    /// Block offset of a sliced `pool_q`/`pool_s` strip (`0` for unstriped calls).
+    /// When `blk_off > 0`, allows signed `causal_off >= -blk_off * RATIO_SERVED` for strips starting inside a tile.
+    blk_off: u32 = 0,
     /// Optional horizontal grid split override; 0 selects v1 `K12_MODE=3` (`target_tgs = 2048`).
     nsh_override: u32 = 0,
 };
@@ -55,7 +58,7 @@ pub fn computeScoreI8Nsh(rows: u32, nb: u32) u32 {
     return nsh;
 }
 
-const ScoreI8Opts = struct { q_row_off: u32, nsh_override: u32, causal_off: i32, causal_ratio: i32 };
+const ScoreI8Opts = struct { q_row_off: u32, nsh_override: u32, causal_off: i32, causal_ratio: i32, blk_off: u32 = 0 };
 
 fn validateScoreI8Dims(
     facts: *const op_contract.Facts(ScoreI8Arg),
@@ -64,8 +67,11 @@ fn validateScoreI8Dims(
     // Narrowed to the served Qwen4 L263 domain verified by `tests/qsa_served_gate.zig`,
     // preserving v1 `qsa.zig:2059,2120` refusal of `ratio <= 0` (`causal_ratio == 4`).
     // Allows `q_row_off >= 0` (checked against `q_row_off + rows <= q_tot_rows` below) for
-    // bounded-scratch query sub-chunk tiling up to 1M context.
-    if (opts.nsh_override != 0 or opts.causal_off < 0) return error.InvalidShape;
+    // bounded-scratch query sub-chunk tiling up to 1M context, and signed `causal_off >= -blk_off * 4`
+    // only when `blk_off > 0` (striped pool slice starting inside a prompt tile).
+    if (opts.nsh_override != 0) return error.InvalidShape;
+    const min_causal: i64 = -@as(i64, opts.blk_off) * @as(i64, graphs.RATIO_SERVED);
+    if (@as(i64, opts.causal_off) < min_causal) return error.InvalidShape;
     if (opts.causal_ratio != @as(i32, @intCast(graphs.RATIO_SERVED))) return error.InvalidShape;
     const qqf = facts.get(.q_q) orelse return error.InvalidShape;
     const qsf = facts.get(.q_s) orelse return error.InvalidShape;
@@ -152,6 +158,7 @@ pub fn encodeScoreI8(
         .nsh_override = spec.nsh_override,
         .causal_off = spec.causal_off,
         .causal_ratio = spec.causal_ratio,
+        .blk_off = spec.blk_off,
     });
     const pso = try cache.getOrCompileBundle(dev, SCORE_I8_BUNDLE);
     if (pso.simd_width != prep.SIMD_WIDTH or pso.max_tg_threads < 128) return error.OccupancyFloorFailed;
@@ -878,6 +885,512 @@ pub fn encodeSelectAuto(
     return .{ .used_split = false, .dispatch = disp };
 }
 
+// ── 4. Prefill 8,192-block Striped Score + Select + Hierarchical Merge ──────
+
+pub const SELECT_STRIP_WIDTH: u32 = 8_192;
+pub const SELECT_STRIP_MAX_SLOTS: u32 = SELECT_SPLIT_G; // 16
+pub const SELECT_STRIP_CARRY_SLOTS: u32 = 2;
+pub const SELECT_STRIP_MAX_STRIPS: u32 = SELECT_STRIP_MAX_SLOTS * SELECT_STRIP_CARRY_SLOTS; // 32 (262,144 blocks = 1M tokens)
+pub const SELECT_STRIP_MAX_NB: u32 = SELECT_STRIP_WIDTH * SELECT_STRIP_MAX_STRIPS;
+
+pub const SELECT_PACKED_STRIP_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.qsa_select_packed_strip_f16_t512_k512_d8_metal_fn,
+    .msl_source = fusion_gen.qsa_select_packed_strip_f16_t512_k512_d8_metal_msl,
+    .math_mode = fusion_gen.qsa_select_packed_strip_f16_t512_k512_d8_metal_math_mode,
+};
+
+pub const SELECT_STRIP_MERGE_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.qsa_select_strip_merge_f16_g16_t1024_k512_d8_metal_fn,
+    .msl_source = fusion_gen.qsa_select_strip_merge_f16_g16_t1024_k512_d8_metal_msl,
+    .math_mode = fusion_gen.qsa_select_strip_merge_f16_g16_t1024_k512_d8_metal_math_mode,
+};
+
+pub const SELECT_STRIP_MERGE_CARRY_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.qsa_select_strip_merge_carry_f16_g16_t1024_k512_d8_metal_fn,
+    .msl_source = fusion_gen.qsa_select_strip_merge_carry_f16_g16_t1024_k512_d8_metal_msl,
+    .math_mode = fusion_gen.qsa_select_strip_merge_carry_f16_g16_t1024_k512_d8_metal_math_mode,
+};
+
+pub const SelectPackedStripSpec = struct {
+    /// `[1, seq_len, nb]` F16 (`nb <= 8192`).
+    scores: qs.Tensor,
+    /// `[1, seq_len, num_slots * 512]` I32, non-aliasing.
+    strip_ids: qs.Tensor,
+    /// `[1, seq_len, num_slots * 512]` F16 (stores raw canonical `ord_f16` `u16` bits), non-aliasing.
+    strip_ords: qs.Tensor,
+    q_offset: i32,
+    ratio: u32 = graphs.RATIO_SERVED,
+    blk_off: u32,
+    slot_idx: u32,
+    num_slots: u32 = SELECT_STRIP_MAX_SLOTS,
+};
+
+pub const SelectPackedStripArg = enum(u8) { scores, strip_ids, strip_ords };
+pub const SelectPackedStripDims = struct { seq_len: u32, nb: u32 };
+const SelectPackedStripOpts = struct {
+    q_offset: i32,
+    ratio: u32,
+    blk_off: u32,
+    slot_idx: u32,
+    num_slots: u32,
+};
+
+fn validateSelectPackedStripDims(
+    facts: *const op_contract.Facts(SelectPackedStripArg),
+    opts: SelectPackedStripOpts,
+) op_contract.Error!op_contract.Need(SelectPackedStripArg, SelectPackedStripDims) {
+    if (opts.ratio != graphs.RATIO_SERVED or opts.q_offset < 0) return error.InvalidShape;
+    if (opts.num_slots == 0 or opts.num_slots > SELECT_STRIP_MAX_SLOTS or opts.slot_idx >= opts.num_slots) {
+        return error.InvalidShape;
+    }
+    const sf = facts.get(.scores) orelse return error.InvalidShape;
+    const idf = facts.get(.strip_ids) orelse return error.InvalidShape;
+    const ordf = facts.get(.strip_ords) orelse return error.InvalidShape;
+    if (sf.shape[0] != 1 or idf.shape[0] != 1 or ordf.shape[0] != 1) return error.InvalidShape;
+    const seq_len = try op_contract.checkedPosDimU32(sf.shape[1]);
+    const nb = try op_contract.checkedPosDimU32(sf.shape[2]);
+    if (nb > SELECT_STRIP_WIDTH) return error.InvalidShape;
+    if (@as(u64, opts.blk_off) + @as(u64, nb) > SELECT_STRIP_MAX_NB) return error.InvalidShape;
+    const width_exp: u32 = opts.num_slots * SELECT_SPLIT_TOPK;
+    if (try op_contract.checkedPosDimU32(idf.shape[1]) != seq_len or
+        try op_contract.checkedPosDimU32(idf.shape[2]) != width_exp) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(ordf.shape[1]) != seq_len or
+        try op_contract.checkedPosDimU32(ordf.shape[2]) != width_exp) return error.InvalidShape;
+    const out_elems = try op_contract.checkedMulU64(seq_len, width_exp);
+    return .{
+        .dims = .{ .seq_len = seq_len, .nb = nb },
+        .elems = .init(.{
+            .scores = try op_contract.checkedMulU64(seq_len, nb),
+            .strip_ids = out_elems,
+            .strip_ords = out_elems,
+        }),
+    };
+}
+
+pub const SELECT_PACKED_STRIP_CONTRACT: op_contract.OpContract(SelectPackedStripArg, prep.Route, SelectPackedStripOpts, SelectPackedStripDims) = .{
+    .args = .init(.{
+        .scores = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.float16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .strip_ids = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.int32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .strip_ords = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.float16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+    }),
+    .kernels = .init(.{ .metal = &.{fusion_gen.qsa_select_packed_strip_f16_t512_k512_d8_metal_fn} }),
+    .dims = validateSelectPackedStripDims,
+};
+
+pub fn encodeSelectPackedStrip(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: SelectPackedStripSpec,
+) prep.DispatchError!prep.DispatchResult {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const facts: op_contract.Facts(SelectPackedStripArg) = .init(.{
+        .scores = spec.scores.facts(),
+        .strip_ids = spec.strip_ids.facts(),
+        .strip_ords = spec.strip_ords.facts(),
+    });
+    const v = try op_contract.validate(&SELECT_PACKED_STRIP_CONTRACT, .metal, &facts, .{
+        .q_offset = spec.q_offset,
+        .ratio = spec.ratio,
+        .blk_off = spec.blk_off,
+        .slot_idx = spec.slot_idx,
+        .num_slots = spec.num_slots,
+    });
+    const tgs = graphs.SELECT_F16_T512_K512_D8.tgs;
+    const pso = try cache.getOrCompileBundle(dev, SELECT_PACKED_STRIP_BUNDLE);
+    if (pso.simd_width != prep.SIMD_WIDTH or pso.max_tg_threads < tgs) return error.OccupancyFloorFailed;
+
+    const root = graphs.graph_qsa_select_packed_strip_f16_t512_k512_d8.single;
+    const p: graphs.SelectPackedStripParams = .{
+        .seq_len = v.dims.seq_len,
+        .nb = v.dims.nb,
+        .q_offset = spec.q_offset,
+        .ratio = spec.ratio,
+        .blk_off = spec.blk_off,
+        .slot_idx = spec.slot_idx,
+        .num_slots = spec.num_slots,
+    };
+    const grid = [3]u32{ 1, v.dims.seq_len, 1 };
+    const tg = [3]u32{ tgs, 1, 1 };
+
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(spec.scores, comptime prep.bufSlot(root, "scores"));
+    try enc.setTensor(spec.strip_ids, comptime prep.bufSlot(root, "ids"));
+    try enc.setTensor(spec.strip_ords, comptime prep.bufSlot(root, "strip_ords"));
+    try enc.setValue(graphs.SelectPackedStripParams, &p, comptime prep.paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+    return .{
+        .graph_name = prep.graphNameFromBundle(SELECT_PACKED_STRIP_BUNDLE),
+        .grid = grid,
+        .tg = tg,
+        .metrics = .{
+            .max_total_threads_per_threadgroup = pso.max_tg_threads,
+            .thread_execution_width = pso.simd_width,
+            .static_tg_memory_bytes = graphs.selectSmemBytes(tgs, graphs.SELECT_F16_T512_K512_D8.digits),
+        },
+    };
+}
+
+pub const SelectStripMergeSpec = struct {
+    strip_ids: qs.Tensor,
+    strip_ords: qs.Tensor,
+    /// `[1, seq_len, 512]` I32 output.
+    ids: qs.Tensor,
+    active_strips: u32,
+    in_num_slots: u32,
+};
+
+pub const SelectStripMergeArg = enum(u8) { strip_ids, strip_ords, ids };
+pub const SelectStripMergeDims = struct { seq_len: u32 };
+const SelectStripMergeOpts = struct { active_strips: u32, in_num_slots: u32 };
+
+fn validateSelectStripMergeDims(
+    facts: *const op_contract.Facts(SelectStripMergeArg),
+    opts: SelectStripMergeOpts,
+) op_contract.Error!op_contract.Need(SelectStripMergeArg, SelectStripMergeDims) {
+    if (opts.in_num_slots == 0 or opts.in_num_slots > SELECT_STRIP_MAX_SLOTS or
+        opts.active_strips == 0 or opts.active_strips > opts.in_num_slots)
+    {
+        return error.InvalidShape;
+    }
+    const idf = facts.get(.strip_ids) orelse return error.InvalidShape;
+    const ordf = facts.get(.strip_ords) orelse return error.InvalidShape;
+    const of = facts.get(.ids) orelse return error.InvalidShape;
+    if (idf.shape[0] != 1 or ordf.shape[0] != 1 or of.shape[0] != 1) return error.InvalidShape;
+    const seq_len = try op_contract.checkedPosDimU32(idf.shape[1]);
+    const in_w: u32 = opts.in_num_slots * SELECT_SPLIT_TOPK;
+    if (try op_contract.checkedPosDimU32(idf.shape[2]) != in_w) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(ordf.shape[1]) != seq_len or
+        try op_contract.checkedPosDimU32(ordf.shape[2]) != in_w) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(of.shape[1]) != seq_len or
+        try op_contract.checkedPosDimU32(of.shape[2]) != SELECT_SPLIT_TOPK) return error.InvalidShape;
+    const in_elems = try op_contract.checkedMulU64(seq_len, in_w);
+    return .{
+        .dims = .{ .seq_len = seq_len },
+        .elems = .init(.{
+            .strip_ids = in_elems,
+            .strip_ords = in_elems,
+            .ids = try op_contract.checkedMulU64(seq_len, SELECT_SPLIT_TOPK),
+        }),
+    };
+}
+
+pub const SELECT_STRIP_MERGE_CONTRACT: op_contract.OpContract(SelectStripMergeArg, prep.Route, SelectStripMergeOpts, SelectStripMergeDims) = .{
+    .args = .init(.{
+        .strip_ids = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.int32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .strip_ords = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.float16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .ids = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.int32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+    }),
+    .kernels = .init(.{ .metal = &.{fusion_gen.qsa_select_strip_merge_f16_g16_t1024_k512_d8_metal_fn} }),
+    .dims = validateSelectStripMergeDims,
+};
+
+pub fn encodeSelectStripMerge(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: SelectStripMergeSpec,
+) prep.DispatchError!prep.DispatchResult {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const facts: op_contract.Facts(SelectStripMergeArg) = .init(.{
+        .strip_ids = spec.strip_ids.facts(),
+        .strip_ords = spec.strip_ords.facts(),
+        .ids = spec.ids.facts(),
+    });
+    const v = try op_contract.validate(&SELECT_STRIP_MERGE_CONTRACT, .metal, &facts, .{
+        .active_strips = spec.active_strips,
+        .in_num_slots = spec.in_num_slots,
+    });
+    const tgs = graphs.SELECT_SPLIT_MERGE_TGS;
+    const pso = try cache.getOrCompileBundle(dev, SELECT_STRIP_MERGE_BUNDLE);
+    if (pso.simd_width != prep.SIMD_WIDTH or pso.max_tg_threads < tgs) return error.OccupancyFloorFailed;
+
+    const root = graphs.graph_qsa_select_strip_merge_f16_g16_t1024_k512_d8.single;
+    const p: graphs.SelectStripMergeParams = .{
+        .seq_len = v.dims.seq_len,
+        .active_strips = spec.active_strips,
+        .in_num_slots = spec.in_num_slots,
+    };
+    const grid = [3]u32{ 1, v.dims.seq_len, 1 };
+    const tg = [3]u32{ tgs, 1, 1 };
+
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(spec.strip_ids, comptime prep.bufSlot(root, "strip_ids"));
+    try enc.setTensorReadOnly(spec.strip_ords, comptime prep.bufSlot(root, "strip_ords"));
+    try enc.setTensor(spec.ids, comptime prep.bufSlot(root, "ids"));
+    try enc.setValue(graphs.SelectStripMergeParams, &p, comptime prep.paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+    return .{
+        .graph_name = prep.graphNameFromBundle(SELECT_STRIP_MERGE_BUNDLE),
+        .grid = grid,
+        .tg = tg,
+        .metrics = .{
+            .max_total_threads_per_threadgroup = pso.max_tg_threads,
+            .thread_execution_width = pso.simd_width,
+            .static_tg_memory_bytes = graphs.selectSplitMergeSmemBytes(),
+        },
+    };
+}
+
+pub const SelectStripMergeCarrySpec = struct {
+    strip_ids: qs.Tensor,
+    strip_ords: qs.Tensor,
+    carry_ids: qs.Tensor,
+    carry_ords: qs.Tensor,
+    active_strips: u32,
+    in_num_slots: u32,
+    out_slot: u32,
+    out_num_slots: u32 = SELECT_STRIP_CARRY_SLOTS,
+};
+
+pub const SelectStripMergeCarryArg = enum(u8) { strip_ids, strip_ords, carry_ids, carry_ords };
+const SelectStripMergeCarryOpts = struct {
+    active_strips: u32,
+    in_num_slots: u32,
+    out_slot: u32,
+    out_num_slots: u32,
+};
+
+fn validateSelectStripMergeCarryDims(
+    facts: *const op_contract.Facts(SelectStripMergeCarryArg),
+    opts: SelectStripMergeCarryOpts,
+) op_contract.Error!op_contract.Need(SelectStripMergeCarryArg, SelectStripMergeDims) {
+    if (opts.in_num_slots == 0 or opts.in_num_slots > SELECT_STRIP_MAX_SLOTS or
+        opts.active_strips == 0 or opts.active_strips > opts.in_num_slots)
+    {
+        return error.InvalidShape;
+    }
+    if (opts.out_num_slots == 0 or opts.out_num_slots > SELECT_STRIP_MAX_SLOTS or opts.out_slot >= opts.out_num_slots) {
+        return error.InvalidShape;
+    }
+    const idf = facts.get(.strip_ids) orelse return error.InvalidShape;
+    const ordf = facts.get(.strip_ords) orelse return error.InvalidShape;
+    const cidf = facts.get(.carry_ids) orelse return error.InvalidShape;
+    const cordf = facts.get(.carry_ords) orelse return error.InvalidShape;
+    if (idf.shape[0] != 1 or ordf.shape[0] != 1 or cidf.shape[0] != 1 or cordf.shape[0] != 1) return error.InvalidShape;
+    const seq_len = try op_contract.checkedPosDimU32(idf.shape[1]);
+    const in_w: u32 = opts.in_num_slots * SELECT_SPLIT_TOPK;
+    const out_w: u32 = opts.out_num_slots * SELECT_SPLIT_TOPK;
+    if (try op_contract.checkedPosDimU32(idf.shape[2]) != in_w) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(ordf.shape[1]) != seq_len or
+        try op_contract.checkedPosDimU32(ordf.shape[2]) != in_w) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(cidf.shape[1]) != seq_len or
+        try op_contract.checkedPosDimU32(cidf.shape[2]) != out_w) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(cordf.shape[1]) != seq_len or
+        try op_contract.checkedPosDimU32(cordf.shape[2]) != out_w) return error.InvalidShape;
+    const in_elems = try op_contract.checkedMulU64(seq_len, in_w);
+    const out_elems = try op_contract.checkedMulU64(seq_len, out_w);
+    return .{
+        .dims = .{ .seq_len = seq_len },
+        .elems = .init(.{
+            .strip_ids = in_elems,
+            .strip_ords = in_elems,
+            .carry_ids = out_elems,
+            .carry_ords = out_elems,
+        }),
+    };
+}
+
+pub const SELECT_STRIP_MERGE_CARRY_CONTRACT: op_contract.OpContract(SelectStripMergeCarryArg, prep.Route, SelectStripMergeCarryOpts, SelectStripMergeDims) = .{
+    .args = .init(.{
+        .strip_ids = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.int32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .strip_ords = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.float16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .carry_ids = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.int32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .carry_ords = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.float16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+    }),
+    .kernels = .init(.{ .metal = &.{fusion_gen.qsa_select_strip_merge_carry_f16_g16_t1024_k512_d8_metal_fn} }),
+    .dims = validateSelectStripMergeCarryDims,
+};
+
+pub fn encodeSelectStripMergeCarry(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: SelectStripMergeCarrySpec,
+) prep.DispatchError!prep.DispatchResult {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const facts: op_contract.Facts(SelectStripMergeCarryArg) = .init(.{
+        .strip_ids = spec.strip_ids.facts(),
+        .strip_ords = spec.strip_ords.facts(),
+        .carry_ids = spec.carry_ids.facts(),
+        .carry_ords = spec.carry_ords.facts(),
+    });
+    const v = try op_contract.validate(&SELECT_STRIP_MERGE_CARRY_CONTRACT, .metal, &facts, .{
+        .active_strips = spec.active_strips,
+        .in_num_slots = spec.in_num_slots,
+        .out_slot = spec.out_slot,
+        .out_num_slots = spec.out_num_slots,
+    });
+    const tgs = graphs.SELECT_SPLIT_MERGE_TGS;
+    const pso = try cache.getOrCompileBundle(dev, SELECT_STRIP_MERGE_CARRY_BUNDLE);
+    if (pso.simd_width != prep.SIMD_WIDTH or pso.max_tg_threads < tgs) return error.OccupancyFloorFailed;
+
+    const root = graphs.graph_qsa_select_strip_merge_carry_f16_g16_t1024_k512_d8.single;
+    const p: graphs.SelectStripMergeCarryParams = .{
+        .seq_len = v.dims.seq_len,
+        .active_strips = spec.active_strips,
+        .in_num_slots = spec.in_num_slots,
+        .out_slot = spec.out_slot,
+        .out_num_slots = spec.out_num_slots,
+    };
+    const grid = [3]u32{ 1, v.dims.seq_len, 1 };
+    const tg = [3]u32{ tgs, 1, 1 };
+
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(spec.strip_ids, comptime prep.bufSlot(root, "strip_ids"));
+    try enc.setTensorReadOnly(spec.strip_ords, comptime prep.bufSlot(root, "strip_ords"));
+    try enc.setTensor(spec.carry_ids, comptime prep.bufSlot(root, "carry_ids"));
+    try enc.setTensor(spec.carry_ords, comptime prep.bufSlot(root, "carry_ords"));
+    try enc.setValue(graphs.SelectStripMergeCarryParams, &p, comptime prep.paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+    return .{
+        .graph_name = prep.graphNameFromBundle(SELECT_STRIP_MERGE_CARRY_BUNDLE),
+        .grid = grid,
+        .tg = tg,
+        .metrics = .{
+            .max_total_threads_per_threadgroup = pso.max_tg_threads,
+            .thread_execution_width = pso.simd_width,
+            .static_tg_memory_bytes = graphs.selectSplitMergeSmemBytes(),
+        },
+    };
+}
+
+pub const ScoreSelectStripedSpec = struct {
+    /// `[1, 4, q_tot_rows, 128]` I8.
+    q_q: qs.Tensor,
+    /// `[4 * q_tot_rows]` F32.
+    q_s: qs.Tensor,
+    /// `[1, nb_total, 128]` I8 (`nb_total <= 262,144`).
+    pool_q: qs.Tensor,
+    /// `[nb_total]` F32.
+    pool_s: qs.Tensor,
+    /// Scratch buffer holding at least `rows * min(nb_total, 8192)` F16 elements.
+    scores_strip_buf: qs.Tensor,
+    /// `[1, rows, 16 * 512]` I32 scratch.
+    strip_ids: qs.Tensor,
+    /// `[1, rows, 16 * 512]` F16 scratch.
+    strip_ords: qs.Tensor,
+    /// Optional `[1, rows, 2 * 512]` I32 carry scratch (required when active strips > 16).
+    carry_ids: ?qs.Tensor = null,
+    /// Optional `[1, rows, 2 * 512]` F16 carry scratch (required when active strips > 16).
+    carry_ords: ?qs.Tensor = null,
+    /// `[1, rows, 512]` I32 final output.
+    ids: qs.Tensor,
+    q_row_off: u32 = 0,
+    kv_pos: u32,
+};
+
+fn sliceStripView(base: qs.Tensor, byte_delta: usize, shape: []const i32, dtype: qs.DType) prep.DispatchError!qs.Tensor {
+    const adv = try base.advanceBytes(byte_delta);
+    var t = try qs.Tensor.initContiguous(adv.mtlBuf(), adv.byteOffset(), adv.hostPtr(), shape, dtype);
+    t.owner = base.owner;
+    return t;
+}
+
+/// Runs striped NAX INT8 block scoring (`8,192`-block strips) + in-register `d8` top-512 strip select
+/// + 1-level (<=16 strips / <=512K) or 2-level carry (17..32 strips / 512K..1M) hierarchical merge.
+/// Produces bit-for-bit identical `ids` and order as untiled `encodeScoreI8` + `encodeSelectPacked`.
+pub fn encodeScoreSelectStriped(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: ScoreSelectStripedSpec,
+) prep.DispatchError!void {
+    if (spec.ids.ndim != 3 or spec.ids.shape[0] != 1 or spec.ids.shape[2] != SELECT_SPLIT_TOPK) {
+        return error.InvalidShape;
+    }
+    if (spec.pool_q.ndim != 3 or spec.pool_q.shape[0] != 1 or spec.pool_q.shape[2] != graphs.IDX_DIM) {
+        return error.InvalidShape;
+    }
+    const rows: u32 = try op_contract.checkedPosDimU32(spec.ids.shape[1]);
+    const nb_total: u32 = try op_contract.checkedPosDimU32(spec.pool_q.shape[1]);
+    if (nb_total > SELECT_STRIP_MAX_NB) return error.InvalidShape;
+
+    const max_vis_tok: u64 = @as(u64, spec.kv_pos) + @as(u64, rows);
+    const max_vis_blks: u32 = @intCast(@min(@as(u64, nb_total), max_vis_tok / graphs.RATIO_SERVED));
+    const max_possible_strips: u32 = prep.ceilDiv(nb_total, SELECT_STRIP_WIDTH);
+    const total_strips: u32 = @min(max_possible_strips, @max(@as(u32, 1), prep.ceilDiv(max_vis_blks, SELECT_STRIP_WIDTH)));
+
+    const num_batches: u32 = prep.ceilDiv(total_strips, SELECT_STRIP_MAX_SLOTS);
+    if (num_batches > SELECT_STRIP_CARRY_SLOTS) return error.InvalidShape;
+    if (num_batches > 1 and (spec.carry_ids == null or spec.carry_ords == null)) return error.InvalidShape;
+
+    var batch: u32 = 0;
+    while (batch < num_batches) : (batch += 1) {
+        const s_start = batch * SELECT_STRIP_MAX_SLOTS;
+        const batch_strips = @min(SELECT_STRIP_MAX_SLOTS, total_strips - s_start);
+        var slot: u32 = 0;
+        while (slot < batch_strips) : (slot += 1) {
+            const s = s_start + slot;
+            const blk0: u32 = s * SELECT_STRIP_WIDTH;
+            const stripe_nb: u32 = @min(SELECT_STRIP_WIDTH, nb_total - blk0);
+            const pool_q_strip = try sliceStripView(spec.pool_q, @as(usize, blk0) * graphs.IDX_DIM, &.{ 1, @intCast(stripe_nb), graphs.IDX_DIM }, .int8);
+            const pool_s_strip = try sliceStripView(spec.pool_s, @as(usize, blk0) * @sizeOf(f32), &.{@intCast(stripe_nb)}, .float32);
+            const scores_strip = try sliceStripView(spec.scores_strip_buf, 0, &.{ 1, @intCast(rows), @intCast(stripe_nb) }, .float16);
+            const causal_off_strip: i32 = @intCast(@as(i64, spec.kv_pos) - @as(i64, blk0) * @as(i64, graphs.RATIO_SERVED));
+
+            _ = try encodeScoreI8(dev, cache, enc, .{
+                .q_q = spec.q_q,
+                .q_s = spec.q_s,
+                .pool_q = pool_q_strip,
+                .pool_s = pool_s_strip,
+                .out = scores_strip,
+                .q_row_off = spec.q_row_off,
+                .causal_off = causal_off_strip,
+                .causal_ratio = @intCast(graphs.RATIO_SERVED),
+                .blk_off = blk0,
+            });
+            enc.memoryBarrierBuffers();
+
+            _ = try encodeSelectPackedStrip(dev, cache, enc, .{
+                .scores = scores_strip,
+                .strip_ids = spec.strip_ids,
+                .strip_ords = spec.strip_ords,
+                .q_offset = @intCast(spec.kv_pos),
+                .ratio = graphs.RATIO_SERVED,
+                .blk_off = blk0,
+                .slot_idx = slot,
+                .num_slots = SELECT_STRIP_MAX_SLOTS,
+            });
+            enc.memoryBarrierBuffers();
+        }
+
+        if (num_batches == 1) {
+            _ = try encodeSelectStripMerge(dev, cache, enc, .{
+                .strip_ids = spec.strip_ids,
+                .strip_ords = spec.strip_ords,
+                .ids = spec.ids,
+                .active_strips = batch_strips,
+                .in_num_slots = SELECT_STRIP_MAX_SLOTS,
+            });
+            enc.memoryBarrierBuffers();
+        } else {
+            _ = try encodeSelectStripMergeCarry(dev, cache, enc, .{
+                .strip_ids = spec.strip_ids,
+                .strip_ords = spec.strip_ords,
+                .carry_ids = spec.carry_ids.?,
+                .carry_ords = spec.carry_ords.?,
+                .active_strips = batch_strips,
+                .in_num_slots = SELECT_STRIP_MAX_SLOTS,
+                .out_slot = batch,
+                .out_num_slots = SELECT_STRIP_CARRY_SLOTS,
+            });
+            enc.memoryBarrierBuffers();
+        }
+    }
+
+    if (num_batches > 1) {
+        _ = try encodeSelectStripMerge(dev, cache, enc, .{
+            .strip_ids = spec.carry_ids.?,
+            .strip_ords = spec.carry_ords.?,
+            .ids = spec.ids,
+            .active_strips = num_batches,
+            .in_num_slots = SELECT_STRIP_CARRY_SLOTS,
+        });
+        enc.memoryBarrierBuffers();
+    }
+}
+
 test "qsa/score_select: ABI slots, odd nb=4431 acceptance, and policy dtype/K/window refusals" {
     const r_sc = graphs.graph_qsa_score_i8_nax_nsg4_f16.single;
     try std.testing.expectEqual(@as(u32, 0), comptime prep.bufSlot(r_sc, "q_q"));
@@ -1083,4 +1596,53 @@ test "qsa/score_select: 16-way split ABI slots, switch-point boundaries, and fai
         .ids = prep.makeFakeFacts(&.{ 1, 1, 512 }, .int32, 11),
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_SPLIT_MERGE_CONTRACT, .metal, &f_mrg_alias_sc, {}));
+}
+
+test "qsa/score_select: striped score+select+merge contracts, negative causal_off with blk_off, and fail-closed refusals" {
+    const f_sc: op_contract.Facts(ScoreI8Arg) = .init(.{
+        .q_q = prep.makeFakeFacts(&.{ 1, 4, 1024, 128 }, .int8, 1),
+        .q_s = prep.makeFakeFacts(&.{4 * 1024}, .float32, 2),
+        .pool_q = prep.makeFakeFacts(&.{ 1, 8192, 128 }, .int8, 3),
+        .pool_s = prep.makeFakeFacts(&.{8192}, .float32, 4),
+        .out = prep.makeFakeFacts(&.{ 1, 1024, 8192 }, .float16, 5),
+    });
+    // blk_off == 0 still refuses negative causal_off; blk_off == 8192 accepts down to -32768 and refuses -32769.
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SCORE_I8_CONTRACT, .metal, &f_sc, .{ .q_row_off = 0, .nsh_override = 0, .causal_off = -1, .causal_ratio = 4, .blk_off = 0 }));
+    _ = try op_contract.validate(&SCORE_I8_CONTRACT, .metal, &f_sc, .{ .q_row_off = 0, .nsh_override = 0, .causal_off = -32768, .causal_ratio = 4, .blk_off = 8192 });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SCORE_I8_CONTRACT, .metal, &f_sc, .{ .q_row_off = 0, .nsh_override = 0, .causal_off = -32769, .causal_ratio = 4, .blk_off = 8192 }));
+
+    // SelectPackedStrip: valid strip + refusals (nb > 8192, slot_idx >= num_slots, q_offset < 0, aliasing).
+    const f_st: op_contract.Facts(SelectPackedStripArg) = .init(.{
+        .scores = prep.makeFakeFacts(&.{ 1, 64, 8192 }, .float16, 1),
+        .strip_ids = prep.makeFakeFacts(&.{ 1, 64, 16 * 512 }, .int32, 2),
+        .strip_ords = prep.makeFakeFacts(&.{ 1, 64, 16 * 512 }, .float16, 3),
+    });
+    _ = try op_contract.validate(&SELECT_PACKED_STRIP_CONTRACT, .metal, &f_st, .{ .q_offset = 32_000, .ratio = 4, .blk_off = 8192, .slot_idx = 1, .num_slots = 16 });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_PACKED_STRIP_CONTRACT, .metal, &f_st, .{ .q_offset = -1, .ratio = 4, .blk_off = 0, .slot_idx = 0, .num_slots = 16 }));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_PACKED_STRIP_CONTRACT, .metal, &f_st, .{ .q_offset = 0, .ratio = 4, .blk_off = 0, .slot_idx = 16, .num_slots = 16 }));
+    const f_st_wide: op_contract.Facts(SelectPackedStripArg) = .init(.{
+        .scores = prep.makeFakeFacts(&.{ 1, 64, 8193 }, .float16, 1),
+        .strip_ids = prep.makeFakeFacts(&.{ 1, 64, 16 * 512 }, .int32, 2),
+        .strip_ords = prep.makeFakeFacts(&.{ 1, 64, 16 * 512 }, .float16, 3),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_PACKED_STRIP_CONTRACT, .metal, &f_st_wide, .{ .q_offset = 0, .ratio = 4, .blk_off = 0, .slot_idx = 0, .num_slots = 16 }));
+
+    // SelectStripMerge & Carry: valid + refusals (active_strips == 0, active_strips > in_num_slots, out_slot >= out_num_slots).
+    const f_sm: op_contract.Facts(SelectStripMergeArg) = .init(.{
+        .strip_ids = prep.makeFakeFacts(&.{ 1, 64, 16 * 512 }, .int32, 1),
+        .strip_ords = prep.makeFakeFacts(&.{ 1, 64, 16 * 512 }, .float16, 2),
+        .ids = prep.makeFakeFacts(&.{ 1, 64, 512 }, .int32, 3),
+    });
+    _ = try op_contract.validate(&SELECT_STRIP_MERGE_CONTRACT, .metal, &f_sm, .{ .active_strips = 16, .in_num_slots = 16 });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_STRIP_MERGE_CONTRACT, .metal, &f_sm, .{ .active_strips = 0, .in_num_slots = 16 }));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_STRIP_MERGE_CONTRACT, .metal, &f_sm, .{ .active_strips = 17, .in_num_slots = 16 }));
+
+    const f_mc: op_contract.Facts(SelectStripMergeCarryArg) = .init(.{
+        .strip_ids = prep.makeFakeFacts(&.{ 1, 64, 16 * 512 }, .int32, 1),
+        .strip_ords = prep.makeFakeFacts(&.{ 1, 64, 16 * 512 }, .float16, 2),
+        .carry_ids = prep.makeFakeFacts(&.{ 1, 64, 2 * 512 }, .int32, 3),
+        .carry_ords = prep.makeFakeFacts(&.{ 1, 64, 2 * 512 }, .float16, 4),
+    });
+    _ = try op_contract.validate(&SELECT_STRIP_MERGE_CARRY_CONTRACT, .metal, &f_mc, .{ .active_strips = 16, .in_num_slots = 16, .out_slot = 0, .out_num_slots = 2 });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_STRIP_MERGE_CARRY_CONTRACT, .metal, &f_mc, .{ .active_strips = 16, .in_num_slots = 16, .out_slot = 2, .out_num_slots = 2 }));
 }
