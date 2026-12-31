@@ -3288,7 +3288,7 @@ pub fn build(b: *std.Build) void {
     run_q2_nonfinite_parity.has_side_effects = true;
     gpu_q2_nonfinite_parity_step.dependOn(&run_q2_nonfinite_parity.step);
 
-    // Wide-M Q2-G64 Draft LM-Head (`Q2G64WideNaxCore` + `Q2G64WideNaxM128Bn64Core`, M=13..1024) GPU Parity & Timing Gate
+    // Wide-M Q2-G64 Draft LM-Head (`Q2G64WideNaxCore` + `Q2G64WideNaxM128Bn64Core`, M=13..1024) GPU Parity & Standard Speed Gate
     const q2_wide_nax_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_q2_wide_nax_gate.zig"),
         .target = target,
@@ -3296,6 +3296,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "microbench_core", .module = mb_core_mod },
         },
     });
     const q2_wide_nax_parity_test = addStrictTest(b, .{
@@ -3303,23 +3304,24 @@ pub fn build(b: *std.Build) void {
         .root_module = q2_wide_nax_gate_mod,
         .filters = &.{"gpu-q2-wide-nax:"},
     });
-    const gpu_q2_wide_nax_compile_step = b.step("gpu-q2-wide-nax-compile", "Compile Wide-M Q2-G64 LM-head GPU parity & timing gate without running");
-    gpu_q2_wide_nax_compile_step.dependOn(&q2_wide_nax_parity_test.step);
+    const q2_wide_nax_paired_test = addStrictTest(b, .{
+        .name = "turbonax-q2-wide-nax-paired",
+        .root_module = q2_wide_nax_gate_mod,
+        .filters = &.{"gpu-q2-wide-nax-paired:"},
+    });
+    const gpu_q2_wide_nax_compile_step = b.step("gpu-q2-wide-nax-compile", "Compile Wide-M Q2-G64 LM-head GPU parity & PairedGate without running");
+    gpu_q2_wide_nax_compile_step.dependOn(&b.addInstallArtifact(q2_wide_nax_parity_test, .{}).step);
+    gpu_q2_wide_nax_compile_step.dependOn(&b.addInstallArtifact(q2_wide_nax_paired_test, .{}).step);
 
     const gpu_q2_wide_nax_parity_step = b.step("gpu-q2-wide-nax-parity", "Run Wide-M Q2-G64 LM-head GPU parity & non-finite propagation gate");
     const run_q2_wide_nax_parity = b.addRunArtifact(q2_wide_nax_parity_test);
     run_q2_wide_nax_parity.has_side_effects = true;
     gpu_q2_wide_nax_parity_step.dependOn(&run_q2_wide_nax_parity.step);
 
-    const q2_wide_nax_bench_test = addStrictTest(b, .{
-        .name = "turbonax-q2-wide-nax-bench",
-        .root_module = q2_wide_nax_gate_mod,
-        .filters = &.{"gpu-q2-wide-nax-bench:"},
-    });
-    const gpu_q2_wide_nax_bench_step = b.step("gpu-q2-wide-nax-bench", "Run full-vocab Wide-M Q2-G64 LM-head GPU timing gate (M=16..512 vs chunked SmallM)");
-    const run_q2_wide_nax_bench = b.addRunArtifact(q2_wide_nax_bench_test);
-    run_q2_wide_nax_bench.has_side_effects = true;
-    gpu_q2_wide_nax_bench_step.dependOn(&run_q2_wide_nax_bench.step);
+    const gpu_q2_wide_nax_gate_step = b.step("gpu-q2-wide-nax-gate", "Run one process of the Wide-M Q2-G64 LM-head PairedGate, case TNX_PAIRED_CASE (a verdict needs paired.py; requires -Dmicrobench=<dir> -Dprecompile-metal=false)");
+    const run_q2_wide_nax_paired = b.addRunArtifact(q2_wide_nax_paired_test);
+    run_q2_wide_nax_paired.has_side_effects = true;
+    gpu_q2_wide_nax_gate_step.dependOn(&run_q2_wide_nax_paired.step);
 
     // Family 4 (Attention split-merge & softmax) GPU Non-Finite Propagation & Finite-Isolation Test
     const attn_nonfinite_mod = b.createModule(.{

@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
-//! GPU Parity, Non-Finite Propagation, and Full-Vocab Timing Gate for Wide-M Q2-G64 Draft LM Head:
+//! GPU Parity and Non-Finite Propagation Gate for Wide-M Q2-G64 Draft LM Head:
 //!   - `Q2G64WideNaxCore` (`BM_CHUNK=64`, `BN=128`, `NSG=4`, `18,432 B` SMEM)
 //!   - `Q2G64WideNaxM128Bn64Core` (`BM_CHUNK=128`, `BN=64`, `NSG=4`, `9,216 B` SMEM)
 //!
-//! Filters:
-//!   - `gpu-q2-wide-nax:`       correctness, cross-core parity vs `Q2G64NaxSmallMCore`, Pass-1 -> Pass-2
-//!                              `Q2Top32RerankBlkCore` end-to-end check, repeat determinism, and strict
-//!                              NaN/+Inf/-Inf/f16-ovf row-isolated propagation.
-//!   - `gpu-q2-wide-nax-bench:` full-vocab (`vocab=248320, K=2048`) GPU timing table across `M=16..512`
-//!                              comparing `Q2G64WideNaxCore` and `Q2G64WideNaxM128Bn64Core` against
-//!                              chunked `Q2G64NaxSmallMCore`.
+//! Filter `gpu-q2-wide-nax:` covers:
+//!   - 0-ULP cross-core parity vs `Q2G64NaxSmallMCore` (`BN=64`)
+//!   - 0-ULP tile-merge parity between `Q2G64WideNaxCore` (`BN=128`) and `Q2G64WideNaxM128Bn64Core` (`BN=64`)
+//!     across `M in {16, 17, 32, 64, 65, 128, 192}` (including tail `vocab=1025`)
+//!   - Pass-1 -> Pass-2 `Q2Top32RerankBlkCore` end-to-end check and 0-ULP repeat determinism
+//!   - Strict NaN / +Inf / -Inf / finite-f16-dequant-overflow propagation and per-row isolation.
 
 const std = @import("std");
 const qs = @import("quicksilver");
 const nax_int8 = @import("turbonax_nax_int8");
 const q2 = nax_int8.q2_lm_head;
+const harness = @import("gpu_gate_harness.zig");
+const mb = @import("microbench_core");
 
 const F16_ZERO_BITS: u16 = 0x0000;
 const F16_MAX_FINITE_BITS: u16 = 0x7BFF; // 65504.0
@@ -572,131 +573,189 @@ test "gpu-q2-wide-nax: NaN/+Inf/-Inf/f16-ovf propagation & per-row isolation on 
     std.debug.print("[Q2-WIDE-NAX] Non-finite propagation & per-row isolation PASS\n", .{});
 }
 
-fn medianF64(vals: []f64) f64 {
-    std.mem.sort(f64, vals, {}, std.sort.asc(f64));
-    return vals[vals.len / 2];
-}
-
-fn viewAs(t: qs.Tensor, byte_delta: usize, shape: []const i32, dtype: qs.DType) !qs.Tensor {
+fn viewAt(t: qs.Tensor, byte_delta: usize, shape: []const i32, dtype: qs.DType) !qs.Tensor {
     const base_host: ?[*]u8 = if (t.hostPtr()) |p| p + byte_delta else null;
     return qs.Tensor.initContiguous(t.mtlBuf(), t.byteOffset() + byte_delta, base_host, shape, dtype);
 }
 
-test "gpu-q2-wide-nax-bench: full-vocab (248320 x 2048) GPU timing across M=16..512 vs chunked SmallM" {
+// =============================================================================
+// Standard `-Dmicrobench` PairedGate (4 cases: M = 16, 24, 32, 64; V = 248320, K = 2048)
+// Runs ONLY on M5 Ultra under `paired.py` (6 processes per case, built with `-Dprecompile-metal=false`):
+//   zig build gpu-q2-wide-nax-compile -Dprecompile-metal=false -Dmicrobench=<dir>
+//   TNX_PAIRED_CASE=<label> /usr/bin/python3 -I <dir>/paired.py --suites 1 --logs <new-dir> -- zig-out/bin/turbonax-q2-wide-nax-paired
+// =============================================================================
+test "gpu-q2-wide-nax-paired: 4-case PairedGate (M=16, 24, 32, 64 vs chunked SmallM)" {
+    if (comptime !harness.has_microbench) return error.MicrobenchRequired;
+    try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (!speed_done) harness.unwindSpeedGate();
+
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
     var arena = try ctx.createArena(512 * 1024 * 1024);
     defer arena.deinit();
 
+    const Case = struct { label: []const u8, m: u32 };
+    const cases = [_]Case{
+        .{ .label = "q2_wide_nax_lse0_m16_v248320_k2048", .m = 16 },
+        .{ .label = "q2_wide_nax_lse0_m24_v248320_k2048", .m = 24 },
+        .{ .label = "q2_wide_nax_lse0_m32_v248320_k2048", .m = 32 },
+        .{ .label = "q2_wide_nax_lse0_m64_v248320_k2048", .m = 64 },
+    };
+    const tc = try harness.pairedCase(Case, &cases);
+
     const vocab: u32 = 248_320;
     const k_dim: u32 = 2048;
     const ng64: u32 = k_dim / 64;
-    const max_m: u32 = 512;
-    const num_tgs_128 = q2.numTgsForWideNax(vocab); // 1940
-    const num_tgs_64 = q2.numTgsForWideNaxM128Bn64(vocab); // 3880
+    const num_tgs_128 = comptime q2.numTgsForWideNax(vocab); // 1940
+    const num_tgs_64 = comptime q2.numTgsForNaxSmallM(vocab); // 3880
+    const chunk_max: u32 = 12; // max served rows per `Q2G64NaxSmallMCore` lse0 launch
 
-    const x_rot = try arena.allocTensor(&.{ @intCast(max_m), @intCast(k_dim) }, .float16);
+    const x_rot = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(k_dim) }, .float16);
     const wq_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(k_dim / 4) }, .uint8);
     const ws_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(ng64) }, .float16);
     const wb_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(ng64) }, .float16);
     const mask = try arena.allocTensor(&.{ @intCast(vocab) }, .uint8);
+    const ov_64 = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(num_tgs_64), 4 }, .float32);
+    const oi_64 = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(num_tgs_64), 4 }, .int32);
+    const ov_128 = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(num_tgs_128), 4 }, .float32);
+    const oi_128 = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(num_tgs_128), 4 }, .int32);
+
     fillF16Deterministic(x_rot.hostSlice(u16).?, 0xB465_0001, 0.3);
     fillU8Deterministic(wq_q2.hostSlice(u8).?, 0xB465_0002);
     fillPositiveF16(ws_q2.hostSlice(u16).?, 0xB465_0003, 0.01, 0.1);
     fillF16Deterministic(wb_q2.hostSlice(u16).?, 0xB465_0004, 0.1);
     @memset(mask.hostSlice(u8).?, 0);
 
-    const ov = try arena.allocTensor(&.{ @intCast(max_m), @intCast(num_tgs_64), 4 }, .float32);
-    const oi = try arena.allocTensor(&.{ @intCast(max_m), @intCast(num_tgs_64), 4 }, .int32);
-    const om = try arena.allocTensor(&.{ @intCast(max_m), @intCast(num_tgs_64) }, .float32);
-    const os = try arena.allocTensor(&.{ @intCast(max_m), @intCast(num_tgs_64) }, .float32);
+    const sm_bundle = comptime q2.q2Pass1BundleFor(.nax_smallm, false);
+    const sm_target = comptime sm_bundle.sourceFor(.metal).?;
+    const sm_copy_msl = comptime mb.copyMsl(sm_target.src, "q2_smallm_copy");
+    const wide_bundle = comptime q2.q2Pass1BundleFor(.wide_nax, false);
 
-    const WARMUP: usize = 3;
-    const ITERS: usize = 11;
+    const Arm = struct {
+        ctx: *qs.Context,
+        m: u32,
+        pso_old: ?qs.Pipeline = null,
+        pso_copy: ?qs.Pipeline = null,
+        pso_new: ?qs.Pipeline = null,
+        x_rot: qs.Tensor,
+        wq_q2: qs.Tensor,
+        ws_q2: qs.Tensor,
+        wb_q2: qs.Tensor,
+        mask: qs.Tensor,
+        ov_64: qs.Tensor,
+        oi_64: qs.Tensor,
+        ov_128: qs.Tensor,
+        oi_128: qs.Tensor,
 
-    for ([_]bool{ false, true }) |need_lse| {
-        const pso_sm = try ctx.pipelines.getOrCompileBundle(ctx.dev, q2.q2Pass1BundleFor(.nax_smallm, need_lse));
-        const pso_w128 = try ctx.pipelines.getOrCompileBundle(ctx.dev, q2.q2Pass1BundleFor(.wide_nax, need_lse));
-        const pso_w64 = try ctx.pipelines.getOrCompileBundle(ctx.dev, q2.q2Pass1BundleFor(.wide_nax_m128_bn64, need_lse));
-        std.debug.print(
-            "\n[Q2-WIDE-NAX-BENCH] V={d} K={d} need_lse={} | max_tg: smallm={d} wide_nax={d} m128_bn64={d}\n",
-            .{ vocab, k_dim, need_lse, pso_sm.max_tg_threads, pso_w128.max_tg_threads, pso_w64.max_tg_threads },
-        );
-        std.debug.print("  M   | chunked_smallm_us | wide_nax_us | m128_bn64_us | speedup_vs_smallm\n", .{});
-        const chunk_max: u32 = if (need_lse) 8 else 12;
+        fn makeOld(a: *@This()) anyerror!void {
+            a.pso_old = try a.ctx.pipelines.getOrCompileBundle(a.ctx.dev, sm_bundle);
+        }
 
-        for ([_]u32{ 16, 17, 24, 32, 48, 64, 65, 128, 256, 512 }) |m_rows| {
-            const x_v = try viewAs(x_rot, 0, &.{ @intCast(m_rows), @intCast(k_dim) }, .float16);
-            const ov_128 = try viewAs(ov, 0, &.{ @intCast(m_rows), @intCast(num_tgs_128), 4 }, .float32);
-            const oi_128 = try viewAs(oi, 0, &.{ @intCast(m_rows), @intCast(num_tgs_128), 4 }, .int32);
-            const om_128 = try viewAs(om, 0, &.{ @intCast(m_rows), @intCast(num_tgs_128) }, .float32);
-            const os_128 = try viewAs(os, 0, &.{ @intCast(m_rows), @intCast(num_tgs_128) }, .float32);
-            const ov_64 = try viewAs(ov, 0, &.{ @intCast(m_rows), @intCast(num_tgs_64), 4 }, .float32);
-            const oi_64 = try viewAs(oi, 0, &.{ @intCast(m_rows), @intCast(num_tgs_64), 4 }, .int32);
-            const om_64 = try viewAs(om, 0, &.{ @intCast(m_rows), @intCast(num_tgs_64) }, .float32);
-            const os_64 = try viewAs(os, 0, &.{ @intCast(m_rows), @intCast(num_tgs_64) }, .float32);
-            const spec: q2.Q2Pass1Spec = .{ .m_rows = m_rows, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .has_mask = false, .need_lse = need_lse };
-
-            var t_sm: [ITERS]f64 = undefined;
-            var t_w128: [ITERS]f64 = undefined;
-            var t_w64: [ITERS]f64 = undefined;
-
-            for (0..WARMUP + ITERS) |it| {
-                // Chunked SmallM (what trunk would launch without WideNax)
-                const dt_sm: f64 = blk: {
-                    var cb = try ctx.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    var r0: u32 = 0;
-                    while (r0 < m_rows) {
-                        const rm = @min(chunk_max, m_rows - r0);
-                        const x_sl = try viewAs(x_rot, @as(usize, r0) * k_dim * 2, &.{ @intCast(rm), @intCast(k_dim) }, .float16);
-                        const ov_sl = try viewAs(ov, @as(usize, r0) * num_tgs_64 * 4 * 4, &.{ @intCast(rm), @intCast(num_tgs_64), 4 }, .float32);
-                        const oi_sl = try viewAs(oi, @as(usize, r0) * num_tgs_64 * 4 * 4, &.{ @intCast(rm), @intCast(num_tgs_64), 4 }, .int32);
-                        const om_sl = try viewAs(om, @as(usize, r0) * num_tgs_64 * 4, &.{ @intCast(rm), @intCast(num_tgs_64) }, .float32);
-                        const os_sl = try viewAs(os, @as(usize, r0) * num_tgs_64 * 4, &.{ @intCast(rm), @intCast(num_tgs_64) }, .float32);
-                        const sp_sl: q2.Q2Pass1Spec = .{ .m_rows = rm, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .has_mask = false, .need_lse = need_lse };
-                        try q2.encodeQ2NaxSmallMWithPso(&enc, pso_sm, sp_sl, x_sl, wq_q2, ws_q2, wb_q2, mask, ov_sl, oi_sl, if (need_lse) om_sl else null, if (need_lse) os_sl else null);
-                        r0 += rm;
-                    }
-                    enc.end();
-                    const res = try cb.commitAndWait();
-                    break :blk res.elapsedMs() * 1000.0;
-                };
-                // WideNax (BN=128, BM_CHUNK=64)
-                const dt_w128: f64 = blk: {
-                    var cb = try ctx.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    try q2.encodeQ2WideNaxWithPso(&enc, pso_w128, spec, x_v, wq_q2, ws_q2, wb_q2, mask, ov_128, oi_128, if (need_lse) om_128 else null, if (need_lse) os_128 else null);
-                    enc.end();
-                    const res = try cb.commitAndWait();
-                    break :blk res.elapsedMs() * 1000.0;
-                };
-                // WideNaxM128Bn64 (BN=64, BM_CHUNK=128)
-                const dt_w64: f64 = blk: {
-                    var cb = try ctx.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    try q2.encodeQ2WideNaxM128Bn64WithPso(&enc, pso_w64, spec, x_v, wq_q2, ws_q2, wb_q2, mask, ov_64, oi_64, if (need_lse) om_64 else null, if (need_lse) os_64 else null);
-                    enc.end();
-                    const res = try cb.commitAndWait();
-                    break :blk res.elapsedMs() * 1000.0;
-                };
-                if (it >= WARMUP) {
-                    const idx = it - WARMUP;
-                    t_sm[idx] = dt_sm;
-                    t_w128[idx] = dt_w128;
-                    t_w64[idx] = dt_w64;
-                }
-            }
-
-            const med_sm = medianF64(&t_sm);
-            const med_w128 = medianF64(&t_w128);
-            const med_w64 = medianF64(&t_w64);
-            const best = @min(med_w128, med_w64);
-            std.debug.print(
-                " {d:4} | {d:17.1} | {d:11.1} | {d:12.1} | {d:6.2}x\n",
-                .{ m_rows, med_sm, med_w128, med_w64, med_sm / best },
+        fn makeCopy(a: *@This()) anyerror!void {
+            a.pso_copy = try a.ctx.pipelines.getOrCompileStatic(
+                a.ctx.dev,
+                sm_target.lang,
+                sm_copy_msl,
+                sm_bundle.fn_name_z,
+                sm_bundle.math_mode,
             );
         }
-    }
+
+        fn makeNew(a: *@This()) anyerror!void {
+            a.pso_new = try a.ctx.pipelines.getOrCompileBundle(a.ctx.dev, wide_bundle);
+        }
+
+        fn runChunkedSmallM(a: *@This(), pso: qs.Pipeline, batch: usize) anyerror!void {
+            var cb = try a.ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            for (0..batch) |b_i| {
+                if (b_i > 0) enc.memoryBarrierBuffers();
+                var r0: u32 = 0;
+                while (r0 < a.m) {
+                    const rm = @min(chunk_max, a.m - r0);
+                    const x_sl = try viewAt(a.x_rot, @as(usize, r0) * k_dim * 2, &.{ @intCast(rm), @intCast(k_dim) }, .float16);
+                    const ov_sl = try viewAt(a.ov_64, @as(usize, r0) * num_tgs_64 * 4 * 4, &.{ @intCast(rm), @intCast(num_tgs_64), 4 }, .float32);
+                    const oi_sl = try viewAt(a.oi_64, @as(usize, r0) * num_tgs_64 * 4 * 4, &.{ @intCast(rm), @intCast(num_tgs_64), 4 }, .int32);
+                    try q2.encodeQ2NaxSmallMWithPso(
+                        &enc,
+                        pso,
+                        .{ .m_rows = rm, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .has_mask = false, .need_lse = false },
+                        x_sl,
+                        a.wq_q2,
+                        a.ws_q2,
+                        a.wb_q2,
+                        a.mask,
+                        ov_sl,
+                        oi_sl,
+                        null,
+                        null,
+                    );
+                    r0 += rm;
+                }
+            }
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        fn runOld(a: *@This(), batch: usize) anyerror!void {
+            return a.runChunkedSmallM(a.pso_old.?, batch);
+        }
+
+        fn runCopy(a: *@This(), batch: usize) anyerror!void {
+            return a.runChunkedSmallM(a.pso_copy.?, batch);
+        }
+
+        fn runNew(a: *@This(), batch: usize) anyerror!void {
+            var cb = try a.ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            for (0..batch) |b_i| {
+                if (b_i > 0) enc.memoryBarrierBuffers();
+                try q2.encodeQ2WideNaxWithPso(
+                    &enc,
+                    a.pso_new.?,
+                    .{ .m_rows = a.m, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .has_mask = false, .need_lse = false },
+                    a.x_rot,
+                    a.wq_q2,
+                    a.ws_q2,
+                    a.wb_q2,
+                    a.mask,
+                    a.ov_128,
+                    a.oi_128,
+                    null,
+                    null,
+                );
+            }
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+    };
+
+    var arm: Arm = .{
+        .ctx = &ctx,
+        .m = tc.m,
+        .x_rot = x_rot,
+        .wq_q2 = wq_q2,
+        .ws_q2 = ws_q2,
+        .wb_q2 = wb_q2,
+        .mask = mask,
+        .ov_64 = ov_64,
+        .oi_64 = oi_64,
+        .ov_128 = ov_128,
+        .oi_128 = oi_128,
+    };
+
+    const cfg: mb.GateConfig = .{ .rounds = 11, .min_cb_ns = 2_000_000.0, .max_noise_retries = 0 };
+    var gate: mb.PairedGate = .{};
+    try gate.build(&arm, &.{
+        .{ .name = "old", .make = Arm.makeOld },
+        .{ .name = "copy", .make = Arm.makeCopy },
+        .{ .name = "new", .make = Arm.makeNew },
+    });
+    _ = try gate.time(allocator, .control, tc.label, &arm, Arm.runOld, Arm.runCopy, &.{}, cfg);
+    _ = try gate.time(allocator, .pair, tc.label, &arm, Arm.runOld, Arm.runNew, &.{}, cfg);
+    try gate.finish(1, "q2_wide_nax");
+    try harness.doneSpeedGate();
+    speed_done = true;
 }
