@@ -343,7 +343,8 @@ pub const SPLIT_MAX_STEP_ROWS: u32 = 16;
 pub const SPLIT_MIN_BLOCKS: u32 = 65_536;
 
 /// Whether the select of these requests splits each row over several threadgroups; it then needs `local_ids`. The ids
-/// are the same either way.
+/// are the same either way. For groups of two or more: one request alone is faster on `encodeSelectPackedFc` and
+/// `shouldUseSplitSelect`, which split from 16,384 blocks on.
 pub fn selectRequestsSplit(requests: []const Request, extra_blocks: []const u32) bool {
     if (requests.len > SPLIT_MAX_REQUESTS) return false;
     var step_rows: u32 = 0;
@@ -365,6 +366,12 @@ test "qsa/many_requests: only a small group of long requests splits the select" 
         .{ .n = 5, .rows = 1, .blocks = SPLIT_MIN_BLOCKS, .split = false },
         .{ .n = 3, .rows = 6, .blocks = SPLIT_MIN_BLOCKS, .split = false },
         .{ .n = 4, .rows = 4, .others = 16_384, .blocks = SPLIT_MIN_BLOCKS, .split = false },
+        // One request alone belongs on the launches for one request, which split from 16,384 blocks on.
+        .{ .n = 1, .rows = 4, .blocks = 16_384, .split = false },
+        .{ .n = 1, .rows = 4, .blocks = SPLIT_MIN_BLOCKS, .split = true },
+        // The limits of the split for one request still hold.
+        .{ .n = 1, .rows = score_select.SELECT_SPLIT_MAX_ROWS + 1, .blocks = SPLIT_MIN_BLOCKS, .split = false },
+        .{ .n = 2, .rows = 1, .blocks = score_select.SELECT_SPLIT_MAX_NB + 1, .split = false },
         .{ .n = 16, .rows = 4, .others = 16_384, .blocks = 16_384, .split = false },
     }) |g| {
         var requests: [16]Request = undefined;
