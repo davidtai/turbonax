@@ -2616,23 +2616,34 @@ pub fn build(b: *std.Build) void {
     run_qsa_requests_paired.has_side_effects = true;
     gpu_qsa_requests_gate_step.dependOn(&run_qsa_requests_paired.step);
 
+    const qsa_requests_score_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_qsa_requests_score_parity.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+            .{ .name = "microbench_core", .module = mb_core_mod },
+        },
+    });
     const qsa_requests_score_parity_test = addStrictTest(b, .{
         .name = "turbonax-qsa-requests-score-parity",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/gpu_qsa_requests_score_parity.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "quicksilver", .module = qs_mod },
-                .{ .name = "quickmlx", .module = qmlx_mod },
-                .{ .name = "turbonax_qsa", .module = qsa_mod },
-                .{ .name = "microbench_core", .module = mb_core_mod },
-            },
-        }),
+        .root_module = qsa_requests_score_mod,
         .filters = &.{"gpu-qsa-requests-score-parity:"},
     });
-    const gpu_qsa_requests_score_compile_step = b.step("gpu-qsa-requests-score-compile", "Compile the QSA score and select parity test for many requests without touching the GPU");
+    const qsa_requests_score_paired_test = addStrictTest(b, .{
+        .name = "turbonax-qsa-requests-score-paired",
+        .root_module = qsa_requests_score_mod,
+        .filters = &.{"gpu-qsa-requests-score-paired:"},
+    });
+    const gpu_qsa_requests_score_compile_step = b.step("gpu-qsa-requests-score-compile", "Compile the QSA score and select parity test and PairedGate for many requests without touching the GPU");
     gpu_qsa_requests_score_compile_step.dependOn(&b.addInstallArtifact(qsa_requests_score_parity_test, .{}).step);
+    gpu_qsa_requests_score_compile_step.dependOn(&b.addInstallArtifact(qsa_requests_score_paired_test, .{}).step);
+    const gpu_qsa_requests_score_gate_step = b.step("gpu-qsa-requests-score-gate", "Run one process of the QSA score and select PairedGate for many requests, case TNX_PAIRED_CASE (a verdict needs paired.py)");
+    const run_qsa_requests_score_paired = b.addRunArtifact(qsa_requests_score_paired_test);
+    run_qsa_requests_score_paired.has_side_effects = true;
+    gpu_qsa_requests_score_gate_step.dependOn(&run_qsa_requests_score_paired.step);
     const gpu_qsa_requests_score_parity_step = b.step("gpu-qsa-requests-score-parity", "Run QSA score and select for many requests against single requests, bit for bit");
     const run_qsa_requests_score_parity = b.addRunArtifact(qsa_requests_score_parity_test);
     run_qsa_requests_score_parity.has_side_effects = true;

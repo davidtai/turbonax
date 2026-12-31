@@ -3,9 +3,15 @@
 //!
 //! The reference runs `encodeScoreDecode` or `encodeScoreDecodeExtra` and then `encodeSelectPackedFc` once per request,
 //! on that request's slices. Scores outside a request's rows and blocks must keep their old bits.
+//!
+//! The speed gate runs against v1's launches for many requests, `QSA_KERNEL` 43 and `QSA_SELECT_BATCH` with
+//! `QSA_SELECT_PACKED` and `K2_FAST`. Their scores of history blocks are the same bits; those of new blocks differ in
+//! the last bits. Cases with `solo` time one launch per request on the served kernels in place of the new launches.
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const mb = @import("microbench_core");
+const qmlx = @import("quickmlx");
 const qsa = @import("turbonax_qsa");
 const harness = @import("gpu_gate_harness.zig");
 const commit = @import("gpu_qsa_requests_parity.zig");
@@ -31,6 +37,54 @@ const Shape = struct {
     nb_min: u32 = TOPK,
     pool_cap: u32 = 640,
     max_rows: u32 = 8,
+    /// Every request has `max_rows` rows, and no key or query is NaN.
+    even: bool = false,
+};
+
+/// One request on the served kernels: its own slices, scores and block ids.
+const Solo = struct {
+    q: qs.Tensor,
+    pool: qs.Tensor,
+    tail: qs.Tensor,
+    kraw: qs.Tensor,
+    knorm: qs.Tensor,
+    /// Null when the rows complete no block.
+    tables: ?struct { gids: qs.Tensor, vflags: qs.Tensor, extra: u32 },
+    scores: qs.Tensor,
+    ids: qs.Tensor,
+    pos: u32,
+
+    fn encodeScore(self: Solo, ctx: *qs.Context, enc: *qs.Encoder) !void {
+        const t = self.tables orelse {
+            _ = try qsa.encodeScoreDecode(ctx.dev, &ctx.pipelines, enc, .{ .q = self.q, .pool = self.pool, .out = self.scores });
+            return;
+        };
+        _ = try qsa.encodeScoreDecodeExtra(ctx.dev, &ctx.pipelines, enc, .{
+            .q = self.q,
+            .pool = self.pool,
+            .tail = self.tail,
+            .kraw = self.kraw,
+            .knorm = self.knorm,
+            .gids = t.gids,
+            .vflags = t.vflags,
+            .out = self.scores,
+            .nb_hist = self.pos / 4,
+            .n_extra = t.extra,
+            .n_htail = self.pos % 4,
+            .abs_blk0 = @intCast(self.pos / 4 * 4),
+            .rope_theta = THETA,
+            .eps = EPS,
+        });
+    }
+
+    fn encodeSelect(self: Solo, ctx: *qs.Context, enc: *qs.Encoder) !void {
+        _ = try qsa.encodeSelectPackedFc(ctx.dev, &ctx.pipelines, enc, .{
+            .scores = self.scores,
+            .ids = self.ids,
+            .q_offset = self.scores.shape[2] * 4,
+            .policy = .f32_t512_k512_d11,
+        });
+    }
 };
 
 fn view(base: qs.Tensor, first: usize, shape: []const i32) !qs.Tensor {
@@ -73,6 +127,7 @@ const ScoreCase = struct {
     spec: requests_mod.ScoreSelectRequestsSpec,
     want_scores: qs.Tensor,
     want_ids: qs.Tensor,
+    solos: []const Solo,
 
     fn init(gpa: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Arena, s: Shape, seed: u64) !ScoreCase {
         var prng = std.Random.DefaultPrng.init(seed);
@@ -91,7 +146,7 @@ const ScoreCase = struct {
         var m_tot: u32 = 0;
         var nb_max: u32 = 0;
         for (requests, extra_blocks, 0..) |*r, *extra, i| {
-            const rows = if (i == 0) s.max_rows else rand.intRangeAtMost(u32, 1, s.max_rows);
+            const rows = if (i == 0 or s.even) s.max_rows else rand.intRangeAtMost(u32, 1, s.max_rows);
             // The last request has the longest history, so the others leave threadgroups without work.
             const nb = if (i + 1 == s.n_requests) s.pool_cap else rand.intRangeAtMost(u32, s.nb_min, s.pool_cap);
             const tail: u32 = @intCast((i + 3) % 4);
@@ -115,7 +170,10 @@ const ScoreCase = struct {
         const p: i32 = @intCast(s.places);
         // A place must have room for the rows of the step, even if this step only scores them.
         const pool_cap = s.pool_cap + MAX_EXTRA + 1;
+        const solos = try gpa.alloc(Solo, s.n_requests);
+        errdefer gpa.free(solos);
         const case: ScoreCase = .{
+            .solos = solos,
             .spec = .{
                 .requests = requests,
                 .extra_blocks = extra_blocks,
@@ -139,7 +197,7 @@ const ScoreCase = struct {
         const spec = case.spec;
         for ([_]qs.Tensor{ spec.q, spec.k_raw, spec.norm_w, spec.idx_pool, spec.raw_tail }) |t| commit.randomBf16(rand, t.hostSlice(u16).?);
         // A NaN query and a NaN key belong to one request each.
-        if (s.n_requests > 2) {
+        if (s.n_requests > 2 and !s.even) {
             spec.q.hostSlice(u16).?[(@as(usize, m_tot) + requests[1].row0) * IDX + 9] = 0x7FC0;
             spec.idx_pool.hostSlice(u16).?[(@as(usize, requests[2].place) * pool_cap + 17) * IDX + 3] = 0x7FC0;
         }
@@ -151,9 +209,7 @@ const ScoreCase = struct {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         const row_scores = s.max_rows * @as(usize, nb_max);
-        const own_scores = try gpa.alloc(qs.Tensor, s.n_requests);
-        defer gpa.free(own_scores);
-        for (requests, extra_blocks, own_scores) |r, extra, *own| {
+        for (requests, extra_blocks, solos) |r, extra, *solo| {
             const rows: i32 = @intCast(r.rows);
             const entries = @as(usize, r.rows) * extra;
             const vflags = spec.vflags.hostSlice(i32).?[r.row0 * MAX_EXTRA ..][0..entries];
@@ -165,50 +221,38 @@ const ScoreCase = struct {
                 @memcpy(q.hostSlice(u16).?[h * r.rows * IDX ..][0 .. r.rows * IDX], spec.q.hostSlice(u16).?[(h * m_tot + r.row0) * IDX ..][0 .. r.rows * IDX]);
             }
             const nb_hist = r.pos / 4;
-            const pool = try view(spec.idx_pool, @as(usize, r.place) * pool_cap * IDX, &.{ @intCast(nb_hist), IDX });
-            own.* = try arena.allocTensor(&.{ 1, rows, @intCast(nb_hist + extra) }, .float32);
-            if (extra == 0) {
-                _ = try qsa.encodeScoreDecode(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .pool = pool, .out = own.* });
-            } else {
-                _ = try qsa.encodeScoreDecodeExtra(ctx.dev, &ctx.pipelines, &enc, .{
-                    .q = q,
-                    .pool = pool,
-                    .tail = try view(spec.raw_tail, r.place * TAIL_CAP * IDX, &.{ TAIL_CAP, IDX }),
-                    .kraw = try view(spec.k_raw, r.row0 * IDX, &.{ rows, IDX }),
-                    .knorm = spec.norm_w,
+            solo.* = .{
+                .q = q,
+                .pool = try view(spec.idx_pool, @as(usize, r.place) * pool_cap * IDX, &.{ @intCast(nb_hist), IDX }),
+                .tail = try view(spec.raw_tail, r.place * TAIL_CAP * IDX, &.{ TAIL_CAP, IDX }),
+                .kraw = try view(spec.k_raw, r.row0 * IDX, &.{ rows, IDX }),
+                .knorm = spec.norm_w,
+                .tables = if (extra == 0) null else .{
                     .gids = try view(spec.gids, r.row0 * MAX_EXTRA * 4, &.{@intCast(entries * 4)}),
                     .vflags = try view(spec.vflags, r.row0 * MAX_EXTRA, &.{@intCast(entries)}),
-                    .out = own.*,
-                    .nb_hist = nb_hist,
-                    .n_extra = extra,
-                    .n_htail = r.pos % 4,
-                    .abs_blk0 = @intCast(nb_hist * 4),
-                    .rope_theta = THETA,
-                    .eps = EPS,
-                });
-            }
+                    .extra = extra,
+                },
+                .scores = try arena.allocTensor(&.{ 1, rows, @intCast(nb_hist + extra) }, .float32),
+                .ids = try view(case.want_ids, r.row0 * TOPK, &.{ 1, rows, TOPK }),
+                .pos = r.pos,
+            };
+            try solo.encodeScore(ctx, &enc);
         }
         enc.memoryBarrierBuffers();
-        for (requests, extra_blocks, own_scores) |r, extra, own| {
-            _ = try qsa.encodeSelectPackedFc(ctx.dev, &ctx.pipelines, &enc, .{
-                .scores = own,
-                .ids = try view(case.want_ids, r.row0 * TOPK, &.{ 1, @intCast(r.rows), TOPK }),
-                .q_offset = @intCast((r.pos / 4 + extra) * 4),
-                .policy = .f32_t512_k512_d11,
-            });
-        }
+        for (solos) |solo| try solo.encodeSelect(ctx, &enc);
         enc.end();
         _ = try cb.commitAndWait();
-        for (requests, extra_blocks, own_scores, 0..) |r, extra, own, line| {
+        for (requests, extra_blocks, solos, 0..) |r, extra, solo, line| {
             const blocks = r.pos / 4 + extra;
             for (0..r.rows) |row| {
-                @memcpy(case.want_scores.hostSlice(u32).?[line * row_scores + row * nb_max ..][0..blocks], own.hostSlice(u32).?[row * blocks ..][0..blocks]);
+                @memcpy(case.want_scores.hostSlice(u32).?[line * row_scores + row * nb_max ..][0..blocks], solo.scores.hostSlice(u32).?[row * blocks ..][0..blocks]);
             }
         }
         return case;
     }
 
     fn deinit(self: *ScoreCase, gpa: std.mem.Allocator) void {
+        gpa.free(self.solos);
         gpa.free(self.spec.requests);
         gpa.free(self.spec.extra_blocks);
     }
@@ -315,4 +359,317 @@ test "gpu-qsa-requests-score-parity: broken score and select kernels are caught"
         errdefer std.debug.print("not caught: {s}\n", .{m.name});
         try std.testing.expect(!std.meta.eql(SAME, diff));
     }
+}
+
+const v1_qsa_src = @embedFile("ref/v1/attention/qsa.metal");
+
+/// v1's score and select of the same step. It reads the inputs of the new launches and writes the same buffers.
+const V1Step = struct {
+    score_ins: [10]qs.Tensor,
+    select_ins: [3]qs.Tensor,
+    scores: qs.Tensor,
+    ids: qs.Tensor,
+    score_grid: [3]u32,
+    select_grid: [3]u32,
+
+    fn init(arena: *qs.Arena, c: ScoreCase) !V1Step {
+        const spec = c.spec;
+        const n: i32 = @intCast(spec.requests.len);
+        const m = spec.k_raw.shape[0];
+        const w_max = spec.scores.shape[1];
+        const nb_max = spec.scores.shape[2];
+        const places = try arena.allocTensor(&.{n}, .int32);
+        const dep_in = try arena.allocTensor(&.{1}, .int32);
+        dep_in.hostSlice(i32).?[0] = 0;
+        const score_meta = try arena.allocTensor(&.{16 + n * 8}, .int32);
+        const select_meta = try arena.allocTensor(&.{@max(8, n * 4)}, .int32);
+        const sm = score_meta.hostSlice(i32).?;
+        var hist_tgs: u32 = 0;
+        var extra_max: u32 = 0;
+        for (spec.requests, spec.extra_blocks, 0..) |r, extra, i| {
+            const nb = r.pos / 4;
+            hist_tgs = @max(hist_tgs, std.math.divCeil(u32, nb, 16) catch unreachable);
+            extra_max = @max(extra_max, extra);
+            places.hostSlice(i32).?[i] = @intCast(r.place);
+            const entry: u32 = @intCast(r.row0 * MAX_EXTRA);
+            const line = [8]u32{ r.row0, r.rows, nb, extra, r.pos % 4, nb * 4, entry * 4, entry };
+            @memcpy(sm[16 + i * 8 ..][0..8], @as(*const [8]i32, @ptrCast(&line)));
+            const select_line = [4]u32{ r.row0, r.rows, nb + extra, (nb + extra) * 4 };
+            @memcpy(select_meta.hostSlice(i32).?[i * 4 ..][0..4], @as(*const [4]i32, @ptrCast(&select_line)));
+        }
+        const head = [16]i32{ m, n, w_max, nb_max, 4, 64, @intCast(hist_tgs), @bitCast(THETA), @bitCast(EPS), spec.idx_pool.shape[0], spec.idx_pool.shape[1], TAIL_CAP, 0, 0, 0, 0 };
+        @memcpy(sm[0..16], &head);
+        const select_params = try arena.allocTensor(&.{8}, .int32);
+        const select_values = [8]i32{ 4, n, w_max, m, 0, 0, 0, 0 };
+        @memcpy(select_params.hostSlice(i32).?, &select_values);
+        return .{
+            .score_ins = .{ spec.q, spec.k_raw, spec.idx_pool, spec.raw_tail, spec.norm_w, spec.gids, spec.vflags, places, score_meta, dep_in },
+            .select_ins = .{ spec.scores, select_params, select_meta },
+            .scores = spec.scores,
+            .ids = spec.ids,
+            .score_grid = .{ (hist_tgs + extra_max) * 256, 1, @intCast(n) },
+            .select_grid = .{ v1SelectThreads(nb_max), @intCast(w_max), @intCast(n) },
+        };
+    }
+
+    /// Fails when v1 skipped work: the scores of history blocks are the same bits, and so are the ids of requests
+    /// without a new block.
+    fn expectSameWork(self: V1Step, c: ScoreCase) !void {
+        const w_max: usize = @intCast(self.scores.shape[1]);
+        const nb_max: usize = @intCast(self.scores.shape[2]);
+        for (c.spec.requests, c.spec.extra_blocks, 0..) |r, extra, line| {
+            for (0..r.rows) |row| {
+                const at = (line * w_max + row) * nb_max;
+                try std.testing.expectEqualSlices(u32, c.want_scores.hostSlice(u32).?[at..][0 .. r.pos / 4], self.scores.hostSlice(u32).?[at..][0 .. r.pos / 4]);
+                if (extra > 0) continue;
+                const id_at = (r.row0 + row) * TOPK;
+                try std.testing.expectEqualSlices(i32, c.want_ids.hostSlice(i32).?[id_at..][0..TOPK], self.ids.hostSlice(i32).?[id_at..][0..TOPK]);
+            }
+        }
+    }
+};
+
+/// v1's threadgroup size for fewer than 64 rows per request.
+fn v1SelectThreads(nb_max: i32) u32 {
+    return if (nb_max <= 8192) 512 else 1024;
+}
+
+const V1Launches = struct {
+    score: commit.V1Kernel,
+    select: commit.V1Kernel,
+
+    /// The kernels' names hold `tag`, so two tags are two programs of one kernel.
+    fn init(gpa: std.mem.Allocator, ctx: *qs.Context, step: V1Step, tag: []const u8) !V1Launches {
+        // MLX compiled v1's kernels with its default, fast math.
+        var score_name: [64]u8 = undefined;
+        var score = try commit.V1Kernel.init(gpa, ctx, .{
+            .name = try std.fmt.bufPrint(&score_name, "tnx_qsa_score_dec_pooled_{s}", .{tag}),
+            .input_names = &.{ "q_bat", "kraw_bat", "pooled_k_pool", "raw_tail_pool", "knorm_b", "gids_b", "vflags_b", "slot_rows", "meta_b", "dep_in" },
+            .output_names = &.{"out_bat"},
+            .source = "#define QSA_KERNEL 43\n" ++ v1_qsa_src,
+            .header = "#define QSA_HEADER_STD\n" ++ v1_qsa_src,
+            .atomic_outputs = false,
+            .math_mode = .fast,
+        }, &step.score_ins, step.scores, &.{
+            .{ .name = "ROWS", .value = .{ .int = step.scores.shape[1] } },
+            .{ .name = "KNORM_T", .value = .{ .dtype = .bfloat16 } },
+        });
+        errdefer score.gen.deinit(gpa);
+        var select_name: [64]u8 = undefined;
+        return .{ .score = score, .select = try commit.V1Kernel.init(gpa, ctx, .{
+            .name = try std.fmt.bufPrint(&select_name, "tnx_qsa_select_batch_packed_{s}", .{tag}),
+            .input_names = &.{ "scores", "params", "meta" },
+            .output_names = &.{"ids"},
+            .source = "#define QSA_KERNEL 2\n#define QSA_SELECT_BATCH 1\n#define QSA_SELECT_PACKED 1\n" ++ v1_qsa_src,
+            .header = "#define QSA_HEADER_STD\n" ++ v1_qsa_src,
+            .atomic_outputs = false,
+            .math_mode = .fast,
+        }, &step.select_ins, step.ids, &.{
+            .{ .name = "T", .value = .{ .dtype = .float32 } },
+            .{ .name = "TGS", .value = .{ .int = @intCast(step.select_grid[0]) } },
+            .{ .name = "K", .value = .{ .int = TOPK } },
+            .{ .name = "DIGITS", .value = .{ .int = 11 } },
+            .{ .name = "K2_FAST", .value = .{ .int = 1 } },
+            .{ .name = "ITEMS_THR", .value = .{ .int = 16 } },
+        }) };
+    }
+
+    fn deinit(self: *V1Launches, gpa: std.mem.Allocator) void {
+        self.score.gen.deinit(gpa);
+        self.select.gen.deinit(gpa);
+    }
+
+    fn encode(self: *const V1Launches, ctx: *qs.Context, enc: *qs.Encoder, step: *const V1Step) !void {
+        try self.score.encode(ctx, enc, &step.score_ins, step.scores, step.score_grid, 256);
+        enc.memoryBarrierBuffers();
+        try self.select.encode(ctx, enc, &step.select_ins, step.ids, step.select_grid, step.select_grid[0]);
+    }
+};
+
+const Race = struct {
+    label: []const u8,
+    shape: Shape,
+    /// Time one launch per request in place of the new launches.
+    solo: bool = false,
+};
+
+fn even(comptime n: usize, comptime blocks: u32) Shape {
+    return .{ .label = "race", .n_requests = n, .places = n, .nb_min = blocks, .pool_cap = blocks, .max_rows = 4, .even = true };
+}
+
+const MIXED: Shape = .{ .label = "race", .n_requests = 16, .places = 16, .nb_min = 600, .pool_cap = 16_384, .max_rows = 4, .even = true };
+const RACES = [_]Race{
+    .{ .label = "n1_16k", .shape = even(1, 4096) },
+    .{ .label = "n16_16k", .shape = even(16, 4096) },
+    .{ .label = "n64_16k", .shape = even(64, 4096) },
+    .{ .label = "n4_64k", .shape = even(4, 16_384) },
+    .{ .label = "n16_64k", .shape = even(16, 16_384) },
+    .{ .label = "n4_256k", .shape = even(4, 65_536) },
+    .{ .label = "n16_256k", .shape = even(16, 65_536) },
+    .{ .label = "n16_mixed", .shape = MIXED },
+    .{ .label = "n16_16k_solo", .shape = even(16, 4096), .solo = true },
+    .{ .label = "n4_64k_solo", .shape = even(4, 16_384), .solo = true },
+    .{ .label = "n16_64k_solo", .shape = even(16, 16_384), .solo = true },
+    .{ .label = "n4_256k_solo", .shape = even(4, 65_536), .solo = true },
+    .{ .label = "n16_256k_solo", .shape = even(16, 65_536), .solo = true },
+};
+const RACE_ARENA_BYTES = 1024 * 1024 * 1024;
+const RACE_SEED = 0x5EED;
+
+test "gpu-qsa-requests-score-parity: v1 does the same work in the speed gate" {
+    const gpa = std.testing.allocator;
+    var ctx = try qs.Context.init(gpa);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(RACE_ARENA_BYTES);
+    defer arena.deinit();
+    for (RACES) |race| {
+        if (race.solo) continue;
+        try arena.reset();
+        var case = try ScoreCase.init(gpa, &ctx, &arena, race.shape, RACE_SEED);
+        defer case.deinit(gpa);
+        const step = try V1Step.init(&arena, case);
+        var v1 = try V1Launches.init(gpa, &ctx, step, "parity");
+        defer v1.deinit(gpa);
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try v1.encode(&ctx, &enc, &step);
+        enc.end();
+        _ = try cb.commitAndWait();
+        errdefer std.debug.print("{s}: v1 differs from the reference\n", .{race.label});
+        try step.expectSameWork(case);
+    }
+}
+
+const SpeedArm = struct {
+    ctx: *qs.Context,
+    case: ScoreCase,
+    solo: bool,
+    /// Scratch of the split select, one tensor per request.
+    local_ids: []const qs.Tensor,
+    v1_step: V1Step,
+    v1_a: ?V1Launches = null,
+    v1_b: ?V1Launches = null,
+    psos: ?requests_mod.ScoreSelectRequestsPsos = null,
+
+    fn makeOldA(a: *@This()) anyerror!void {
+        a.v1_a = try V1Launches.init(std.testing.allocator, a.ctx, a.v1_step, "a");
+    }
+
+    fn makeOldB(a: *@This()) anyerror!void {
+        a.v1_b = try V1Launches.init(std.testing.allocator, a.ctx, a.v1_step, "b");
+    }
+
+    /// Encoding compiles the pipelines of the other launches. Nothing runs: the command buffer is dropped.
+    fn makeNew(a: *@This()) anyerror!void {
+        a.psos = try requests_mod.prewarmScoreSelectRequests(a.ctx.dev, &a.ctx.pipelines);
+        var cb = try a.ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        defer enc.end();
+        try a.encodeNew(&enc);
+    }
+
+    fn splits(solo: Solo) bool {
+        return qsa.shouldUseSplitSelect(.float32, @intCast(solo.scores.shape[1]), @intCast(solo.scores.shape[2]), TOPK);
+    }
+
+    fn encodeNew(a: *@This(), enc: *qs.Encoder) !void {
+        if (!a.solo) {
+            try requests_mod.encodeScoreRequestsWithPso(enc, a.psos.?.score, a.case.spec);
+            enc.memoryBarrierBuffers();
+            return requests_mod.encodeSelectRequestsWithPso(enc, a.psos.?.select, a.case.spec);
+        }
+        for (a.case.solos) |solo| try solo.encodeScore(a.ctx, enc);
+        enc.memoryBarrierBuffers();
+        for (a.case.solos, a.local_ids) |solo, local_ids| {
+            if (!splits(solo)) {
+                try solo.encodeSelect(a.ctx, enc);
+                continue;
+            }
+            _ = try qsa.encodeSelectSplitLocal(a.ctx.dev, &a.ctx.pipelines, enc, .{
+                .scores = solo.scores,
+                .local_ids = local_ids,
+                .q_offset = solo.scores.shape[2] * 4,
+            });
+        }
+        enc.memoryBarrierBuffers();
+        for (a.case.solos, a.local_ids) |solo, local_ids| {
+            if (!splits(solo)) continue;
+            _ = try qsa.encodeSelectSplitMerge(a.ctx.dev, &a.ctx.pipelines, enc, .{ .scores = solo.scores, .local_ids = local_ids, .ids = solo.ids });
+        }
+    }
+
+    fn runV1(a: *@This(), v1: *const V1Launches, batch: usize) !void {
+        var cb = try a.ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        for (0..batch) |i| {
+            if (i > 0) enc.memoryBarrierBuffers();
+            try v1.encode(a.ctx, &enc, &a.v1_step);
+        }
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    fn runOldA(a: *@This(), batch: usize) anyerror!void {
+        return a.runV1(&a.v1_a.?, batch);
+    }
+
+    fn runOldB(a: *@This(), batch: usize) anyerror!void {
+        return a.runV1(&a.v1_b.?, batch);
+    }
+
+    fn runNew(a: *@This(), batch: usize) anyerror!void {
+        var cb = try a.ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        for (0..batch) |i| {
+            if (i > 0) enc.memoryBarrierBuffers();
+            try a.encodeNew(&enc);
+        }
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+};
+
+test "gpu-qsa-requests-score-paired: score and select of many requests against v1" {
+    if (comptime !harness.has_microbench) return error.MicrobenchRequired;
+    try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (!speed_done) harness.unwindSpeedGate();
+
+    const gpa = std.testing.allocator;
+    var ctx = try qs.Context.init(gpa);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(RACE_ARENA_BYTES);
+    defer arena.deinit();
+    const race = try harness.pairedCase(Race, &RACES);
+    var case = try ScoreCase.init(gpa, &ctx, &arena, race.shape, RACE_SEED);
+    defer case.deinit(gpa);
+    var local_ids: [16]qs.Tensor = undefined;
+    const n_local = if (race.solo) case.solos.len else 0;
+    for (local_ids[0..n_local], case.solos[0..n_local]) |*t, solo| {
+        t.* = try arena.allocTensor(&.{ 1, solo.scores.shape[1], qsa.SELECT_SPLIT_G * qsa.SELECT_SPLIT_TOPK }, .int32);
+    }
+    var arm: SpeedArm = .{
+        .ctx = &ctx,
+        .case = case,
+        .solo = race.solo,
+        .local_ids = local_ids[0..n_local],
+        .v1_step = try V1Step.init(&arena, case),
+    };
+    defer if (arm.v1_a) |*v| v.deinit(gpa);
+    defer if (arm.v1_b) |*v| v.deinit(gpa);
+
+    // No retries: the paired gate counts a noisy row too, and averages over its processes.
+    const cfg: mb.GateConfig = .{ .rounds = 11, .min_cb_ns = 8_000_000.0, .max_noise_retries = 0 };
+    var gate: mb.PairedGate = .{};
+    try gate.build(&arm, &.{
+        .{ .name = "v1", .make = SpeedArm.makeOldA },
+        .{ .name = "copy", .make = SpeedArm.makeOldB },
+        .{ .name = "new", .make = SpeedArm.makeNew },
+    });
+    _ = try gate.time(gpa, .control, race.label, &arm, SpeedArm.runOldA, SpeedArm.runOldB, &.{}, cfg);
+    _ = try gate.time(gpa, .pair, race.label, &arm, SpeedArm.runOldA, SpeedArm.runNew, &.{}, cfg);
+    try gate.finish(1, "qsa_requests_score");
+    try harness.doneSpeedGate();
+    speed_done = true;
 }
