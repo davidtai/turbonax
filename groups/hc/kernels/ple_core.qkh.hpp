@@ -5,7 +5,7 @@
 // plus the shared `PleDilatedConvAddCore` reused by `hc/ple_ext_core.qkh.hpp`:
 //   1. `PleGateNormJoinedCore`    (`PLE_MODE == 1`, `HAS_JOINED == 1`): L103 (`M=1..12, 32, 49, 64`).
 //   2. `PleDilatedConvAddCore`    (`PLE_MODE == 2`, served + out-only/row-map/fork-tree).
-//   3. `PleGateNormConvAddV2Core` (`PLE_MODE == 5`, `HAS_WRITE={0,1}`): L311 (`S=64,1279,17724`), L753 (`S=64`).
+//   3. `PleGateNormConvAddV2Core` (`PLE_MODE == 5`, `HAS_WRITE={0,1}`, runtime `has_prev={0,1}`): L311 (`S=64,1279,17724`), L753 (`S=64`).
 //
 // Function constants for extended PLE modes live exclusively in `hc/ple_ext_core.qkh.hpp`
 // so the 5 served fixed-shape graphs never declare any function constants.
@@ -572,12 +572,19 @@ struct PleGateNormConvAddV2Core {
             const qs_u32 idx = t_start + u * (qs_u32)TNX_PLE_DILATION;
             const bool is_warmup = (u < (qs_u32)(TNX_PLE_K_SIZE - 1));
             if (is_warmup && idx < (qs_u32)TNX_PLE_STATE_LEN) {
+                vec<bfloat, 4> p0 = vec<bfloat, 4>(bfloat(0.0f));
+                vec<bfloat, 4> p1 = vec<bfloat, 4>(bfloat(0.0f));
+                if (p.qs__op_has_prev != 0u) {
+                    const size_t p_off = st_base + (size_t)(idx * C_TOT) + k_loc;
+                    p0 = *(const device vec<bfloat, 4>*)(b.qs__op_prev_state + p_off);
+                    p1 = *(const device vec<bfloat, 4>*)(b.qs__op_prev_state + p_off + 4ul);
+                }
                 win0_0 = win0_1;
                 win0_1 = win0_2;
-                win0_2 = vec<bfloat, 4>(bfloat(0.0f));
+                win0_2 = p0;
                 win1_0 = win1_1;
                 win1_1 = win1_2;
-                win1_2 = vec<bfloat, 4>(bfloat(0.0f));
+                win1_2 = p1;
                 continue;
             }
 
