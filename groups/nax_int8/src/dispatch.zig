@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Fail-closed Quicksilver CBC runtime dispatch for `turbonax-nax-int8` (`hint8_gemv`, `BM=1..12`,
+//! Fail-closed Quicksilver CBC runtime dispatch for `turbonax-nax-int8` (`hint8_gemv`, `BM=1..16`,
 //! both `bf16` and `f32` outputs, including large-N `lm_head` `fast1` (`RPT=2, BN=16`) and `nsg4` (`RPT=1, BN=8`)).
 //!
 //! Single-owner domain bounds live in `graphs.zig` and are re-exported here:
-//!   - `MIN_GEMV_M .. MAX_COMPILED_BM` (`1..12` BF16; `1..MAX_COMPILED_F32_BM` (`1..8`) F32)
+//!   - `MIN_GEMV_M .. MAX_COMPILED_BM` (`1..16` BF16; `1..MAX_COMPILED_F32_BM` (`1..8`) F32)
 //!   - Small/medium-N BF16: `MIN_GEMV_N .. MAX_SERVED_NSG4_N` (`1..65535`), `K in 256..4096` (`% 256 == 0`)
-//!   - Large-N LM-head (`LM_HEAD_SHAPES`, `N=248320, K=2048`): exact 14 served `(M, y_dtype)` pairs
-//!     (`(M in {1, 4..8}, bf16)` + `(M=1..8, f32)`; `M=2, 3` keep FP32).
+//!   - Large-N LM-head (`LM_HEAD_SHAPES`, `N=248320, K=2048`): exact 22 served `(M, y_dtype)` pairs
+//!     (`(M in {1, 4..16}, bf16)` + `(M=1..8, f32)`; `M=2, 3` keep FP32).
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -45,13 +45,13 @@ pub fn isServedLmHeadShape(n: u32, k: u32) bool {
     return false;
 }
 
-/// Returns true iff `(m, n, k, y_dtype)` matches one of the 14 served large-N `lm_head` pairs:
-/// `(M in {1, 4, 5, 6, 7, 8}, bfloat16)` (`fast1` for `M in {1, 4, 5, 6}`, `nsg4` for `M in {7, 8}`)
+/// Returns true iff `(m, n, k, y_dtype)` matches one of the 22 served large-N `lm_head` pairs:
+/// `(M in {1, 4..16}, bfloat16)` (`fast1` for `M in {1, 4, 5, 6}`, `nsg4` for `M in 7..16`)
 /// or `(M=1..8, float32)`. `M=2, 3` stay on FP32 (M5 Ultra gate regressed `M=2` BF16).
 pub fn isServedLmHeadPair(m: u32, n: u32, k: u32, y_dtype: op_contract.DType) bool {
     if (!isServedLmHeadShape(n, k)) return false;
     return switch (y_dtype) {
-        .bfloat16 => m == 1 or (m >= 4 and m <= MAX_COMPILED_F32_BM),
+        .bfloat16 => m == 1 or (m >= 4 and m <= MAX_COMPILED_BM),
         .float32 => m >= MIN_GEMV_M and m <= MAX_COMPILED_F32_BM,
         else => false,
     };
@@ -312,12 +312,8 @@ fn selectGemv(bm: u32, n: u32, y_dtype: op_contract.DType) SelectedGemv {
         }
         return .{ .bundle = GEMV_NSG4_F32_BUNDLES[bm - FAST1_MAX_BM - 1], .bn = GEMV_BN };
     }
-    if (n >= LARGE_N_FAST1_THRESHOLD) {
-        std.debug.assert(bm <= MAX_COMPILED_F32_BM);
-        if (bm <= FAST1_MAX_BM) {
-            return .{ .bundle = GEMV_FAST1_BF16_BUNDLES[bm - 1].?, .bn = GEMV_FAST1_BN };
-        }
-        return .{ .bundle = GEMV_NSG4_BF16_BUNDLES[bm - 1], .bn = GEMV_BN };
+    if (n >= LARGE_N_FAST1_THRESHOLD and bm <= FAST1_MAX_BM) {
+        return .{ .bundle = GEMV_FAST1_BF16_BUNDLES[bm - 1].?, .bn = GEMV_FAST1_BN };
     }
     return .{ .bundle = GEMV_NSG4_BF16_BUNDLES[bm - 1], .bn = GEMV_BN };
 }
@@ -868,12 +864,8 @@ fn selectHintGemv(fmt: HintPromptFormat, bm: u32, n: u32, y_dtype: op_contract.D
         }
         return .{ .bundle = wb.nsg4_f32[bm - FAST1_MAX_BM - 1], .bn = GEMV_BN };
     }
-    if (n >= LARGE_N_FAST1_THRESHOLD) {
-        std.debug.assert(bm <= MAX_COMPILED_F32_BM);
-        if (bm <= FAST1_MAX_BM) {
-            return .{ .bundle = wb.fast1_bf16[bm - 1].?, .bn = GEMV_FAST1_BN };
-        }
-        return .{ .bundle = wb.nsg4_bf16[bm - 1], .bn = GEMV_BN };
+    if (n >= LARGE_N_FAST1_THRESHOLD and bm <= FAST1_MAX_BM) {
+        return .{ .bundle = wb.fast1_bf16[bm - 1].?, .bn = GEMV_FAST1_BN };
     }
     return .{ .bundle = wb.nsg4_bf16[bm - 1], .bn = GEMV_BN };
 }
@@ -1085,9 +1077,9 @@ test "nax_int8/dispatch: comptime ABI slots and fail-closed single-owner domain 
             }
         }
     }
-    // (b) exact 14 served LM-head pairs: (M in {1, 4..8}, bf16) and (M=1..8, f32); unserved (M in {2, 3, 9..12}, bf16) & (M=9..12, f32) MUST fail closed
+    // (b) exact 22 served LM-head pairs: (M in {1, 4..16}, bf16) and (M=1..8, f32); unserved (M in {2, 3, 17}, bf16) & (M=9..16, f32) MUST fail closed
     for (LM_HEAD_SHAPES) |sh| {
-        for ([_]usize{ 1, 4, 5, 6, 7, 8 }) |m| {
+        for ([_]usize{ 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 }) |m| {
             const facts: op_contract.Facts(GemvArg) = .init(.{
                 .x_in = makeFakeFacts(&.{ m, sh.k }, .bfloat16, 1),
                 .w_q = makeFakeFacts(&.{ sh.n, sh.k }, .int8, 2),
@@ -1100,7 +1092,7 @@ test "nax_int8/dispatch: comptime ABI slots and fail-closed single-owner domain 
             try std.testing.expectEqual(sh.k, v.dims.k);
             try std.testing.expectEqual(op_contract.DType.bfloat16, v.dims.y_dtype);
         }
-        for ([_]usize{ 2, 3, 9, 10, 11, 12 }) |m| {
+        for ([_]usize{ 2, 3, MAX_COMPILED_BM + 1 }) |m| {
             try std.testing.expect(!isServedLmHeadPair(@intCast(m), sh.n, sh.k, .bfloat16));
             const bad_bf16: op_contract.Facts(GemvArg) = .init(.{
                 .x_in = makeFakeFacts(&.{ m, sh.k }, .bfloat16, 1),
@@ -1177,13 +1169,15 @@ test "nax_int8/dispatch: comptime ABI slots and fail-closed single-owner domain 
     try std.testing.expectEqual(@as(u32, GEMV_BN), selectGemv(7, lm0.n, .bfloat16).bn);
     try std.testing.expectEqualStrings("nax_int8_gemv_i8_b256f_m8_bf16", graphNameFromBundle(selectGemv(8, lm0.n, .bfloat16).bundle));
     try std.testing.expectEqual(@as(u32, GEMV_BN), selectGemv(8, lm0.n, .bfloat16).bn);
+    try std.testing.expectEqualStrings("nax_int8_gemv_i8_b256f_m16_bf16", graphNameFromBundle(selectGemv(16, lm0.n, .bfloat16).bundle));
+    try std.testing.expectEqual(@as(u32, GEMV_BN), selectGemv(16, lm0.n, .bfloat16).bn);
     try std.testing.expectEqualStrings("nax_int8_gemv_i8_b256f_fast1_m6_f32", graphNameFromBundle(selectGemv(6, lm0.n, .float32).bundle));
     try std.testing.expectEqual(@as(u32, GEMV_FAST1_BN), selectGemv(6, lm0.n, .float32).bn);
     try std.testing.expectEqualStrings("nax_int8_gemv_i8_b256f_m7_f32", graphNameFromBundle(selectGemv(7, lm0.n, .float32).bundle));
     try std.testing.expectEqual(@as(u32, GEMV_BN), selectGemv(7, lm0.n, .float32).bn);
 
-    // Boundary refusal at BM=2, 3, 9 large-N BF16 (`isServedLmHeadPair` + `GEMV_CONTRACT`).
-    for ([_]u32{ 2, 3, MAX_COMPILED_F32_BM + 1 }) |bad_m| {
+    // Boundary refusal at BM=2, 3, 17 large-N BF16 (`isServedLmHeadPair` + `GEMV_CONTRACT`).
+    for ([_]u32{ 2, 3, MAX_COMPILED_BM + 1 }) |bad_m| {
         try std.testing.expect(!isServedLmHeadPair(bad_m, lm0.n, lm0.k, .bfloat16));
         const bad_bf16: op_contract.Facts(GemvArg) = .init(.{
             .x_in = makeFakeFacts(&.{ bad_m, lm0.k }, .bfloat16, 1),
@@ -1194,7 +1188,7 @@ test "nax_int8/dispatch: comptime ABI slots and fail-closed single-owner domain 
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMV_CONTRACT, .metal, &bad_bf16, {}));
     }
 
-    // AOT served bundle list covers all 24 GEMV graphs + 1 inline-FWHT M=1 fast1 BF16 graph.
+    // AOT served bundle list covers all 28 GEMV graphs + 1 inline-FWHT M=1 fast1 BF16 graph.
     const served = allServedBundles();
     try std.testing.expectEqual(TOTAL_GEMV_KERNELS + 1, served.len);
     {
@@ -1327,7 +1321,7 @@ test "nax_int8/dispatch: 2D trunk HINT4/5/6 GEMV ABI slots, row-major [N,K/16] c
         }
     }
 
-    try std.testing.expectEqual(@as(usize, 72), allServedHintGemvBundles().len);
+    try std.testing.expectEqual(@as(usize, 84), allServedHintGemvBundles().len);
 
     // Valid row-major `[N, K/16]` shapes across HINT4v2, HINT5v2, HINT6v2 (small-N BF16 + LM-head BF16/F32).
     const lm0 = LM_HEAD_SHAPES[0];

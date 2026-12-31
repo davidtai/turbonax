@@ -8,7 +8,7 @@
 const std = @import("std");
 
 pub const RECORDED_ROW_COUNT: usize = 791;
-pub const MAX_COMPILED_BM: u32 = 12;
+pub const MAX_COMPILED_BM: u32 = 16;
 pub const SUPPORTED_INTER: u32 = 512;
 pub const SUPPORTED_K_OUT: u32 = 2048;
 pub const SUPPORTED_EXPERTS: u32 = 256;

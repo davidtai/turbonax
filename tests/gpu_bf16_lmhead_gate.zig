@@ -331,7 +331,7 @@ test "gpu-bf16-lmhead-parity: 9 served lm_head rows 0-ULP parity + f64 oracles +
     try runGate(false);
 }
 
-test "gpu-bf16-lmhead-parity: LM-head N=248320 BM in {1,4..8} BF16 matches f32ToBf16(F32) 0-ULP + prewarmGemvFc rt_jit == 0" {
+test "gpu-bf16-lmhead-parity: LM-head N=248320 BM in {1,4..16} BF16 matches f32ToBf16(F32) 0-ULP + prewarmGemvFc rt_jit == 0" {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
@@ -354,8 +354,8 @@ test "gpu-bf16-lmhead-parity: LM-head N=248320 BM in {1,4..8} BF16 matches f32To
     fillDeterministicI8(wq.hostSlice(i8).?, 0x51A7_0001 + N);
     fillDeterministicPosF32(ws.hostSlice(f32).?, 0x51A7_0002 + K);
 
-    // Fail-closed boundary refusal on prewarmGemvFc for unserved BM in {2, 3, 9} large-N BF16.
-    for ([_]u32{ 2, 3, nax_int8.dispatch.MAX_COMPILED_F32_BM + 1 }) |bad_m| {
+    // Fail-closed boundary refusal on prewarmGemvFc for unserved BM in {2, 3, 17} large-N BF16.
+    for ([_]u32{ 2, 3, nax_int8.dispatch.MAX_COMPILED_BM + 1 }) |bad_m| {
         try std.testing.expectError(
             error.InvalidShape,
             nax_int8.prewarmGemvFc(ctx.dev, &ctx.pipelines, bad_m, N, K, .bfloat16),
@@ -369,6 +369,14 @@ test "gpu-bf16-lmhead-parity: LM-head N=248320 BM in {1,4..8} BF16 matches f32To
         .{ .m = 6, .graph_name = "nax_int8_gemv_i8_b256f_fast1_m6_bf16" },
         .{ .m = 7, .graph_name = "nax_int8_gemv_i8_b256f_m7_bf16" },
         .{ .m = 8, .graph_name = "nax_int8_gemv_i8_b256f_m8_bf16" },
+        .{ .m = 9, .graph_name = "nax_int8_gemv_i8_b256f_m9_bf16" },
+        .{ .m = 10, .graph_name = "nax_int8_gemv_i8_b256f_m10_bf16" },
+        .{ .m = 11, .graph_name = "nax_int8_gemv_i8_b256f_m11_bf16" },
+        .{ .m = 12, .graph_name = "nax_int8_gemv_i8_b256f_m12_bf16" },
+        .{ .m = 13, .graph_name = "nax_int8_gemv_i8_b256f_m13_bf16" },
+        .{ .m = 14, .graph_name = "nax_int8_gemv_i8_b256f_m14_bf16" },
+        .{ .m = 15, .graph_name = "nax_int8_gemv_i8_b256f_m15_bf16" },
+        .{ .m = 16, .graph_name = "nax_int8_gemv_i8_b256f_m16_bf16" },
     };
 
     for (served_bf16_cases) |sc| {
@@ -406,14 +414,19 @@ test "gpu-bf16-lmhead-parity: LM-head N=248320 BM in {1,4..8} BF16 matches f32To
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            const res_f32 = try nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{
-                .x_in = x_rot,
-                .w_q = wq,
-                .w_s = ws,
-                .y_out = y_f32.view,
-            });
-            try std.testing.expectEqual(expected_grid, res_f32.grid);
-            try std.testing.expectEqual(expected_tg, res_f32.tg);
+            // The F32 head serves at most 8 rows per launch.
+            var row: u32 = 0;
+            while (row < m) {
+                const cnt = @min(nax_int8.dispatch.MAX_COMPILED_F32_BM, m - row);
+                const res_f32 = try nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{
+                    .x_in = try x_rot.sliceDim0(row, cnt),
+                    .w_q = wq,
+                    .w_s = ws,
+                    .y_out = try y_f32.view.sliceDim0(row, cnt),
+                });
+                try std.testing.expectEqual(expected_tg, res_f32.tg);
+                row += cnt;
+            }
 
             const res_bf16 = try nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{
                 .x_in = x_rot,
@@ -442,7 +455,7 @@ test "gpu-bf16-lmhead-parity: LM-head N=248320 BM in {1,4..8} BF16 matches f32To
 
         // 3. Load-time prewarm + request-path encodeGemvFc with rt_jit == 0 & 0-ULP parity.
         const count_before_prewarm = ctx.pipelines.count();
-        _ = try nax_int8.prewarmGemvFc(ctx.dev, &ctx.pipelines, m, N, K, .bfloat16);
+        const pso_fc = try nax_int8.prewarmGemvFc(ctx.dev, &ctx.pipelines, m, N, K, .bfloat16);
         const count_after_prewarm = ctx.pipelines.count();
         try std.testing.expectEqual(count_before_prewarm + 1, count_after_prewarm);
 
@@ -474,8 +487,8 @@ test "gpu-bf16-lmhead-parity: LM-head N=248320 BM in {1,4..8} BF16 matches f32To
         }
         try std.testing.expectEqual(@as(usize, 0), diffs_fc);
 
-        std.debug.print("  [LMHEAD BF16 0-ULP+FC] BM={d} N={d} K={d} -> {s} (BN={d}, rt_jit=0) PASS\n", .{
-            m, N, K, sc.graph_name, expected_bn,
+        std.debug.print("  [LMHEAD BF16 0-ULP+FC] BM={d} N={d} K={d} -> {s} (BN={d}, max_tg_threads={d}, rt_jit=0) PASS\n", .{
+            m, N, K, sc.graph_name, expected_bn, pso_fc.max_tg_threads,
         });
     }
 }
