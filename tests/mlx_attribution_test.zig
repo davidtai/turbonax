@@ -80,6 +80,7 @@ const mlx_classification_table = [_]MlxClassEntry{
     .{ .path = "groups/nax_int8/kernels/moe_router_topk_inline.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/nax_int8/kernels/moe_swiglu_quant_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/nax_int8/kernels/nax_w8a16_core.qkh.hpp", .class = .original_matches_order },
+    .{ .path = "groups/nax_int8/kernels/q2_wide_nax_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/qsa/kernels/qsa_attn_gate_mul_quant_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/qsa/kernels/qsa_attn_prefill_qkv_prep_bf16_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/qsa/kernels/qsa_attn_prefill_qkv_prep_core.qkh.hpp", .class = .original_matches_order },

@@ -4742,6 +4742,8 @@ pub const graph_nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512: tree.Gra
 // ── Q2-G64 LM-Head + HINT8 Top-32 Rerank (`L750`, `L115`..`L758`) ──
 
 pub const Q2_NAX_SMALLM_SMEM_BYTES: u32 = 4 * 16 * 72 * 2; // 9,216 B
+pub const Q2_WIDE_NAX_SMEM_BYTES: u32 = 4 * 32 * 72 * 2; // 18,432 B
+pub const Q2_WIDE_NAX_M128_BN64_SMEM_BYTES: u32 = 64 * 72 * 2; // 9,216 B
 pub const Q2_GEMV_BM1_SMEM_BYTES: u32 = 1 * 4480;
 pub const Q2_GEMV_BM2_SMEM_BYTES: u32 = 2 * 4480;
 pub const Q2_GEMV_BM3_SMEM_BYTES: u32 = 3 * 4480;
@@ -4777,11 +4779,12 @@ fn q2U32Param(comptime name: []const u8) c.OperandDecl {
     return .{ .name = name, .spec = .scalar_u32, .required = true };
 }
 
-fn makeQ2MapGraphWithFnConsts(
+fn makeQ2MapGraphWithFnConstsAndHeader(
     comptime id: []const u8,
     comptime loader_sym: []const u8,
     comptime store_sym: []const u8,
     comptime core_sym: []const u8,
+    comptime core_header: []const u8,
     comptime in_ops: []const c.OperandDecl,
     comptime out_ops: []const c.OperandDecl,
     comptime core_ops: []const c.OperandDecl,
@@ -4880,7 +4883,7 @@ fn makeQ2MapGraphWithFnConsts(
                     .block_m = 1,
                     .block_k = SUPPORTED_K_OUT,
                     .cpp_symbol = core_sym,
-                    .cpp_header = "nax_int8/q2_lm_head_core.qkh.hpp",
+                    .cpp_header = core_header,
                 },
                 ROOT_OPERAND_CONSTRAINTS,
                 smem_bytes,
@@ -4891,6 +4894,37 @@ fn makeQ2MapGraphWithFnConsts(
             ).withFnConstParams(fn_const_params),
         },
     };
+}
+
+fn makeQ2MapGraphWithFnConsts(
+    comptime id: []const u8,
+    comptime loader_sym: []const u8,
+    comptime store_sym: []const u8,
+    comptime core_sym: []const u8,
+    comptime in_ops: []const c.OperandDecl,
+    comptime out_ops: []const c.OperandDecl,
+    comptime core_ops: []const c.OperandDecl,
+    comptime smem_bytes: u32,
+    comptime in_vt: c.ValueType,
+    comptime out_vt: c.ValueType,
+    comptime fn_const_params: []const []const u8,
+) tree.Graph {
+    return makeQ2MapGraphWithFnConstsAndHeader(id, loader_sym, store_sym, core_sym, "nax_int8/q2_lm_head_core.qkh.hpp", in_ops, out_ops, core_ops, smem_bytes, in_vt, out_vt, fn_const_params);
+}
+
+fn makeQ2WideMapGraph(
+    comptime id: []const u8,
+    comptime loader_sym: []const u8,
+    comptime store_sym: []const u8,
+    comptime core_sym: []const u8,
+    comptime in_ops: []const c.OperandDecl,
+    comptime out_ops: []const c.OperandDecl,
+    comptime core_ops: []const c.OperandDecl,
+    comptime smem_bytes: u32,
+    comptime in_vt: c.ValueType,
+    comptime out_vt: c.ValueType,
+) tree.Graph {
+    return makeQ2MapGraphWithFnConstsAndHeader(id, loader_sym, store_sym, core_sym, "nax_int8/q2_wide_nax_core.qkh.hpp", in_ops, out_ops, core_ops, smem_bytes, in_vt, out_vt, &.{});
 }
 
 fn makeQ2MapGraph(
@@ -4974,6 +5008,58 @@ pub const graph_nax_int8_q2_g64_nax_smallm_lse1_f16 = makeQ2MapGraph(
     &q2_p1_out_lse1,
     &q2_nax_core_ops,
     Q2_NAX_SMALLM_SMEM_BYTES,
+    VT_F16,
+    VT_F32,
+);
+
+pub const graph_nax_int8_q2_g64_wide_nax_lse0_f16 = makeQ2WideMapGraph(
+    "nax_int8_q2_g64_wide_nax_lse0_f16",
+    "Q2G64NaxSmallMLse0Loader",
+    "Q2G64Pass1Store",
+    "Q2G64WideNaxCore",
+    &q2_p1_in_ops,
+    &q2_p1_out_lse0,
+    &q2_nax_core_ops,
+    Q2_WIDE_NAX_SMEM_BYTES,
+    VT_F16,
+    VT_F32,
+);
+
+pub const graph_nax_int8_q2_g64_wide_nax_lse1_f16 = makeQ2WideMapGraph(
+    "nax_int8_q2_g64_wide_nax_lse1_f16",
+    "Q2G64NaxSmallMLse1Loader",
+    "Q2G64Pass1Store",
+    "Q2G64WideNaxCore",
+    &q2_p1_in_ops,
+    &q2_p1_out_lse1,
+    &q2_nax_core_ops,
+    Q2_WIDE_NAX_SMEM_BYTES,
+    VT_F16,
+    VT_F32,
+);
+
+pub const graph_nax_int8_q2_g64_wide_nax_m128_bn64_lse0_f16 = makeQ2WideMapGraph(
+    "nax_int8_q2_g64_wide_nax_m128_bn64_lse0_f16",
+    "Q2G64NaxSmallMLse0Loader",
+    "Q2G64Pass1Store",
+    "Q2G64WideNaxM128Bn64Core",
+    &q2_p1_in_ops,
+    &q2_p1_out_lse0,
+    &q2_nax_core_ops,
+    Q2_WIDE_NAX_M128_BN64_SMEM_BYTES,
+    VT_F16,
+    VT_F32,
+);
+
+pub const graph_nax_int8_q2_g64_wide_nax_m128_bn64_lse1_f16 = makeQ2WideMapGraph(
+    "nax_int8_q2_g64_wide_nax_m128_bn64_lse1_f16",
+    "Q2G64NaxSmallMLse1Loader",
+    "Q2G64Pass1Store",
+    "Q2G64WideNaxM128Bn64Core",
+    &q2_p1_in_ops,
+    &q2_p1_out_lse1,
+    &q2_nax_core_ops,
+    Q2_WIDE_NAX_M128_BN64_SMEM_BYTES,
     VT_F16,
     VT_F32,
 );
@@ -5330,6 +5416,10 @@ const EXTRA_GRAPHS = [_]ExtraGraphSpec{
     .{ .graph = graph_nax_int8_hint8_to_q2_g64, .served_base_name = "tnx_hint8_to_q2_g64" },
     .{ .graph = graph_nax_int8_q2_g64_nax_smallm_lse0_f16, .served_base_name = "tnx_q2_g64_nax_smallm_lse0_k10" },
     .{ .graph = graph_nax_int8_q2_g64_nax_smallm_lse1_f16, .served_base_name = "tnx_q2_g64_nax_smallm_lse1_k10" },
+    .{ .graph = graph_nax_int8_q2_g64_wide_nax_lse0_f16, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_q2_g64_wide_nax_lse1_f16, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_q2_g64_wide_nax_m128_bn64_lse0_f16, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_q2_g64_wide_nax_m128_bn64_lse1_f16, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_nax_int8_q2_g64_gemv_top32_bm1_lse0_f16, .served_base_name = "tnx_q2_g64_gemv_top32_lse0_k10_sx1_sg1" },
     .{ .graph = graph_nax_int8_q2_g64_gemv_top32_bm1_lse1_f16, .served_base_name = "tnx_q2_g64_gemv_top32_lse1_k10_sx1_sg1" },
     .{ .graph = graph_nax_int8_q2_top32_rerank_blk_lse_f16, .served_base_name = "tnx_q2_top32_rerank_blk_lse" },
@@ -5548,7 +5638,7 @@ pub const MoeRotRouterGateParams = params.HostParamsType(graph_nax_int8_moe_rot_
 pub const MoeCoopStage1SplitWParams = params.HostParamsType(graph_nax_int8_moe_coop_stage1_direct_b256_splitw_bf16.single);
 
 comptime {
-    @setEvalBranchQuota(200_000);
+    @setEvalBranchQuota(500_000);
     for (GRAPHS) |entry| {
         const root = entry.graph.single;
         const abi = params.deriveRootAbiLayout(root, .metal);
@@ -5610,7 +5700,8 @@ comptime {
             std.mem.eql(u8, rid, "nax_int8_hint5v2_to_q2_g64") or
             std.mem.eql(u8, rid, "nax_int8_hint6v2_to_q2_g64"))
             @sizeOf(Hint8ToQ2Params)
-        else if (std.mem.startsWith(u8, rid, "nax_int8_q2_g64_nax_smallm_"))
+        else if (std.mem.startsWith(u8, rid, "nax_int8_q2_g64_nax_smallm_") or
+            std.mem.startsWith(u8, rid, "nax_int8_q2_g64_wide_nax_"))
             @sizeOf(Q2NaxSmallMParams)
         else if (std.mem.startsWith(u8, rid, "nax_int8_q2_g64_gemv_top32_"))
             @sizeOf(Q2GemvTop32Params)
