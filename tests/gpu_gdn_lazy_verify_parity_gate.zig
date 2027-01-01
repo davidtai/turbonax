@@ -1987,6 +1987,299 @@ test "gpu-gdn-lazy-verify-parity: live GPU kernel-source mutants caught (RED pro
     }
 }
 
+test "gpu-gdn-lazy-verify-parity: A/B dot cancelling-sum and bf16 midpoint parity for TL=2,3,4 vs encodeStepSplit4VerifyLinear" {
+    const gpa = std.testing.allocator;
+    var ctx = try qs.Context.init(gpa);
+    defer ctx.deinit();
+    if (!isMetal(&ctx)) return error.SkipZigTest;
+
+    // Host self-check: verify the 2 midpoint patterns genuinely distinguish the 128-leaf balanced
+    // binary tree from cross-half cancellation and linear left-to-right accumulation after bf16 cast.
+    const SubChunkSum = struct {
+        fn tree128(leaves: *const [128]f32) f32 {
+            var cur = leaves.*;
+            var n: usize = 128;
+            while (n > 1) : (n /= 2) {
+                for (0..n / 2) |i| cur[i] = cur[2 * i] + cur[2 * i + 1];
+            }
+            return cur[0];
+        }
+        fn linear128(leaves: *const [128]f32) f32 {
+            var acc: f32 = 0.0;
+            for (leaves.*) |v| acc += v;
+            return acc;
+        }
+        fn crossHalf128(leaves: *const [128]f32) f32 {
+            var acc: f32 = 0.0;
+            for (0..64) |i| acc += leaves[i] + leaves[i + 64];
+            return acc;
+        }
+    };
+    const pow2_m8: f32 = @as(f32, 1.0) / 256.0;
+    const pow2_m12: f32 = @as(f32, 1.0) / 4096.0;
+    {
+        // Pattern A: balanced tree rounds (4096 + 1 + 2^-8 + 2^-12) - 4096 to exact midpoint 1+2^-8 -> bf16 0x3F80;
+        // cross-half cancels 4096-4096 first -> 1+2^-8+2^-12 -> bf16 0x3F81.
+        var p_a: [128]f32 = @splat(0.0);
+        p_a[0] = 4096.0;
+        p_a[32] = 1.0;
+        p_a[33] = pow2_m8;
+        p_a[34] = pow2_m12;
+        p_a[64] = -4096.0;
+        const tree_a = harness.f32ToBf16Bits(SubChunkSum.tree128(&p_a));
+        const cross_a = harness.f32ToBf16Bits(SubChunkSum.crossHalf128(&p_a));
+        try std.testing.expectEqual(@as(u16, 0x3F80), tree_a);
+        try std.testing.expectEqual(@as(u16, 0x3F81), cross_a);
+
+        // Pattern B: balanced tree sums 2^-12 + 2^-12 = 2^-11 inside quadrant 1 before +4096 -> bf16 0x3F81;
+        // linear left-to-right absorbs each 2^-12 into 4097+2^-8 -> bf16 0x3F80.
+        var p_b = p_a;
+        p_b[35] = pow2_m12;
+        const tree_b = harness.f32ToBf16Bits(SubChunkSum.tree128(&p_b));
+        const lin_b = harness.f32ToBf16Bits(SubChunkSum.linear128(&p_b));
+        try std.testing.expectEqual(@as(u16, 0x3F81), tree_b);
+        try std.testing.expectEqual(@as(u16, 0x3F80), lin_b);
+    }
+
+    // 4 requests covering TL=2 (N_K_SG=4, twice for patterns A & B), TL=3 (N_K_SG=2), TL=4 (N_K_SG=2).
+    const places: usize = 5;
+    const tl: usize = 4;
+    const m_tot: usize = 11;
+    const requests = [_]req_table.Request{
+        .{ .place = 4, .row0 = 0, .rows = 2, .pos = 10 }, // TL=2: exact cancel + Pattern A
+        .{ .place = 1, .row0 = 2, .rows = 2, .pos = 20 }, // TL=2: Pattern A + Pattern B
+        .{ .place = 3, .row0 = 4, .rows = 3, .pos = 30 }, // TL=3: exact cancel + Pattern A + Pattern B
+        .{ .place = 0, .row0 = 7, .rows = 4, .pos = 40 }, // TL=4: exact cancel + Pattern A + Pattern B + intra-quadrant cancel
+    };
+
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const qkvz = try arena.allocTensor(&.{ @intCast(m_tot), @intCast(QKVZ_STRIDE) }, .bfloat16);
+    const x_in = try arena.allocTensor(&.{ @intCast(m_tot), @intCast(K_DIM) }, .bfloat16);
+    const w_ab = try arena.allocTensor(&.{ @intCast(K_DIM), @intCast(2 * HV) }, .bfloat16);
+    const state_in = try arena.allocTensor(&.{ @intCast(places), @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16);
+    const state_out = try arena.allocTensor(&.{ @intCast(places), @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16);
+    const prev_pk = try arena.allocTensor(&.{ @intCast(places), @intCast(tl), @intCast(HK), @intCast(DK) }, .bfloat16);
+    const prev_pv = try arena.allocTensor(&.{ @intCast(places), @intCast(tl), @intCast(HV), @intCast(DV) }, .bfloat16);
+    const prev_pg = try arena.allocTensor(&.{ @intCast(places), @intCast(tl), @intCast(HV), 2 }, .float32);
+    const prev_ci = try arena.allocTensor(&.{ @intCast(places), @intCast(3 + tl), @intCast(C_DIM) }, .bfloat16);
+    const prev_acc = try arena.allocTensor(&.{@intCast(places)}, .int32);
+    const prev_path = try arena.allocTensor(&.{ @intCast(places), @intCast(tl) }, .int32);
+    const conv_w = try arena.allocTensor(&.{ @intCast(C_DIM), 4 }, .bfloat16);
+    const a_log = try arena.allocTensor(&.{@intCast(HV)}, .bfloat16);
+    const dt_bias = try arena.allocTensor(&.{@intCast(HV)}, .bfloat16);
+    const q_scale = try arena.allocTensor(&.{1}, .bfloat16);
+    const k_scale = try arena.allocTensor(&.{1}, .bfloat16);
+    const norm_w = try arena.allocTensor(&.{@intCast(DV)}, .bfloat16);
+    const rt_t = try arena.allocTensor(&.{ @intCast(requests.len), @intCast(req_table.WORDS) }, .uint32);
+
+    const cur_pk = try arena.allocTensor(&.{ @intCast(places), @intCast(tl), @intCast(HK), @intCast(DK) }, .bfloat16);
+    const cur_pv = try arena.allocTensor(&.{ @intCast(places), @intCast(tl), @intCast(HV), @intCast(DV) }, .bfloat16);
+    const cur_pg = try arena.allocTensor(&.{ @intCast(places), @intCast(tl), @intCast(HV), 2 }, .float32);
+    const cur_ci = try arena.allocTensor(&.{ @intCast(places), @intCast(3 + tl), @intCast(C_DIM) }, .bfloat16);
+    const x_rot = try arena.allocTensor(&.{ @intCast(m_tot), @intCast(ROW_DIM) }, .bfloat16);
+    const xq = try arena.allocTensor(&.{ @intCast(m_tot), @intCast(ROW_DIM) }, .int8);
+    const xs = try arena.allocTensor(&.{ @intCast(FWHT_BLKS), @intCast(m_tot) }, .float32);
+
+    fillBf16Rand(qkvz.hostSlice(u16).?, 7101, 0.5);
+    fillBf16Rand(state_in.hostSlice(u16).?, 7102, 0.3);
+    fillBf16Rand(prev_pk.hostSlice(u16).?, 7103, 0.4);
+    fillBf16Rand(prev_pv.hostSlice(u16).?, 7104, 0.4);
+    fillF32Range(prev_pg.hostSlice(f32).?, 7105, 0.2, 0.85);
+    fillBf16Rand(prev_ci.hostSlice(u16).?, 7106, 0.5);
+    fillBf16Rand(conv_w.hostSlice(u16).?, 7107, 0.5);
+    fillBf16Range(a_log.hostSlice(u16).?, 7108, -0.8, 0.4);
+    fillBf16Range(dt_bias.hostSlice(u16).?, 7109, -0.8, 0.8);
+    q_scale.hostSlice(u16).?[0] = harness.f32ToBf16Bits(0.08838835);
+    k_scale.hostSlice(u16).?[0] = harness.f32ToBf16Bits(0.08838835);
+    fillBf16Range(norm_w.hostSlice(u16).?, 7110, 0.5, 1.5);
+    @memset(prev_acc.hostSlice(i32).?, 0);
+    @memset(prev_path.hostSlice(i32).?, 0);
+
+    // Half-symmetric `w_ab`: `w_ab[1024 + k, col] == w_ab[k, col]` across all 64 (a, b) columns.
+    // Element `k % 16 == 0` of every sub-chunk is exact ±1.0 so midpoint rows place exact leaf values
+    // into any sub-chunk `c` while odd/even heads and a/b columns exercise opposite signs; `k % 16 != 0`
+    // holds varied random bf16 values exercised by the full-width cancelling rows.
+    const w_s = w_ab.hostSlice(u16).?;
+    fillBf16Rand(w_s[0 .. 1024 * 2 * HV], 7111, 0.75);
+    for (0..64) |c| {
+        const k = c * 16;
+        for (0..2 * HV) |col| {
+            const sign: f32 = if ((col & 1) == 0) 1.0 else -1.0;
+            w_s[k * 2 * HV + col] = harness.f32ToBf16Bits(sign);
+        }
+    }
+    @memcpy(w_s[1024 * 2 * HV .. 2048 * 2 * HV], w_s[0 .. 1024 * 2 * HV]);
+
+    const x_s = x_in.hostSlice(u16).?;
+    @memset(x_s, 0);
+    const fillExactCancel = struct {
+        fn run(row: []u16, seed: u64) void {
+            fillBf16Rand(row[0..1024], seed, 256.0);
+            row[0] = harness.f32ToBf16Bits(4096.0);
+            for (0..1024) |k| row[1024 + k] = row[k] ^ 0x8000;
+        }
+    }.run;
+    const fillMidpoint = struct {
+        fn run(row: []u16, extra_m12: bool) void {
+            @memset(row, 0);
+            row[0 * 16] = harness.f32ToBf16Bits(4096.0);
+            row[32 * 16] = harness.f32ToBf16Bits(1.0);
+            row[33 * 16] = harness.f32ToBf16Bits(@as(f32, 1.0) / 256.0);
+            row[34 * 16] = harness.f32ToBf16Bits(@as(f32, 1.0) / 4096.0);
+            if (extra_m12) row[35 * 16] = harness.f32ToBf16Bits(@as(f32, 1.0) / 4096.0);
+            row[64 * 16] = harness.f32ToBf16Bits(-4096.0);
+        }
+    }.run;
+    const fillIntraQuadMidpoint = struct {
+        fn run(row: []u16) void {
+            @memset(row, 0);
+            // Exercises intra-quadrant xor 1,2,4,8 tree alongside cross-half cancellation.
+            row[0 * 16] = harness.f32ToBf16Bits(4096.0);
+            row[1 * 16] = harness.f32ToBf16Bits(-4096.0);
+            row[8 * 16] = harness.f32ToBf16Bits(4096.0);
+            row[16 * 16] = harness.f32ToBf16Bits(1.0);
+            row[17 * 16] = harness.f32ToBf16Bits(@as(f32, 1.0) / 256.0);
+            row[18 * 16] = harness.f32ToBf16Bits(@as(f32, 1.0) / 4096.0);
+            row[19 * 16] = harness.f32ToBf16Bits(@as(f32, 1.0) / 4096.0);
+            row[24 * 16] = harness.f32ToBf16Bits(-4096.0);
+        }
+    }.run;
+
+    // req 0 (rows 0..2, TL=2)
+    fillExactCancel(x_s[0 * K_DIM .. 1 * K_DIM], 7201);
+    fillMidpoint(x_s[1 * K_DIM .. 2 * K_DIM], false);
+    // req 1 (rows 2..4, TL=2)
+    fillMidpoint(x_s[2 * K_DIM .. 3 * K_DIM], false);
+    fillMidpoint(x_s[3 * K_DIM .. 4 * K_DIM], true);
+    // req 2 (rows 4..7, TL=3)
+    fillExactCancel(x_s[4 * K_DIM .. 5 * K_DIM], 7202);
+    fillMidpoint(x_s[5 * K_DIM .. 6 * K_DIM], false);
+    fillMidpoint(x_s[6 * K_DIM .. 7 * K_DIM], true);
+    // req 3 (rows 7..11, TL=4)
+    fillExactCancel(x_s[7 * K_DIM .. 8 * K_DIM], 7203);
+    fillMidpoint(x_s[8 * K_DIM .. 9 * K_DIM], false);
+    fillMidpoint(x_s[9 * K_DIM .. 10 * K_DIM], true);
+    fillIntraQuadMidpoint(x_s[10 * K_DIM .. 11 * K_DIM]);
+
+    var cb = try ctx.beginCommandBuffer(false);
+    var enc = try cb.beginCompute();
+    _ = try gdn.encodeLazyVerifyPoolRot(ctx.dev, &ctx.pipelines, &enc, .{
+        .qkv = qkvz,
+        .x_in = x_in,
+        .w_ab = w_ab,
+        .state_in = state_in,
+        .prev_pk = prev_pk,
+        .prev_pv = prev_pv,
+        .prev_pg = prev_pg,
+        .prev_conv_in = prev_ci,
+        .prev_acc = prev_acc,
+        .prev_path = prev_path,
+        .conv_w = conv_w,
+        .a_log = a_log,
+        .dt_bias = dt_bias,
+        .q_scale = q_scale,
+        .k_scale = k_scale,
+        .z_buf = qkvz,
+        .norm_w = norm_w,
+        .req_table = rt_t,
+        .state_out = state_out,
+        .cur_pk = cur_pk,
+        .cur_pv = cur_pv,
+        .cur_pg = cur_pg,
+        .cur_conv_in = cur_ci,
+        .x_rot = x_rot,
+        .requests = &requests,
+        .verify_shape = .linear,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try gdn.encodeLazyVerifyPoolQuant(ctx.dev, &ctx.pipelines, &enc, .{
+        .qkv = qkvz,
+        .x_in = x_in,
+        .w_ab = w_ab,
+        .state_in = state_in,
+        .prev_pk = prev_pk,
+        .prev_pv = prev_pv,
+        .prev_pg = prev_pg,
+        .prev_conv_in = prev_ci,
+        .prev_acc = prev_acc,
+        .prev_path = prev_path,
+        .conv_w = conv_w,
+        .a_log = a_log,
+        .dt_bias = dt_bias,
+        .q_scale = q_scale,
+        .k_scale = k_scale,
+        .z_buf = qkvz,
+        .norm_w = norm_w,
+        .req_table = rt_t,
+        .state_out = state_out,
+        .cur_pk = cur_pk,
+        .cur_pv = cur_pv,
+        .cur_pg = cur_pg,
+        .cur_conv_in = cur_ci,
+        .xq = xq,
+        .xs = xs,
+        .requests = &requests,
+        .verify_shape = .linear,
+    });
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    // Verify Pattern A (req 1 row 0) and Pattern B (req 1 row 1) actually produce distinct gate values
+    // in `cur_pg` (proving the 1-ULP bf16 rounding flip changes both `g` and `beta`).
+    const p1_pg = cur_pg.hostSlice(f32).?[1 * tl * HV * 2 .. 1 * tl * HV * 2 + 2 * HV * 2];
+    try std.testing.expect(@as(u32, @bitCast(p1_pg[0])) != @as(u32, @bitCast(p1_pg[HV * 2 + 0])));
+    try std.testing.expect(@as(u32, @bitCast(p1_pg[1])) != @as(u32, @bitCast(p1_pg[HV * 2 + 1])));
+
+    var solo_arena = try ctx.createArena(64 * 1024 * 1024);
+    defer solo_arena.deinit();
+    for (requests) |r| {
+        const p: usize = r.place;
+        const row0: usize = r.row0;
+        const rows: usize = r.rows;
+        try solo_arena.reset();
+        var ref = try runSoloVerifyReference(
+            gpa,
+            &ctx,
+            &solo_arena,
+            state_in.hostSlice(u16).?[p * STATE_ELEMS .. (p + 1) * STATE_ELEMS],
+            prev_pk.hostSlice(u16).?[p * tl * HK * DK .. (p + 1) * tl * HK * DK],
+            prev_pv.hostSlice(u16).?[p * tl * HV * DV .. (p + 1) * tl * HV * DV],
+            prev_pg.hostSlice(f32).?[p * tl * HV * 2 .. (p + 1) * tl * HV * 2],
+            prev_ci.hostSlice(u16).?[p * (3 + tl) * C_DIM .. (p + 1) * (3 + tl) * C_DIM],
+            tl,
+            0,
+            prev_path.hostSlice(i32).?[p * tl .. (p + 1) * tl],
+            qkvz.hostSlice(u16).?[row0 * QKVZ_STRIDE .. (row0 + rows) * QKVZ_STRIDE],
+            QKVZ_STRIDE,
+            x_in.hostSlice(u16).?[row0 * K_DIM .. (row0 + rows) * K_DIM],
+            qkvz.hostSlice(u16).?[row0 * QKVZ_STRIDE .. (row0 + rows) * QKVZ_STRIDE],
+            gdn.graphs.SUPPORTED_Z_OFF,
+            QKVZ_STRIDE,
+            rows,
+            w_ab,
+            conv_w,
+            a_log,
+            dt_bias,
+            q_scale,
+            k_scale,
+            norm_w,
+        );
+        defer ref.deinit(gpa);
+
+        try expectSliceBitsEq(f32, cur_pg.hostSlice(f32).?[p * tl * HV * 2 .. p * tl * HV * 2 + rows * HV * 2], ref.pg, "ab_cancel.cur_pg");
+        try expectSliceBitsEq(u16, cur_pk.hostSlice(u16).?[p * tl * HK * DK .. p * tl * HK * DK + rows * HK * DK], ref.pk_bf16, "ab_cancel.cur_pk");
+        try expectSliceBitsEq(u16, cur_pv.hostSlice(u16).?[p * tl * HV * DV .. p * tl * HV * DV + rows * HV * DV], ref.pv_bf16, "ab_cancel.cur_pv");
+        try expectSliceBitsEq(u16, state_out.hostSlice(u16).?[p * STATE_ELEMS .. (p + 1) * STATE_ELEMS], ref.committed_state.hostSlice(u16).?, "ab_cancel.state_out");
+        try expectSliceBitsEq(u16, x_rot.hostSlice(u16).?[row0 * ROW_DIM .. (row0 + rows) * ROW_DIM], ref.x_rot, "ab_cancel.x_rot");
+        try expectSliceBitsEq(i8, xq.hostSlice(i8).?[row0 * ROW_DIM .. (row0 + rows) * ROW_DIM], ref.xq, "ab_cancel.xq");
+        for (0..FWHT_BLKS) |blk| {
+            try expectSliceBitsEq(f32, xs.hostSlice(f32).?[blk * m_tot + row0 .. blk * m_tot + row0 + rows], ref.xs[blk * rows .. (blk + 1) * rows], "ab_cancel.xs");
+        }
+    }
+}
+
 // ============================================================================
 // PairedGate for Box M5 Ultra (runs only under `gpu-gdn-lazy-verify-paired:`)
 // ============================================================================
