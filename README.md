@@ -35,7 +35,7 @@ under [docs/kernels/](docs/kernels/) says what its tests compare bit for bit.
 
 - Zig 0.17.1.
 - An M5-class GPU (GPU generation 17) with macOS 26.2 or later for NAX Metal 4.0 kernels.
-- Quicksilver (pinned in `build.zig.zon`).
+- Quicksilver. `quickpack.yaml` and `build.zig.zon` name the same commit. After you change it, run `qpk lock`.
 
 ## Using it
 

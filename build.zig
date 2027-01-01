@@ -168,6 +168,19 @@ pub fn build(b: *std.Build) void {
         step.dependOn(&run.step);
     }
     {
+        const run = b.addRunArtifact(addStrictTest(b, .{
+            .name = "package-manifest",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/package_manifest_test.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+        }));
+        run.setCwd(b.path("."));
+        for ([_][]const u8{ "quickpack.yaml", "quickpack.lock", "build.zig.zon" }) |path| run.addFileInput(b.path(path));
+        step.dependOn(&run.step);
+    }
+    {
         // The v1 kernel texts that the gates keep as their bit reference. The test walks most of the tree, so it
         // always runs.
         const run = b.addRunArtifact(addStrictTest(b, .{

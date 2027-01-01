@@ -1,8 +1,8 @@
 package:
   name: turbonax
-  version: 0.1.0
+  version: 3.0.0
   kind: kernel
-  license: Apache-2.0
+  license: Apache-2.0 AND MIT
   language: zig
   description: "Composable Metal 4.0 NAX/HINT8/HINT4/GDN/QSA/BF16 kernel groups for Apple Silicon M5 GPUs"
 
@@ -11,3 +11,10 @@ endpoints:
 
 scripts:
   test: zig build test
+
+libs:
+  quicksilver:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    rev: a7062ea296e2ed53718a89c65d6dc5a24aa66aa9
+    source_only: true
