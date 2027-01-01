@@ -2424,6 +2424,38 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_df2_kv_norm_rope_ring_dir.metal",
         .file_mut = "air_df2_kv_norm_rope_ring_mut.metal",
     },
+    // Proof 48b: DFlash2 KV Norm+RoPE Pooled Ring Store (`Dflash2KvNormRopeCore` + `Dflash2KvNormRopeRingPoolStore`, 0 allocas).
+    .{
+        .name = "dflash2_kv_norm_rope_ring_pool_bf16",
+        .filename = "dflash2_kv_norm_rope_ring_pool_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__dflash2_kv_norm_rope_ring_pool_bf16(",
+        .gen_fn = "qs_fus__dflash2_kv_norm_rope_ring_pool_bf16",
+        .dir_fn = "qs_direct__dflash2_kv_norm_rope_ring_pool_bf16",
+        .direct_tail =
+        \\struct QsDirectDflash2KvNormRopeRingPoolBinding {
+        \\    typedef ::qs_hooks::Dflash2KvNormRopeLoader in_t;
+        \\    typedef ::qs_hooks::Dflash2KvNormRopeRingPoolStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__dflash2_kv_norm_rope_ring_pool_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_kv, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_k_norm, 1),
+        \\    QS_BUF_IN(qs_u32, qs__op_row_meta, 2),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_k_ring, 3),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_v_ring, 4),
+        \\    QS_PARAM(::qs_gen__dflash2_kv_norm_rope_ring_pool_bf16__metal::Params, qs__params, 5)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__dflash2_kv_norm_rope_ring_pool_bf16__metal::Bindings qs__b = { qs__op_kv, qs__op_k_norm, qs__op_row_meta, qs__op_k_ring, qs__op_v_ring };
+        \\    ::qs_cores::Dflash2KvNormRopeCore::template run<QsDirectDflash2KvNormRopeRingPoolBinding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "const uint dst_row = meta.z;",
+        .mut_replacement = "const uint dst_row = meta.z ^ 1u;",
+        .file_gen = "air_df2_kv_norm_rope_ring_pool_gen.metal",
+        .file_dir = "air_df2_kv_norm_rope_ring_pool_dir.metal",
+        .file_mut = "air_df2_kv_norm_rope_ring_pool_mut.metal",
+    },
     // Proof 49: Wide-Row RowExactAffineQmvCore ROWS=8, RPS=2 (`nax_bf16_row_exact_q6_g64_r8_rps2_f32`, 0 allocas).
     .{
         .name = "nax_bf16_row_exact_q6_g64_r8_rps2_f32",

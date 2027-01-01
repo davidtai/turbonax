@@ -31,6 +31,7 @@ struct Dflash2KvNormRopeStore {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool is_ring = false;
+    QS_STATIC_CONSTEXPR bool is_pool = false;
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) {
         ctx.qs__op_k_out[(size_t)ctx.row_idx * 128u + (size_t)ctx.col_idx] = v;
@@ -69,6 +70,7 @@ struct Dflash2KvNormRopeRingStore {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool is_ring = true;
+    QS_STATIC_CONSTEXPR bool is_pool = false;
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) {
         ctx.qs__op_k_ring[(size_t)ctx.row_idx * 128u + (size_t)ctx.col_idx] = v;
@@ -115,6 +117,47 @@ struct Dflash2KvNormRopeRingStore {
 #endif
 };
 
+// Pooled multi-request circular-ring store writing `[places, HKV=2, ring_cap, D=128]`
+// from packed `kv [M_total, 512]` via 16B-aligned `row_meta[t] = uint4(src_row, place, dst_row, pos)`.
+struct Dflash2KvNormRopeRingPoolStore {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool is_ring = true;
+    QS_STATIC_CONSTEXPR bool is_pool = true;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) {
+        ctx.qs__op_k_ring[(size_t)ctx.row_idx * 128u + (size_t)ctx.col_idx] = v;
+        return v;
+    }
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE device bfloat* pool_k_row_ptr(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p,
+        uint place,
+        int gh,
+        uint dst_row
+    ) {
+        const size_t ring_cap = size_t(p.qs__op_ring_cap);
+        const size_t off = ((size_t(place) * size_t(2) + size_t(gh)) * ring_cap + size_t(dst_row)) * size_t(128);
+        return reinterpret_cast<device bfloat*>(b.qs__op_k_ring) + off;
+    }
+
+    template <typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE device bfloat* pool_v_row_ptr(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p,
+        uint place,
+        int vh,
+        uint dst_row
+    ) {
+        const size_t ring_cap = size_t(p.qs__op_ring_cap);
+        const size_t off = ((size_t(place) * size_t(2) + size_t(vh)) * ring_cap + size_t(dst_row)) * size_t(128);
+        return reinterpret_cast<device bfloat*>(b.qs__op_v_ring) + off;
+    }
+#endif
+};
+
 } // namespace qs_hooks
 
 namespace qs_cores {
@@ -140,39 +183,80 @@ struct Dflash2KvNormRopeCore {
         const int lane = int(QS_HW_LANE_ID());
         const int t = int(QS_BLOCK_IDX_Y());
         const int gh = int(QS_BLOCK_IDX_Z());
-        const int b_len = b.qs__op_pos_arr[1];
-        if (t >= b_len || gh >= 2 * HKV) return;
+        if constexpr (Store::is_pool) {
+            const int m_rows = int(p.qs__op_m_rows);
+            if (t >= m_rows || gh >= 2 * HKV) return;
+            const uint4 meta = reinterpret_cast<const device uint4*>(b.qs__op_row_meta)[t];
+            const uint src_row = meta.x;
+            const uint place = meta.y;
+            const uint dst_row = meta.z;
+            const int pos = int(meta.w);
 
-        const device bfloat* kv = reinterpret_cast<const device bfloat*>(b.qs__op_kv);
-        const device bfloat* in_row = kv + size_t(t) * size_t(TOTAL_DIM) + size_t(gh) * size_t(D);
-        if (gh >= HKV) {
-            const int vh = gh - HKV;
-            device bfloat* dst = Store::v_row_ptr(b, p, vh, b_len, t);
-            for (int i = lane; i < D; i += 32) dst[i] = in_row[i];
-            return;
-        }
-        const device bfloat* k_norm = reinterpret_cast<const device bfloat*>(b.qs__op_k_norm);
-        device bfloat* dst = Store::k_row_ptr(b, p, gh, b_len, t);
-        float ss = 0.0f;
-        for (int i = lane; i < D; i += 32) {
-            const float v = float(in_row[i]);
-            ss += v * v;
-        }
-        ss = simd_sum(ss);
-        const float eps = as_type<float>(p.qs__op_eps_bits);
-        const float log_theta = as_type<float>(p.qs__op_log_theta_bits);
-        const float inv = rsqrt(ss / float(D) + eps);
-        const int pos = b.qs__op_pos_arr[0] + t;
+            const device bfloat* kv = reinterpret_cast<const device bfloat*>(b.qs__op_kv);
+            const device bfloat* in_row = kv + size_t(src_row) * size_t(TOTAL_DIM) + size_t(gh) * size_t(D);
+            if (gh >= HKV) {
+                const int vh = gh - HKV;
+                device bfloat* dst = Store::pool_v_row_ptr(b, p, place, vh, dst_row);
+                for (int i = lane; i < D; i += 32) dst[i] = in_row[i];
+                return;
+            }
+            const device bfloat* k_norm = reinterpret_cast<const device bfloat*>(b.qs__op_k_norm);
+            device bfloat* dst = Store::pool_k_row_ptr(b, p, place, gh, dst_row);
+            float ss = 0.0f;
+            for (int i = lane; i < D; i += 32) {
+                const float v = float(in_row[i]);
+                ss += v * v;
+            }
+            ss = simd_sum(ss);
+            const float eps = as_type<float>(p.qs__op_eps_bits);
+            const float log_theta = as_type<float>(p.qs__op_log_theta_bits);
+            const float inv = rsqrt(ss / float(D) + eps);
 
-        for (int i = lane; i < HALF; i += 32) {
-            const float a = float(in_row[i]) * inv * float(k_norm[i]);
-            const float bv = float(in_row[i + HALF]) * inv * float(k_norm[i + HALF]);
-            const float freq = exp(-log_theta * (2.0f * float(i) / float(D)));
-            const float ang = float(pos) * freq;
-            const float ca = cos(ang);
-            const float sa = sin(ang);
-            dst[i] = bfloat(a * ca - bv * sa);
-            dst[i + HALF] = bfloat(bv * ca + a * sa);
+            for (int i = lane; i < HALF; i += 32) {
+                const float a = float(in_row[i]) * inv * float(k_norm[i]);
+                const float bv = float(in_row[i + HALF]) * inv * float(k_norm[i + HALF]);
+                const float freq = exp(-log_theta * (2.0f * float(i) / float(D)));
+                const float ang = float(pos) * freq;
+                const float ca = cos(ang);
+                const float sa = sin(ang);
+                dst[i] = bfloat(a * ca - bv * sa);
+                dst[i + HALF] = bfloat(bv * ca + a * sa);
+            }
+        } else {
+            const int b_len = b.qs__op_pos_arr[1];
+            if (t >= b_len || gh >= 2 * HKV) return;
+
+            const device bfloat* kv = reinterpret_cast<const device bfloat*>(b.qs__op_kv);
+            const device bfloat* in_row = kv + size_t(t) * size_t(TOTAL_DIM) + size_t(gh) * size_t(D);
+            if (gh >= HKV) {
+                const int vh = gh - HKV;
+                device bfloat* dst = Store::v_row_ptr(b, p, vh, b_len, t);
+                for (int i = lane; i < D; i += 32) dst[i] = in_row[i];
+                return;
+            }
+            const device bfloat* k_norm = reinterpret_cast<const device bfloat*>(b.qs__op_k_norm);
+            device bfloat* dst = Store::k_row_ptr(b, p, gh, b_len, t);
+            float ss = 0.0f;
+            for (int i = lane; i < D; i += 32) {
+                const float v = float(in_row[i]);
+                ss += v * v;
+            }
+            ss = simd_sum(ss);
+            const float eps = as_type<float>(p.qs__op_eps_bits);
+            const float log_theta = as_type<float>(p.qs__op_log_theta_bits);
+            const float inv = rsqrt(ss / float(D) + eps);
+            const int pos = b.qs__op_pos_arr[0] + t;
+
+            for (int i = lane; i < HALF; i += 32) {
+                const float a = float(in_row[i]) * inv * float(k_norm[i]);
+                const float bv = float(in_row[i + HALF]) * inv * float(k_norm[i + HALF]);
+                const float freq = exp(-log_theta * (2.0f * float(i) / float(D)));
+                const float ang = float(pos) * freq;
+                const float ca = cos(ang);
+                const float sa = sin(ang);
+                dst[i] = bfloat(a * ca - bv * sa);
+                dst[i + HALF] = bfloat(bv * ca + a * sa);
+            }
         }
 #else
         (void)b;
