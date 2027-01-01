@@ -6,6 +6,26 @@ package:
   language: zig
   description: "Composable Metal 4.0 NAX/HINT8/HINT4/GDN/QSA/BF16 kernel groups for Apple Silicon M5 GPUs"
 
+# License lines inside strings: quicksilver is Apache-2.0, and no file of it is under the GPL. They hold for the commit below.
+licenses:
+  waive:
+    - package: quicksilver
+      path: build.zig
+      sha256: "94735910b454b8c681f01f79204be9b29d1d3dd569c4e4b62f2b23068511b7bb"
+      reason: "the text of a header that the build writes"
+    - package: quicksilver
+      path: packages/quickpack/src/git_meta_tests.zig
+      sha256: "95c51d16ed23713775dd6cb515048cfc9290b22b9be24be56097418124924a81"
+      reason: "test data of the license check"
+    - package: quicksilver
+      path: packages/quickpack/src/store_policy_test.sh
+      sha256: "c0cc543c1f4b98bc95e3cb45d099eafb2ebe904df6c369d3b9c67d482c37c2ce"
+      reason: "test data of the license check"
+    - package: quicksilver
+      path: packages/quickpack/src/tests.zig
+      sha256: "3c33643a3635cf430281ab84d6ccdbf4f1b2c2886183bccbb56400dc894dbda5"
+      reason: "test data of the license check"
+
 endpoints:
   - metal
 
