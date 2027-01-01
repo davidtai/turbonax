@@ -1549,7 +1549,6 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 const spec: dflash2.SampledSelectSpec = .{ .batch = b, .eff = eff, .k_sel = k_sel, .top_k = cs.top_k, .vocab_size = cb_vocab, .true_mass = cs.tm };
                 const pso_v2 = try dflash2.compileSampledSelectPipeline(ctx.dev, &ctx.pipelines, spec);
                 const fc_v2 = try dflash2.sampledSelectFnConstants(spec);
-                try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ 256, b, 1 }, .{ 256, 1, 1 });
                 {
                     var cb = try ctx.beginCommandBuffer(false);
                     var enc = try cb.beginCompute();
@@ -1557,56 +1556,142 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
-                const pairs = [_]harness.OutputPair{
-                    .{ .name = "picks", .v1 = pk_v1.gt, .v2 = pk_v2.gt },
-                    .{ .name = "out_probs", .v1 = op_v1.gt, .v2 = op_v2.gt },
-                    .{ .name = "chosen_q", .v1 = cq_v1.gt, .v2 = cq_v2.gt },
-                };
-                try harness.verifyAllOutputsExact(&pairs, cs.tag);
+                if (b == 1) {
+                    try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ 256, b, 1 }, .{ 256, 1, 1 });
+                    const pairs = [_]harness.OutputPair{
+                        .{ .name = "picks", .v1 = pk_v1.gt, .v2 = pk_v2.gt },
+                        .{ .name = "out_probs", .v1 = op_v1.gt, .v2 = op_v2.gt },
+                        .{ .name = "chosen_q", .v1 = cq_v1.gt, .v2 = cq_v2.gt },
+                    };
+                    try harness.verifyAllOutputsExact(&pairs, cs.tag);
 
-                if (ci == 0) {
-                    const MCtx = struct { spec: dflash2.SampledSelectSpec, ins: [9]qs.Tensor, outs: [3]qs.Tensor };
-                    try harness.runGpuMutantSuiteWithFc(
-                        MCtx,
-                        allocator,
-                        ctx,
-                        "L174_sampled_select",
-                        dflash2.sampled_select_bundle.fn_name_z,
-                        dflash2.sampled_select_bundle.msl_source.?,
-                        dflash2.sampled_select_bundle.math_mode,
-                        &fc_v2,
-                        &pairs,
-                        &.{
-                            .{
-                                .patch = .{
-                                    .name = "sampled_score_neg",
-                                    .site_class = .sign_or_scale,
-                                    .needle = "sm.tg_scores[j] = sc * inv_t;",
-                                    .replacement = "sm.tg_scores[j] = -sc * inv_t;",
+                    if (ci == 0) {
+                        const MCtx = struct { spec: dflash2.SampledSelectSpec, ins: [9]qs.Tensor, outs: [3]qs.Tensor };
+                        try harness.runGpuMutantSuiteWithFc(
+                            MCtx,
+                            allocator,
+                            ctx,
+                            "L174_sampled_select",
+                            dflash2.sampled_select_bundle.fn_name_z,
+                            dflash2.sampled_select_bundle.msl_source.?,
+                            dflash2.sampled_select_bundle.math_mode,
+                            &fc_v2,
+                            &pairs,
+                            &.{
+                                .{
+                                    .patch = .{
+                                        .name = "sampled_score_neg",
+                                        .site_class = .sign_or_scale,
+                                        .needle = "sm.tg_scores[j] = sc * inv_t;",
+                                        .replacement = "sm.tg_scores[j] = -sc * inv_t;",
+                                    },
+                                    .killed_outputs = &.{.{ .output_idx = 1, .min_kills = 1 }},
                                 },
-                                .killed_outputs = &.{.{ .output_idx = 1, .min_kills = 1 }},
-                            },
-                            .{
-                                .patch = .{
-                                    .name = "sampled_splitmix_const",
-                                    .site_class = .quantization,
-                                    .needle = "z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL;",
-                                    .replacement = "z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B8UL;",
+                                .{
+                                    .patch = .{
+                                        .name = "sampled_splitmix_const",
+                                        .site_class = .quantization,
+                                        .needle = "z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL;",
+                                        .replacement = "z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B8UL;",
+                                    },
+                                    .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
                                 },
-                                .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
                             },
-                        },
-                        .{ .spec = spec, .ins = ins, .outs = .{ pk_v2.t, op_v2.t, cq_v2.t } },
-                        struct {
-                            fn run(c: *qs.Context, pso: qs.Pipeline, m: MCtx) !void {
-                                var cb = try c.beginCommandBuffer(false);
-                                var enc = try cb.beginCompute();
-                                try dflash2.encodeSampledSelectWithPso(&enc, pso, m.spec, m.ins[0], m.ins[1], m.ins[2], m.ins[3], m.ins[4], m.ins[5], m.ins[6], m.ins[7], m.ins[8], m.outs[0], m.outs[1], m.outs[2]);
-                                enc.end();
-                                _ = try cb.commitAndWait();
-                            }
-                        }.run,
-                    );
+                            .{ .spec = spec, .ins = ins, .outs = .{ pk_v2.t, op_v2.t, cq_v2.t } },
+                            struct {
+                                fn run(c: *qs.Context, pso: qs.Pipeline, m: MCtx) !void {
+                                    var cb = try c.beginCommandBuffer(false);
+                                    var enc = try cb.beginCompute();
+                                    try dflash2.encodeSampledSelectWithPso(&enc, pso, m.spec, m.ins[0], m.ins[1], m.ins[2], m.ins[3], m.ins[4], m.ins[5], m.ins[6], m.ins[7], m.ins[8], m.outs[0], m.outs[1], m.outs[2]);
+                                    enc.end();
+                                    _ = try cb.commitAndWait();
+                                }
+                            }.run,
+                        );
+                    }
+                } else {
+                    // For `b > 1`, `v2` drops v1's `^ (bi * 0xD2B74407B1CE6E93UL)` slot-dependent XOR because
+                    // `seeds[bi]` is already per-request. Verify every batch row `bi` matches an independent
+                    // solo (`b == 1`) v1 run with that row's inputs/seed 0-ULP bit-for-bit, AND matches a
+                    // slot-swapped `b == 2` v2 run 0-ULP bit-for-bit (batch-position invariance).
+                    var sc_cands = try allocInput(ctx, &.{ 1, @intCast(eff), @intCast(k_sel) }, .int32);
+                    defer sc_cands.deinit();
+                    var sc_unary = try allocInput(ctx, &.{ 1, @intCast(eff), @intCast(k_sel) }, .float32);
+                    defer sc_unary.deinit();
+                    var sc_hp = try allocInput(ctx, &.{ 1, @intCast(eff), 256 }, .bfloat16);
+                    defer sc_hp.deinit();
+                    var sc_anchor = try allocInput(ctx, &.{1}, .int32);
+                    defer sc_anchor.deinit();
+                    var sc_inv_t = try allocInput(ctx, &.{1}, .float32);
+                    defer sc_inv_t.deinit();
+                    var sc_seeds = try allocInput(ctx, &.{2}, .uint32);
+                    defer sc_seeds.deinit();
+                    var sc_pk = try allocGuarded(ctx, &.{ 1, @intCast(eff) }, .int32, false);
+                    defer sc_pk.deinit();
+                    var sc_op = try allocGuarded(ctx, &.{ 1, @intCast(eff), @intCast(k_sel) }, .float32, false);
+                    defer sc_op.deinit();
+                    var sc_cq = try allocGuarded(ctx, &.{ 1, @intCast(eff) }, .float32, false);
+                    defer sc_cq.deinit();
+
+                    const solo_ins = [_]qs.Tensor{ sc_cands.t, sc_unary.t, sc_hp.t, pred.t, succ.t, sc_anchor.t, sc_inv_t.t, fmeta.t, sc_seeds.t };
+                    const solo_outs = [_]qs.Tensor{ sc_pk.t, sc_op.t, sc_cq.t };
+                    for (0..b) |bi| {
+                        const step_k = eff * k_sel;
+                        @memcpy(sc_cands.slice(i32), cands.slice(i32)[bi * step_k ..][0..step_k]);
+                        @memcpy(sc_unary.slice(f32), unary.slice(f32)[bi * step_k ..][0..step_k]);
+                        @memcpy(sc_hp.slice(u16), hp.slice(u16)[bi * eff * 256 ..][0 .. eff * 256]);
+                        sc_anchor.slice(i32)[0] = anchor.slice(i32)[bi];
+                        sc_inv_t.slice(f32)[0] = inv_t.slice(f32)[bi];
+                        sc_seeds.slice(u32)[0] = seeds.slice(u32)[bi * 2 + 0];
+                        sc_seeds.slice(u32)[1] = seeds.slice(u32)[bi * 2 + 1];
+                        try dispatchV1Custom(ctx, &v1, &solo_ins, &solo_outs, .{ 256, 1, 1 }, .{ 256, 1, 1 });
+                        try std.testing.expectEqualSlices(i32, sc_pk.slice(i32), pk_v2.slice(i32)[bi * eff ..][0..eff]);
+                        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(sc_op.slice(f32)), std.mem.sliceAsBytes(op_v2.slice(f32)[bi * step_k ..][0..step_k]));
+                        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(sc_cq.slice(f32)), std.mem.sliceAsBytes(cq_v2.slice(f32)[bi * eff ..][0..eff]));
+                    }
+                    // Reversed slot order `[b-1, ..., 0]` must produce 0-ULP bit-identical outputs per request.
+                    var rc_cands = try allocInput(ctx, &.{ @intCast(b), @intCast(eff), @intCast(k_sel) }, .int32);
+                    defer rc_cands.deinit();
+                    var rc_unary = try allocInput(ctx, &.{ @intCast(b), @intCast(eff), @intCast(k_sel) }, .float32);
+                    defer rc_unary.deinit();
+                    var rc_hp = try allocInput(ctx, &.{ @intCast(b), @intCast(eff), 256 }, .bfloat16);
+                    defer rc_hp.deinit();
+                    var rc_anchor = try allocInput(ctx, &.{@intCast(b)}, .int32);
+                    defer rc_anchor.deinit();
+                    var rc_inv_t = try allocInput(ctx, &.{@intCast(b)}, .float32);
+                    defer rc_inv_t.deinit();
+                    var rc_seeds = try allocInput(ctx, &.{@intCast(b * 2)}, .uint32);
+                    defer rc_seeds.deinit();
+                    var rc_pk = try allocGuarded(ctx, &.{ @intCast(b), @intCast(eff) }, .int32, true);
+                    defer rc_pk.deinit();
+                    var rc_op = try allocGuarded(ctx, &.{ @intCast(b), @intCast(eff), @intCast(k_sel) }, .float32, true);
+                    defer rc_op.deinit();
+                    var rc_cq = try allocGuarded(ctx, &.{ @intCast(b), @intCast(eff) }, .float32, true);
+                    defer rc_cq.deinit();
+                    const step_k = eff * k_sel;
+                    for (0..b) |bi| {
+                        const rev = b - 1 - bi;
+                        @memcpy(rc_cands.slice(i32)[rev * step_k ..][0..step_k], cands.slice(i32)[bi * step_k ..][0..step_k]);
+                        @memcpy(rc_unary.slice(f32)[rev * step_k ..][0..step_k], unary.slice(f32)[bi * step_k ..][0..step_k]);
+                        @memcpy(rc_hp.slice(u16)[rev * eff * 256 ..][0 .. eff * 256], hp.slice(u16)[bi * eff * 256 ..][0 .. eff * 256]);
+                        rc_anchor.slice(i32)[rev] = anchor.slice(i32)[bi];
+                        rc_inv_t.slice(f32)[rev] = inv_t.slice(f32)[bi];
+                        rc_seeds.slice(u32)[rev * 2 + 0] = seeds.slice(u32)[bi * 2 + 0];
+                        rc_seeds.slice(u32)[rev * 2 + 1] = seeds.slice(u32)[bi * 2 + 1];
+                    }
+                    {
+                        var cb = try ctx.beginCommandBuffer(false);
+                        var enc = try cb.beginCompute();
+                        try dflash2.encodeSampledSelectWithPso(&enc, pso_v2, spec, rc_cands.t, rc_unary.t, rc_hp.t, pred.t, succ.t, rc_anchor.t, rc_inv_t.t, fmeta.t, rc_seeds.t, rc_pk.t, rc_op.t, rc_cq.t);
+                        enc.end();
+                        _ = try cb.commitAndWait();
+                    }
+                    for (0..b) |bi| {
+                        const rev = b - 1 - bi;
+                        try std.testing.expectEqualSlices(i32, pk_v2.slice(i32)[bi * eff ..][0..eff], rc_pk.slice(i32)[rev * eff ..][0..eff]);
+                        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(op_v2.slice(f32)[bi * step_k ..][0..step_k]), std.mem.sliceAsBytes(rc_op.slice(f32)[rev * step_k ..][0..step_k]));
+                        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(cq_v2.slice(f32)[bi * eff ..][0..eff]), std.mem.sliceAsBytes(rc_cq.slice(f32)[rev * eff ..][0..eff]));
+                    }
                 }
 
                 if (do_timing and cs.calls > 0) {

@@ -471,7 +471,9 @@ struct Dflash2SampledSelectCore {
                 for (int j = 0; j < K; ++j) {
                     sm.tg_probs[j] = (inv_s > 0.0f) ? (kept[j] * inv_s) : (j == ord[0] ? 1.0f : 0.0f);
                 }
-                ulong z = (base_seed + ulong(t) * 0x9E3779B97F4A7C15UL) ^ (ulong(bi) * 0xD2B74407B1CE6E93UL);
+                // `base_seed` is already per-request (`op_seeds[bi]`), so draw depends only on
+                // `(base_seed, t)` and is invariant to batch slot `bi` (bit-identical for solo `bi == 0`).
+                ulong z = base_seed + ulong(t) * 0x9E3779B97F4A7C15UL;
                 z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL;
                 z = (z ^ (z >> 27)) * 0x94D049BB133111EBUL;
                 z = z ^ (z >> 31);
