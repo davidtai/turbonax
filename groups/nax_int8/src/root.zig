@@ -205,6 +205,14 @@ pub const encodeHint4lMoeRegdirectS1 = legacy_moe.encodeHint4lMoeRegdirectS1;
 pub const Hint4lMoeRegdirectS1Spec = legacy_moe.Hint4lMoeRegdirectS1Spec;
 pub const encodeHint4lMoeRegdirectS2 = legacy_moe.encodeHint4lMoeRegdirectS2;
 pub const Hint4lMoeRegdirectS2Spec = legacy_moe.Hint4lMoeRegdirectS2Spec;
+pub const encodeHint4v2MoeRegdirectS1 = legacy_moe.encodeHint4v2MoeRegdirectS1;
+pub const encodeHint4v2MoeRegdirectS1WithPso = legacy_moe.encodeHint4v2MoeRegdirectS1WithPso;
+pub const Hint4v2MoeRegdirectS1Spec = legacy_moe.Hint4v2MoeRegdirectS1Spec;
+pub const encodeHint4v2MoeRegdirectS2 = legacy_moe.encodeHint4v2MoeRegdirectS2;
+pub const encodeHint4v2MoeRegdirectS2WithPso = legacy_moe.encodeHint4v2MoeRegdirectS2WithPso;
+pub const Hint4v2MoeRegdirectS2Spec = legacy_moe.Hint4v2MoeRegdirectS2Spec;
+pub const regdirectHint4v2Bundles = legacy_moe.regdirectHint4v2Bundles;
+pub const prewarmRegdirectHint4v2 = legacy_moe.prewarmRegdirectHint4v2;
 pub const MoeUnifiedPack = moe_unified.Pack;
 pub const MoeUnifiedS1Spec = moe_unified.MoeUnifiedS1Spec;
 pub const MoeUnifiedS1RouterSpec = moe_unified.MoeUnifiedS1RouterSpec;
@@ -332,6 +340,9 @@ test "nax_int8: HINTv2 s16d16 exact spec hex literals, safe math mode, format fa
         for (hybridPromptBundles(tc.fmt)) |b| try checkBundle(b, tc.hook_tag, tc.param_spec, tc.kscale, tc.kshift);
         for (coopPromptBundles(tc.fmt)) |b| try checkBundle(b, tc.hook_tag, tc.param_spec, tc.kscale, tc.kshift);
         try checkBundle(try hint4v2UnpackBundle(tc.fmt), tc.hook_tag, tc.param_spec, tc.kscale, tc.kshift);
+        if (tc.fmt == .hint4v2_s16d16) {
+            for (regdirectHint4v2Bundles()) |b| try checkBundle(b, tc.hook_tag, tc.param_spec, tc.kscale, tc.kshift);
+        }
 
         var unified_count: usize = 0;
         for (moeUnifiedAllServedBundles()) |b| {

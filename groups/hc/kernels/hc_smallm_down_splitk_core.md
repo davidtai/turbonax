@@ -1,6 +1,6 @@
 # hc_smallm_down_splitk_core
 
-`HcSmallMDownSplitKCore` is the composable Apple Metal 4.0 Hyper-Connection small-M split-K INT8 down-projection core in `groups/hc/`. It covers legacy plugin rows `L268`, `L269`, and `L307` (`HC_MODE == 22`, `PART_F16=1`, `BM in {32, 64}`, runtime `split_k`).
+`HcSmallMDownSplitKCore` is the composable Apple Metal 4.0 Hyper-Connection small-M split-K INT8 down-projection core in `groups/hc/`. It covers legacy plugin rows `L268`, `L269`, and `L307` plus the `M = 65..191` `BM=128, BN=32, SK=16` policy (`HC_MODE == 22`, `PART_F16=1`, `BM in {32, 64, 128}`, `BN=32`, `NSG=4`).
 
 ## Graph
 
@@ -24,9 +24,9 @@ flowchart LR
 
 ## Dispatch
 
-- Grid: `(split_k, ceil(M / BM), 1)` threadgroups, Threadgroup: `(256, 1, 1)`.
-- Threadgroup memory: `16,384 B` (staged `h_q` tile + `w_q` tile).
-- Zig dispatch: `encodeHcSmallMDownSplitK` in `groups/hc/src/legacy_hc.zig`.
+- Grid: `(256 / 32, ceil(M / BM), split_k)` threadgroups, Threadgroup: `(128, 1, 1)`.
+- Threadgroup memory: `1024 B` (`BM=32`), `1536 B` (`BM=64`), `2560 B` (`BM=128`).
+- Zig dispatch: `encodeHcSmallMDownSplitKF16` and `smallMDownPolicy` in `groups/hc/src/legacy_hc.zig`.
 
 ## Exactness
 

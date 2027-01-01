@@ -90,13 +90,16 @@ struct HcSmallMDownSplitKF16Store {
 #endif
 };
 
-struct HcSmallMDownSplitKBm32Bn32Nsg4Loader     { typedef HcSmallMDownSplitKLoader<32, 32, 4, 0>  Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); } };
-struct HcSmallMDownSplitKBm64Bn32Nsg4Loader     { typedef HcSmallMDownSplitKLoader<64, 32, 4, 0>  Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); } };
-struct HcSmallMDownSplitKBm32Bn32Nsg4Sk16Loader { typedef HcSmallMDownSplitKLoader<32, 32, 4, 16> Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); } };
-struct HcSmallMDownSplitKBm64Bn32Nsg4Sk16Loader { typedef HcSmallMDownSplitKLoader<64, 32, 4, 16> Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); } };
-struct HcSmallMDownSplitKBm64Bn32Nsg4Sk8Loader  { typedef HcSmallMDownSplitKLoader<64, 32, 4, 8>  Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); } };
-struct HcSmallMDownSplitKBm32Bn32F16Store       { typedef HcSmallMDownSplitKF16Store<32, 32>      Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(C) ctx) { return Impl::apply(v, ctx); } };
-struct HcSmallMDownSplitKBm64Bn32F16Store       { typedef HcSmallMDownSplitKF16Store<64, 32>      Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(C) ctx) { return Impl::apply(v, ctx); } };
+struct HcSmallMDownSplitKBm32Bn32Nsg4Loader      { typedef HcSmallMDownSplitKLoader<32,  32, 4, 0>  Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); } };
+struct HcSmallMDownSplitKBm64Bn32Nsg4Loader      { typedef HcSmallMDownSplitKLoader<64,  32, 4, 0>  Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); } };
+struct HcSmallMDownSplitKBm128Bn32Nsg4Loader     { typedef HcSmallMDownSplitKLoader<128, 32, 4, 0>  Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); } };
+struct HcSmallMDownSplitKBm32Bn32Nsg4Sk16Loader  { typedef HcSmallMDownSplitKLoader<32,  32, 4, 16> Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); } };
+struct HcSmallMDownSplitKBm64Bn32Nsg4Sk16Loader  { typedef HcSmallMDownSplitKLoader<64,  32, 4, 16> Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); } };
+struct HcSmallMDownSplitKBm128Bn32Nsg4Sk16Loader { typedef HcSmallMDownSplitKLoader<128, 32, 4, 16> Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); } };
+struct HcSmallMDownSplitKBm64Bn32Nsg4Sk8Loader   { typedef HcSmallMDownSplitKLoader<64,  32, 4, 8>  Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); } };
+struct HcSmallMDownSplitKBm32Bn32F16Store        { typedef HcSmallMDownSplitKF16Store<32,  32>      Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(C) ctx) { return Impl::apply(v, ctx); } };
+struct HcSmallMDownSplitKBm64Bn32F16Store        { typedef HcSmallMDownSplitKF16Store<64,  32>      Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(C) ctx) { return Impl::apply(v, ctx); } };
+struct HcSmallMDownSplitKBm128Bn32F16Store       { typedef HcSmallMDownSplitKF16Store<128, 32>      Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(C) ctx) { return Impl::apply(v, ctx); } };
 
 } // namespace qs_hooks
 

@@ -37,12 +37,14 @@ static_assert(TNX_HC_COUNT == 4 && TNX_HC_HIDDEN == 2048, "HcUpMixPrefillFromHCo
 
 namespace qs_hooks {
 
-template <int Bn, bool Swz>
+template <int Bn, bool Swz, int Bm = 32, bool Db = false>
 struct HcUpMixPrefillLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = true;
+    QS_STATIC_CONSTEXPR int kBm = Bm;
     QS_STATIC_CONSTEXPR int kBn = Bn;
     QS_STATIC_CONSTEXPR bool kSwz = Swz;
+    QS_STATIC_CONSTEXPR bool kDb = Db;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
@@ -109,10 +111,11 @@ struct HcUpMixPrefillStore {
 #endif
 };
 
-struct HcUpMixPrefillBn128Swz1Loader { typedef HcUpMixPrefillLoader<128, true>  Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); } };
-struct HcUpMixPrefillBn32Swz0Loader  { typedef HcUpMixPrefillLoader<32,  false> Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); } };
-struct HcUpMixPrefillBn128Store      { typedef HcUpMixPrefillStore<128>         Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(C) ctx) { return Impl::apply(v, ctx); } };
-struct HcUpMixPrefillBn32Store       { typedef HcUpMixPrefillStore<32>          Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(C) ctx) { return Impl::apply(v, ctx); } };
+struct HcUpMixPrefillBn128Swz1Loader    { typedef HcUpMixPrefillLoader<128, true,  32, false> Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); } };
+struct HcUpMixPrefillBn32Swz0Loader     { typedef HcUpMixPrefillLoader<32,  false, 32, false> Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); } };
+struct HcUpMixPrefillBm64Bn32Swz1DbLoader { typedef HcUpMixPrefillLoader<32, true, 64, true>  Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); } };
+struct HcUpMixPrefillBn128Store         { typedef HcUpMixPrefillStore<128>                    Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(C) ctx) { return Impl::apply(v, ctx); } };
+struct HcUpMixPrefillBn32Store          { typedef HcUpMixPrefillStore<32>                     Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(C) ctx) { return Impl::apply(v, ctx); } };
 
 } // namespace qs_hooks
 
@@ -146,9 +149,10 @@ struct HcUpMixPrefillFromHCore {
     template <typename Binding>
     static constexpr qs_u32 smem_bytes() {
         // C_SC = (BM + HC*BM + HC*BN)*4 + (HC*BN)*2
-        //   BN=128: (32 + 128 + 512)*4 + 512*2 = 2688 + 1024 = 3712 B
-        //   BN=32:  (32 + 128 + 128)*4 + 128*2 = 1152 + 256  = 1408 B
-        return (32u + 4u * 32u + 4u * qs_u32(Binding::in_t::Impl::kBn)) * 4u +
+        //   BM=32, BN=128: (32 + 128 + 512)*4 + 512*2 = 2688 + 1024 = 3712 B
+        //   BM=32, BN=32:  (32 + 128 + 128)*4 + 128*2 = 1152 + 256  = 1408 B
+        //   BM=64, BN=32:  (64 + 256 + 128)*4 + 128*2 = 1792 + 256  = 2048 B
+        return (qs_u32(Binding::in_t::Impl::kBm) + 4u * qs_u32(Binding::in_t::Impl::kBm) + 4u * qs_u32(Binding::in_t::Impl::kBn)) * 4u +
                (4u * qs_u32(Binding::in_t::Impl::kBn)) * 2u;
     }
 
@@ -171,8 +175,9 @@ struct HcUpMixPrefillFromHCore {
 
         constexpr int HC = TNX_HC_COUNT;      // 4
         constexpr int HIDDEN = TNX_HC_HIDDEN; // 2048
-        constexpr int BM = 32;
+        constexpr int BM = Loader::kBm;       // 32 or 64
         constexpr int BN = Loader::kBn;       // 128 or 32
+        static_assert(BM == 32 || BM == 64, "HcUpMixPrefillFromHCore serves BM in {32, 64}");
         static_assert(BN == 32 || BN == 128, "HcUpMixPrefillFromHCore serves BN in {32, 128}");
         static_assert((HIDDEN % BN) == 0, "HIDDEN must be divisible by BN");
         constexpr int AK = 256;
@@ -295,6 +300,84 @@ struct HcUpMixPrefillFromHCore {
             mix_acc[idx_i_] = metal::fma(sig_, n_v_, mix_acc[idx_i_]);                              \
           } while (0)
 
+        if constexpr (Loader::kDb && CAP <= 32) {
+            if (m_live == BM) {
+                auto hT_0 = op_m.template get_destination_cooperative_tensor<decltype(sX), decltype(sW0), bfloat>();
+                auto hT_1 = op_m.template get_destination_cooperative_tensor<decltype(sX), decltype(sW0), bfloat>();
+                {
+                    const device bfloat* h_s0_base = h_src_base + size_t(m0) * size_t(HC) * size_t(HIDDEN) + size_t(d0);
+                    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tH0(
+                        const_cast<device bfloat*>(h_s0_base),
+                        dextents<int32_t, 2>(BN, BM),
+                        array<int32_t, 2>({1, HC * HIDDEN}));
+                    hT_0.load(tH0);
+                }
+                #define TNX_HC6_DB_STEP(h_cur_, h_nxt_)                                                         \
+                  do {                                                                                          \
+                    if (s + 1 < HC) {                                                                           \
+                      const device bfloat* h_nxt_base =                                                         \
+                          h_src_base + (size_t(m0) * size_t(HC) + size_t(s + 1)) * size_t(HIDDEN) + size_t(d0); \
+                      tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tH_nxt(                        \
+                          const_cast<device bfloat*>(h_nxt_base),                                               \
+                          dextents<int32_t, 2>(BN, BM),                                                         \
+                          array<int32_t, 2>({1, HC * HIDDEN}));                                                 \
+                      (h_nxt_).load(tH_nxt);                                                                    \
+                    }                                                                                           \
+                    w_tensor tW(                                                                                \
+                        const_cast<device int8_t*>(up_q) + (size_t(s) * size_t(HIDDEN) + size_t(d0)) * 256u,    \
+                        dextents<int32_t, 2>(256, BN),                                                          \
+                        array<int32_t, 2>({1, 256}));                                                           \
+                    auto sW = tW.template slice<AK, BN>(0, 0);                                                  \
+                    op_m.run(sX, sW, cT);                                                                       \
+                    const threadgroup float* ws_s_ptr = ws_t + s * BN;                                          \
+                    const threadgroup float* ir_s_ptr = ir_t + s * BM;                                          \
+                    const threadgroup bfloat* nw_s_ptr = nw_t + s * BN;                                         \
+                    if (all_held) {                                                                             \
+                      _Pragma("clang loop unroll(full)")                                                        \
+                      TNX_FOR_ALL_IN(CAP, cT, i, r, col) {                                                      \
+                        TNX_HC6_MIX_ONE((h_cur_)[i], r, col, i);                                                \
+                      }                                                                                         \
+                    } else {                                                                                    \
+                      _Pragma("clang loop unroll(full)")                                                        \
+                      TNX_FOR_HELD_IN(hm, CAP, cT, i, r, col) {                                                 \
+                        TNX_HC6_MIX_ONE((h_cur_)[i], r, col, i);                                                \
+                      }                                                                                         \
+                    }                                                                                           \
+                  } while (0)
+                for (int s = 0; s < HC; ++s) {
+                    if ((s & 1) == 0) {
+                        TNX_HC6_DB_STEP(hT_0, hT_1);
+                    } else {
+                        TNX_HC6_DB_STEP(hT_1, hT_0);
+                    }
+                }
+                #undef TNX_HC6_DB_STEP
+            } else {
+                for (int s = 0; s < HC; ++s) {
+                    const device bfloat* h_s_base = h_src_base + (size_t(m0) * size_t(HC) + size_t(s)) * size_t(HIDDEN) + size_t(d0);
+                    bfloat h_reg[CAP];
+                    #pragma clang loop unroll(full)
+                    TNX_FOR_HELD_IN(live_mask, CAP, cT, i, r, col) {
+                        h_reg[i] = h_s_base[size_t(r) * size_t(HC * HIDDEN) + size_t(col)];
+                    }
+
+                    w_tensor tW(
+                        const_cast<device int8_t*>(up_q) + (size_t(s) * size_t(HIDDEN) + size_t(d0)) * 256u,
+                        dextents<int32_t, 2>(256, BN),
+                        array<int32_t, 2>({1, 256}));
+                    auto sW = tW.template slice<AK, BN>(0, 0);
+                    op_m.run(sX, sW, cT);
+
+                    const threadgroup float* ws_s_ptr = ws_t + s * BN;
+                    const threadgroup float* ir_s_ptr = ir_t + s * BM;
+                    const threadgroup bfloat* nw_s_ptr = nw_t + s * BN;
+                    #pragma clang loop unroll(full)
+                    TNX_FOR_HELD_IN(live_mask, CAP, cT, i, r, col) {
+                        TNX_HC6_MIX_ONE(h_reg[i], r, col, i);
+                    }
+                }
+            }
+        } else {
         for (int s = 0; s < HC; ++s) {
             const device bfloat* h_s_base = h_src_base + (size_t(m0) * size_t(HC) + size_t(s)) * size_t(HIDDEN) + size_t(d0);
             if (m_live == BM) {
@@ -348,6 +431,7 @@ struct HcUpMixPrefillFromHCore {
                     TNX_HC6_MIX_ONE(h_reg[i], r, col, i);
                 }
             }
+        }
         }
         #undef TNX_HC6_MIX_ONE
 
