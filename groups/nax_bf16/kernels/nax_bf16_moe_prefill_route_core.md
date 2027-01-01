@@ -36,7 +36,7 @@ The hooks are buffer accessors. The cores call `loadInd`, `loadCount`, `loadOffs
 | scatter | `inv_order` | U32 | at least `[TA]` | Sorted position of assignment `i` |
 | scatter | `row_map` | U32 | at least `[TA]` | Token id of sorted row `pos` |
 
-`max_tiles` is `maxActiveTilesBound(TA, E)` (`BM=64` upper bound, unchanged from `main` so scratch buffers do not grow; `BM=128` active tiles are strictly fewer and fit inside the same buffer). Sorted rows of one expert are in ascending assignment order (block order first, then lane order in the block).
+`max_tiles` is `maxActiveTilesBound(TA, E)` (the `BM=64` upper bound, unchanged from `main` so scratch buffers do not grow). Callers must size `tiles` with `maxActiveTilesBound(TA, E)` in both regimes (both `M <= 1024` and `M > 1024`; smaller buffers are refused with `error.InvalidShape`); `BM=128` active tiles are strictly fewer and fit inside the same buffer. Sorted rows of one expert are in ascending assignment order (block order first, then lane order in the block).
 
 Params, per graph: `MoePrefillRouteHistParams { ta, num_experts }`; `MoePrefillRouteScanTilesParams { num_blocks, num_experts }`; `MoePrefillRouteScatterParams { ta, num_experts, topk }`. `encodeMoePrefillRoutePack` selects `scan_tiles_bm128` for `M <= COMPACT_BM128_MAX_TOKENS` (`1024`) and verbatim `main` `scan_tiles` (`BM=64`) above `1024` via `selectCompactTilePolicy(num_tokens)`. The tile is `m = 1, n = 256, k = 256` (`TILES_ROUTE`).
 
@@ -69,7 +69,7 @@ All three launches come from one call, `encodeMoePrefillRoutePack` in `groups/na
 
 Zig dispatcher: `encodeMoePrefillRoutePack` (`groups/nax_bf16/src/moe_prefill_dispatch.zig:318`).
 
-- turbonax production: none. `groups/nax_bf16/src/root.zig:21` exports the module, and `:98` to `:100` add the three route bundles to `allServedBundles`.
+- turbonax production: none. `groups/nax_bf16/src/root.zig:21` exports the module, and `:104` adds all four route bundles via `moe_prefill_dispatch.allServedBundles()` to `allServedBundles`.
 - qwen4 production: `src/routes/forward_dataflow.zig:9068` in `encodeForwardStepIntoEncoder`, on the oq4e compact MoE prefill branch. That branch needs `hasOq4eCompactMoe` (`:1758`, tokens in step above `moe_decode.MAX_ROWS`), `isOq4eCompactMoeCapable` (`:1775`, NAX device, Q4 G64 experts, a sigtab) and `hasOq4eCompactMoeSlots` (`:1784`), and BF16 `r_scores` and `r_sg` (`:9048`). `src/routes/forward_dataflow.zig:2889` (`buildScratchBufferPlan`) calls `maxActiveTilesBound` to size the tile buffer.
 - turbonax tests: `tests/gpu_nax_bf16_moe_prefill_gate.zig:390`, `:473`, `:616`, `:1118`.
 - qwen4 tests: `src/shared/served_capture.zig:2975` checks that the three route bundles are captured (`:2992` to `:2994`).
@@ -85,12 +85,12 @@ Zig dispatcher: `encodeMoePrefillRoutePack` (`groups/nax_bf16/src/moe_prefill_di
 
 - `gpu-nax-bf16-moe-prefill-parity: route pack, 0-ULP parity, determinism, and mutants` in `tests/gpu_nax_bf16_moe_prefill_gate.zig`. Section 1 compares `tiles`, `tile_count`, `inv_order` and `row_map` with a CPU counting sort (`buildCpuRouteRef`) for `M` in {1, 17, 64, 65, 256, 1024}, `E` in {16, 256}, `topk = 8`, uniform and skewed routes (24 cases). Guard words after each output must stay untouched. `gpu-nax-bf16-moe-prefill-speed: Qwen4 M-sweep standard speed gate` runs the same checks before it times the pipeline.
 - `moe_prefill_dispatch: negative contract tests fail closed` (refuses `E = 257`, `TA % topk != 0`, and `row_map` aliasing `r_inds`) and `moe_prefill_dispatch: comptime ABI slots and maxActiveTilesBound` in `groups/nax_bf16/src/moe_prefill_dispatch.zig`.
-- `TURBONAX_AIR_PROOFS` in `tools/turbonax_air_check.zig` has an entry for `nax_bf16_moe_prefill_route_scan_tiles`. It compares the generated kernel with a hand-written direct kernel and checks that a mutant (`total_tiles + 1u`) changes the AIR. None of the three graphs is in `STACK_ALLOCA_BUDGETS`, so their stack alloca budget is 0.
+- `TURBONAX_AIR_PROOFS` in `tools/turbonax_air_check.zig` has entries for `nax_bf16_moe_prefill_route_scan_tiles` (`BM=64`) and `nax_bf16_moe_prefill_route_scan_tiles_bm128` (`BM=128`). Each compares the generated kernel with a hand-written direct kernel and checks that a mutant (`total_tiles + 1u`) changes the AIR. None of the four graphs is in `STACK_ALLOCA_BUDGETS`, so their stack alloca budget is 0.
 
 ## Limits
 
 - `1 <= E <= 256` (`ROUTE_MAX_EXPERTS`), `topk >= 1`, `TA >= 1` and `TA % topk == 0`.
-- `counts` and `offsets` must hold at least `nb * E` entries; `tiles` at least `maxActiveTilesBound(TA, E)` entries of 4 words and 16-byte aligned; `inv_order` and `row_map` at least `TA` entries.
+- `counts` and `offsets` must hold at least `nb * E` entries; `tiles` at least `maxActiveTilesBound(TA, E)` entries of 4 words and 16-byte aligned (required in both `BM=128` and `BM=64` regimes); `inv_order` and `row_map` at least `TA` entries.
 - Expert ids in `r_inds` must be below `E`. The kernels skip an id at or above `E` without an error: it is not counted, and `inv_order[i]` and its `row_map` entry are not written. The dispatcher cannot check buffer contents on the GPU.
 - `scan_tiles` runs in one threadgroup. Each expert lane loops over all `nb` blocks and over all lower experts.
 - The PSO check needs a NAX device, although these cores do no matrix work.
