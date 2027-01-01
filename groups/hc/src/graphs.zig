@@ -38,6 +38,7 @@ pub const L1_FAST_SMEM_BYTES: u32 = 4160;
 pub const PREFILL_DOWN_SMEM_BYTES: u32 = 9984;
 pub const UP_MIX_BN128_SMEM_BYTES: u32 = 3712;
 pub const UP_MIX_BN32_SMEM_BYTES: u32 = 1408;
+pub const UP_MIX_BM64_BN32_SMEM_BYTES: u32 = 2048;
 
 // Single-owner affine Q8-G64 decode HC geometry constants (2-launch fused decode, 1 <= M <= 16).
 pub const AFFINE_Q8G64_GROUP_SIZE: u32 = 64;
@@ -469,19 +470,20 @@ pub const graph_hc_silu_quant_rf_part_inj_f16 = makeHcSiluQuantGraph("hc_silu_qu
 pub const graph_hc_silu_quant_rf_part_f16 = makeHcSiluQuantGraph("hc_silu_quant_rf_part_f16", false);
 
 // =============================================================================
-// 5. Core 5: HcUpMixPrefillFromHCore (HC_MODE 6 FROM_H=1, 2 graphs: BN=128 SWZ=1 & BN=32 SWZ=0)
+// 5. Core 5: HcUpMixPrefillFromHCore (HC_MODE 6 FROM_H=1, 3 graphs: BN=128 SWZ=1, BN=32 SWZ=0, BM=64 BN=32 SWZ=1 DB)
 // =============================================================================
 
 pub const HcUpMixPrefillParams = params.HostParamsType(graph_hc_up_mix_prefill_from_h_bn128_swz1.single);
 
 fn makeHcUpMixGraph(
     comptime id: []const u8,
+    comptime bm: u32,
     comptime bn: u32,
     comptime smem: u32,
     comptime loader_sym: []const u8,
     comptime store_sym: []const u8,
 ) tree.Graph {
-    const tiles = [_]c.TileShape{.{ .m = SUPPORTED_PREFILL_BM, .n = bn, .k = SUPPORTED_N_DOWN }};
+    const tiles = [_]c.TileShape{.{ .m = bm, .n = bn, .k = SUPPORTED_N_DOWN }};
     const in_ops = [_]c.OperandDecl{
         roBuf("act_q", VT_I8),
         roBuf("act_s", VT_F32),
@@ -507,7 +509,7 @@ fn makeHcUpMixGraph(
             .operands = &in_ops,
             .needs_context = ROW_COL_CONTEXT,
             .load_schedule = .default,
-            .block_m = SUPPORTED_PREFILL_BM,
+            .block_m = bm,
             .block_k = SUPPORTED_N_DOWN,
             .cpp_symbol = loader_sym,
             .cpp_header = "hc/hc_up_mix_prefill_from_h_core.qkh.hpp",
@@ -532,7 +534,7 @@ fn makeHcUpMixGraph(
             .operands = &out_ops,
             .needs_context = ROW_COL_CONTEXT,
             .load_schedule = .default,
-            .block_m = SUPPORTED_PREFILL_BM,
+            .block_m = bm,
             .block_k = SUPPORTED_N_DOWN,
             .cpp_symbol = store_sym,
             .cpp_header = "hc/hc_up_mix_prefill_from_h_core.qkh.hpp",
@@ -559,7 +561,7 @@ fn makeHcUpMixGraph(
                     .operands = &.{scalarU32("m_rows")},
                     .needs_context = c.ContextMask.empty,
                     .load_schedule = .default,
-                    .block_m = SUPPORTED_PREFILL_BM,
+                    .block_m = bm,
                     .block_k = SUPPORTED_N_DOWN,
                     .cpp_symbol = "HcUpMixPrefillFromHCore",
                     .cpp_header = "hc/hc_up_mix_prefill_from_h_core.qkh.hpp",
@@ -577,10 +579,27 @@ fn makeHcUpMixGraph(
 
 pub const graph_hc_up_mix_prefill_from_h_bn128_swz1 = makeHcUpMixGraph(
     "hc_up_mix_prefill_from_h_bn128_swz1",
+    SUPPORTED_PREFILL_BM,
     128,
     UP_MIX_BN128_SMEM_BYTES,
     "HcUpMixPrefillBn128Swz1Loader",
     "HcUpMixPrefillBn128Store",
+);
+pub const graph_hc_up_mix_prefill_from_h_bn32_swz0 = makeHcUpMixGraph(
+    "hc_up_mix_prefill_from_h_bn32_swz0",
+    SUPPORTED_PREFILL_BM,
+    32,
+    UP_MIX_BN32_SMEM_BYTES,
+    "HcUpMixPrefillBn32Swz0Loader",
+    "HcUpMixPrefillBn32Store",
+);
+pub const graph_hc_up_mix_prefill_from_h_bm64_bn32_swz1_db = makeHcUpMixGraph(
+    "hc_up_mix_prefill_from_h_bm64_bn32_swz1_db",
+    64,
+    32,
+    UP_MIX_BM64_BN32_SMEM_BYTES,
+    "HcUpMixPrefillBm64Bn32Swz1DbLoader",
+    "HcUpMixPrefillBn32Store",
 );
 
 // =============================================================================
@@ -1377,6 +1396,7 @@ pub const SMALLM_NORM_QUANT_NOINJ_SMEM_BYTES: u32 = 32;
 pub const SMALLM_NORM_QUANT_INJ_SMEM_BYTES: u32 = 160;
 pub const SMALLM_DOWN_BM32_SMEM_BYTES: u32 = (4 * 32 + 4 * 32) * 4; // 1024
 pub const SMALLM_DOWN_BM64_SMEM_BYTES: u32 = (4 * 64 + 4 * 32) * 4; // 1536
+pub const SMALLM_DOWN_BM128_SMEM_BYTES: u32 = (4 * 128 + 4 * 32) * 4; // 2560
 pub const NORM_ROT_DOWN_BM1_SMEM_BYTES: u32 = 1 * 4 * 4 + 1 * SUPPORTED_HIDDEN * 2; // 4112
 pub const NORM_ROT_DOWN_BM2_SMEM_BYTES: u32 = 2 * 4 * 4 + 2 * SUPPORTED_HIDDEN * 2; // 8224
 pub const SILU_ROT_UP_MIX2_BM1_SMEM_BYTES: u32 = 1 * 256 * 2; // 512
@@ -1487,18 +1507,49 @@ fn makeHcSmallMNormQuantGraph(comptime with_write: bool, comptime with_inj: bool
 
 fn makeHcSmallMDownSplitKF16Graph(comptime bm: u32, comptime split_k: u32) tree.Graph {
     const id_str = switch (split_k) {
-        0 => if (bm == 32) "hc_smallm_down_splitk_f16_bm32" else "hc_smallm_down_splitk_f16_bm64",
-        16 => if (bm == 32) "hc_smallm_down_splitk_f16_bm32_sk16" else "hc_smallm_down_splitk_f16_bm64_sk16",
+        0 => switch (bm) {
+            32 => "hc_smallm_down_splitk_f16_bm32",
+            64 => "hc_smallm_down_splitk_f16_bm64",
+            128 => "hc_smallm_down_splitk_f16_bm128",
+            else => @compileError("unsupported bm"),
+        },
+        16 => switch (bm) {
+            32 => "hc_smallm_down_splitk_f16_bm32_sk16",
+            64 => "hc_smallm_down_splitk_f16_bm64_sk16",
+            128 => "hc_smallm_down_splitk_f16_bm128_sk16",
+            else => @compileError("unsupported bm for sk16"),
+        },
         8 => if (bm == 64) "hc_smallm_down_splitk_f16_bm64_sk8" else @compileError("unsupported bm for sk8"),
         else => @compileError("unsupported split_k"),
     };
     const loader_sym = switch (split_k) {
-        0 => if (bm == 32) "HcSmallMDownSplitKBm32Bn32Nsg4Loader" else "HcSmallMDownSplitKBm64Bn32Nsg4Loader",
-        16 => if (bm == 32) "HcSmallMDownSplitKBm32Bn32Nsg4Sk16Loader" else "HcSmallMDownSplitKBm64Bn32Nsg4Sk16Loader",
+        0 => switch (bm) {
+            32 => "HcSmallMDownSplitKBm32Bn32Nsg4Loader",
+            64 => "HcSmallMDownSplitKBm64Bn32Nsg4Loader",
+            128 => "HcSmallMDownSplitKBm128Bn32Nsg4Loader",
+            else => @compileError("unsupported bm"),
+        },
+        16 => switch (bm) {
+            32 => "HcSmallMDownSplitKBm32Bn32Nsg4Sk16Loader",
+            64 => "HcSmallMDownSplitKBm64Bn32Nsg4Sk16Loader",
+            128 => "HcSmallMDownSplitKBm128Bn32Nsg4Sk16Loader",
+            else => @compileError("unsupported bm for sk16"),
+        },
         8 => "HcSmallMDownSplitKBm64Bn32Nsg4Sk8Loader",
         else => @compileError("unsupported split_k"),
     };
-    const store_sym = if (bm == 32) "HcSmallMDownSplitKBm32Bn32F16Store" else "HcSmallMDownSplitKBm64Bn32F16Store";
+    const store_sym = switch (bm) {
+        32 => "HcSmallMDownSplitKBm32Bn32F16Store",
+        64 => "HcSmallMDownSplitKBm64Bn32F16Store",
+        128 => "HcSmallMDownSplitKBm128Bn32F16Store",
+        else => @compileError("unsupported bm"),
+    };
+    const smem_bytes: u32 = switch (bm) {
+        32 => SMALLM_DOWN_BM32_SMEM_BYTES,
+        64 => SMALLM_DOWN_BM64_SMEM_BYTES,
+        128 => SMALLM_DOWN_BM128_SMEM_BYTES,
+        else => @compileError("unsupported bm"),
+    };
     const core_ops_dyn = [_]c.OperandDecl{ scalarU32("m_rows"), scalarU32("split_k") };
     const core_ops_fix = [_]c.OperandDecl{scalarU32("m_rows")};
     const core_ops: []const c.OperandDecl = if (split_k == 0) &core_ops_dyn else &core_ops_fix;
@@ -1579,7 +1630,7 @@ fn makeHcSmallMDownSplitKF16Graph(comptime bm: u32, comptime split_k: u32) tree.
                     .cpp_header = "hc/hc_smallm_down_splitk_core.qkh.hpp",
                 },
                 ROOT_OPERAND_CONSTRAINTS,
-                if (bm == 32) SMALLM_DOWN_BM32_SMEM_BYTES else SMALLM_DOWN_BM64_SMEM_BYTES,
+                smem_bytes,
                 refStub("hc_smallm_down_splitk_core"),
                 METAL_ONLY_BACKEND,
                 .{ .in = &loader_node, .store = &store_node },
@@ -1893,8 +1944,10 @@ pub const graph_hc_smallm_norm_quant_write_bf16 = makeHcSmallMNormQuantGraph(tru
 pub const graph_hc_smallm_norm_quant_write_inj_bf16 = makeHcSmallMNormQuantGraph(true, true);
 pub const graph_hc_smallm_down_splitk_f16_bm32 = makeHcSmallMDownSplitKF16Graph(32, 0);
 pub const graph_hc_smallm_down_splitk_f16_bm64 = makeHcSmallMDownSplitKF16Graph(64, 0);
+pub const graph_hc_smallm_down_splitk_f16_bm128 = makeHcSmallMDownSplitKF16Graph(128, 0);
 pub const graph_hc_smallm_down_splitk_f16_bm32_sk16 = makeHcSmallMDownSplitKF16Graph(32, 16);
 pub const graph_hc_smallm_down_splitk_f16_bm64_sk16 = makeHcSmallMDownSplitKF16Graph(64, 16);
+pub const graph_hc_smallm_down_splitk_f16_bm128_sk16 = makeHcSmallMDownSplitKF16Graph(128, 16);
 pub const graph_hc_smallm_down_splitk_f16_bm64_sk8 = makeHcSmallMDownSplitKF16Graph(64, 8);
 pub const graph_hc_smallm_silu_quant_rf_f16 = makeHcSmallMSiluQuantRfF16Graph(false, 0);
 pub const graph_hc_smallm_silu_quant_rf_sk16_f16 = makeHcSmallMSiluQuantRfF16Graph(false, 16);
@@ -1923,6 +1976,8 @@ const SERVED_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_hc_silu_quant_rf_part_inj_f16 },
     .{ .graph = graph_hc_silu_quant_rf_part_f16 },
     .{ .graph = graph_hc_up_mix_prefill_from_h_bn128_swz1 },
+    .{ .graph = graph_hc_up_mix_prefill_from_h_bn32_swz0 },
+    .{ .graph = graph_hc_up_mix_prefill_from_h_bm64_bn32_swz1_db },
     .{ .graph = graph_ple_gate_norm_joined_bf16 },
     .{ .graph = graph_ple_dilated_conv_add_bf16 },
     .{ .graph = graph_ple_dilated_conv_add_noprev_bf16 },
@@ -1941,8 +1996,10 @@ const SERVED_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_hc_smallm_norm_quant_write_inj_bf16 },
     .{ .graph = graph_hc_smallm_down_splitk_f16_bm32 },
     .{ .graph = graph_hc_smallm_down_splitk_f16_bm64 },
+    .{ .graph = graph_hc_smallm_down_splitk_f16_bm128 },
     .{ .graph = graph_hc_smallm_down_splitk_f16_bm32_sk16 },
     .{ .graph = graph_hc_smallm_down_splitk_f16_bm64_sk16 },
+    .{ .graph = graph_hc_smallm_down_splitk_f16_bm128_sk16 },
     .{ .graph = graph_hc_smallm_down_splitk_f16_bm64_sk8 },
     .{ .graph = graph_hc_smallm_silu_quant_rf_f16 },
     .{ .graph = graph_hc_smallm_silu_quant_rf_sk16_f16 },
@@ -1986,10 +2043,15 @@ comptime {
         .{ .g = graph_hc_smallm_norm_quant_inj_bf16, .sz = @sizeOf(HcSmallMNormQuantParams) },
         .{ .g = graph_hc_smallm_norm_quant_write_bf16, .sz = @sizeOf(HcSmallMNormQuantParams) },
         .{ .g = graph_hc_smallm_norm_quant_write_inj_bf16, .sz = @sizeOf(HcSmallMNormQuantParams) },
+        .{ .g = graph_hc_up_mix_prefill_from_h_bn128_swz1, .sz = @sizeOf(HcUpMixPrefillParams) },
+        .{ .g = graph_hc_up_mix_prefill_from_h_bn32_swz0, .sz = @sizeOf(HcUpMixPrefillParams) },
+        .{ .g = graph_hc_up_mix_prefill_from_h_bm64_bn32_swz1_db, .sz = @sizeOf(HcUpMixPrefillParams) },
         .{ .g = graph_hc_smallm_down_splitk_f16_bm32, .sz = @sizeOf(HcSmallMDownSplitKParams) },
         .{ .g = graph_hc_smallm_down_splitk_f16_bm64, .sz = @sizeOf(HcSmallMDownSplitKParams) },
+        .{ .g = graph_hc_smallm_down_splitk_f16_bm128, .sz = @sizeOf(HcSmallMDownSplitKParams) },
         .{ .g = graph_hc_smallm_down_splitk_f16_bm32_sk16, .sz = @sizeOf(HcSmallMDownSplitKFixedParams) },
         .{ .g = graph_hc_smallm_down_splitk_f16_bm64_sk16, .sz = @sizeOf(HcSmallMDownSplitKFixedParams) },
+        .{ .g = graph_hc_smallm_down_splitk_f16_bm128_sk16, .sz = @sizeOf(HcSmallMDownSplitKFixedParams) },
         .{ .g = graph_hc_smallm_down_splitk_f16_bm64_sk8, .sz = @sizeOf(HcSmallMDownSplitKFixedParams) },
         .{ .g = graph_hc_smallm_silu_quant_rf_f16, .sz = @sizeOf(HcSmallMSiluQuantRfParams) },
         .{ .g = graph_hc_smallm_silu_quant_rf_sk16_f16, .sz = @sizeOf(HcSmallMSiluQuantRfFixedParams) },

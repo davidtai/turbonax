@@ -21,9 +21,11 @@ flowchart LR
   end
 ```
 
-`HcUpMixPrefillFromHCore` is a `MapCore`. The `in` slot holds `HcUpMixPrefillBn128Swz1Loader` (which wraps
-`HcUpMixPrefillLoader<128, true>`) and the `store` slot holds `HcUpMixPrefillBn128Store` around
-`HcUpMixPrefillStore<128>`. The graph is `hc_up_mix_prefill_from_h_bn128_swz1`.
+`HcUpMixPrefillFromHCore` is a `MapCore`. The `in` slot holds `HcUpMixPrefillBn128Swz1Loader`,
+`HcUpMixPrefillBn32Swz0Loader`, or `HcUpMixPrefillBm64Bn32Swz1DbLoader` (wrapping `HcUpMixPrefillLoader<Bn, Swz, Bm, Db>`),
+and the `store` slot holds `HcUpMixPrefillBn128Store` or `HcUpMixPrefillBn32Store` around `HcUpMixPrefillStore<Bn>`.
+The graphs are `hc_up_mix_prefill_from_h_bn128_swz1` (L131), `hc_up_mix_prefill_from_h_bn32_swz0` (L252), and
+`hc_up_mix_prefill_from_h_bm64_bn32_swz1_db` (L270, `HC6_DB_MT1=1`).
 
 ## Inputs and outputs
 
@@ -47,20 +49,23 @@ Params: `HcUpMixPrefillParams { m_rows: u32 }` (`groups/hc/src/graphs.zig`).
 
 | Slot | What the node must provide | Owner of the list |
 |---|---|---|
-| `in` | A loader that returns the pointers and loads `act_s`, `up_s`, `inv_rms` and `norm_w`. | `makeHcUpMixGraph` and the 2 graphs in `groups/hc/src/graphs.zig`. |
+| `in` | A loader that returns the pointers and loads `act_s`, `up_s`, `inv_rms` and `norm_w`. | `makeHcUpMixGraph` and the 3 graphs in `groups/hc/src/graphs.zig`. |
 | `store` | A store hook that returns the `mixed` pointer. | The same graphs and the wrappers in `hc_up_mix_prefill_from_h_core.qkh.hpp`. |
 
-The variants are the tile `BN=128` with a swizzled grid, and `BN=32` with a plain grid.
+The variants are `BN=128` (`BM=32`, swizzled), `BN=32` (`BM=32`, plain grid, small-M `M < 192`), and
+`BM=64, BN=32` (swizzled with `hT_0`/`hT_1` double-buffering, small-M `M >= 192`).
 
 ## Dispatch
 
 | Item | Value |
 |---|---|
 | Grid, `bn128_swz1` | `((2048 / 128) * ceilDiv(M, 32), 1, 1)` = `(16 * tm, 1, 1)`. |
+| Grid, `bn32_swz0` | `(2048 / 32, ceilDiv(M, 32), 1)` = `(64, tm, 1)`. |
+| Grid, `bm64_bn32_swz1_db` | `((2048 / 32) * ceilDiv(M, 64), 1, 1)` = `(64 * tm, 1, 1)`. |
 | Threadgroup | `(128, 1, 1)`, 4 simdgroups. |
-| Threadgroup memory | `bn128_swz1`: 3712 B. |
-| Matrix op | `mpp::tensor_ops::matmul2d(32, BN, 256)`, 4 simdgroups. |
-| Template arguments | `HcUpMixPrefillLoader<Bn, Swz>`, `HcUpMixPrefillStore<Bn>`. |
+| Threadgroup memory | `bn128_swz1`: 3712 B; `bn32_swz0`: 1408 B; `bm64_bn32_swz1_db`: 2048 B. |
+| Matrix op | `mpp::tensor_ops::matmul2d(BM, BN, 256)`, 4 simdgroups. |
+| Template arguments | `HcUpMixPrefillLoader<Bn, Swz, Bm, Db>`, `HcUpMixPrefillStore<Bn>`. |
 | Macros | `TNX_HC_COUNT=4`, `TNX_HC_HIDDEN=2048`. |
 | Chips | Metal 4.0 (`mpp.metal` tensor ops), 32-lane simdgroups. |
 | Zig function | `encodeHcUpMixPrefillFromH` in `groups/hc/src/up_mix_prefill.zig`. |
@@ -88,4 +93,4 @@ The variants are the tile `BN=128` with a swizzled grid, and `BN=32` with a plai
 
 - `up_q` must be `[8192, 256]` or `[4, 2048, 256]`. `up_s` and `norm_w` must be 16-byte aligned.
 - `mixed` must not alias an input.
-- `variant` selects `bn128_swz1` only; a null variant picks `bn128_swz1`.
+- `variant` selects `bn128_swz1`, `bn32_swz0`, or `bm64_bn32_swz1_db`; a null variant picks `bn128_swz1`. `smallMVariant(m_rows)` selects the plugin's `UP_BN=32` / `M192_OPT=2` tile.

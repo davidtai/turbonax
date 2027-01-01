@@ -934,6 +934,8 @@ fn runHcSmallMDownSplitK(
     };
     const v2_mode = if (bm == 32)
         (if (split_k == 16) fusion_gen.hc_smallm_down_splitk_f16_bm32_sk16_metal_math_mode else fusion_gen.hc_smallm_down_splitk_f16_bm32_metal_math_mode)
+    else if (bm == 128)
+        (if (split_k == 16) fusion_gen.hc_smallm_down_splitk_f16_bm128_sk16_metal_math_mode else fusion_gen.hc_smallm_down_splitk_f16_bm128_metal_math_mode)
     else if (split_k == 16)
         fusion_gen.hc_smallm_down_splitk_f16_bm64_sk16_metal_math_mode
     else if (split_k == 8)
@@ -1346,12 +1348,13 @@ fn runHcUpMixPrefillFromHDbRule7(
         .norm_w = norm_w,
         .inv_rms = inv_rms,
         .mixed = mix_v2.view,
-        .variant = .bn128_swz1,
+        .variant = .bm64_bn32_swz1_db,
     };
     {
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        _ = try hc.up_mix_prefill.encodeHcUpMixPrefillFromH(ctx.dev, &ctx.pipelines, &enc, spec);
+        const res = try hc.up_mix_prefill.encodeHcUpMixPrefillFromH(ctx.dev, &ctx.pipelines, &enc, spec);
+        try std.testing.expectEqual([3]u32{ (2048 / 32) * ((m_rows + 63) / 64), 1, 1 }, res.grid);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -1376,7 +1379,7 @@ fn runHcUpMixPrefillFromHDbRule7(
         .{ .name = "UP_EXP2", .value = .{ .int = 0 } },
         .{ .name = "UP_VEC4", .value = .{ .int = 0 } },
     };
-    const math_mode = try servedMathModeChecked("tnx_hc_up_mix_prefill_from_h_db", fusion_gen.hc_up_mix_prefill_from_h_bn128_swz1_metal_math_mode);
+    const math_mode = try servedMathModeChecked("tnx_hc_up_mix_prefill_from_h_db", fusion_gen.hc_up_mix_prefill_from_h_bm64_bn32_swz1_db_metal_math_mode);
     var v1 = try compileV1(allocator, ctx, "tnx_hc_up_mix_prefill_from_h_db", math_mode, &.{ "act_q", "act_s", "up_q", "up_s", "h_cur", "norm_w", "inv_rms" }, &.{"mixed"}, v1_hc_src, hdr, &ins, &outs, &targs);
     defer v1.deinit(allocator);
 
@@ -2800,9 +2803,13 @@ test "gpu-pkg-d-parity: HC 17 legacy plugin rows 0-ULP vs verbatim v1 hc.metal" 
         try runHcSmallMNormQuant(allocator, &ctx, &arena, rnd, m_val, true, true, m_val == 40, null); // L282
     }
 
-    // L268 (BM=64, SK=16: M=40, 64), L269 (BM=64, SK=8: M=256, 512), L307 (BM=32, SK=16: M=28, 32) + offset
+    // L268 (BM=64, SK=16: M=40, 64), L269 (BM=64, SK=8: M=256, 512), L307 (BM=32, SK=16: M=28, 32),
+    // and M=65..191 plugin policy (BM=128, BN=32, SK=16: M=96 partial+offset, 128, 160)
     try runHcSmallMDownSplitK(allocator, &ctx, &arena, rnd, 40, 64, 16, false, null);
     try runHcSmallMDownSplitK(allocator, &ctx, &arena, rnd, 64, 64, 16, true, null); // offset view
+    try runHcSmallMDownSplitK(allocator, &ctx, &arena, rnd, 96, 128, 16, true, null); // partial + offset
+    try runHcSmallMDownSplitK(allocator, &ctx, &arena, rnd, 128, 128, 16, false, null);
+    try runHcSmallMDownSplitK(allocator, &ctx, &arena, rnd, 160, 128, 16, false, null);
     try runHcSmallMDownSplitK(allocator, &ctx, &arena, rnd, 256, 64, 8, false, null);
     try runHcSmallMDownSplitK(allocator, &ctx, &arena, rnd, 512, 64, 8, false, null);
     try runHcSmallMDownSplitK(allocator, &ctx, &arena, rnd, 28, 32, 16, true, null); // offset view
