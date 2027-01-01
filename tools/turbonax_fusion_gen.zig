@@ -68,29 +68,10 @@ const codegen = fusion.codegen;
 const MAX_UNIT_BYTES = 8 * 1024 * 1024;
 
 const LoadedUnit = struct {
-    include_name: []u8,
+    /// `<group>/<file>`, as the kernels include it. It comes from `build.zig`, never from the place of the file.
+    include_name: []const u8,
     content: []u8,
 };
-
-fn unitIncludeName(allocator: std.mem.Allocator, raw_path: []const u8) ![]u8 {
-    if (std.mem.indexOf(u8, raw_path, "/groups/")) |pos| {
-        const tail = raw_path[pos + "/groups/".len ..];
-        if (std.mem.indexOf(u8, tail, "/kernels/")) |kpos| {
-            const grp = tail[0..kpos];
-            const rel = tail[kpos + "/kernels/".len ..];
-            return std.fmt.allocPrint(allocator, "{s}/{s}", .{ grp, rel });
-        }
-    }
-    if (std.mem.startsWith(u8, raw_path, "groups/")) {
-        const tail = raw_path["groups/".len..];
-        if (std.mem.indexOf(u8, tail, "/kernels/")) |kpos| {
-            const grp = tail[0..kpos];
-            const rel = tail[kpos + "/kernels/".len ..];
-            return std.fmt.allocPrint(allocator, "{s}/{s}", .{ grp, rel });
-        }
-    }
-    return allocator.dupe(u8, std.fs.path.basename(raw_path));
-}
 
 fn resolveLocalIncludes(
     allocator: std.mem.Allocator,
@@ -713,15 +694,15 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(allocator);
     defer allocator.free(args);
 
-    if (args.len < 5) {
-        std.debug.print("usage: turbonax-fusion-gen <out_dir> <qs_kernel.h> <mpp.metal> <unit.qkh.hpp...>\n", .{});
+    if (args.len < 6 or args.len % 2 != 0) {
+        std.debug.print("usage: turbonax-fusion-gen <out_dir> <qs_kernel.h> <mpp.metal> (<group>/<file> <path>)...\n", .{});
         return error.InvalidArguments;
     }
 
     const out_dir = args[1];
     const qs_kernel_h_path = args[2];
     const mpp_metal_path = args[3];
-    const unit_paths = args[4..];
+    const unit_args = args[4..];
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, out_dir);
 
@@ -732,17 +713,14 @@ pub fn main(init: std.process.Init) !void {
 
     var units: std.ArrayList(LoadedUnit) = .empty;
     defer {
-        for (units.items) |u| {
-            allocator.free(u.include_name);
-            allocator.free(u.content);
-        }
+        for (units.items) |u| allocator.free(u.content);
         units.deinit(allocator);
     }
 
-    for (unit_paths) |p| {
-        const inc = try unitIncludeName(allocator, p);
-        const content = try cwd.readFileAlloc(io, p, allocator, .limited(MAX_UNIT_BYTES));
-        try units.append(allocator, .{ .include_name = inc, .content = content });
+    var at: usize = 0;
+    while (at < unit_args.len) : (at += 2) {
+        const content = try cwd.readFileAlloc(io, unit_args[at + 1], allocator, .limited(MAX_UNIT_BYTES));
+        try units.append(allocator, .{ .include_name = unit_args[at], .content = content });
     }
 
     var zig_aw: std.Io.Writer.Allocating = .init(allocator);

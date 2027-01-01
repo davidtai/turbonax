@@ -12,6 +12,30 @@
 //!   against frozen v1 Metal sources + `f64` oracle parity (GDN L16 requires the pinned kit).
 const std = @import("std");
 
+/// In a user's project `qpk` puts the Quicksilver packages beside TurboNAX. In a checkout of this repository they lie in
+/// `.quickpack/libs`; if nothing is there, run `qpk install`.
+const in_project = isThere("quickgroup_catalog");
+const catalog_build = if (in_project) @import("quickgroup_catalog") else @import("own_quickgroup_catalog");
+const core_build = if (in_project) @import("quicksilver_core") else @import("own_quicksilver_core");
+
+/// The name of the Quicksilver package `name` in build.zig.zon.
+fn packageName(comptime name: []const u8) []const u8 {
+    return if (in_project) name else "own_" ++ name;
+}
+
+fn isThere(comptime name: []const u8) bool {
+    @setEvalBranchQuota(100_000);
+    const all = @import("root").dependencies;
+    const mine = for (@typeInfo(all.packages).@"struct".decl_names) |hash| {
+        const package = @field(all.packages, hash);
+        if (@hasDecl(package, "build_zig") and package.build_zig == @This()) break package.deps;
+    } else all.root_deps;
+    for (mine) |dep| {
+        if (std.mem.eql(u8, dep[0], name)) return @hasDecl(@field(all.packages, dep[1]), "build_zig");
+    }
+    return false;
+}
+
 fn collectTrackedDirFiles(
     b: *std.Build,
     sub_path: []const u8,
@@ -77,23 +101,25 @@ fn addStrictTest(b: *std.Build, options: std.Build.TestOptions) *std.Build.Step.
         .path = b.path("tools/strict_test_runner.zig"),
         .mode = .server,
     };
-    return b.addTest(opts);
+    const program = b.addTest(opts);
+    core_build.requireOneCore(program);
+    return program;
 }
 
+/// Kernel files of `quickgroup-fusion` that the generator composes.
 const qs_fusion_kernel_units = [_][]const u8{
-    "packages/groups/fusion/kernels/map_core.qkh.hpp",
-    "packages/groups/fusion/kernels/drf04_hooks.qkh.hpp",
-    "packages/groups/fusion/kernels/head_norm_rope_core.qkh.hpp",
+    "map_core.qkh.hpp",
+    "drf04_hooks.qkh.hpp",
+    "head_norm_rope_core.qkh.hpp",
 };
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const precompile_metal = b.option(
-        bool,
-        "precompile-metal",
-        "Pass through to Quicksilver's AOT Metal shader precompiler (default: false)",
-    ) orelse false;
+    // Every Quicksilver package with the kernel catalog in it gets the same options. Other options would make a second
+    // core. Unlike the catalog, TurboNAX precompiles only on request: that needs one exact Metal toolchain.
+    var catalog_args = catalog_build.dependencyArgs(b, target, optimize);
+    catalog_args.@"precompile-metal" = catalog_args.@"precompile-metal" orelse false;
     const v2_filter = b.option([]const u8, "filter", "Run only tests whose names contain this text; a test step without one fails (name a step: the default step runs no tests)");
     const quantize_python = b.option(
         []const u8,
@@ -209,26 +235,20 @@ pub fn build(b: *std.Build) void {
     }
 
     // ── v2 Composable KGDAG Build-Time Generation, AIR Lint, and PR 1 Harness ──
-    const qs_dep = b.dependency("quicksilver", .{
-        .target = target,
-        .optimize = optimize,
-        .@"precompile-metal" = precompile_metal,
-    });
-    const qs_mod = qs_dep.module("quicksilver");
-    const catalog_mod = qs_dep.module("quickgroup_catalog");
-    const qmlx_mod = qs_dep.module("quickmlx");
-    const fusion_mod = qs_dep.module("quickgroup_fusion");
-    const ops_host_mod = qs_dep.module("quickgroup_ops_host");
+    const catalog_dep = b.dependency(packageName("quickgroup_catalog"), catalog_args);
+    const qs_mod = catalog_dep.module("quicksilver");
+    const catalog_mod = catalog_dep.module("quickgroup_catalog");
+    // Not from `quickgroup-fusion`: that one has a core of its own, without the catalog.
+    const fusion_mod = catalog_dep.module("quickgroup_fusion");
+    const ops_host_mod = b.dependency(packageName("quickgroup_ops_host"), catalog_args).module("quickgroup_ops_host");
+    const qmlx_mod = b.dependency(packageName("quickmlx"), catalog_args).module("quickmlx");
+    const qs_kernel_h = b.dependency(packageName("quickgroup_common"), .{}).namedLazyPath("qs_kernel_h");
 
     const host_target = b.graph.host;
     // Build turbonax-fusion-gen and its graph modules in debug mode: it runs once for <1s,
     // while ReleaseFast spends minutes optimizing 400+ comptime-instantiated graph writers.
-    const qs_host_dep = b.dependency("quicksilver", .{
-        .target = host_target,
-        .optimize = .debug,
-        .@"precompile-metal" = false,
-    });
-    const fusion_host_mod = qs_host_dep.module("quickgroup_fusion");
+    const fusion_host_dep = b.dependency(packageName("quickgroup_fusion"), .{ .target = host_target, .optimize = .debug });
+    const fusion_host_mod = fusion_host_dep.module("quickgroup_fusion");
 
     const quant_decoder_hooks_host_mod = b.createModule(.{
         .root_source_file = b.path("groups/quant/src/decoder_hooks.zig"),
@@ -351,14 +371,20 @@ pub fn build(b: *std.Build) void {
     const gen_cmd = b.addRunArtifact(fusion_gen_exe);
     gen_cmd.setName("turbonax-fusion-gen");
     const gen_out_dir = gen_cmd.addOutputDirectoryArg("turbonax_fusion_generated");
-    gen_cmd.addFileArg(qs_dep.namedLazyPath("qs_kernel_h"));
+    gen_cmd.addFileArg(qs_kernel_h);
     gen_cmd.addFileArg(b.path("groups/common/mpp.metal"));
     for (groups_files) |rel| {
         if (std.mem.endsWith(u8, rel, ".qkh.hpp")) {
+            const group, const file = std.mem.cut(u8, rel["groups/".len..], "/kernels/") orelse
+                std.debug.panic("{s} is not in groups/<group>/kernels/", .{rel});
+            gen_cmd.addArg(b.fmt("{s}/{s}", .{ group, file }));
             gen_cmd.addFileArg(b.path(rel));
         }
     }
-    for (qs_fusion_kernel_units) |rel| gen_cmd.addFileArg(qs_dep.path(rel));
+    for (qs_fusion_kernel_units) |name| {
+        gen_cmd.addArg(b.fmt("fusion/{s}", .{name}));
+        gen_cmd.addFileArg(fusion_host_dep.namedLazyPath("kernels").path(b, name));
+    }
 
     const fusion_gen_mod = b.createModule(.{
         .root_source_file = gen_out_dir.path(b, "turbonax_fusion_generated.zig"),
@@ -896,7 +922,7 @@ pub fn build(b: *std.Build) void {
 
     // Metal 4.0 AIR zero-overhead proof (m1 + m4), strict 0-alloca all-shader lint, and
     // shared `qs_nonfinite_lint` source gate over `groups/` kernel headers.
-    const nonfinite_lint_host_mod = qs_host_dep.module("qs_nonfinite_lint");
+    const nonfinite_lint_host_mod = b.dependency(packageName("qs_nonfinite"), .{ .target = host_target, .optimize = .debug }).module("qs_nonfinite_lint");
     const air_check_exe = b.addExecutable(.{
         .name = "turbonax-air-check",
         .root_module = b.createModule(.{
@@ -1826,7 +1852,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     pr14_gate_mod.addAnonymousImport("qs_kernel_h", .{
-        .root_source_file = qs_dep.namedLazyPath("qs_kernel_h"),
+        .root_source_file = qs_kernel_h,
     });
     pr14_gate_mod.addAnonymousImport("qsa_146_positive_control_metal", .{
         .root_source_file = b.path("tests/fixtures/qsa_146_positive_control.metal"),

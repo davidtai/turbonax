@@ -28,12 +28,21 @@
             .hash = "mlx_serve_kit-26.11.4-AfHnuhFQZwBZuqwA7Ukv7A7C0_44VIYo-YL6wRuS-gXU",
             .lazy = true,
         },
-        // Pinned Quicksilver runtime, op_contract (CBC + alignment checks #2017), quickgroup_fusion
-        // DAG compiler, quickgroup-catalog (#1905), single-owner `qs_nonfinite.h` / `qs_nonfinite_lint`
-        // (#1749), Batches 28-103 (419ec063, quickbatch ABI 7 / quickdraft ABI 5; #2406 license check).
-        .quicksilver = .{
-            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#419ec0636cc1bb13451fd7f7282abcb4f4252117",
-            .hash = "quicksilver-0.1.0-v3PSM3OxlAO_iskd2abXiKA-oDHY_SeiiyEHW5rGCJyJ",
-        },
+        // The packages of `libs:` in quickpack.yaml, which `qpk` installs. Each one has two places, and `packageName` in
+        // build.zig takes the one that is there: beside TurboNAX in a user's project, in .quickpack/libs in a checkout.
+        .quicksilver_core = .{ .path = "../quicksilver-core" },
+        .quickgroup_catalog = .{ .path = "../quickgroup-catalog" },
+        .quickgroup_common = .{ .path = "../quickgroup-common" },
+        .quickgroup_fusion = .{ .path = "../quickgroup-fusion" },
+        .quickgroup_ops_host = .{ .path = "../quickgroup-ops-host" },
+        .quickmlx = .{ .path = "../quickmlx" },
+        .qs_nonfinite = .{ .path = "../qs_nonfinite" },
+        .own_quicksilver_core = .{ .path = ".quickpack/libs/quicksilver-core" },
+        .own_quickgroup_catalog = .{ .path = ".quickpack/libs/quickgroup-catalog" },
+        .own_quickgroup_common = .{ .path = ".quickpack/libs/quickgroup-common" },
+        .own_quickgroup_fusion = .{ .path = ".quickpack/libs/quickgroup-fusion" },
+        .own_quickgroup_ops_host = .{ .path = ".quickpack/libs/quickgroup-ops-host" },
+        .own_quickmlx = .{ .path = ".quickpack/libs/quickmlx" },
+        .own_qs_nonfinite = .{ .path = ".quickpack/libs/qs_nonfinite" },
     },
 }
