@@ -2,10 +2,68 @@
 
 <a id="what-it-holds"></a>
 
+TurboNAX is a library of fast GPU programs, called kernels, for running language models on Macs with an M5 chip.
+It does the heavy arithmetic of a model: matrix multiplication, attention and mixture-of-experts layers. It is written
+in Zig and Metal.
+
+**Who needs it:** people who write a model engine. If you only want to run a model, you do not need to install TurboNAX.
+The engine for your model brings it along. The [qwen4](https://github.com/quicksilver-ai/qwen4) engine uses it to run
+Qwen4-35B-A3B on these Macs.
+
+## Requirements
+
+- Zig 0.17.1.
+- A Mac with an M5-class GPU (GPU generation 17) and macOS 26.2 or later. The kernels use the GPU's matrix units, which
+  MLX calls NAX, and older versions of macOS do not offer them. We test on macOS 27.2.
+- Only if you build with `-Dprecompile-metal=true`: macOS 27.2 or later and the exact Metal compiler that Quicksilver
+  names. In the Quicksilver repository, `scripts/ci/fetch-pinned.sh --verify metal-toolchain` checks it. Without this
+  option, the kernels are compiled when your program runs.
+- [Quicksilver](https://github.com/quicksilver-ai/quicksilver), the GPU runtime under TurboNAX. Use the same commit as
+  TurboNAX does. Its `quickpack.yaml` and `build.zig.zon` name that commit.
+
+## Using it
+
+1. Add TurboNAX to the `build.zig.zon` of your engine. This command writes the entry and its hash:
+
+   ```sh
+   zig fetch --save https://github.com/davidtai/turbonax/archive/refs/tags/v3.0.0.tar.gz
+   ```
+
+2. If your engine is also a [`qpk`](https://github.com/quicksilver-ai/quicksilver/tree/main/packages/quickpack) package,
+   name TurboNAX in its `quickpack.yaml` too. We tested this with `qpk` 0.7.4.
+
+   ```yaml
+   libs:
+     turbonax:
+       source: github
+       repo: davidtai/turbonax
+       version: "^3.0.0"
+       source_only: true
+   ```
+
+   Then lock it and install it. TurboNAX has no ready-built archive, so the lock needs `--from-source`.
+
+   ```sh
+   qpk lock --from-source
+   qpk install
+   ```
+
+3. In `build.zig`, take the modules that you need. Here `exe` is your program:
+
+   ```zig
+   const turbonax = b.dependency("turbonax", .{ .target = target, .optimize = optimize });
+   exe.root_module.addImport("turbonax_nax_int8", turbonax.module("turbonax_nax_int8"));
+   ```
+
+   The [list of kernel groups](docs/kernels/README.md#what-each-kernel-group-is-for) says what each module does.
+
+Version 1 worked on MLX arrays. That code is no longer on `main`. If you need it, stay on tag `v1.0.0`.
+
+## Read more
+
 [Start here](docs/README.md#start-here) · [Kernel catalog](docs/kernels/README.md) · [Mode reference](docs/kernels/modes.md) · [Format specifications](docs/README.md#the-formats) · [Quantizer](tools/quantize/README.md) · [Research report](docs/paper/README.md) · [Contributing](CONTRIBUTING.md)
 
-TurboNAX is a Zig library of composable Metal 4.0 kernel groups (`groups/`) for Apple's M5-class GPUs
-(NAX matrix units), built on Quicksilver. Existing v1 MLX-array consumers stay on tag `v1.0.0` (or their pinned v1 commit).
+## How it works
 
 A prompt gives the GPU many rows of data to multiply by the same weights. Generating one token often gives
 it just one row. This difference shapes the choice between matrix multiplication (GEMM) and matrix-vector
@@ -17,8 +75,7 @@ extends this across 2 to 6 bits (`HINT2–HINT6 v2`, including the locked [HINT4
 using an IEEE-half register formula with zero lookup table. All use a Hadamard transform to spread large values across
 a block before quantization.
 
-For integration, read [Requirements](#requirements), [Using it](#using-it), [Quantizing checkpoints](#quantizing-checkpoints)
-and [Tests](#tests). TurboNAX shares its package layout with [TurboEXL3](https://github.com/davidtai/turboexl3).
+To make a model pack in these formats, read [Quantizing checkpoints](#quantizing-checkpoints). TurboNAX shares its package layout with [TurboEXL3](https://github.com/davidtai/turboexl3).
 
 ## Why int8
 
@@ -30,26 +87,6 @@ fixed order. So the int8 GEMMs and the quantizers can match a CPU reference (the
 ([docs/formats/hint8.md](docs/formats/hint8.md), [docs/integer-math.md](docs/integer-math.md)). Other kernels do not
 give those bits. The W8A16 GEMVs multiply a float activation, and the int8 attention kernels are lossy. Each kernel page
 under [docs/kernels/](docs/kernels/) says what its tests compare bit for bit.
-
-## Requirements
-
-- Zig 0.17.1.
-- An M5-class GPU (GPU generation 17) with macOS 26.2 or later for NAX Metal 4.0 kernels.
-- Quicksilver. `quickpack.yaml` and `build.zig.zon` name the same commit. After you change it, run `qpk lock`.
-
-## Using it
-
-`main` exports the v2 Quicksilver kernel-group modules (`turbonax_nax_int8`, `turbonax_nax_bf16`, `turbonax_dense_int8`,
-`turbonax_qsa`, `turbonax_gdn`, `turbonax_hc`, `turbonax_quant`, `turbonax_pack`, `turbonax_dflash2`,
-`turbonax_gemm_gather`, `turbonax_attn`) from `build.zig`. The legacy v1 MLX-array API (`src/root.zig`) was removed
-from `main` after v2 parity; consumers that still need v1 stay on tag `v1.0.0`.
-
-```zig
-.turbonax = .{
-    .url = "https://github.com/davidtai/turbonax/archive/<commit>.tar.gz",
-    .hash = "<the hash that zig fetch prints>",
-},
-```
 
 ## Quantizing checkpoints
 
@@ -124,6 +161,8 @@ served-dispatch table self-test, and the Metal 4.0 AIR zero-overhead and non-fin
 `zig build gpu-*-parity` and `zig build gpu-*-gate -Dmicrobench=<dir>` steps run on a NAX GPU.
 
 Type any @min/@max result before arithmetic: a comptime bound narrows it.
+
+If you change the Quicksilver commit, change it in both `quickpack.yaml` and `build.zig.zon`. Then run `qpk lock`.
 
 ## Open items
 
