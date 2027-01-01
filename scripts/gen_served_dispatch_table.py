@@ -1967,7 +1967,7 @@ def map_v2_graph(
             if hc_up_mix_prefill_from_h.bn == 128 and hc_up_mix_prefill_from_h.hc6_swz == 1:
                 return "hc_up_mix_prefill_from_h_bn128_swz1"
             if hc_up_mix_prefill_from_h.bn == 32 and hc_up_mix_prefill_from_h.hc6_swz == 0:
-                return "hc_up_mix_prefill_from_h_bn128_swz1"
+                return "hc_up_mix_prefill_from_h_bn32_swz0"
         return None
     if dense_i8_fold is not None:
         if (

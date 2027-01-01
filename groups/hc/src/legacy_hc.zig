@@ -253,11 +253,25 @@ pub const HcSmallMDownSplitKF16Spec = struct {
 pub const SmallMDownArg = enum(u8) { xq, xs, down_q, down_s, down_part };
 pub const SmallMDownDims = struct { m_rows: u32, split_k: u32, bm: u32 };
 
+pub const SmallMDownPolicy = struct {
+    bm: u32,
+    split_k: u32,
+};
+
+/// Single-owner small-M down-projection policy matching plugin `hcSmallMDownSplitK`
+/// (`DOWN_BN=32`, `M192_SK4=4`, `PART_F16=1`).
+pub fn smallMDownPolicy(m_rows: u32) SmallMDownPolicy {
+    if (m_rows >= 192) return .{ .bm = 64, .split_k = 8 };
+    if (m_rows <= 32) return .{ .bm = 32, .split_k = 16 };
+    if (m_rows <= 64) return .{ .bm = 64, .split_k = 16 };
+    return .{ .bm = 128, .split_k = 16 };
+}
+
 fn validateSmallMDown(
     facts: *const op_contract.Facts(SmallMDownArg),
     bm: u32,
 ) op_contract.Error!op_contract.Need(SmallMDownArg, SmallMDownDims) {
-    if (bm != 32 and bm != 64) return error.InvalidShape;
+    if (bm != 32 and bm != 64 and bm != 128) return error.InvalidShape;
     const xqf = facts.get(.xq) orelse return error.InvalidShape;
     const xsf = facts.get(.xs) orelse return error.InvalidShape;
     const dqf = facts.get(.down_q) orelse return error.InvalidShape;
@@ -301,8 +315,10 @@ pub const SMALLM_DOWN_SPLITK_F16_CONTRACT: op_contract.OpContract(SmallMDownArg,
         .metal = &.{
             fusion_gen.hc_smallm_down_splitk_f16_bm32_metal_fn,
             fusion_gen.hc_smallm_down_splitk_f16_bm64_metal_fn,
+            fusion_gen.hc_smallm_down_splitk_f16_bm128_metal_fn,
             fusion_gen.hc_smallm_down_splitk_f16_bm32_sk16_metal_fn,
             fusion_gen.hc_smallm_down_splitk_f16_bm64_sk16_metal_fn,
+            fusion_gen.hc_smallm_down_splitk_f16_bm128_sk16_metal_fn,
             fusion_gen.hc_smallm_down_splitk_f16_bm64_sk8_metal_fn,
         },
     }),
@@ -344,7 +360,12 @@ fn bindSmallMDown(
         .metrics = .{
             .max_total_threads_per_threadgroup = pso.max_tg_threads,
             .thread_execution_width = pso.simd_width,
-            .static_tg_memory_bytes = if (v.dims.bm == 32) graphs.SMALLM_DOWN_BM32_SMEM_BYTES else graphs.SMALLM_DOWN_BM64_SMEM_BYTES,
+            .static_tg_memory_bytes = switch (v.dims.bm) {
+                32 => graphs.SMALLM_DOWN_BM32_SMEM_BYTES,
+                64 => graphs.SMALLM_DOWN_BM64_SMEM_BYTES,
+                128 => graphs.SMALLM_DOWN_BM128_SMEM_BYTES,
+                else => unreachable,
+            },
         },
     };
 }
@@ -364,6 +385,20 @@ pub fn encodeHcSmallMDownSplitKF16(
         .down_part = spec.down_part.facts(),
     });
     const v = try op_contract.validate(&SMALLM_DOWN_SPLITK_F16_CONTRACT, .metal, &facts, spec.bm);
+    if (v.dims.bm == 128) {
+        if (v.dims.split_k == 16) {
+            return bindSmallMDown(graphs.graph_hc_smallm_down_splitk_f16_bm128_sk16.single, true, .{
+                .fn_name_z = fusion_gen.hc_smallm_down_splitk_f16_bm128_sk16_metal_fn,
+                .msl_source = fusion_gen.hc_smallm_down_splitk_f16_bm128_sk16_metal_msl,
+                .math_mode = fusion_gen.hc_smallm_down_splitk_f16_bm128_sk16_metal_math_mode,
+            }, dev, pipelines, enc, spec, v);
+        }
+        return bindSmallMDown(graphs.graph_hc_smallm_down_splitk_f16_bm128.single, false, .{
+            .fn_name_z = fusion_gen.hc_smallm_down_splitk_f16_bm128_metal_fn,
+            .msl_source = fusion_gen.hc_smallm_down_splitk_f16_bm128_metal_msl,
+            .math_mode = fusion_gen.hc_smallm_down_splitk_f16_bm128_metal_math_mode,
+        }, dev, pipelines, enc, spec, v);
+    }
     if (v.dims.bm == 32) {
         if (v.dims.split_k == 16) {
             return bindSmallMDown(graphs.graph_hc_smallm_down_splitk_f16_bm32_sk16.single, true, .{
@@ -1055,6 +1090,23 @@ test "legacy_hc: contract validators enforce byte_offset alignment per slot" {
             .down_part = common.makeFakeFacts(&.{ 4, 1, N_DOWN }, .float16, 5),
         });
         try checkAlign(&SMALLM_DOWN_SPLITK_F16_CONTRACT, f_small, 32, .xs, 4);
+
+        const f_128 = op_contract.Facts(SmallMDownArg).init(.{
+            .xq = common.makeFakeFacts(&.{ 128, K_DIM }, .int8, 1),
+            .xs = common.makeFakeFacts(&.{ NB_TOT, 128 }, .float32, 2),
+            .down_q = common.makeFakeFacts(&.{ N_DOWN, K_DIM }, .int8, 3),
+            .down_s = common.makeFakeFacts(&.{ NB_TOT, N_DOWN }, .float32, 4),
+            .down_part = common.makeFakeFacts(&.{ 16, 128, N_DOWN }, .float16, 5),
+        });
+        const v128 = try op_contract.validate(&SMALLM_DOWN_SPLITK_F16_CONTRACT, .metal, &f_128, 128);
+        try std.testing.expectEqual(@as(u32, 128), v128.dims.bm);
+        try std.testing.expectEqual(@as(u32, 16), v128.dims.split_k);
+        try std.testing.expectEqual(SmallMDownPolicy{ .bm = 32, .split_k = 16 }, smallMDownPolicy(32));
+        try std.testing.expectEqual(SmallMDownPolicy{ .bm = 64, .split_k = 16 }, smallMDownPolicy(64));
+        try std.testing.expectEqual(SmallMDownPolicy{ .bm = 128, .split_k = 16 }, smallMDownPolicy(65));
+        try std.testing.expectEqual(SmallMDownPolicy{ .bm = 128, .split_k = 16 }, smallMDownPolicy(191));
+        try std.testing.expectEqual(SmallMDownPolicy{ .bm = 64, .split_k = 8 }, smallMDownPolicy(192));
+        try std.testing.expectEqual(SmallMDownPolicy{ .bm = 64, .split_k = 8 }, smallMDownPolicy(512));
     }
     // 3. SmallM SiLU+Quant-RF F16
     {
