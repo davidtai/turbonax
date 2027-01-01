@@ -4,7 +4,7 @@ package:
   kind: lib
   license: Apache-2.0 AND MIT
   language: zig
-  description: "Composable Metal 4.0 NAX/HINT8/HINT4/GDN/QSA/BF16 kernel groups for Apple Silicon M5 GPUs"
+  description: "Fast Metal GPU kernels for running language models on Apple M5 chips. A Zig library."
 
 endpoints:
   - metal

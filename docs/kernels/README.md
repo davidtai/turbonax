@@ -21,7 +21,25 @@ A `.metal` file without a link is v1 and on tag `v1.0.0`. The column "On `main`"
 | [Floating-point matmuls](bf16-gemms.md) | [Source map](#floating-point-matmuls) · [Entry points](bf16-gemms.md#entry-points) | [Example](bf16-gemms.md#worked-example) · [Tests](bf16-gemms.md#how-we-know-it-is-right) |
 | [Conversion and pack preparation](pack.md) | [Source map](#conversion-and-pack-preparation) · [Entry points](pack.md#entry-points) | [Example](pack.md#worked-example) · [Tests](pack.md#how-we-know-it-is-right) |
 
-[Reading a dispatch](#reading-a-dispatch) · [Shared Metal support](#shared-metal-support) · [Maintaining this catalog](#maintaining-this-catalog)
+[What each kernel group is for](#what-each-kernel-group-is-for) · [Reading a dispatch](#reading-a-dispatch) · [Shared Metal support](#shared-metal-support) · [Maintaining this catalog](#maintaining-this-catalog)
+
+## What each kernel group is for
+
+A kernel group is one folder in `groups/`. Your `build.zig` gets it as a module. The module `turbonax_pack` lies inside `groups/quant`.
+
+| Module | What it is for | Guide |
+|---|---|---|
+| `turbonax_nax_int8` | Runs layers with HINT weights (2 to 8 bits): mixture-of-experts layers, matrix-vector products for token generation, and the last layer that scores the vocabulary. | [HINT8 experts](hint8-moe.md), [HINT4 experts](hint4-moe.md), [decode](hint8-decode.md) |
+| `turbonax_nax_bf16` | Runs matrix products and mixture-of-experts layers of models with quantized MLX weights, and computes in 16-bit floating point. | [Source](../../groups/nax_bf16/src/root.zig) |
+| `turbonax_dense_int8` | Multiplies large int8 matrices, as in the linear layers during prompt processing. | [Dense projections](dense-gemm.md) |
+| `turbonax_quant` | Rotates values and converts them to int8 during a run, and converts weights to HINT8. | [Dense projections](dense-gemm.md), [conversion](pack.md) |
+| `turbonax_pack` | Reads and writes model files in the `hint8-rf` format. | [Conversion](pack.md) |
+| `turbonax_qsa` | Runs the query-sparse attention of Qwen4: it picks the blocks of the history that matter and attends only to them. | [Attention](attention.md) |
+| `turbonax_attn` | Runs other attention: over all earlier tokens, over a quantized key-value cache, and int8 attention for diffusion models. | [Attention](attention.md) |
+| `turbonax_gdn` | Runs the gated delta network layers of Qwen4 and updates their state. | [Qwen4 layers](qwen4.md) |
+| `turbonax_hc` | Mixes the four residual streams of Qwen4 (hyper-connections) and adds its per-layer embeddings. | [Qwen4 layers](qwen4.md) |
+| `turbonax_dflash2` | Runs the DFlash2 draft model, which proposes several tokens at once, and selects among its proposals. | [Kernel page](../../groups/dflash2/kernels/dflash2_selector_core.md) |
+| `turbonax_gemm_gather` | Runs expert layers stored in other formats (MLX 2, 3, 4 and 8 bits, MXFP4, NVFP4), and float products in the order of MLX. | [Gathered experts](gather.md), [float products](bf16-gemms.md) |
 
 ## Reading a dispatch
 

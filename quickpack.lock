@@ -6,7 +6,7 @@ sections:
     os: macos
     arch: arm64
     build_mode: no-build
-    resolution: "0fb308e6b9bcd52a6f457d2461b46847ed44a781fbaab83fab7f406e358140ec"
+    resolution: "7b70197f0b767a76ec6b9ce668271613f03a74f827e4fd62e05e2e270a4c4eb0"
     packages:
       quicksilver:
         kind: libs
