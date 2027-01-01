@@ -15,47 +15,45 @@ Qwen4-35B-A3B on these Macs.
 - Zig 0.17.1.
 - A Mac with an M5-class GPU (GPU generation 17) and macOS 26.2 or later. The kernels use the GPU's matrix units, which
   MLX calls NAX, and older versions of macOS do not offer them. We test on macOS 27.2.
-- Only if you build with `-Dprecompile-metal=true`: macOS 27.2 or later and the exact Metal compiler that Quicksilver
-  names. In the Quicksilver repository, `scripts/ci/fetch-pinned.sh --verify metal-toolchain` checks it. Without this
-  option, the kernels are compiled when your program runs.
-- [Quicksilver](https://github.com/quicksilver-ai/quicksilver), the GPU runtime under TurboNAX. Use the same commit as
-  TurboNAX does. Its `quickpack.yaml` and `build.zig.zon` name that commit.
+- [`qpk`](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickpack/README.md#install) 0.7.5 or later.
+  It installs TurboNAX and the Quicksilver packages that TurboNAX uses. Since version 4, `zig fetch` alone is not enough.
+- Only if you precompile the kernels: macOS 27.2 or later and the exact Metal compiler that Quicksilver names. In the
+  Quicksilver repository, `scripts/ci/fetch-pinned.sh --verify metal-toolchain` checks it. By default, the kernels are
+  compiled when your program runs.
 
 ## Using it
 
-1. Add TurboNAX to the `build.zig.zon` of your engine. This command writes the entry and its hash:
+1. In the folder of your engine, run these three commands. If you have a `quickpack.yaml`, leave out the first one.
 
    ```sh
-   zig fetch --save https://github.com/davidtai/turbonax/archive/refs/tags/v3.0.0.tar.gz
-   ```
-
-2. If your engine is also a [`qpk`](https://github.com/quicksilver-ai/quicksilver/tree/main/packages/quickpack) package,
-   name TurboNAX in its `quickpack.yaml` too. We tested this with `qpk` 0.7.4.
-
-   ```yaml
-   libs:
-     turbonax:
-       source: github
-       repo: davidtai/turbonax
-       version: "^3.0.0"
-       source_only: true
-   ```
-
-   Then lock it and install it. TurboNAX has no ready-built archive, so the lock needs `--from-source`.
-
-   ```sh
-   qpk lock --from-source
+   qpk init my-engine
+   qpk add --no-install --kind lib 'github:davidtai/turbonax@^4.0.0'
    qpk install
+   ```
+
+   TurboNAX and the Quicksilver packages are now side by side in `.quickpack/libs`. Keep `--kind lib`: in another folder,
+   they do not find each other.
+
+2. Name TurboNAX in the `build.zig.zon` of your engine:
+
+   ```zig
+   .turbonax = .{ .path = ".quickpack/libs/turbonax" },
    ```
 
 3. In `build.zig`, take the modules that you need. Here `exe` is your program:
 
    ```zig
-   const turbonax = b.dependency("turbonax", .{ .target = target, .optimize = optimize });
+   const turbonax = b.dependency("turbonax", .{ .target = target, .optimize = optimize, .@"precompile-metal" = false });
    exe.root_module.addImport("turbonax_nax_int8", turbonax.module("turbonax_nax_int8"));
    ```
 
    The [list of kernel groups](docs/kernels/README.md#what-each-kernel-group-is-for) says what each module does.
+
+If your engine also uses Quicksilver packages itself, such as `quickgroup-catalog`, give all of them the same `target`,
+`optimize` and `precompile-metal`. With other values, your program gets two copies of the Quicksilver core, and their
+types do not fit.
+
+To work on TurboNAX itself, run `qpk install` in a checkout of this repository before `zig build`.
 
 Version 1 worked on MLX arrays. That code is no longer on `main`. If you need it, stay on tag `v1.0.0`.
 
@@ -162,7 +160,7 @@ served-dispatch table self-test, and the Metal 4.0 AIR zero-overhead and non-fin
 
 Type any @min/@max result before arithmetic: a comptime bound narrows it.
 
-If you change the Quicksilver commit, change it in both `quickpack.yaml` and `build.zig.zon`. Then run `qpk lock`.
+If you add or remove a Quicksilver package, change both `quickpack.yaml` and `build.zig.zon`. Then run `qpk lock`.
 
 ## Open items
 
