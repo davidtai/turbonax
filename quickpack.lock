@@ -6,18 +6,18 @@ sections:
     os: macos
     arch: arm64
     build_mode: no-build
-    resolution: "4a7cb4899060fa1d386ffa60da87e7007c4b1b03a67db6723954a53108472123"
+    resolution: "0fb308e6b9bcd52a6f457d2461b46847ed44a781fbaab83fab7f406e358140ec"
     packages:
       quicksilver:
         kind: libs
         source: github
         resolved: git+https://github.com/quicksilver-ai/quicksilver.git
         base_identity_sha256: qpk-base-inputs-v1:71dcd9d62be7634b0fda441658ac06d0bc0845753183eef91a0a3b6d0e3382f0
-        commit: a7062ea296e2ed53718a89c65d6dc5a24aa66aa9
+        commit: 419ec0636cc1bb13451fd7f7282abcb4f4252117
         install_path: .quickpack/libs/quicksilver
-        source_sha256: sha256-tree-v2:0225ee68bd36ff2a36dd72b478d066fb532dfd589736a25391032be745db9c6b
-        prepared_sha256: sha256-tree-v2:0225ee68bd36ff2a36dd72b478d066fb532dfd589736a25391032be745db9c6b
+        source_sha256: sha256-tree-v2:52ba99a560e5444409762d1646ee207043339c5779d73d9f5298f530849a703d
+        prepared_sha256: sha256-tree-v2:52ba99a560e5444409762d1646ee207043339c5779d73d9f5298f530849a703d
         edges:
           - from: root:turbonax
-            want: rev:a7062ea296e2ed53718a89c65d6dc5a24aa66aa9
-            request_sha256: cc5fd318ac8163084f41954cdb8c0501afe1b4398445900cfe136d38057d92fd
+            want: rev:419ec0636cc1bb13451fd7f7282abcb4f4252117
+            request_sha256: 2732a2b81a181374e1aa16cdf34b82d6bcf43e01b0808612b8eaa1fd721b56ec
