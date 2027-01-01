@@ -2180,7 +2180,7 @@ fn runQsaKernelMutantTests(
             &.{.{ .output_idx = 0, .min_kills = 1 }},
             &.{ qk, q_norm, pos },
             &.{out_v2.view},
-            .{ .n_q = n_q, .rope_dims = 64, .rope_theta = theta, .eps = eps, .use_offset = 1, .offset = 0, .qk_s1 = 640, .qk_s2 = 1, .pos_s0 = 1 },
+            .{ .n_q = n_q, .rope_dims = 64, .rope_theta = theta, .eps = eps, .use_offset = 1, .offset = 0, .qk_s1 = 640, .qk_s2 = 1, .pos_s0 = 1, .norm_add = 0.0 },
             .{ n_q, 1, 1 },
             .{ 128, 1, 1 },
         );

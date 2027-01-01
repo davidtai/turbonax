@@ -51,6 +51,7 @@ const Shape = struct {
     max_rows: u32 = 8,
     /// Every request starts this many tokens or fewer before the end of its place.
     near_end: ?u32 = null,
+    norm_add: f32 = 0.0,
 };
 
 const Pools = struct {
@@ -190,6 +191,7 @@ const CommitCase = struct {
                 .k_commit = @intCast(taken),
                 .nb_cached = r.pos / 4,
                 .eps = EPS,
+                .norm_add = s.norm_add,
                 .rope_theta = THETA,
             });
         }
@@ -211,6 +213,7 @@ const CommitCase = struct {
                 .idx_pool = got.idx,
                 .raw_tail = got.tail,
                 .eps = EPS,
+                .norm_add = s.norm_add,
                 .rope_theta = THETA,
             },
             .before = before,
@@ -260,7 +263,9 @@ test "gpu-qsa-requests-parity: commit of many requests equals one commit per req
         for (0..3) |round| {
             if (round > 0 and s.kv_cap > 65536) break;
             try arena.reset();
-            var case = try CommitCase.init(gpa, &ctx, &arena, s, 0xC0117 + i * 16 + round);
+            var shape = s;
+            shape.norm_add = if (round == 1) 1.0 else 0.0;
+            var case = try CommitCase.init(gpa, &ctx, &arena, shape, 0xC0117 + i * 16 + round);
             defer case.deinit(gpa);
             const diff = try case.run(&ctx, psos);
             errdefer std.debug.print("{s}, round {d}: differing K {d}, V {d}, pooled {d}, tail {d}\n", .{ s.label, round, diff[0], diff[1], diff[2], diff[3] });
@@ -278,7 +283,7 @@ test "gpu-qsa-requests-parity: broken commit kernels are caught" {
 
     var arena = try ctx.createArena(256 * 1024 * 1024);
     defer arena.deinit();
-    var case = try CommitCase.init(gpa, &ctx, &arena, .{ .label = "mutants", .n_requests = 64, .places = 80 }, 0xBAD);
+    var case = try CommitCase.init(gpa, &ctx, &arena, .{ .label = "mutants", .n_requests = 64, .places = 80, .norm_add = 1.0 }, 0xBAD);
     defer case.deinit(gpa);
     try std.testing.expectEqual(SAME, try case.run(&ctx, good));
 
@@ -293,6 +298,7 @@ test "gpu-qsa-requests-parity: broken commit kernels are caught" {
         .{ .kernel = .pool_k_tail, .name = "tails go to the wrong place", .needle = "raw_tail += size_t(req.place)", .replacement = "raw_tail += size_t(QS_BLOCK_IDX_Y())" },
         .{ .kernel = .pool_k_tail, .name = "raw keys of the first request", .needle = "k_raw += size_t(req.row0) * 128ul;", .replacement = "" },
         .{ .kernel = .pool_k_tail, .name = "all rows count as accepted", .needle = "k_commit = ::tnx_requests::accepted(b.qs__op_acc_lens, QS_BLOCK_IDX_Y(), req.rows);", .replacement = "k_commit = req.rows;" },
+        .{ .kernel = .pool_k_tail, .name = "the weight is taken as 1 + w", .needle = "const float norm_add = p.qs__op_norm_add;", .replacement = "const float norm_add = 0.0f;" },
         .{ .kernel = .pool_k_tail, .name = "block positions start at 0", .needle = "(blocks_before<Binding>(p, req, ratio) + b_idx) * ratio", .replacement = "b_idx * ratio" },
     }) |m| {
         const bundle = switch (m.kernel) {

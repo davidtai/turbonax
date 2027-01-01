@@ -4,7 +4,7 @@
 // Exact 0-ULP equivalence with verbatim `src/attention/qsa.metal` (`QSA_KERNEL == 19`,
 // `tnx_qsa_prep_idx_q`, `QNORM_T = bfloat16`, `IDX_HEADS = 4`, `IDX_DIM = 128`):
 //   Fused slice `[0..512]` of `qk [1, n_q, C] bf16` (arbitrary `qk_s1`, `qk_s2`) +
-//   per-head RMSNorm(`q_norm [128] bf16`, `eps`) + optional partial RoPE(`rope_dims == 64`,
+//   per-head RMSNorm(scale `norm_add + q_norm [128] bf16` in F32, `eps`) + optional partial RoPE(`rope_dims == 64`,
 //   `rope_theta`, `offset + r` or `pos[r * pos_s0]`) + transpose to `[1, 4, n_q, 128] bf16`.
 //
 // Decomposed 3-stage KGDAG slots (zero direct buffer accesses in core):
@@ -17,6 +17,8 @@
 
 #ifndef QS_QSA_PREP_IDX_Q_CORE_QKH_HPP
 #define QS_QSA_PREP_IDX_Q_CORE_QKH_HPP
+
+#include "common/stock_rounding.qkh.hpp"
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 #include <metal_stdlib>
@@ -87,6 +89,7 @@ struct QsaRmsNormRope64Hook {
         uint rope_dims,
         float rope_theta,
         float eps,
+        float norm_add,
         uint use_offset,
         int offset,
         uint pos_s0,
@@ -98,10 +101,10 @@ struct QsaRmsNormRope64Hook {
         const device bfloat* qnorm = reinterpret_cast<const device bfloat*>(b.qs__op_q_norm);
         const float ss = metal::simd_sum(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
         const float inv_rms = metal::precise::rsqrt(ss * (1.0f / 128.0f) + eps);
-        v0 = float(bfloat((v0 * inv_rms) * float(qnorm[lane])));
-        v1 = float(bfloat((v1 * inv_rms) * float(qnorm[lane + 32u])));
-        v2 = float(bfloat((v2 * inv_rms) * float(qnorm[lane + 64u])));
-        v3 = float(bfloat((v3 * inv_rms) * float(qnorm[lane + 96u])));
+        v0 = float(QsStockRounding::norm(v0, inv_rms, qnorm[lane], norm_add));
+        v1 = float(QsStockRounding::norm(v1, inv_rms, qnorm[lane + 32u], norm_add));
+        v2 = float(QsStockRounding::norm(v2, inv_rms, qnorm[lane + 64u], norm_add));
+        v3 = float(QsStockRounding::norm(v3, inv_rms, qnorm[lane + 96u], norm_add));
 
         if (rope_dims == 64u) {
             const device int* pos_buf = reinterpret_cast<const device int*>(b.qs__op_pos);
@@ -195,7 +198,7 @@ struct QsaPrepIdxQCore {
         float v0, v1, v2, v3;
         Loader::load4(b, r, h, lane, p.qs__op_qk_s1, p.qs__op_qk_s2, v0, v1, v2, v3);
         NormRope::transform4(
-            b, r, lane, p.qs__op_rope_dims, p.qs__op_rope_theta, p.qs__op_eps,
+            b, r, lane, p.qs__op_rope_dims, p.qs__op_rope_theta, p.qs__op_eps, p.qs__op_norm_add,
             p.qs__op_use_offset, p.qs__op_offset, p.qs__op_pos_s0, v0, v1, v2, v3);
         Store::store4(b, r, h, n_q, lane, v0, v1, v2, v3);
 #else

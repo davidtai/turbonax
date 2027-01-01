@@ -6,7 +6,7 @@
 //!   1. `HcAffineQ8G64PrefillNormCore` across `{no_write, write} x {no_inj, inj}` and
 //!      `M in {1, 17, 63, 64, 65, 129}`:
 //!        - `h_next` and `xn` are 0-ULP bit-identical (`expectEqualSlices`) to GPU unfused
-//!          `hcWrite` + `rmsNorm(.mlx)` + `mul`.
+//!          `hcWrite` + `rmsNorm(.mlx)` with the stream's weight (one rounding, as in stock).
 //!        - `inj` is verified by `verifyInjExactMidpoint` against the FP64 CPU Q8-G64 sum:
 //!          the kernel's `sigtab` index must match `RNE(acc)` (`2 * sigtab[RNE(acc)]` bit-exact),
 //!          accepting an adjacent BF16 neighbour only when `acc` lies within the Higham FP32
@@ -462,6 +462,7 @@ fn runHcAffinePrefillGate(comptime run_timing: bool) !void {
                     .xn = g_xn.view,
                     .h_next = if (g_hn) |g| g.view else null,
                     .inj = if (g_inj) |g| g.view else null,
+                    .norm_add = 0.0,
                     .eps = EPS_F32,
                 });
                 enc.end();
@@ -483,16 +484,22 @@ fn runHcAffinePrefillGate(comptime run_timing: bool) !void {
                     enc_r.memoryBarrierBuffers();
                     break :blk try viewSlice(ref_h_next, &.{ mi * 4, 2048 }, .bfloat16);
                 } else try viewSlice(h_in_all, &.{ mi * 4, 2048 }, .bfloat16);
-                try qs_ops.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc_r, h_src, null, try viewSlice(sc.n4_unit, &.{ mi * 4, 2048 }, .bfloat16), EPS_F32, .mlx);
-                enc_r.memoryBarrierBuffers();
-                try qs_ops.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc_r, try viewSlice(sc.n4_unit, &.{ mi, 4, 2048 }, .bfloat16), try viewSlice(norm_w, &.{ 1, 4, 2048 }, .bfloat16), try viewSlice(sc.n4, &.{ mi, 4, 2048 }, .bfloat16), .mul);
+                // `rmsNorm` takes one weight, so each stream of each row is one call.
+                const h_all = try viewSlice(h_src, &.{ 1, 2048 }, .bfloat16);
+                const n_all = try viewSlice(sc.n4, &.{ 1, 2048 }, .bfloat16);
+                const w_all = try viewSlice(norm_w, &.{2048}, .bfloat16);
+                for (0..m * HC) |i| {
+                    const at = i * H * @sizeOf(u16);
+                    const w_at = (i % HC) * H * @sizeOf(u16);
+                    try qs_ops.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc_r, try h_all.advanceBytes(at), try w_all.advanceBytes(w_at), try n_all.advanceBytes(at), EPS_F32, .mlx);
+                }
                 enc_r.end();
                 _ = try cb_r.commitAndWait();
 
                 if (with_write) {
                     try std.testing.expectEqualSlices(u16, ref_h_next.hostSlice(u16).?[0 .. m * K], g_hn.?.backing.hostSlice(u16).?[0 .. m * K]);
                 }
-                // Exact 0-ULP check on xn vs GPU rmsNorm(.mlx) + mul.
+                // Exact 0-ULP check on xn vs GPU rmsNorm(.mlx) with its weight: one rounding.
                 const got_xn = g_xn.backing.hostSlice(u16).?[0 .. m * K];
                 const want_xn = sc.n4.hostSlice(u16).?[0 .. m * K];
                 try std.testing.expectEqualSlices(u16, want_xn, got_xn);
@@ -648,6 +655,7 @@ fn runHcAffinePrefillGate(comptime run_timing: bool) !void {
                     .xn = xn,
                     .h_next = hn,
                     .inj = io,
+                    .norm_add = 0.0,
                     .eps = EPS_F32,
                 });
                 enc.memoryBarrierBuffers();
@@ -741,6 +749,7 @@ fn runHcAffinePrefillGate(comptime run_timing: bool) !void {
                 .xn = xn,
                 .h_next = hn,
                 .inj = io,
+                .norm_add = 0.0,
                 .eps = EPS_F32,
             });
             enc_m.end();
@@ -758,13 +767,13 @@ fn runHcAffinePrefillGate(comptime run_timing: bool) !void {
         }
 
         // Mutant 5 (shader): truncating BF16 `xn` store (`as_type<bfloat>(ushort(as_type<uint>(...) >> 16))`)
-        // replacing RNE `bfloat(float(bfloat(x* * inv)) * float(w4.*))` — would pass `<= 1 ULP`, killed by exact 0-ULP `xn` check!
+        // replacing the RNE of `QsStockRounding::norm` — would pass `<= 1 ULP`, killed by exact 0-ULP `xn` check!
         {
             const lanes = [_]struct { old: []const u8, new: []const u8 }{
-                .{ .old = "bfloat(float(bfloat(x0 * inv)) * float(w4.x))", .new = "as_type<bfloat>(ushort(as_type<uint>(float(bfloat(x0 * inv)) * float(w4.x)) >> 16))" },
-                .{ .old = "bfloat(float(bfloat(x1 * inv)) * float(w4.y))", .new = "as_type<bfloat>(ushort(as_type<uint>(float(bfloat(x1 * inv)) * float(w4.y)) >> 16))" },
-                .{ .old = "bfloat(float(bfloat(x2 * inv)) * float(w4.z))", .new = "as_type<bfloat>(ushort(as_type<uint>(float(bfloat(x2 * inv)) * float(w4.z)) >> 16))" },
-                .{ .old = "bfloat(float(bfloat(x3 * inv)) * float(w4.w))", .new = "as_type<bfloat>(ushort(as_type<uint>(float(bfloat(x3 * inv)) * float(w4.w)) >> 16))" },
+                .{ .old = "::qs_hooks::QsStockRounding::norm(x0, inv, w4.x, add)", .new = "as_type<bfloat>(ushort(as_type<uint>((x0 * inv) * (add + float(w4.x))) >> 16))" },
+                .{ .old = "::qs_hooks::QsStockRounding::norm(x1, inv, w4.y, add)", .new = "as_type<bfloat>(ushort(as_type<uint>((x1 * inv) * (add + float(w4.y))) >> 16))" },
+                .{ .old = "::qs_hooks::QsStockRounding::norm(x2, inv, w4.z, add)", .new = "as_type<bfloat>(ushort(as_type<uint>((x2 * inv) * (add + float(w4.z))) >> 16))" },
+                .{ .old = "::qs_hooks::QsStockRounding::norm(x3, inv, w4.w, add)", .new = "as_type<bfloat>(ushort(as_type<uint>((x3 * inv) * (add + float(w4.w))) >> 16))" },
             };
             var cur_msl = try allocator.dupe(u8, orig_msl);
             defer allocator.free(cur_msl);
@@ -794,6 +803,7 @@ fn runHcAffinePrefillGate(comptime run_timing: bool) !void {
                 .xn = xn,
                 .h_next = hn,
                 .inj = io,
+                .norm_add = 0.0,
                 .eps = EPS_F32,
             });
             enc_m.end();
@@ -847,6 +857,7 @@ fn runHcAffinePrefillGate(comptime run_timing: bool) !void {
                 .xn = xn,
                 .h_next = hn,
                 .inj = io,
+                .norm_add = 0.0,
                 .eps = EPS_F32,
             });
             enc_m.end();
@@ -894,6 +905,7 @@ fn runHcAffinePrefillGate(comptime run_timing: bool) !void {
                 .xn = xn,
                 .h_next = hn,
                 .inj = io,
+                .norm_add = 0.0,
                 .eps = EPS_F32,
             });
             enc_m.end();
@@ -971,7 +983,7 @@ fn runHcAffinePrefillGate(comptime run_timing: bool) !void {
             fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
                 _ = try hc.encodeHcAffineQ8G64PrefillNorm(self.ctx.dev, &self.ctx.pipelines, enc, .{
                     .h_in = self.hi, .norm_w = self.nw, .inject_w = self.iw, .inject_s = self.is_, .inject_b = self.ib,
-                    .sigtab = self.sigtab, .prev_out = self.po, .prev_inj = self.pi, .xn = self.xn, .h_next = self.hn, .inj = self.io, .eps = EPS_F32,
+                    .sigtab = self.sigtab, .prev_out = self.po, .prev_inj = self.pi, .xn = self.xn, .h_next = self.hn, .inj = self.io, .norm_add = 0.0, .eps = EPS_F32,
                 });
                 enc.memoryBarrierBuffers();
                 _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&self.ctx.dev, &self.ctx.pipelines, enc, self.fmt, self.xn_flat, self.dw, self.ds, self.db, self.dn, self.sc.splitk);

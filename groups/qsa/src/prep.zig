@@ -89,6 +89,8 @@ pub const PrepIdxQSpec = struct {
     qk: qs.Tensor,
     /// `[128]` BF16, row-contiguous.
     q_norm: qs.Tensor,
+    /// The norm scale is `norm_add + q_norm` in F32: 1 for a weight as stored (stock's rounding), 0 for one that holds `1 + w`.
+    norm_add: f32 = 0.0,
     /// `[n_q]` I32 (or `[1]` dummy when `use_offset == true`).
     pos: qs.Tensor,
     /// `[1, 4, n_q, 128]` BF16, row-contiguous, non-aliasing.
@@ -104,7 +106,13 @@ pub const PrepIdxQArg = enum(u8) { qk, q_norm, pos, out };
 pub const PrepIdxQOpts = struct {
     rope_dims: u32,
     use_offset: bool,
+    norm_add: f32 = 0.0,
 };
+
+/// The two conventions of an index norm weight: as stored (1), or already `1 + w` (0).
+pub fn normAddOk(norm_add: f32) bool {
+    return norm_add == 0.0 or norm_add == 1.0;
+}
 pub const PrepIdxQDims = struct {
     n_q: u32,
     qk_s1: u32,
@@ -117,7 +125,7 @@ fn validatePrepIdxQDims(
     opts: PrepIdxQOpts,
 ) op_contract.Error!op_contract.Need(PrepIdxQArg, PrepIdxQDims) {
     // Narrowed to the served Qwen4 L234 domain verified by `tests/qsa_served_gate.zig`.
-    if (opts.rope_dims != 64 or !opts.use_offset) return error.InvalidShape;
+    if (opts.rope_dims != 64 or !opts.use_offset or !normAddOk(opts.norm_add)) return error.InvalidShape;
     const qkf = facts.get(.qk) orelse return error.InvalidShape;
     const qnf = facts.get(.q_norm) orelse return error.InvalidShape;
     const pf = facts.get(.pos) orelse return error.InvalidShape;
@@ -240,6 +248,7 @@ fn encodePrepIdxQImpl(
     const v = try op_contract.validate(&PREP_IDX_Q_CONTRACT, .metal, &facts, .{
         .rope_dims = spec.rope_dims,
         .use_offset = spec.use_offset,
+        .norm_add = spec.norm_add,
     });
 
     const root = graphs.graph_qsa_prep_idx_q_bf16.single;
@@ -253,6 +262,7 @@ fn encodePrepIdxQImpl(
         .qk_s1 = v.dims.qk_s1,
         .qk_s2 = v.dims.qk_s2,
         .pos_s0 = v.dims.pos_s0,
+        .norm_add = spec.norm_add,
     };
     const grid = [3]u32{ v.dims.n_q, 1, 1 };
     const tg = [3]u32{ 128, 1, 1 };

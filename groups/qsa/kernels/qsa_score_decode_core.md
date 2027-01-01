@@ -34,7 +34,7 @@ Base path (`tnx_qsa_score_decode`):
 
 Extra path (`tnx_qsa_score_decode_extra`): the same `q` and `pool` (`nb_hist` complete blocks), plus `tail` bf16 `[tail_rows, 128]`, `kraw` bf16 `[kraw_rows, 128]`, `knorm` bf16 `[128]`, `gids` i32 `[n_extra * n_q * 4]` (4 gather indices per query and block into `[tail; kraw]`), `vflags` i32 `[n_extra * n_q]`, and `out` f32 `[n_q, nb_hist + n_extra]`.
 
-`ScoreDecodeParams` (`groups/qsa/src/graphs.zig:2355`) has `n_q`, `nb_hist`. `ScoreDecodeExtraParams` (`:2360`) adds `n_extra`, `ratio`, `n_htail`, `rope_dims`, `abs_blk0`, `rope_theta_bits`, `eps_bits`.
+`ScoreDecodeParams` (`groups/qsa/src/graphs.zig:2355`) has `n_q`, `nb_hist`. `ScoreDecodeExtraParams` (`:2360`) adds `n_extra`, `ratio`, `n_htail`, `rope_dims`, `abs_blk0`, `rope_theta_bits`, `eps_bits`, `norm_add` (the norm scale is `norm_add + knorm` in F32).
 
 ## Parts that can be swapped
 
@@ -89,7 +89,7 @@ The `gids` and `vflags` entries of a request start at row `row0`. Inside, new bl
 - `qsa/verify_score_decode: base and extra domains, boundaries, and PSO guards` in `groups/qsa/src/verify_score_decode.zig`.
 - `qsa-1m: verify_score_decode base & extra at nb_hist=65537 and 262144 (1M)` in `tests/qsa_1m_context_gate.zig`.
 - `verifyScoreDecode` and the mutants `score_decode_relu_sign` and `score_decode_extra_relu_sign` in `tests/gpu_pr14_mtp_verify_gate.zig`, run from `gpu-pr14-mtp-verify-parity: 8 MTP verify kernels 0-ULP + oracles + 8 GPU mutants` and `gpu-pr14-mtp-verify-abba: ...` in the same file.
-- Many requests: `gpu-qsa-requests-score-parity` in `tests/gpu_qsa_requests_score_parity.zig` compares scores and block ids with single requests, and has seven broken score kernels.
+- Many requests: `gpu-qsa-requests-score-parity` in `tests/gpu_qsa_requests_score_parity.zig` compares scores and block ids with single requests, and has eight broken score kernels.
 - Zero-overhead proof: none found.
 
 ## Limits

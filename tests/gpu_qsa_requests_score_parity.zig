@@ -44,6 +44,7 @@ const Shape = struct {
     uneven: bool = false,
     /// The group takes the split select.
     split: bool = false,
+    norm_add: f32 = 0.0,
 };
 
 /// One request on the served kernels: its own slices, scores and block ids.
@@ -53,6 +54,7 @@ const Solo = struct {
     tail: qs.Tensor,
     kraw: qs.Tensor,
     knorm: qs.Tensor,
+    norm_add: f32,
     /// Null when the rows complete no block.
     tables: ?struct { gids: qs.Tensor, vflags: qs.Tensor, extra: u32 },
     scores: qs.Tensor,
@@ -79,6 +81,7 @@ const Solo = struct {
             .abs_blk0 = @intCast(self.pos / 4 * 4),
             .rope_theta = THETA,
             .eps = EPS,
+            .norm_add = self.norm_add,
         });
     }
 
@@ -212,6 +215,7 @@ const ScoreCase = struct {
                 .ids = try arena.allocTensor(&.{ m, TOPK }, .int32),
                 .local_ids = if (requests_mod.selectRequestsSplit(requests, extra_blocks)) try arena.allocTensor(&.{ m, requests_mod.SELECT_LOCAL_IDS }, .int32) else null,
                 .eps = EPS,
+                .norm_add = s.norm_add,
                 .rope_theta = THETA,
             },
             .want_scores = try arena.allocTensor(&.{ n, @intCast(s.max_rows), @intCast(nb_max) }, .float32),
@@ -251,6 +255,7 @@ const ScoreCase = struct {
                 .tail = try view(spec.raw_tail, r.place * TAIL_CAP * IDX, &.{ TAIL_CAP, IDX }),
                 .kraw = try view(spec.k_raw, r.row0 * IDX, &.{ rows, IDX }),
                 .knorm = spec.norm_w,
+                .norm_add = s.norm_add,
                 .tables = if (extra == 0) null else .{
                     .gids = try view(spec.gids, r.row0 * MAX_EXTRA * 4, &.{@intCast(entries * 4)}),
                     .vflags = try view(spec.vflags, r.row0 * MAX_EXTRA, &.{@intCast(entries)}),
@@ -373,7 +378,9 @@ test "gpu-qsa-requests-score-parity: score and select of many requests equal sin
         for (0..2) |round| {
             if (round > 0 and s.pool_cap > 65_536) break;
             try arena.reset();
-            var case = try ScoreCase.init(gpa, &ctx, &arena, s, 0x5C0 + i * 16 + round);
+            var shape = s;
+            shape.norm_add = if (round == 1) 1.0 else 0.0;
+            var case = try ScoreCase.init(gpa, &ctx, &arena, shape, 0x5C0 + i * 16 + round);
             defer case.deinit(gpa);
             try std.testing.expectEqual(s.split, case.spec.local_ids != null);
             const diff = try case.run(&ctx, psos);
@@ -395,7 +402,7 @@ test "gpu-qsa-requests-score-parity: broken score and select kernels are caught"
 
     var arena = try ctx.createArena(256 * 1024 * 1024);
     defer arena.deinit();
-    var case = try ScoreCase.init(gpa, &ctx, &arena, .{ .label = "mutants", .n_requests = 24, .places = 30 }, 0xBAD);
+    var case = try ScoreCase.init(gpa, &ctx, &arena, .{ .label = "mutants", .n_requests = 24, .places = 30, .norm_add = 1.0 }, 0xBAD);
     defer case.deinit(gpa);
     try std.testing.expectEqual(SAME, try case.run(&ctx, good));
     var long = try ScoreCase.init(gpa, &ctx, &arena, .{ .label = "mutants of the split", .n_requests = 4, .places = 5, .nb_min = 65_536, .pool_cap = 70_000, .max_rows = 4, .uneven = true }, 0xBAD);
@@ -412,6 +419,7 @@ test "gpu-qsa-requests-score-parity: broken score and select kernels are caught"
         .{ .kernel = .score, .name = "raw keys of the first request", .needle = "kraw_buf += size_t(req.row0) * 128ul;", .replacement = "" },
         .{ .kernel = .score, .name = "new blocks of the first request", .needle = "table_row0 = req.row0 * p.qs__op_max_extra;", .replacement = "" },
         .{ .kernel = .score, .name = "tail length ignored", .needle = "n_htail = int(req.pos % uint(RATIO));", .replacement = "n_htail = 0;" },
+        .{ .kernel = .score, .name = "the weight is taken as 1 + w", .needle = "const float norm_add = p.qs__op_norm_add;", .replacement = "const float norm_add = 0.0f;" },
         .{ .kernel = .score, .name = "new blocks at position 0", .needle = "abs_blk0 = int(nb_hist) * RATIO;", .replacement = "abs_blk0 = 0;" },
         .{ .kernel = .select, .name = "scores of the wrong request", .needle = "Loader::row_ptr(b, line * p.qs__op_w_max + row", .replacement = "Loader::row_ptr(b, req.row0 + row" },
         .{ .kernel = .select, .name = "ids of the wrong row", .needle = "Store::row_ptr(b, req.row0 + row, KTOP)", .replacement = "Store::row_ptr(b, line + row, KTOP)" },

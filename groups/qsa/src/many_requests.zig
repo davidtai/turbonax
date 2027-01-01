@@ -73,6 +73,8 @@ pub const CommitRequestsSpec = struct {
     /// `[places, >= 4, 128]` bf16.
     raw_tail: Tensor,
     eps: f32,
+    /// The norm scale is `norm_add + norm_w` in F32 (see `prep.PrepIdxQSpec.norm_add`).
+    norm_add: f32 = 0.0,
     rope_theta: f32,
 };
 
@@ -89,7 +91,7 @@ pub const CommitRequestsArg = enum(u8) {
     idx_pool,
     raw_tail,
 };
-pub const CommitRequestsMeta = struct { requests: []const Request, eps: f32, rope_theta: f32 };
+pub const CommitRequestsMeta = struct { requests: []const Request, eps: f32, norm_add: f32 = 0.0, rope_theta: f32 };
 pub const CommitRequestsDims = struct {
     n_requests: u32,
     m_tot: u32,
@@ -137,6 +139,7 @@ fn validateCommitRequests(
 ) op_contract.Error!op_contract.Need(CommitRequestsArg, CommitRequestsDims) {
     if (!std.math.isFinite(meta.eps) or meta.eps < 0.0) return error.InvalidShape;
     if (!std.math.isFinite(meta.rope_theta) or meta.rope_theta <= 0.0) return error.InvalidShape;
+    if (!prep.normAddOk(meta.norm_add)) return error.InvalidShape;
 
     const table = try dimsOf(facts, .table, 2);
     const acc_lens = try dimsOf(facts, .acc_lens, 1);
@@ -255,6 +258,7 @@ pub fn encodeCommitRequestsWithPsos(
     const v = try op_contract.validate(&COMMIT_REQUESTS_CONTRACT, .metal, &facts, .{
         .requests = spec.requests,
         .eps = spec.eps,
+        .norm_add = spec.norm_add,
         .rope_theta = spec.rope_theta,
     });
     const d = v.dims;
@@ -287,6 +291,7 @@ pub fn encodeCommitRequestsWithPsos(
         .pool_cap = d.pool_cap,
         .eps_bits = @bitCast(spec.eps),
         .log2_base_bits = @bitCast(std.math.log2(spec.rope_theta)),
+        .norm_add = spec.norm_add,
     };
     try enc.setValue(ug.PoolKPrepWithTailRequestsParams, &pool_params, comptime prep.paramsSlot(POOL_K_TAIL_ROOT));
     try enc.launchThreadgroups(v.ticket(), .{ @max(d.max_blocks, 1), d.n_requests, 1 }, tg);
@@ -420,6 +425,8 @@ pub const ScoreSelectRequestsSpec = struct {
     local_ids: ?Tensor = null,
     rope_dims: u32 = 64,
     eps: f32,
+    /// The norm scale is `norm_add + norm_w` in F32 (see `prep.PrepIdxQSpec.norm_add`).
+    norm_add: f32 = 0.0,
     rope_theta: f32,
 };
 
@@ -442,6 +449,7 @@ pub const ScoreSelectRequestsMeta = struct {
     extra_blocks: []const u32,
     rope_dims: u32,
     eps: f32,
+    norm_add: f32 = 0.0,
     rope_theta: f32,
 };
 pub const ScoreSelectRequestsDims = struct {
@@ -464,6 +472,7 @@ fn validateScoreSelectRequests(
     if (meta.rope_dims != 0 and meta.rope_dims != 64) return error.InvalidShape;
     if (!std.math.isFinite(meta.eps) or meta.eps < 0.0) return error.InvalidShape;
     if (!std.math.isFinite(meta.rope_theta) or meta.rope_theta <= 0.0) return error.InvalidShape;
+    if (!prep.normAddOk(meta.norm_add)) return error.InvalidShape;
     if (meta.extra_blocks.len != meta.requests.len) return error.InvalidShape;
 
     const table = try dimsOf(facts, .table, 2);
@@ -616,6 +625,7 @@ fn validatedScoreSelect(spec: ScoreSelectRequestsSpec) DispatchError!op_contract
         .extra_blocks = spec.extra_blocks,
         .rope_dims = spec.rope_dims,
         .eps = spec.eps,
+        .norm_add = spec.norm_add,
         .rope_theta = spec.rope_theta,
     });
 }
@@ -655,6 +665,7 @@ pub fn encodeScoreRequestsWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: Scor
         .rope_dims = spec.rope_dims,
         .rope_theta_bits = @bitCast(spec.rope_theta),
         .eps_bits = @bitCast(spec.eps),
+        .norm_add = spec.norm_add,
     };
     try enc.setValue(graphs.ScoreDecodeRequestsParams, &p, comptime prep.paramsSlot(SCORE_ROOT));
     try enc.launchThreadgroups(v.ticket(), .{ d.max_score_tgs, d.n_requests, 1 }, .{ SCORE_TG, 1, 1 });
@@ -1004,6 +1015,17 @@ test "qsa/many_requests: score and select refuse requests and tensors that do no
     const d = try Case.check(Case.facts(), &ok, &.{ 0, 2 });
     try std.testing.expectEqual(@as(u32, 8), d.max_rows);
     try std.testing.expectEqual(@as(u32, 44 + 2), d.max_score_tgs);
+    const base = Case.facts();
+    for ([_]f32{ 0.5, -1.0, std.math.nan(f32) }) |bad_add| {
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&SCORE_SELECT_REQUESTS_CONTRACT, .metal, &base, .{
+            .requests = &ok,
+            .extra_blocks = &.{ 0, 2 },
+            .rope_dims = 64,
+            .eps = 1e-6,
+            .norm_add = bad_add,
+            .rope_theta = 10_000_000.0,
+        }));
+    }
 
     const Bad = struct { rows: u32 = 1, pos: u32, extra: u32 = 0 };
     for ([_]Bad{
@@ -1089,6 +1111,15 @@ test "qsa/many_requests: commit refuses pools and step tensors that do not fit" 
     const d = try Case.check(Case.facts(), &ok);
     try std.testing.expectEqual(@as(u32, 8), d.max_rows);
     try std.testing.expectEqual(@as(u32, 2), d.max_blocks);
+    const base = Case.facts();
+    for ([_]f32{ 0.5, -1.0, std.math.nan(f32) }) |bad_add| {
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&COMMIT_REQUESTS_CONTRACT, .metal, &base, .{
+            .requests = &ok,
+            .eps = 1e-6,
+            .norm_add = bad_add,
+            .rope_theta = 10_000_000.0,
+        }));
+    }
     // Tail 3 and 8 rows finish two blocks, as tail 0 does.
     const tail3 = try Case.check(Case.facts(), &.{.{ .place = 0, .row0 = 0, .rows = 8, .pos = 3 }});
     try std.testing.expectEqual(@as(u32, 2), tail3.max_blocks);

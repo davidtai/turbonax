@@ -37,7 +37,7 @@ flowchart LR
 | 1 | `k_raw` | `bfloat [k_commit, 128]` | RO | Newly committed raw indexer keys |
 | 2 | `norm_w` | `bfloat [128]` | RO | Indexer K RMSNorm weight |
 | 3 | `k_pool` | `bfloat [>= nb_cached + n_blocks, 128]` | RW | Pooled, normalized, RoPE-rotated indexer K cache |
-| 4 | `params` | `PoolKPrepWithTailParams` (`32 B`) | RO | `{ t_len, k_commit, n_blocks, rem, nb_cached, pos_base, eps_bits, log2_base_bits }` |
+| 4 | `params` | `PoolKPrepWithTailParams` (`36 B`) | RO | `{ t_len, k_commit, n_blocks, rem, nb_cached, pos_base, eps_bits, log2_base_bits, norm_add }` |
 
 ### Function Constants
 
@@ -66,10 +66,10 @@ flowchart LR
 | 4 | `acc_lens` | `int [>= requests]` | RO | Accepted rows of each request |
 | 5 | `path` | `int [m_tot]` | RO | Accepted rows in order |
 | 6 | `k_pool` | `bfloat [places, pool_cap, 128]` | RW | Pooled indexer keys of all places |
-| 7 | `params` | `PoolKPrepWithTailRequestsParams` | RO | `{ tail_cap, pool_cap, eps_bits, log2_base_bits }` |
+| 7 | `params` | `PoolKPrepWithTailRequestsParams` | RO | `{ tail_cap, pool_cap, eps_bits, log2_base_bits, norm_add }` |
 
 ## Verification
 
 - Host contract validation (`n_blocks = 2, rem = 0`) and `t_len >= ratio` refusal tests in `groups/qsa/src/qsa_unified.zig`.
 - Bit-exact GPU parity (including `n_blocks == 0` and tail rollover) against a host 4-row mean followed by GPU `qs_fus__ops_rms_norm_bf16` and `qs_fus__ops_rope_mlx_bf16` in `gpu-qsa-unified-parity`.
-- Many requests: whole pools against one `encodePoolKPrepWithTail` per request, for 1 to 256 requests, plus five broken kernels, in `gpu-qsa-requests-parity`.
+- Many requests: whole pools against one `encodePoolKPrepWithTail` per request, for 1 to 256 requests, plus six broken kernels, in `gpu-qsa-requests-parity`.

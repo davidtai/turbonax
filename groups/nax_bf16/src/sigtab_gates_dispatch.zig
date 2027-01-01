@@ -46,12 +46,14 @@ fn paramsSlot(comptime root: fusion.tree.Root) u32 {
     return comptime fusion.params.deriveRootAbiLayout(root, .metal).params_buffer_index;
 }
 
+/// Rounds to nearest, ties to even. A subnormal result is zero, as on the GPU.
 fn bf16FromF32Rne(x: f32) u16 {
     const u: u32 = @bitCast(x);
     if ((u & 0x7FFF_FFFF) > 0x7F80_0000) return 0x7FC0;
     const lsb: u32 = (u >> 16) & 1;
     const rounded: u32 = u +% 0x7FFF +% lsb;
-    return @intCast(rounded >> 16);
+    const bits: u16 = @intCast(rounded >> 16);
+    return if (bits & 0x7F80 == 0) bits & 0x8000 else bits;
 }
 
 fn f32FromBf16(bits: u16) f32 {
@@ -90,6 +92,19 @@ pub fn f16SigmoidBits(bits: u16) u16 {
 pub fn buildSigtabHostBf16(out: *[SIGTAB_LEN]u16) void {
     for (0..SIGTAB_LEN) |raw| {
         out[raw] = bf16SigmoidBits(@intCast(raw));
+    }
+}
+
+/// `bf16(1 / (1 + exp(-x)))` in F32 with one rounding: the sigmoid in the fused hyper-connection kernels of Qwen4's
+/// stock model (oMLX `qwen4_exp/hc_fused.py`). `bf16SigmoidBits` is MLX's own op, with a rounding after each step.
+pub fn bf16SigmoidOnceBits(bits: u16) u16 {
+    return bf16FromF32Rne(1.0 / (1.0 + @exp(-f32FromBf16(bits))));
+}
+
+/// Builds the 65,536-entry table of `bf16SigmoidOnceBits`.
+pub fn buildSigtabOnceHostBf16(out: *[SIGTAB_LEN]u16) void {
+    for (0..SIGTAB_LEN) |raw| {
+        out[raw] = bf16SigmoidOnceBits(@intCast(raw));
     }
 }
 
@@ -478,6 +493,15 @@ test "sigtab host builder exhaustive 65,536-pattern MLX Sigmoid<bfloat> & Sigmoi
 
     // Exhaustive 65,536-pattern verification against exact step-by-step MLX Sigmoid<bfloat>,
     // AND red-first proof that naive FP32 `bf16(1 / (1 + exp(-x)))` differs on 1,089 non-NaN patterns!
+    const once = try std.testing.allocator.create([SIGTAB_LEN]u16);
+    defer std.testing.allocator.destroy(once);
+    buildSigtabOnceHostBf16(once);
+    try std.testing.expectEqual(@as(u16, 0x3F01), once[0x3C01]);
+    // -87.0 is the last input with a normal result; -87.5, -88.0 and -88.5 are zero in MLX 0.33.0 on the GPU.
+    for ([_]*const [SIGTAB_LEN]u16{ tab, once }) |t| {
+        try std.testing.expect(t[0xC2AE] >= 0x0080);
+        try std.testing.expectEqualSlices(u16, &.{ 0, 0, 0 }, t[0xC2AF..0xC2B2]);
+    }
     var f32_diff_count: usize = 0;
     for (0..SIGTAB_LEN) |raw| {
         const bits: u16 = @intCast(raw);
@@ -490,8 +514,7 @@ test "sigtab host builder exhaustive 65,536-pattern MLX Sigmoid<bfloat> & Sigmoi
         };
         try std.testing.expectEqual(expected, tab[raw]);
         if (!std.math.isNan(x)) {
-            const naive_f32 = bf16FromF32Rne(1.0 / (1.0 + @exp(-x)));
-            if (naive_f32 != tab[raw]) f32_diff_count += 1;
+            if (once[raw] != tab[raw]) f32_diff_count += 1;
         }
     }
     try std.testing.expectEqual(@as(usize, 1089), f32_diff_count);
