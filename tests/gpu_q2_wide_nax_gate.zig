@@ -144,7 +144,7 @@ test "gpu-q2-wide-nax: exact parity vs SmallM and CPU ref, Pass-1->Pass-2 rerank
                 const wq_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(k_dim / 4) }, .uint8);
                 const ws_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(ng64) }, .float16);
                 const wb_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(ng64) }, .float16);
-                const mask = try arena.allocTensor(&.{ @intCast(vocab) }, .uint8);
+                const mask = try arena.allocTensor(&.{@intCast(vocab)}, .uint8);
                 fillF16Deterministic(x_rot.hostSlice(u16).?, 0x4650_0001 + vocab, 0.5);
                 fillU8Deterministic(wq_q2.hostSlice(u8).?, 0x4650_0002 + vocab);
                 fillPositiveF16(ws_q2.hostSlice(u16).?, 0x4650_0003 + vocab, 0.02, 0.15);
@@ -206,7 +206,7 @@ test "gpu-q2-wide-nax: exact parity vs SmallM and CPU ref, Pass-1->Pass-2 rerank
             const wq_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(k_dim / 4) }, .uint8);
             const ws_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(ng64) }, .float16);
             const wb_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(ng64) }, .float16);
-            const mask = try arena.allocTensor(&.{ @intCast(vocab) }, .uint8);
+            const mask = try arena.allocTensor(&.{@intCast(vocab)}, .uint8);
             fillF16Deterministic(x_rot.hostSlice(u16).?, 0x4651_0000 + m_rows, 0.4);
             fillI8Deterministic(wq_h8.hostSlice(i8).?, 0x4651_1000 + m_rows);
             fillF32PosDeterministic(ws_h8.hostSlice(f32).?, 0x4651_2000 + m_rows, 0.01, 0.05);
@@ -423,7 +423,7 @@ test "gpu-q2-wide-nax: NaN/+Inf/-Inf/f16-ovf propagation & per-row isolation on 
             const wq_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(k_dim / 4) }, .uint8);
             const ws_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(ng64) }, .float16);
             const wb_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(ng64) }, .float16);
-            const mask = try arena.allocTensor(&.{ @intCast(vocab) }, .uint8);
+            const mask = try arena.allocTensor(&.{@intCast(vocab)}, .uint8);
             fillF16Deterministic(x_rot.hostSlice(u16).?, 0x4652_0001 + c.m_rows, 0.5);
             forceGroup0PositiveF16(x_rot.hostSlice(u16).?, c.m_rows, k_dim, 0x4652_1001 + c.m_rows);
             fillU8Deterministic(wq_q2.hostSlice(u8).?, 0x4652_0002 + c.m_rows);
@@ -579,12 +579,12 @@ fn viewAt(t: qs.Tensor, byte_delta: usize, shape: []const i32, dtype: qs.DType) 
 }
 
 // =============================================================================
-// Standard `-Dmicrobench` PairedGate (4 cases: M = 16, 24, 32, 64; V = 248320, K = 2048)
+// Standard `-Dmicrobench` PairedGate (lse0: M=13, 16, 24, 32, 64; lse1: M=9, 16, 32, 64; V=248320, K=2048)
 // Runs ONLY on M5 Ultra under `paired.py` (6 processes per case, built with `-Dprecompile-metal=false`):
 //   zig build gpu-q2-wide-nax-compile -Dprecompile-metal=false -Dmicrobench=<dir>
 //   TNX_PAIRED_CASE=<label> /usr/bin/python3 -I <dir>/paired.py --suites 1 --logs <new-dir> -- zig-out/bin/turbonax-q2-wide-nax-paired
 // =============================================================================
-test "gpu-q2-wide-nax-paired: 4-case PairedGate (M=16, 24, 32, 64 vs chunked SmallM)" {
+test "gpu-q2-wide-nax-paired: PairedGate (lse0 M=13..64 and lse1 M=9..64 vs chunked SmallM)" {
     if (comptime !harness.has_microbench) return error.MicrobenchRequired;
     try harness.initSpeedGate();
     var speed_done = false;
@@ -596,12 +596,17 @@ test "gpu-q2-wide-nax-paired: 4-case PairedGate (M=16, 24, 32, 64 vs chunked Sma
     var arena = try ctx.createArena(512 * 1024 * 1024);
     defer arena.deinit();
 
-    const Case = struct { label: []const u8, m: u32 };
+    const Case = struct { label: []const u8, m: u32, need_lse: bool };
     const cases = [_]Case{
-        .{ .label = "q2_wide_nax_lse0_m16_v248320_k2048", .m = 16 },
-        .{ .label = "q2_wide_nax_lse0_m24_v248320_k2048", .m = 24 },
-        .{ .label = "q2_wide_nax_lse0_m32_v248320_k2048", .m = 32 },
-        .{ .label = "q2_wide_nax_lse0_m64_v248320_k2048", .m = 64 },
+        .{ .label = "q2_wide_nax_lse0_m13_v248320_k2048", .m = 13, .need_lse = false },
+        .{ .label = "q2_wide_nax_lse0_m16_v248320_k2048", .m = 16, .need_lse = false },
+        .{ .label = "q2_wide_nax_lse0_m24_v248320_k2048", .m = 24, .need_lse = false },
+        .{ .label = "q2_wide_nax_lse0_m32_v248320_k2048", .m = 32, .need_lse = false },
+        .{ .label = "q2_wide_nax_lse0_m64_v248320_k2048", .m = 64, .need_lse = false },
+        .{ .label = "q2_wide_nax_lse1_m9_v248320_k2048", .m = 9, .need_lse = true },
+        .{ .label = "q2_wide_nax_lse1_m16_v248320_k2048", .m = 16, .need_lse = true },
+        .{ .label = "q2_wide_nax_lse1_m32_v248320_k2048", .m = 32, .need_lse = true },
+        .{ .label = "q2_wide_nax_lse1_m64_v248320_k2048", .m = 64, .need_lse = true },
     };
     const tc = try harness.pairedCase(Case, &cases);
 
@@ -610,17 +615,20 @@ test "gpu-q2-wide-nax-paired: 4-case PairedGate (M=16, 24, 32, 64 vs chunked Sma
     const ng64: u32 = k_dim / 64;
     const num_tgs_128 = comptime q2.numTgsForWideNax(vocab); // 1940
     const num_tgs_64 = comptime q2.numTgsForNaxSmallM(vocab); // 3880
-    const chunk_max: u32 = 12; // max served rows per `Q2G64NaxSmallMCore` lse0 launch
 
     const x_rot = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(k_dim) }, .float16);
     const wq_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(k_dim / 4) }, .uint8);
     const ws_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(ng64) }, .float16);
     const wb_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(ng64) }, .float16);
-    const mask = try arena.allocTensor(&.{ @intCast(vocab) }, .uint8);
+    const mask = try arena.allocTensor(&.{@intCast(vocab)}, .uint8);
     const ov_64 = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(num_tgs_64), 4 }, .float32);
     const oi_64 = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(num_tgs_64), 4 }, .int32);
     const ov_128 = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(num_tgs_128), 4 }, .float32);
     const oi_128 = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(num_tgs_128), 4 }, .int32);
+    const omax_64 = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(num_tgs_64) }, .float32);
+    const osum_64 = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(num_tgs_64) }, .float32);
+    const omax_128 = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(num_tgs_128) }, .float32);
+    const osum_128 = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(num_tgs_128) }, .float32);
 
     fillF16Deterministic(x_rot.hostSlice(u16).?, 0xB465_0001, 0.3);
     fillU8Deterministic(wq_q2.hostSlice(u8).?, 0xB465_0002);
@@ -628,14 +636,20 @@ test "gpu-q2-wide-nax-paired: 4-case PairedGate (M=16, 24, 32, 64 vs chunked Sma
     fillF16Deterministic(wb_q2.hostSlice(u16).?, 0xB465_0004, 0.1);
     @memset(mask.hostSlice(u8).?, 0);
 
-    const sm_bundle = comptime q2.q2Pass1BundleFor(.nax_smallm, false);
-    const sm_target = comptime sm_bundle.sourceFor(.metal).?;
-    const sm_copy_msl = comptime mb.copyMsl(sm_target.src, "q2_smallm_copy");
-    const wide_bundle = comptime q2.q2Pass1BundleFor(.wide_nax, false);
+    const sm_bundle_0 = comptime q2.q2Pass1BundleFor(.nax_smallm, false);
+    const sm_target_0 = comptime sm_bundle_0.sourceFor(.metal).?;
+    const sm_copy_msl_0 = comptime mb.copyMsl(sm_target_0.src, "q2_smallm_lse0_copy");
+    const wide_bundle_0 = comptime q2.q2Pass1BundleFor(.wide_nax, false);
+
+    const sm_bundle_1 = comptime q2.q2Pass1BundleFor(.nax_smallm, true);
+    const sm_target_1 = comptime sm_bundle_1.sourceFor(.metal).?;
+    const sm_copy_msl_1 = comptime mb.copyMsl(sm_target_1.src, "q2_smallm_lse1_copy");
+    const wide_bundle_1 = comptime q2.q2Pass1BundleFor(.wide_nax, true);
 
     const Arm = struct {
         ctx: *qs.Context,
         m: u32,
+        need_lse: bool,
         pso_old: ?qs.Pipeline = null,
         pso_copy: ?qs.Pipeline = null,
         pso_new: ?qs.Pipeline = null,
@@ -648,26 +662,43 @@ test "gpu-q2-wide-nax-paired: 4-case PairedGate (M=16, 24, 32, 64 vs chunked Sma
         oi_64: qs.Tensor,
         ov_128: qs.Tensor,
         oi_128: qs.Tensor,
+        omax_64: qs.Tensor,
+        osum_64: qs.Tensor,
+        omax_128: qs.Tensor,
+        osum_128: qs.Tensor,
 
         fn makeOld(a: *@This()) anyerror!void {
-            a.pso_old = try a.ctx.pipelines.getOrCompileBundle(a.ctx.dev, sm_bundle);
+            const b = if (a.need_lse) sm_bundle_1 else sm_bundle_0;
+            a.pso_old = try a.ctx.pipelines.getOrCompileBundle(a.ctx.dev, b);
         }
 
         fn makeCopy(a: *@This()) anyerror!void {
-            a.pso_copy = try a.ctx.pipelines.getOrCompileStatic(
-                a.ctx.dev,
-                sm_target.lang,
-                sm_copy_msl,
-                sm_bundle.fn_name_z,
-                sm_bundle.math_mode,
-            );
+            if (a.need_lse) {
+                a.pso_copy = try a.ctx.pipelines.getOrCompileStatic(
+                    a.ctx.dev,
+                    sm_target_1.lang,
+                    sm_copy_msl_1,
+                    sm_bundle_1.fn_name_z,
+                    sm_bundle_1.math_mode,
+                );
+            } else {
+                a.pso_copy = try a.ctx.pipelines.getOrCompileStatic(
+                    a.ctx.dev,
+                    sm_target_0.lang,
+                    sm_copy_msl_0,
+                    sm_bundle_0.fn_name_z,
+                    sm_bundle_0.math_mode,
+                );
+            }
         }
 
         fn makeNew(a: *@This()) anyerror!void {
-            a.pso_new = try a.ctx.pipelines.getOrCompileBundle(a.ctx.dev, wide_bundle);
+            const b = if (a.need_lse) wide_bundle_1 else wide_bundle_0;
+            a.pso_new = try a.ctx.pipelines.getOrCompileBundle(a.ctx.dev, b);
         }
 
         fn runChunkedSmallM(a: *@This(), pso: qs.Pipeline, batch: usize) anyerror!void {
+            const chunk_max: u32 = if (a.need_lse) 8 else 12;
             var cb = try a.ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             for (0..batch) |b_i| {
@@ -678,10 +709,18 @@ test "gpu-q2-wide-nax-paired: 4-case PairedGate (M=16, 24, 32, 64 vs chunked Sma
                     const x_sl = try viewAt(a.x_rot, @as(usize, r0) * k_dim * 2, &.{ @intCast(rm), @intCast(k_dim) }, .float16);
                     const ov_sl = try viewAt(a.ov_64, @as(usize, r0) * num_tgs_64 * 4 * 4, &.{ @intCast(rm), @intCast(num_tgs_64), 4 }, .float32);
                     const oi_sl = try viewAt(a.oi_64, @as(usize, r0) * num_tgs_64 * 4 * 4, &.{ @intCast(rm), @intCast(num_tgs_64), 4 }, .int32);
+                    const om_sl: ?qs.Tensor = if (a.need_lse)
+                        try viewAt(a.omax_64, @as(usize, r0) * num_tgs_64 * 4, &.{ @intCast(rm), @intCast(num_tgs_64) }, .float32)
+                    else
+                        null;
+                    const os_sl: ?qs.Tensor = if (a.need_lse)
+                        try viewAt(a.osum_64, @as(usize, r0) * num_tgs_64 * 4, &.{ @intCast(rm), @intCast(num_tgs_64) }, .float32)
+                    else
+                        null;
                     try q2.encodeQ2NaxSmallMWithPso(
                         &enc,
                         pso,
-                        .{ .m_rows = rm, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .has_mask = false, .need_lse = false },
+                        .{ .m_rows = rm, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .has_mask = false, .need_lse = a.need_lse },
                         x_sl,
                         a.wq_q2,
                         a.ws_q2,
@@ -689,8 +728,8 @@ test "gpu-q2-wide-nax-paired: 4-case PairedGate (M=16, 24, 32, 64 vs chunked Sma
                         a.mask,
                         ov_sl,
                         oi_sl,
-                        null,
-                        null,
+                        om_sl,
+                        os_sl,
                     );
                     r0 += rm;
                 }
@@ -715,7 +754,7 @@ test "gpu-q2-wide-nax-paired: 4-case PairedGate (M=16, 24, 32, 64 vs chunked Sma
                 try q2.encodeQ2WideNaxWithPso(
                     &enc,
                     a.pso_new.?,
-                    .{ .m_rows = a.m, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .has_mask = false, .need_lse = false },
+                    .{ .m_rows = a.m, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .has_mask = false, .need_lse = a.need_lse },
                     a.x_rot,
                     a.wq_q2,
                     a.ws_q2,
@@ -723,8 +762,8 @@ test "gpu-q2-wide-nax-paired: 4-case PairedGate (M=16, 24, 32, 64 vs chunked Sma
                     a.mask,
                     a.ov_128,
                     a.oi_128,
-                    null,
-                    null,
+                    if (a.need_lse) a.omax_128 else null,
+                    if (a.need_lse) a.osum_128 else null,
                 );
             }
             enc.end();
@@ -735,6 +774,7 @@ test "gpu-q2-wide-nax-paired: 4-case PairedGate (M=16, 24, 32, 64 vs chunked Sma
     var arm: Arm = .{
         .ctx = &ctx,
         .m = tc.m,
+        .need_lse = tc.need_lse,
         .x_rot = x_rot,
         .wq_q2 = wq_q2,
         .ws_q2 = ws_q2,
@@ -744,6 +784,10 @@ test "gpu-q2-wide-nax-paired: 4-case PairedGate (M=16, 24, 32, 64 vs chunked Sma
         .oi_64 = oi_64,
         .ov_128 = ov_128,
         .oi_128 = oi_128,
+        .omax_64 = omax_64,
+        .osum_64 = osum_64,
+        .omax_128 = omax_128,
+        .osum_128 = osum_128,
     };
 
     const cfg: mb.GateConfig = .{ .rounds = 11, .min_cb_ns = 2_000_000.0, .max_noise_retries = 0 };

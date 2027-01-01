@@ -45,10 +45,21 @@ Single-owner selection lives in `groups/nax_int8/src/q2_lm_head.zig`: `selectQ2P
 - Decode matches `Q2G64NaxSmallMCore` bit-for-bit (`half4` mask `0x6400` minus `1024.0h`, `fma(h, qs, qb)` in FP16), NAX `matmul2d` `half -> float` accumulation across `K/64` chunks, BF16 score rounding (`float(bfloat(acc))`), lowest index on ties.
 - Non-finite propagation uses IEEE-754 bit-level `Q2FiniteBits::is_finite`, `qs_simd_max_nan_f32`, and `qs_simd_min_u32_fast` (zero non-finite-unsafe intrinsics under fast-math).
 
+## Provenance & Changes From Source
+
+Ported from `davidtai/turbonax` commit `25b193e5`, `src/w8a8/hint8_decode.metal` (`Q2_WIDE_NAX` and `Q2_WIDE_NAX_M128_BN64`). Every compute, SMEM tile layout (`18,432 B` / `9,216 B`), threadgroup geometry `(128, 1, 1)`, 2-bit unpack, NAX `matmul2d`, and top-4/LSE reduction loop is preserved verbatim, with only these mechanical/safety adaptations for KGDAG + `mlx_safe` non-finite compliance:
+
+1. **KGDAG binding & params**: buffer pointers come from `Binding` and scalar dimensions (`m_rows`, `k_dim`, `vocab`, `num_tgs`, `has_mask`) from `Q2NaxSmallMParams` instead of standalone Metal buffer/constant arguments; `kNeedLse` is carried by the marker loader (`Impl::kNeedLse`).
+2. **Non-finite safety under Metal fast-math (`nonfinite-lint`)**:
+   - Replaced raw `isfinite(v)` / `isnan(v)` with IEEE-754 bit-level `Q2FiniteBits::is_finite(v)` and `Q2FiniteBits::is_nan(v)` so fast-math cannot fold away NaN/Inf detection.
+   - Replaced raw `simd_max` on `float` scores with `qs_simd_max_nan_f32` (NaN-propagating simd reduction) and raw `simd_min` on `uint` tie-break indices with `qs_simd_min_u32_fast`.
+   - Replaced `min(a, b)` on integer index clamps with integer ternaries (`a < b ? a : b`).
+   - Added explicit non-finite propagation in top-4 selection and LSE shift-merge matching `Q2G64NaxSmallMCore` (`q2_lm_head_core.qkh.hpp`).
+
 ## Tests
 
 - `gpu-q2-wide-nax:` in `tests/gpu_q2_wide_nax_gate.zig`: 0-ULP cross-core parity against `Q2G64NaxSmallMCore`, 0-ULP tile-merge parity (`BN=128` vs `BN=64` across `M in {16, 17, 32, 64, 65, 128, 192}`, tail `vocab=1025`), Pass-2 rerank check, repeat determinism, and strict NaN/+Inf/-Inf/f16-dequant-overflow propagation with per-row isolation.
-- `gpu-q2-wide-nax-paired:` in `tests/gpu_q2_wide_nax_gate.zig`: 4-case standard `-Dmicrobench` `PairedGate` (`M = 16, 24, 32, 64`, `V = 248320, K = 2048, lse0`) for M5 Ultra under `paired.py` (`-Dprecompile-metal=false`).
+- `gpu-q2-wide-nax-paired:` in `tests/gpu_q2_wide_nax_gate.zig`: standard `-Dmicrobench` `PairedGate` (`lse0`: `M = 13, 16, 24, 32, 64`; `lse1`: `M = 9, 16, 32, 64`; `V = 248320, K = 2048`) for M5 Ultra under `paired.py` (`-Dprecompile-metal=false`).
 - `turbonax-air-check`: 0 stack allocas and 0 outlined functions across all 4 shaders; 45/45 pre-existing Q2 and trunk pipelines unchanged.
 
 ## Limits
