@@ -39,7 +39,7 @@ A kernel group is one folder in `groups/`. Your `build.zig` gets it as a module.
 | `turbonax_gdn` | Runs the gated delta network layers of Qwen4 and updates their state. | [Qwen4 layers](qwen4.md) |
 | `turbonax_hc` | Mixes the four residual streams of Qwen4 (hyper-connections) and adds its per-layer embeddings. | [Qwen4 layers](qwen4.md) |
 | `turbonax_dflash2` | Runs the DFlash2 draft model, which proposes several tokens at once, and selects among its proposals. | [Kernel page](../../groups/dflash2/kernels/dflash2_selector_core.md) |
-| `turbonax_gemm_gather` | Runs expert layers stored in other formats (MLX 2 to 8 bits, MXFP4, NVFP4), and float products in the order of MLX. | [Gathered experts](gather.md), [float products](bf16-gemms.md) |
+| `turbonax_gemm_gather` | Runs expert layers stored in other formats (MLX 2, 3, 4 and 8 bits, MXFP4, NVFP4), and float products in the order of MLX. | [Gathered experts](gather.md), [float products](bf16-gemms.md) |
 
 ## Reading a dispatch
 

@@ -14,19 +14,19 @@ Qwen4-35B-A3B on these Macs.
 
 - Zig 0.17.1.
 - A Mac with an M5-class GPU (GPU generation 17) and macOS 26.2 or later. The kernels use the GPU's matrix units, which
-  MLX calls NAX.
+  MLX calls NAX, and older versions of macOS do not offer them. We test on macOS 27.2.
+- Only if you build with `-Dprecompile-metal=true`: macOS 27.2 or later and the exact Metal compiler that Quicksilver
+  names. In the Quicksilver repository, `scripts/ci/fetch-pinned.sh --verify metal-toolchain` checks it. Without this
+  option, the kernels are compiled when your program runs.
 - [Quicksilver](https://github.com/quicksilver-ai/quicksilver), the GPU runtime under TurboNAX. Use the same commit as
   TurboNAX does. Its `quickpack.yaml` and `build.zig.zon` name that commit.
 
 ## Using it
 
-1. Name TurboNAX in the `build.zig.zon` of your engine:
+1. Add TurboNAX to the `build.zig.zon` of your engine. This command writes the entry and its hash:
 
-   ```zig
-   .turbonax = .{
-       .url = "https://github.com/davidtai/turbonax/archive/refs/tags/v3.0.0.tar.gz",
-       .hash = "<the hash that zig fetch prints>",
-   },
+   ```sh
+   zig fetch --save https://github.com/davidtai/turbonax/archive/refs/tags/v3.0.0.tar.gz
    ```
 
 2. If your engine is also a [`qpk`](https://github.com/quicksilver-ai/quicksilver/tree/main/packages/quickpack) package,
@@ -48,8 +48,14 @@ Qwen4-35B-A3B on these Macs.
    qpk install
    ```
 
-3. In `build.zig`, take the modules that you need, for example `turbonax_nax_int8`. The
-   [list of kernel groups](docs/kernels/README.md#what-each-kernel-group-is-for) says what each module does.
+3. In `build.zig`, take the modules that you need. Here `exe` is your program:
+
+   ```zig
+   const turbonax = b.dependency("turbonax", .{ .target = target, .optimize = optimize });
+   exe.root_module.addImport("turbonax_nax_int8", turbonax.module("turbonax_nax_int8"));
+   ```
+
+   The [list of kernel groups](docs/kernels/README.md#what-each-kernel-group-is-for) says what each module does.
 
 Version 1 worked on MLX arrays. That code is no longer on `main`. If you need it, stay on tag `v1.0.0`.
 
