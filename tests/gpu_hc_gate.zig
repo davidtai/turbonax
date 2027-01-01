@@ -368,8 +368,7 @@ pub fn runHcHostContractTests() !void {
                 um_rows += 1;
                 const s = row.hc_up_mix_prefill_from_h orelse return error.MissingHcSpec;
                 try std.testing.expectEqualStrings("src/qwen4/hc.metal", s.v1_source);
-                if (s.bn != 128) continue;
-                const variant: hc.up_mix_prefill.TileVariant = .bn128_swz1;
+                const variant: hc.up_mix_prefill.TileVariant = if (s.bn == 128) .bn128_swz1 else if (s.bn == 32) .bn32_swz0 else return error.MissingHcSpec;
                 for (row.shapes) |sh| {
                     const m_u: usize = @intCast(sh.n_dim);
                     const facts: qs.op_contract.Facts(hc.up_mix_prefill.HcUpMixArg) = .init(.{
@@ -1448,9 +1447,8 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
                     var v1 = try compileV1HcUpMixPrefillFromH(allocator, &ctx, row, &ins, &outs);
                     defer v1.deinit(allocator);
 
-                    // Both v1 BN=128 (L131) and retired v1 BN=32 (L252) are served by v2 `.bn128_swz1`.
                     try std.testing.expect(s.bn == 128 or s.bn == 32);
-                    const variant: hc.up_mix_prefill.TileVariant = .bn128_swz1;
+                    const variant: hc.up_mix_prefill.TileVariant = if (s.bn == 128) .bn128_swz1 else .bn32_swz0;
                     const v2_spec: hc.HcUpMixPrefillFromHSpec = .{
                         .act_q = aq,
                         .act_s = as,
@@ -1470,7 +1468,11 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
                         const res = try hc.encodeHcUpMixPrefillFromH(ctx.dev, &ctx.pipelines, &enc, v2_spec);
                         try std.testing.expectEqualStrings(v2_id, res.graph_name);
                         const m_u: u32 = @intCast(m_i);
-                        const exp_v2_grid: [3]u32 = .{ (2048 / 128) * ((m_u + 31) / 32), 1, 1 };
+                        const exp_v2_grid: [3]u32 = switch (variant) {
+                            .bn128_swz1 => .{ (2048 / 128) * ((m_u + 31) / 32), 1, 1 },
+                            .bn32_swz0 => .{ 2048 / 32, (m_u + 31) / 32, 1 },
+                            .bm64_bn32_swz1_db => .{ (2048 / 32) * ((m_u + 63) / 64), 1, 1 },
+                        };
                         try std.testing.expectEqual(exp_v2_grid, res.grid);
                         try std.testing.expectEqual(shape.tg, res.tg);
                         enc.end();
