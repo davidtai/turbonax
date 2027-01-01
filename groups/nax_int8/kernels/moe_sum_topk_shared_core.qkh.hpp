@@ -40,6 +40,7 @@ struct ContigTopk8Bf16Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool is_f32_pairs = false;
+    QS_STATIC_CONSTEXPR qs_u32 kTgThreads = 256u;
     QS_STATIC_CONSTEXPR size_t kOut = (size_t)TNX_SUPPORTED_K_OUT;
 
     template <typename CtxT>
@@ -107,10 +108,56 @@ struct ContigTopk8Bf16Loader {
 #endif
 };
 
+struct ContigTopk8Bf16Tg32Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool is_f32_pairs = false;
+    QS_STATIC_CONSTEXPR qs_u32 kTgThreads = 32u;
+    QS_STATIC_CONSTEXPR size_t kOut = (size_t)TNX_SUPPORTED_K_OUT;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        return ContigTopk8Bf16Loader::apply(ctx);
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    typedef ContigTopk8Bf16Loader::RowState RowState;
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE RowState preload_indices(
+        QS_CONST_REF(Bindings) b,
+        qs_u32 tok,
+        qs_u32 lane
+    ) {
+        return ContigTopk8Bf16Loader::preload_indices(b, tok, lane);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void load_topk8(
+        QS_CONST_REF(Bindings) b,
+        qs_u32 tok,
+        size_t col8,
+        size_t k_out,
+        RowState rs,
+        thread uint4& raw0,
+        thread uint4& raw1,
+        thread uint4& raw2,
+        thread uint4& raw3,
+        thread uint4& raw4,
+        thread uint4& raw5,
+        thread uint4& raw6,
+        thread uint4& raw7
+    ) {
+        ContigTopk8Bf16Loader::load_topk8(b, tok, col8, k_out, rs, raw0, raw1, raw2, raw3, raw4, raw5, raw6, raw7);
+    }
+#endif
+};
+
 struct InvPairTopk8Bf16Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool is_f32_pairs = false;
+    QS_STATIC_CONSTEXPR qs_u32 kTgThreads = 256u;
     QS_STATIC_CONSTEXPR size_t kOut = (size_t)TNX_SUPPORTED_K_OUT;
 
     template <typename CtxT>
@@ -200,6 +247,7 @@ struct ContigTopk8F32Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool is_f32_pairs = true;
+    QS_STATIC_CONSTEXPR qs_u32 kTgThreads = 256u;
     QS_STATIC_CONSTEXPR size_t kOut = (size_t)TNX_SUPPORTED_K_OUT;
 
     template <typename CtxT>
@@ -468,7 +516,9 @@ struct MoeSumTopkCore {
 
         const qs_u32 m_tokens = p.qs__op_m_tokens;
         constexpr size_t k_out = InLoader::kOut;
-        const qs_u32 tid_x = QS_BLOCK_IDX_X() * 256u + QS_HW_WARP_ID() * 32u + QS_HW_LANE_ID();
+        const qs_u32 tid_x = (InLoader::kTgThreads == 32u)
+            ? (QS_BLOCK_IDX_X() * 32u + QS_HW_LANE_ID())
+            : (QS_BLOCK_IDX_X() * 256u + QS_HW_WARP_ID() * 32u + QS_HW_LANE_ID());
         const qs_u32 tok = QS_BLOCK_IDX_Y();
         if (tok >= m_tokens) return;
         const qs_u32 lane = QS_HW_LANE_ID();

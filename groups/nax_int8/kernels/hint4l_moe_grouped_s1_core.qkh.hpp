@@ -72,6 +72,25 @@ struct Hint4lGroupedS1Bf16Loader {
     }
 };
 
+struct Hint4v2S16D16GroupedS1Bf16Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool is_cold_offset = false;
+    QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 2u;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = 4u;
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE qs_u32 expert_u(QS_CONST_REF(Bindings) b, qs_u32 z) {
+        (void)b;
+        return z;
+    }
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_rot[(size_t)ctx.row_idx * (size_t)TNX_H4_DECODE_S1_K + (size_t)ctx.col_idx];
+    }
+};
+
 struct Hint4lColdS1Bf16Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
@@ -440,8 +459,12 @@ struct Hint4lMoeGroupedS1Core {
             const float t01 = simd_sum(a01);
             if (lane == 0u) {
                 const size_t y0 = Store::out_row(p_lo, id0) * size_t(N) + size_t(n0);
-                Y[y0] = bfloat(t00);
-                Y[y0 + 1u] = bfloat(t01);
+                if constexpr (!Loader::is_cold_offset && Loader::kHint4Format == 2u) {
+                    *reinterpret_cast<device uint*>(Y + y0) = as_type<uint>(vec<bfloat, 2>(bfloat(t00), bfloat(t01)));
+                } else {
+                    Y[y0] = bfloat(t00);
+                    Y[y0 + 1u] = bfloat(t01);
+                }
             }
         } else {
             uint p0 = p_lo;
@@ -589,14 +612,25 @@ struct Hint4lMoeGroupedS1Core {
             const float t70 = simd_sum(a70);
             const float t71 = simd_sum(a71);
             if (lane == 0u) {
-                const uint ids_o[8] = { id0, id1, id2, id3, id4, id5, id6, id7 };
-                const float v0_o[8] = { t00, t10, t20, t30, t40, t50, t60, t70 };
-                const float v1_o[8] = { t01, t11, t21, t31, t41, t51, t61, t71 };
+                if constexpr (!Loader::is_cold_offset && Loader::kHint4Format == 2u) {
+                    *reinterpret_cast<device uint*>(Y + Store::out_row(p0 + 0u, id0) * size_t(N) + size_t(n0)) = as_type<uint>(vec<bfloat, 2>(bfloat(t00), bfloat(t01)));
+                    *reinterpret_cast<device uint*>(Y + Store::out_row(p0 + 1u, id1) * size_t(N) + size_t(n0)) = as_type<uint>(vec<bfloat, 2>(bfloat(t10), bfloat(t11)));
+                    *reinterpret_cast<device uint*>(Y + Store::out_row(p0 + 2u, id2) * size_t(N) + size_t(n0)) = as_type<uint>(vec<bfloat, 2>(bfloat(t20), bfloat(t21)));
+                    *reinterpret_cast<device uint*>(Y + Store::out_row(p0 + 3u, id3) * size_t(N) + size_t(n0)) = as_type<uint>(vec<bfloat, 2>(bfloat(t30), bfloat(t31)));
+                    *reinterpret_cast<device uint*>(Y + Store::out_row(p0 + 4u, id4) * size_t(N) + size_t(n0)) = as_type<uint>(vec<bfloat, 2>(bfloat(t40), bfloat(t41)));
+                    *reinterpret_cast<device uint*>(Y + Store::out_row(p0 + 5u, id5) * size_t(N) + size_t(n0)) = as_type<uint>(vec<bfloat, 2>(bfloat(t50), bfloat(t51)));
+                    *reinterpret_cast<device uint*>(Y + Store::out_row(p0 + 6u, id6) * size_t(N) + size_t(n0)) = as_type<uint>(vec<bfloat, 2>(bfloat(t60), bfloat(t61)));
+                    *reinterpret_cast<device uint*>(Y + Store::out_row(p0 + 7u, id7) * size_t(N) + size_t(n0)) = as_type<uint>(vec<bfloat, 2>(bfloat(t70), bfloat(t71)));
+                } else {
+                    const uint ids_o[8] = { id0, id1, id2, id3, id4, id5, id6, id7 };
+                    const float v0_o[8] = { t00, t10, t20, t30, t40, t50, t60, t70 };
+                    const float v1_o[8] = { t01, t11, t21, t31, t41, t51, t61, t71 };
 #pragma clang loop unroll(full)
-                for (int oi = 0; oi < 8; ++oi) {
-                    const size_t y_out = Store::out_row(p0 + uint(oi), ids_o[oi]) * size_t(N) + size_t(n0);
-                    Y[y_out] = bfloat(v0_o[oi]);
-                    Y[y_out + 1u] = bfloat(v1_o[oi]);
+                    for (int oi = 0; oi < 8; ++oi) {
+                        const size_t y_out = Store::out_row(p0 + uint(oi), ids_o[oi]) * size_t(N) + size_t(n0);
+                        Y[y_out] = bfloat(v0_o[oi]);
+                        Y[y_out + 1u] = bfloat(v1_o[oi]);
+                    }
                 }
             }
         }
@@ -768,23 +802,36 @@ struct Hint4lMoeGroupedS1Core {
             const float t30 = (p_cnt > 3u) ? simd_sum(a30) : 0.0f;
             const float t31 = (p_cnt > 3u) ? simd_sum(a31) : 0.0f;
             if (lane == 0u) {
-                const size_t y0 = Store::out_row(p0, id0) * size_t(N) + size_t(n0);
-                Y[y0] = bfloat(t00);
-                Y[y0 + 1u] = bfloat(t01);
-                if (p_cnt > 1u) {
-                    const size_t y1 = Store::out_row(p0 + 1u, id1) * size_t(N) + size_t(n0);
-                    Y[y1] = bfloat(t10);
-                    Y[y1 + 1u] = bfloat(t11);
-                }
-                if (p_cnt > 2u) {
-                    const size_t y2 = Store::out_row(p0 + 2u, id2) * size_t(N) + size_t(n0);
-                    Y[y2] = bfloat(t20);
-                    Y[y2 + 1u] = bfloat(t21);
-                }
-                if (p_cnt > 3u) {
-                    const size_t y3 = Store::out_row(p0 + 3u, id3) * size_t(N) + size_t(n0);
-                    Y[y3] = bfloat(t30);
-                    Y[y3 + 1u] = bfloat(t31);
+                if constexpr (!Loader::is_cold_offset && Loader::kHint4Format == 2u) {
+                    *reinterpret_cast<device uint*>(Y + Store::out_row(p0, id0) * size_t(N) + size_t(n0)) = as_type<uint>(vec<bfloat, 2>(bfloat(t00), bfloat(t01)));
+                    if (p_cnt > 1u) {
+                        *reinterpret_cast<device uint*>(Y + Store::out_row(p0 + 1u, id1) * size_t(N) + size_t(n0)) = as_type<uint>(vec<bfloat, 2>(bfloat(t10), bfloat(t11)));
+                    }
+                    if (p_cnt > 2u) {
+                        *reinterpret_cast<device uint*>(Y + Store::out_row(p0 + 2u, id2) * size_t(N) + size_t(n0)) = as_type<uint>(vec<bfloat, 2>(bfloat(t20), bfloat(t21)));
+                    }
+                    if (p_cnt > 3u) {
+                        *reinterpret_cast<device uint*>(Y + Store::out_row(p0 + 3u, id3) * size_t(N) + size_t(n0)) = as_type<uint>(vec<bfloat, 2>(bfloat(t30), bfloat(t31)));
+                    }
+                } else {
+                    const size_t y0 = Store::out_row(p0, id0) * size_t(N) + size_t(n0);
+                    Y[y0] = bfloat(t00);
+                    Y[y0 + 1u] = bfloat(t01);
+                    if (p_cnt > 1u) {
+                        const size_t y1 = Store::out_row(p0 + 1u, id1) * size_t(N) + size_t(n0);
+                        Y[y1] = bfloat(t10);
+                        Y[y1 + 1u] = bfloat(t11);
+                    }
+                    if (p_cnt > 2u) {
+                        const size_t y2 = Store::out_row(p0 + 2u, id2) * size_t(N) + size_t(n0);
+                        Y[y2] = bfloat(t20);
+                        Y[y2 + 1u] = bfloat(t21);
+                    }
+                    if (p_cnt > 3u) {
+                        const size_t y3 = Store::out_row(p0 + 3u, id3) * size_t(N) + size_t(n0);
+                        Y[y3] = bfloat(t30);
+                        Y[y3 + 1u] = bfloat(t31);
+                    }
                 }
             }
         }

@@ -24,6 +24,7 @@ flowchart LR
 The loader and store structs are compile-time carriers; the core reads the buffers through the generated `Bindings`:
 
 - `Hint4lColdS1Bf16Loader` (node `nax_int8_h4_cold_s1_loader`) fills `in` as a `source_loader`. Its `expert_u(b, z)` reads `hot_meta[0]` and returns `z + hot_meta[0]`; `is_cold_offset = true`.
+- `Hint4lGroupedS1Bf16Loader` / `Hint4v2S16D16GroupedS1Bf16Loader` (nodes `nax_int8_h4_grouped_s1_loader`, `nax_int8_h4v2_s16d16_grouped_s1_loader`) fill `in` for the row-order `M = 4..16` route (`is_cold_offset = false`, `expert_u(b, z) = z`, paired with `Hint4lGroupedS1Bf16Store` where `out_row = pair_id`, dispatched by `groups/nax_int8/src/hint4l_moe_grouped.zig`).
 - `Hint4lMoeGroupedS1Core` calls `Loader::expert_u(b, block_z)` to get the active-expert slot and `Store::out_row(p_cur, pair_id)` to get the output row.
 - `Hint4lColdS1Bf16Store` (node `nax_int8_h4_cold_s1_store`) fills `store`. Its `out_row(p_cur, pair_id)` returns `p_cur`; `is_out_sorted = true`.
 - The hot stage-1 core in `hint4l_moe_hot_s1_ws_bf16_core.qkh.hpp` carries its own loader and store structs; it does not use this file.
