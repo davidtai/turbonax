@@ -592,8 +592,10 @@ test "gpu-grouped-hint4v2: 0-ULP CPU oracle, full route vs unified verify, row i
             }
         }
 
-        // Check S1 against CPU oracle (rel_l2 + max_abs; hardware simd_sum order can differ near zero)
-        // AND cross-check 0-ULP bit-exact against `encodeHint4lMoeColdS1(.hint4v2_s16d16)` with `hot_meta[0] = 0`.
+        // Check S1 against CPU oracle (CPU sums 32 lanes left-to-right whereas Metal `simd_sum` is
+        // a pairwise tree, so near-zero cancellations can differ slightly in ULP -> tolerance check)
+        // AND cross-check EXACT 0-ULP bit-for-bit equality against served `encodeHint4lMoeColdS1`
+        // with `hot_meta = {0, 0}` on the exact same inputs and sorted schedule (#402 R2).
         const s1_ref = try gpa.alloc(u16, c_oracle.rows * TOPK * @as(usize, @intCast(N1)));
         defer gpa.free(s1_ref);
         cpuGroupedS1Ref(r.x_rot.hostSlice(u16).?, w.gu_w.hostSlice(u8).?, w.gu_m.hostSlice(u8).?, w.gu_s.hostSlice(f32).?, inds, c_oracle.rows, s1_ref);
@@ -609,6 +611,59 @@ test "gpu-grouped-hint4v2: 0-ULP CPU oracle, full route vs unified verify, row i
         }
         std.debug.print("[grouped hint4v2] oracle12 S1 vs CPU: rel_l2={d:.6} max_abs={d:.6} max_ulp={d}\n", .{ s1_rel, s1_max_abs, s1_max_ulp });
         try std.testing.expect(s1_rel < 1e-4 and s1_max_abs < 2e-2);
+
+        // Served `encodeHint4lMoeColdS1` enforces `HYBRID_MIN_M = 17` on tensor shapes, so pad
+        // `x_rot` to 17 rows and `sorted_pair`/`cold_y1` to 136 pairs while keeping `num_active`,
+        // `active_exp`, and `exp_off[0..num_active+1]` identical (`exp_off[num_active] == p_tot`).
+        // ColdS1 then computes the exact same `p_tot` pairs and must match Grouped S1 0-ULP (#402 R2).
+        {
+            const hyb = nax_int8.hint4l_moe_hybrid;
+            const p_tot: usize = c_oracle.rows * TOPK;
+            const n1_u: usize = @intCast(N1);
+            const k_u_s1: usize = @intCast(K);
+            const pad_m: usize = hyb.HYBRID_MIN_M; // 17
+            const pad_p: usize = pad_m * TOPK; // 136
+            const pad_u: usize = @min(pad_p, N_EXPERTS);
+            const x_pad = try work.allocTensor(&.{ @intCast(pad_m), K }, .bfloat16);
+            @memset(x_pad.hostSlice(u16).?, 0);
+            @memcpy(x_pad.hostSlice(u16).?[0 .. c_oracle.rows * k_u_s1], r.x_rot.hostSlice(u16).?);
+            const ae_pad = try work.allocTensor(&.{@intCast(pad_u)}, .uint32);
+            @memset(ae_pad.hostSlice(u32).?, 0);
+            @memcpy(ae_pad.hostSlice(u32).?[0..gr.active_exp.hostSlice(u32).?.len], gr.active_exp.hostSlice(u32).?);
+            const eo_pad = try work.allocTensor(&.{@intCast(pad_u + 1)}, .uint32);
+            @memset(eo_pad.hostSlice(u32).?, @intCast(p_tot));
+            @memcpy(eo_pad.hostSlice(u32).?[0..gr.exp_off.hostSlice(u32).?.len], gr.exp_off.hostSlice(u32).?);
+            const sp_pad = try work.allocTensor(&.{@intCast(pad_p)}, .uint32);
+            @memset(sp_pad.hostSlice(u32).?, 0);
+            @memcpy(sp_pad.hostSlice(u32).?[0..p_tot], sorted_pair);
+            const hot_meta = try work.allocTensor(&.{2}, .uint32);
+            hot_meta.hostSlice(u32).?[0] = 0;
+            hot_meta.hostSlice(u32).?[1] = 0;
+            const cold_y1 = try work.allocTensor(&.{ @intCast(pad_p), N1 }, .bfloat16);
+            var cb_c = try ctx.beginCommandBuffer(true);
+            var enc_c = try cb_c.beginCompute();
+            _ = try hyb.encodeHint4lMoeColdS1(ctx.dev, &ctx.pipelines, &enc_c, .{
+                .x_rot = x_pad,
+                .w = w.gu_w,
+                .ms = w.gu_m,
+                .ws = w.gu_s,
+                .active_exp = ae_pad,
+                .exp_off = eo_pad,
+                .num_active = gr.num_active,
+                .sorted_pair = sp_pad,
+                .hot_meta = hot_meta,
+                .y = cold_y1,
+                .format = .hint4v2_s16d16,
+            });
+            enc_c.end();
+            _ = try cb_c.commitAndWait();
+            const cold_sl = cold_y1.hostSlice(u16).?;
+            for (0..p_tot) |si| {
+                const pid: usize = sorted_pair[si];
+                try std.testing.expectEqualSlices(u16, cold_sl[si * n1_u ..][0..n1_u], s1_got[pid * n1_u ..][0..n1_u]);
+            }
+            std.debug.print("[grouped hint4v2] oracle12 S1 vs served ColdS1: 0-ULP PASS ({d} pairs)\n", .{p_tot});
+        }
 
         const s2_ref = try gpa.alloc(u16, c_oracle.rows * TOPK * @as(usize, @intCast(N2)));
         defer gpa.free(s2_ref);
@@ -730,6 +785,215 @@ test "gpu-grouped-hint4v2: 0-ULP CPU oracle, full route vs unified verify, row i
             }
         }
         std.debug.print("[grouped hint4v2] row invariance (M=15,12,8,4) & NaN/+Inf isolation PASS (0-ULP)\n", .{});
+    }
+
+    // 4. HINT4L (`.hint4l`, plugin-identical) GPU parity at M=4 and M=15 (#402 R3):
+    //    - 0-ULP Grouped S1 vs served `encodeHint4lMoeColdS1(.hint4l)` (`hot_meta = {0, 0}`),
+    //    - Full grouped route vs served `encodeMoeUnifiedVerify(.hint4l)`,
+    //    - 0-ULP repeat determinism.
+    {
+        try grouped.prewarmGroupedRoute(ctx.dev, &ctx.pipelines, .hint4l);
+        var h4_arena = try ctx.createArena(Weights.BYTES);
+        defer h4_arena.deinit();
+        const e_i: i32 = @intCast(N_EXPERTS);
+        const h4_gu_w = try h4_arena.allocTensor(&.{ e_i, N1, K / 2 }, .uint8);
+        const h4_gu_m = try h4_arena.allocTensor(&.{ e_i, N1, K / 256 }, .uint64);
+        const h4_gu_s = try h4_arena.allocTensor(&.{ e_i, N1, K / 256 }, .float32);
+        const h4_dn_w = try h4_arena.allocTensor(&.{ e_i, N2, INTER / 2 }, .uint8);
+        const h4_dn_m = try h4_arena.allocTensor(&.{ e_i, N2, INTER / 256 }, .uint64);
+        const h4_dn_s = try h4_arena.allocTensor(&.{ e_i, N2, INTER / 256 }, .float32);
+        const h4_sgu_w = try h4_arena.allocTensor(&.{ N1, K }, .int8);
+        const h4_sgu_s = try h4_arena.allocTensor(&.{ K / 256, N1 }, .float32);
+        const h4_sdn_w = try h4_arena.allocTensor(&.{ N2, INTER }, .int8);
+        const h4_sdn_s = try h4_arena.allocTensor(&.{ INTER / 256, N2 }, .float32);
+        rand.bytes(h4_gu_w.hostSlice(u8).?);
+        rand.bytes(h4_dn_w.hostSlice(u8).?);
+        rand.bytes(std.mem.sliceAsBytes(h4_gu_m.hostSlice(u64).?));
+        rand.bytes(std.mem.sliceAsBytes(h4_dn_m.hostSlice(u64).?));
+        for ([_]qs.Tensor{ h4_sgu_w, h4_sdn_w }) |t| {
+            for (t.hostSlice(i8).?) |*v| v.* = rand.intRangeAtMost(i8, -127, 127);
+        }
+        for ([_]qs.Tensor{ h4_gu_s, h4_dn_s, h4_sgu_s, h4_sdn_s }, [_]f32{ 6e-4, 2.5e-3, 3e-4, 1.2e-3 }) |t, size| {
+            for (t.hostSlice(f32).?) |*v| v.* = size * (0.5 + rand.float(f32));
+        }
+
+        var work = try ctx.createArena(WORK_BYTES);
+        defer work.deinit();
+        const k_u: usize = @intCast(K);
+        const n1_u: usize = @intCast(N1);
+        const today_buf = try gpa.alloc(u16, 16 * k_u);
+        defer gpa.free(today_buf);
+        const grp_buf = try gpa.alloc(u16, 16 * k_u);
+        defer gpa.free(grp_buf);
+
+        for ([_]Choices{ RACES[0], RACES[3] }) |c| { // M=4 and M=15
+            try work.reset();
+            const rr = try Rows.init(&work, rand, c);
+            const t_arm = try Today.init(&work);
+            const g_arm = try GroupedRoute.init(&work, c.rows, N_EXPERTS);
+            const o_t = try work.allocTensor(&.{ @intCast(c.rows), K }, .bfloat16);
+            const o_g = try work.allocTensor(&.{ @intCast(c.rows), K }, .bfloat16);
+            const hot_meta = try work.allocTensor(&.{2}, .uint32);
+            hot_meta.hostSlice(u32).?[0] = 0;
+            hot_meta.hostSlice(u32).?[1] = 0;
+            const p_tot: usize = c.rows * TOPK;
+            const hyb = nax_int8.hint4l_moe_hybrid;
+            const pad_m: usize = hyb.HYBRID_MIN_M; // 17
+            const pad_p: usize = pad_m * TOPK; // 136
+            const pad_u: usize = @min(pad_p, N_EXPERTS);
+            const x_pad = try work.allocTensor(&.{ @intCast(pad_m), K }, .bfloat16);
+            @memset(x_pad.hostSlice(u16).?, 0);
+            @memcpy(x_pad.hostSlice(u16).?[0 .. c.rows * k_u], rr.x_rot.hostSlice(u16).?);
+            const ae_pad = try work.allocTensor(&.{@intCast(pad_u)}, .uint32);
+            const eo_pad = try work.allocTensor(&.{@intCast(pad_u + 1)}, .uint32);
+            const sp_pad = try work.allocTensor(&.{@intCast(pad_p)}, .uint32);
+            const cold_y1 = try work.allocTensor(&.{ @intCast(pad_p), N1 }, .bfloat16);
+
+            // Control: served encodeMoeUnifiedVerify(.hint4l)
+            {
+                var cbt = try ctx.beginCommandBuffer(true);
+                var enct = try cbt.beginCompute();
+                _ = try moe.encodeMoeUnifiedVerify(ctx.dev, &ctx.pipelines, &enct, .{
+                    .pack = .hint4l,
+                    .m_rows = @intCast(rr.n),
+                    .k_dim = @intCast(K),
+                    .h_dim = @intCast(K),
+                    .inter = @intCast(INTER),
+                    .ns = @intCast(INTER),
+                    .e_dim = @intCast(N_EXPERTS),
+                    .x_in = rr.x_rot,
+                    .inds = rr.inds,
+                    .scores = rr.scores,
+                    .gate = rr.gate,
+                    .w_gu_q = h4_gu_w,
+                    .w_gu_ms = h4_gu_m,
+                    .w_gu_s = h4_gu_s,
+                    .w_sgu = h4_sgu_w,
+                    .ws_sgu = h4_sgu_s,
+                    .w_dn_q = h4_dn_w,
+                    .w_dn_ms = h4_dn_m,
+                    .w_dn_s = h4_dn_s,
+                    .w_sdn = h4_sdn_w,
+                    .ws_sdn = h4_sdn_s,
+                    .sw_scratch_f32 = t_arm.sw,
+                    .act_scratch = t_arm.act,
+                    .out = o_t,
+                });
+                enct.end();
+                _ = try cbt.commitAndWait();
+                @memcpy(today_buf[0 .. c.rows * k_u], o_t.hostSlice(u16).?);
+            }
+
+            // Candidate: full .hint4l grouped route (2 reps for 0-ULP repeat determinism)
+            for (0..2) |rep| {
+                var cbg = try ctx.beginCommandBuffer(true);
+                var encg = try cbg.beginCompute();
+                _ = try nax_int8.encodeMoeGroupSmallMDesc(ctx.dev, &ctx.pipelines, &encg, .{
+                    .inds = rr.inds,
+                    .active_exp = g_arm.active_exp,
+                    .exp_off = g_arm.exp_off,
+                    .num_active = g_arm.num_active,
+                    .sorted_pair = g_arm.sorted_pair,
+                });
+                _ = try nax_int8.encodeW8A16B256PreRotated(ctx.dev, &ctx.pipelines, &encg, .{
+                    .x_rot = rr.x_rot,
+                    .wq = h4_sgu_w,
+                    .ws = h4_sgu_s,
+                    .y = g_arm.sh_y1,
+                });
+                encg.memoryBarrierBuffers();
+                _ = try grouped.encodeHint4lMoeGroupedS1(ctx.dev, &ctx.pipelines, &encg, .{
+                    .x_rot = rr.x_rot,
+                    .w = h4_gu_w,
+                    .ms = h4_gu_m,
+                    .ws = h4_gu_s,
+                    .active_exp = g_arm.active_exp,
+                    .exp_off = g_arm.exp_off,
+                    .num_active = g_arm.num_active,
+                    .sorted_pair = g_arm.sorted_pair,
+                    .y = g_arm.y1,
+                    .format = .hint4l,
+                });
+                _ = try nax_int8.encodeSwigluRot(ctx.dev, &ctx.pipelines, &encg, .{
+                    .y1 = g_arm.sh_y1,
+                    .act_rot = g_arm.sh_act,
+                });
+                encg.memoryBarrierBuffers();
+                _ = try nax_int8.encodeSwigluRot(ctx.dev, &ctx.pipelines, &encg, .{
+                    .y1 = g_arm.y1,
+                    .act_rot = g_arm.act_rot,
+                });
+                _ = try nax_int8.encodeW8A16B256PreRotated(ctx.dev, &ctx.pipelines, &encg, .{
+                    .x_rot = g_arm.sh_act,
+                    .wq = h4_sdn_w,
+                    .ws = h4_sdn_s,
+                    .y = g_arm.shared,
+                });
+                encg.memoryBarrierBuffers();
+                _ = try grouped.encodeHint4lMoeGroupedS2(ctx.dev, &ctx.pipelines, &encg, .{
+                    .x_rot = g_arm.act_rot,
+                    .w = h4_dn_w,
+                    .ms = h4_dn_m,
+                    .ws = h4_dn_s,
+                    .active_exp = g_arm.active_exp,
+                    .exp_off = g_arm.exp_off,
+                    .num_active = g_arm.num_active,
+                    .sorted_pair = g_arm.sorted_pair,
+                    .scores = rr.scores,
+                    .y = g_arm.y2,
+                    .format = .hint4l,
+                });
+                encg.memoryBarrierBuffers();
+                _ = try nax_int8.encodeSumTopkSharedTg32(ctx.dev, &ctx.pipelines, &encg, .{
+                    .y_pairs = g_arm.y2,
+                    .shared = g_arm.shared,
+                    .gate = rr.gate,
+                    .out = o_g,
+                });
+                encg.end();
+                _ = try cbg.commitAndWait();
+                if (rep == 0) {
+                    @memcpy(grp_buf[0 .. c.rows * k_u], o_g.hostSlice(u16).?);
+                    // Cross-check .hint4l Grouped S1 0-ULP against served encodeHint4lMoeColdS1(.hint4l).
+                    @memset(ae_pad.hostSlice(u32).?, 0);
+                    @memcpy(ae_pad.hostSlice(u32).?[0..g_arm.active_exp.hostSlice(u32).?.len], g_arm.active_exp.hostSlice(u32).?);
+                    @memset(eo_pad.hostSlice(u32).?, @intCast(p_tot));
+                    @memcpy(eo_pad.hostSlice(u32).?[0..g_arm.exp_off.hostSlice(u32).?.len], g_arm.exp_off.hostSlice(u32).?);
+                    @memset(sp_pad.hostSlice(u32).?, 0);
+                    @memcpy(sp_pad.hostSlice(u32).?[0..p_tot], g_arm.sorted_pair.hostSlice(u32).?);
+                    var cb_c = try ctx.beginCommandBuffer(true);
+                    var enc_c = try cb_c.beginCompute();
+                    _ = try hyb.encodeHint4lMoeColdS1(ctx.dev, &ctx.pipelines, &enc_c, .{
+                        .x_rot = x_pad,
+                        .w = h4_gu_w,
+                        .ms = h4_gu_m,
+                        .ws = h4_gu_s,
+                        .active_exp = ae_pad,
+                        .exp_off = eo_pad,
+                        .num_active = g_arm.num_active,
+                        .sorted_pair = sp_pad,
+                        .hot_meta = hot_meta,
+                        .y = cold_y1,
+                        .format = .hint4l,
+                    });
+                    enc_c.end();
+                    _ = try cb_c.commitAndWait();
+                    const sorted_p = g_arm.sorted_pair.hostSlice(u32).?;
+                    const g_y1 = g_arm.y1.hostSlice(u16).?;
+                    const c_y1 = cold_y1.hostSlice(u16).?;
+                    for (0..p_tot) |si| {
+                        const pid: usize = sorted_p[si];
+                        try std.testing.expectEqualSlices(u16, c_y1[si * n1_u ..][0..n1_u], g_y1[pid * n1_u ..][0..n1_u]);
+                    }
+                } else {
+                    try std.testing.expectEqualSlices(u16, grp_buf[0 .. c.rows * k_u], o_g.hostSlice(u16).?);
+                }
+            }
+            var worst: f64 = 0;
+            for (0..c.rows) |row| worst = @max(worst, distance(rowOf(today_buf, row), rowOf(grp_buf, row)));
+            std.debug.print("[grouped hint4l] {s} (M={d}): S1 vs ColdS1 0-ULP PASS, max rel_l2 vs unified verify = {d:.6}\n", .{ c.label, c.rows, worst });
+            try std.testing.expect(worst <= MAX_REL_DIST);
+        }
     }
 }
 

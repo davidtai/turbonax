@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Fail-closed OpContract dispatchers & single-owner Domains for Row-Order Grouped
-//! HINT4L-G16 / HINT4v2 (hint4v2-g16-m8) BF16 MoE (`4 <= M <= 16`, `E <= 256`):
+//! HINT4L-G16 / HINT4v2 (hint4v2-g16-m8) BF16 MoE (`4 <= M <= 16`, `E == 256`):
 //!   - Stage-1: `nax_int8_hint4l_moe_grouped_gemv_fast_bf16` /
 //!              `nax_int8_hint4v2_s16d16_moe_grouped_gemv_fast_bf16`
 //!     (`HINT4_MOE_MODE == 17`, `H4_COLD_OFFSET=0`, `H4_S1_OUT_SORTED=0`, `K=2048`, `N=1024`, `TG=(32,8,1)`)
@@ -55,7 +55,7 @@ pub const Hint4lGroupedS1Domain = struct {
     k_dim: u32 = S1_K,
     n_dim: u32 = S1_N,
     topk: u32 = S1_TOPK,
-    min_e: u32 = 1,
+    min_e: u32 = graphs.SUPPORTED_EXPERTS, // 256 (matches MoeGroupSmallMDesc E=256)
     max_e: u32 = graphs.SUPPORTED_EXPERTS, // 256
     x_align_bytes: usize = 16,
     w_align_bytes: usize = 16,
@@ -70,7 +70,7 @@ pub const Hint4lGroupedS2Domain = struct {
     k_dim: u32 = S2_K,
     n_dim: u32 = S2_N,
     topk: u32 = S2_TOPK,
-    min_e: u32 = 1,
+    min_e: u32 = graphs.SUPPORTED_EXPERTS, // 256 (matches MoeGroupSmallMDesc E=256)
     max_e: u32 = graphs.SUPPORTED_EXPERTS, // 256
     x_align_bytes: usize = 16,
     w_align_bytes: usize = 16,
@@ -250,7 +250,7 @@ fn validateHint4lGroupedS1Dims(
     if (m_tok < dom.min_m or m_tok > dom.max_m or k_dim != dom.k_dim) return error.InvalidShape;
 
     const e_cnt = try op_contract.checkedPosDimU32(wf.shape[0]);
-    if (e_cnt < dom.min_e or e_cnt > dom.max_e) return error.InvalidShape;
+    if (e_cnt != graphs.SUPPORTED_EXPERTS) return error.InvalidShape;
     if (try op_contract.checkedPosDimU32(wf.shape[1]) != dom.n_dim) return error.InvalidShape;
     if (try op_contract.checkedPosDimU32(wf.shape[2]) != fmt.weightBytesPerRow(dom.k_dim)) return error.InvalidShape;
 
@@ -449,7 +449,7 @@ fn validateHint4lGroupedS2Dims(
     if (total_pairs > graphs.ROUTE_SMALL_M_MAX_PAIRS) return error.InvalidShape;
 
     const e_cnt = try op_contract.checkedPosDimU32(wf.shape[0]);
-    if (e_cnt < dom.min_e or e_cnt > dom.max_e) return error.InvalidShape;
+    if (e_cnt != graphs.SUPPORTED_EXPERTS) return error.InvalidShape;
     if (try op_contract.checkedPosDimU32(wf.shape[1]) != dom.n_dim) return error.InvalidShape;
     if (try op_contract.checkedPosDimU32(wf.shape[2]) != fmt.weightBytesPerRow(dom.k_dim)) return error.InvalidShape;
 
@@ -724,5 +724,38 @@ test "hint4l_moe_grouped: comptime ABI slots, format bundles, and fail-closed co
             .y = fakeFacts(9, &.{ 32, S1_N }, .bfloat16),
         });
         try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT4L_GROUPED_S1_CONTRACT, .metal, &f_bad_ms_dt, .hint4v2_s16d16));
+    }
+
+    // Fail-closed (#402 R1): expert count must equal 256 (matching MoeGroupSmallMDesc E=256).
+    for ([_]usize{ 16, 128, 255, 257 }) |bad_e| {
+        const m: usize = 4;
+        const p = m * S1_TOPK;
+        const max_u = @min(p, bad_e);
+        const f1: op_contract.Facts(Hint4lGroupedS1Arg) = .init(.{
+            .x_rot = fakeFacts(1, &.{ m, S1_K }, .bfloat16),
+            .w = fakeFacts(2, &.{ bad_e, S1_N, S1_K / 2 }, .uint8),
+            .ms = fakeFacts(3, &.{ bad_e, S1_N, S1_K / 16 }, .uint8),
+            .ws = fakeFacts(4, &.{ bad_e, S1_N, S1_NB }, .float32),
+            .active_exp = fakeFacts(5, &.{max_u}, .uint32),
+            .exp_off = fakeFacts(6, &.{max_u + 1}, .uint32),
+            .num_active = fakeFacts(7, &.{1}, .uint32),
+            .sorted_pair = fakeFacts(8, &.{p}, .uint32),
+            .y = fakeFacts(9, &.{ p, S1_N }, .bfloat16),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_GROUPED_S1_CONTRACT, .metal, &f1, .hint4v2_s16d16));
+
+        const f2: op_contract.Facts(Hint4lGroupedS2Arg) = .init(.{
+            .x_rot = fakeFacts(11, &.{ p, S2_K }, .bfloat16),
+            .w = fakeFacts(12, &.{ bad_e, S2_N, S2_K / 2 }, .uint8),
+            .ms = fakeFacts(13, &.{ bad_e, S2_N, S2_K / 16 }, .uint8),
+            .ws = fakeFacts(14, &.{ bad_e, S2_N, S2_NB }, .float32),
+            .active_exp = fakeFacts(15, &.{max_u}, .uint32),
+            .exp_off = fakeFacts(16, &.{max_u + 1}, .uint32),
+            .num_active = fakeFacts(17, &.{1}, .uint32),
+            .sorted_pair = fakeFacts(18, &.{p}, .uint32),
+            .scores = fakeFacts(19, &.{p}, .bfloat16),
+            .y = fakeFacts(20, &.{ p, S2_N }, .bfloat16),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_GROUPED_S2_CONTRACT, .metal, &f2, .hint4v2_s16d16));
     }
 }
