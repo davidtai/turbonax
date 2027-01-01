@@ -674,17 +674,15 @@ test "gpu-q2-wide-nax-paired: PairedGate (lse0 M=13..64 and lse1 M=9..64 vs chun
 
         fn makeCopy(a: *@This()) anyerror!void {
             if (a.need_lse) {
-                a.pso_copy = try a.ctx.pipelines.getOrCompileStatic(
-                    a.ctx.dev,
-                    sm_target_1.lang,
+                a.pso_copy = try harness.compileRuntimeMsl(
+                    a.ctx,
                     sm_copy_msl_1,
                     sm_bundle_1.fn_name_z,
                     sm_bundle_1.math_mode,
                 );
             } else {
-                a.pso_copy = try a.ctx.pipelines.getOrCompileStatic(
-                    a.ctx.dev,
-                    sm_target_0.lang,
+                a.pso_copy = try harness.compileRuntimeMsl(
+                    a.ctx,
                     sm_copy_msl_0,
                     sm_bundle_0.fn_name_z,
                     sm_bundle_0.math_mode,
