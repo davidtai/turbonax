@@ -2968,6 +2968,53 @@ fn encodeHintForm2Verify(
         return launchS2MidFusedWithPso(enc, s2_v.ticket(), s2_pso, &s2_fc, sw_in, inds_m, scores_m, gate_m, spec.w_dn_q, w_dn_ms, w_dn_s, w_sdn, spec.ms_sdn, ws_sdn, out_m, s2_v.dims);
     }
 
+    return launchForm2Waves(enc, &.{try prepareForm2Waves(dev, cache, spec)});
+}
+
+/// The three launches of one Form-2 verify (S1, MidFwht, S2), validated and compiled, but not launched.
+const Form2Waves = struct {
+    s1: Form2S1,
+    mid_spec: MoeUnifiedMidFwhtSpec,
+    mid_ticket: op_contract.DispatchTicket,
+    mid_pso: qs.Pipeline,
+    mid_fc: qs.FnConstants,
+    mid_dims: MoeUnifiedMidFwhtDims,
+    s2_spec: MoeUnifiedS2Spec,
+    s2_ticket: op_contract.DispatchTicket,
+    s2_pso: qs.Pipeline,
+    s2_fc: qs.FnConstants,
+    s2_dims: MoeUnifiedS2Dims,
+};
+
+const Form2S1 = struct {
+    spec: union(enum) { standalone_router: MoeUnifiedS1Spec, fused_router: MoeUnifiedS1RouterSpec },
+    ticket: op_contract.DispatchTicket,
+    pso: qs.Pipeline,
+    fc: qs.FnConstants,
+    dims: MoeUnifiedS1Dims,
+};
+
+/// Launches wave by wave: all parts run S1 side by side, then MidFwht, then S2.
+fn launchForm2Waves(enc: *qs.Encoder, parts: []const Form2Waves) DispatchError!DispatchResult {
+    for (parts) |*p| switch (p.s1.spec) {
+        .standalone_router => |spec| _ = try launchS1WithPso(enc, p.s1.ticket, p.s1.pso, &p.s1.fc, spec, p.s1.dims),
+        .fused_router => |spec| _ = try launchS1RouterWithPso(enc, p.s1.ticket, p.s1.pso, &p.s1.fc, spec, p.s1.dims),
+    };
+    enc.memoryBarrierBuffers();
+    for (parts) |*p| _ = try launchMidFwhtWithPso(enc, p.mid_ticket, p.mid_pso, &p.mid_fc, p.mid_spec, p.mid_dims);
+    enc.memoryBarrierBuffers();
+    var res: DispatchResult = undefined;
+    for (parts) |*p| res = try launchS2WithPso(enc, p.s2_ticket, p.s2_pso, &p.s2_fc, p.s2_spec, p.s2_dims);
+    return res;
+}
+
+/// Validates and compiles all three launches, so that nothing is launched when one of them is refused (strict N4).
+fn prepareForm2Waves(dev: qs.Device, cache: *qs.PipelineCache, spec: MoeUnifiedVerifySpec) DispatchError!Form2Waves {
+    const x_m = try sliceTensorDim0Checked(spec.x_in, 2, 0, spec.m_rows);
+    const inds_m = try sliceTensorDim0Checked(spec.inds, 1, 0, spec.m_rows * TOPK);
+    const scores_m = try sliceTensorDim0Checked(spec.scores, 1, 0, spec.m_rows * TOPK);
+    const gate_m = try sliceTensorDim0Checked(spec.gate orelse return error.InvalidShape, 1, 0, spec.m_rows);
+    const out_m = try sliceTensorDim0Checked(spec.out, 2, 0, spec.m_rows);
     const act_scratch = spec.act_scratch orelse return error.InvalidShape;
     const mid_spec: MoeUnifiedMidFwhtSpec = .{
         .m_rows = spec.m_rows,
@@ -3025,9 +3072,30 @@ fn encodeHintForm2Verify(
         .m_rows = spec.m_rows,
         .bind_m = true,
     });
-    const s2_geom = s2Geometry(spec.pack, s2_v.dims);
-    const s2_bundle = try s2BundleFor(spec.pack, spec.shared_format);
+    return .{
+        .s1 = try prepareForm2S1(dev, cache, spec, x_m, inds_m, scores_m, act_scratch),
+        .mid_spec = mid_spec,
+        .mid_ticket = mid_v.ticket(),
+        .mid_pso = try compileAndCheckOccupancy(dev, cache, MID_FWHT256_BUNDLE, &mid_fc, g.MID_FWHT_TG),
+        .mid_fc = mid_fc,
+        .mid_dims = mid_v.dims,
+        .s2_spec = s2_spec,
+        .s2_ticket = s2_v.ticket(),
+        .s2_pso = try compileAndCheckOccupancy(dev, cache, try s2BundleFor(spec.pack, spec.shared_format), &s2_fc, s2Geometry(spec.pack, s2_v.dims).tg_threads),
+        .s2_fc = s2_fc,
+        .s2_dims = s2_v.dims,
+    };
+}
 
+fn prepareForm2S1(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    spec: MoeUnifiedVerifySpec,
+    x_m: qs.Tensor,
+    inds_m: qs.Tensor,
+    scores_m: qs.Tensor,
+    act_scratch: qs.Tensor,
+) DispatchError!Form2S1 {
     if (spec.r_logits) |r_logits_raw| {
         const r_logits_m = try sliceTensorDim0Checked(r_logits_raw, 2, 0, spec.m_rows);
         const s1_spec: MoeUnifiedS1RouterSpec = .{
@@ -3068,17 +3136,13 @@ fn encodeHintForm2Verify(
             .e_dim = s1_v.dims.e_dim,
             .m_rows = spec.m_rows,
         });
-        // Compile & occupancy-check ALL 3 pipelines BEFORE launching S1 (strict N4).
-        const s1_geom = s1Geometry(spec.pack, s1_v.dims);
-        const s1_pso = try compileAndCheckOccupancy(dev, cache, try s1RouterBundleFor(spec.pack, spec.shared_format), &s1_fc, s1_geom.tg_threads);
-        const mid_pso = try compileAndCheckOccupancy(dev, cache, MID_FWHT256_BUNDLE, &mid_fc, g.MID_FWHT_TG);
-        const s2_pso = try compileAndCheckOccupancy(dev, cache, s2_bundle, &s2_fc, s2_geom.tg_threads);
-
-        _ = try launchS1RouterWithPso(enc, s1_v.ticket(), s1_pso, &s1_fc, s1_spec, s1_v.dims);
-        enc.memoryBarrierBuffers();
-        _ = try launchMidFwhtWithPso(enc, mid_v.ticket(), mid_pso, &mid_fc, mid_spec, mid_v.dims);
-        enc.memoryBarrierBuffers();
-        return launchS2WithPso(enc, s2_v.ticket(), s2_pso, &s2_fc, s2_spec, s2_v.dims);
+        return .{
+            .spec = .{ .fused_router = s1_spec },
+            .ticket = s1_v.ticket(),
+            .pso = try compileAndCheckOccupancy(dev, cache, try s1RouterBundleFor(spec.pack, spec.shared_format), &s1_fc, s1Geometry(spec.pack, s1_v.dims).tg_threads),
+            .fc = s1_fc,
+            .dims = s1_v.dims,
+        };
     }
 
     const s1_spec: MoeUnifiedS1Spec = .{
@@ -3118,17 +3182,49 @@ fn encodeHintForm2Verify(
         .m_rows = spec.m_rows,
     });
 
-    // Compile & occupancy-check ALL 3 pipelines BEFORE launching S1 (strict N4).
-    const s1_geom = s1Geometry(spec.pack, s1_v.dims);
-    const s1_pso = try compileAndCheckOccupancy(dev, cache, try s1BundleFor(spec.pack, spec.shared_format), &s1_fc, s1_geom.tg_threads);
-    const mid_pso = try compileAndCheckOccupancy(dev, cache, MID_FWHT256_BUNDLE, &mid_fc, g.MID_FWHT_TG);
-    const s2_pso = try compileAndCheckOccupancy(dev, cache, s2_bundle, &s2_fc, s2_geom.tg_threads);
+    return .{
+        .spec = .{ .standalone_router = s1_spec },
+        .ticket = s1_v.ticket(),
+        .pso = try compileAndCheckOccupancy(dev, cache, try s1BundleFor(spec.pack, spec.shared_format), &s1_fc, s1Geometry(spec.pack, s1_v.dims).tg_threads),
+        .fc = s1_fc,
+        .dims = s1_v.dims,
+    };
+}
 
-    _ = try launchS1WithPso(enc, s1_v.ticket(), s1_pso, &s1_fc, s1_spec, s1_v.dims);
-    enc.memoryBarrierBuffers();
-    _ = try launchMidFwhtWithPso(enc, mid_v.ticket(), mid_pso, &mid_fc, mid_spec, mid_v.dims);
-    enc.memoryBarrierBuffers();
-    return launchS2WithPso(enc, s2_v.ticket(), s2_pso, &s2_fc, s2_spec, s2_v.dims);
+/// Most rows of `encodeMoeUnifiedVerifyHalves`.
+pub const VERIFY_HALVES_MAX_M: u32 = 2 * VERIFY_DISPATCH_MAX_M;
+
+/// Form-2 verify of `M = 17..32` rows as two balanced halves side by side, with the kernels of `M = 8..16`.
+/// Takes the tensors of all M rows. Both scratch tensors are rank 1. oQ4e is refused.
+pub fn encodeMoeUnifiedVerifyHalves(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: MoeUnifiedVerifySpec,
+) DispatchError!DispatchResult {
+    if (dev.vt.kind != .metal or spec.pack == .oq4e) return error.UnsupportedOperation;
+    if (spec.m_rows <= VERIFY_DISPATCH_MAX_M or spec.m_rows > VERIFY_HALVES_MAX_M) return error.InvalidShape;
+    const first = (spec.m_rows + 1) / 2;
+    return launchForm2Waves(enc, &.{
+        try prepareForm2Waves(dev, cache, try sliceVerifyRows(spec, 0, first)),
+        try prepareForm2Waves(dev, cache, try sliceVerifyRows(spec, first, spec.m_rows - first)),
+    });
+}
+
+fn sliceVerifyRows(spec: MoeUnifiedVerifySpec, start: u32, rows: u32) op_contract.Error!MoeUnifiedVerifySpec {
+    const scratch_start = std.math.cast(u32, verifyActScratchElems(spec.pack, start, spec.inter, spec.ns)) orelse return error.InvalidShape;
+    const scratch_len = std.math.cast(u32, verifyActScratchElems(spec.pack, rows, spec.inter, spec.ns)) orelse return error.InvalidShape;
+    var half = spec;
+    half.m_rows = rows;
+    half.x_in = try sliceTensorDim0Checked(spec.x_in, 2, start, rows);
+    half.r_logits = if (spec.r_logits) |t| try sliceTensorDim0Checked(t, 2, start, rows) else null;
+    half.inds = try sliceTensorDim0Checked(spec.inds, 1, start * TOPK, rows * TOPK);
+    half.scores = try sliceTensorDim0Checked(spec.scores, 1, start * TOPK, rows * TOPK);
+    half.gate = try sliceTensorDim0Checked(spec.gate orelse return error.InvalidShape, 1, start, rows);
+    half.sw_scratch_f32 = try sliceTensorDim0Checked(spec.sw_scratch_f32 orelse return error.InvalidShape, 1, scratch_start, scratch_len);
+    half.act_scratch = try sliceTensorDim0Checked(spec.act_scratch orelse return error.InvalidShape, 1, scratch_start, scratch_len);
+    half.out = try sliceTensorDim0Checked(spec.out, 2, start, rows);
+    return half;
 }
 
 /// Form 1 oQ4e verify (`M = 2..16`): verbatim `nax_bf16.moe_decode`
