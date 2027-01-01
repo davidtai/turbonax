@@ -204,10 +204,10 @@ pub fn l2MaxKernelRows(quant: HcQuant) u32 {
 }
 
 /// Single owner for Unified HC L2 dispatch, FC prewarm, and schedule selection.
-/// - HINT (`hint8`, `hint4v2`, `hint5v2`, `hint6v2`), `M = 1..16`:
+/// - HINT (`hint8`, `hint4v2`, `hint5v2`, `hint6v2`):
 ///   - `M = 1..8`: `HcL2UnifiedCore` (`grid = (128, 1, 1)`, `TG = 256` / `NSG = 8`, `4096 B` SMEM, FC slot 0 = `m_rows`).
-///   - `M = 9..16`: `HcL2Unified16Core` (`grid = (256, 1, 1)`, `TG = 128` / `NSG = 4`, `4096 B` SMEM, FC slot 0 = `m_rows`,
-///     reads `up_q` + `up_s` ONCE across both 8-row halves, zero 8+8 chunk fallback).
+///   - `M = 9..16`: served as side-by-side `<= 8`-row slices in `encodeHcL2Unified` (`l2MaxKernelRows == 8`);
+///     native `HcL2Unified16Core` (`TG = 128` / `NSG = 4`, `256` TGs) is kept unserved, see #384.
 /// - oQ4e (`q8g64`), `M = 1..8` (per-launch; `9..16` keeps 8-row chunking in `encodeHcL2Unified`):
 ///   - `M = 3` (`NO = 64`) and `M = 6` (`NO = 128`): verbatim pre-#243 `HcL2UnifiedPre243Core` (`TG = 320`, `17408 B`).
 ///   - `M = 1, 2, 4, 5, 7, 8`: `HcL2UnifiedCore` (`grid = (1, 256, M)`, `TG = 256`, `4736 B`, `FnConstants.none`).
@@ -1331,7 +1331,7 @@ pub fn prewarmHcL2UnifiedFc(
 }
 
 /// Single-owner prewarm of the full served Unified HC pipeline set for `quant` across every
-/// L1 (`m_rows in 1..MAX_KERNEL_M_ROWS`) and L2 (`m_rows in 1..MAX_M_ROWS`) specialization, so
+/// L1 (`m_rows in 1..MAX_KERNEL_M_ROWS`) and L2 (`m_rows in 1..l2MaxKernelRows(quant)`) specialization, so
 /// downstream engines (`qwen4`) and parity gates cover `M = 1..16` with `rt_jit == 0` and
 /// `prewarm_late_fc == 0` without duplicating the M-to-function-constant map.
 pub fn prewarmHcUnifiedAll(
@@ -1417,8 +1417,8 @@ pub fn encodeHcL2Unified(
         return encodeHcL2UnifiedWithPso(enc, pso, spec);
     }
 
-    // oQ4e `.q8g64` M = 9..16: keep existing 8-row chunking unchanged (preserves `M = 11` = 8 + 3 pre243
-    // and `M = 14` = 8 + 6 pre243). HINT quants have `max_kernel_rows == MAX_M_ROWS (16)` and never enter here.
+    // M = 9..16: run independent <= 8-row slices side by side with zero inter-slice barrier
+    // (for HINT quants as well as oQ4e `.q8g64`, preserving `M = 11` = 8 + 3 pre243 and `M = 14` = 8 + 6 pre243).
     const max_chunks = (MAX_M_ROWS + MAX_KERNEL_M_ROWS - 1) / MAX_KERNEL_M_ROWS;
     var slice_specs: [max_chunks]HcL2UnifiedSpec = undefined;
     var slice_psos: [max_chunks]qs.Pipeline = undefined;
