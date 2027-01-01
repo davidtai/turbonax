@@ -447,6 +447,22 @@ pub const graph_dflash2_kv_norm_rope_ring_bf16 = makeSimpleMapGraph(
     VT_BF16,
 );
 
+pub const graph_dflash2_kv_norm_rope_ring_pool_bf16 = makeSimpleMapGraph(
+    "dflash2_kv_norm_rope_ring_pool_bf16",
+    "dflash2/dflash2_kv_norm_rope_core.qkh.hpp",
+    "Dflash2KvNormRopeLoader",
+    "Dflash2KvNormRopeRingPoolStore",
+    "Dflash2KvNormRopeCore",
+    &.{ roBuf("kv", VT_BF16), roBuf("k_norm", VT_BF16), roBuf("row_meta", VT_U32) },
+    &.{ woBuf("k_ring", VT_BF16), woBuf("v_ring", VT_BF16), scalarU32("m_rows"), scalarU32("ring_cap") },
+    &.{ scalarU32("eps_bits"), scalarU32("log_theta_bits") },
+    0,
+    SUPPORTED_HEAD_DIM,
+    2 * SUPPORTED_HKV * SUPPORTED_HEAD_DIM,
+    VT_BF16,
+    VT_BF16,
+);
+
 // ── 3. QKV Norm+RoPE (L65) on shared qs_cores::HeadNormRopeCore AS-IS ──
 pub const graph_dflash2_qkv_norm_rope_bf16 = cloneSharedMapWithId(
     fusion.graphs.graph_drf05_qkv_norm_rope.single.map,
@@ -530,6 +546,7 @@ pub const DynConvGenericParams = params.HostParamsType(graph_dflash2_dyn_conv_v2
 pub const DynConvFixedParams = params.HostParamsType(graph_dflash2_dyn_conv_v2_s0_lb2_bf16.single);
 pub const KvNormRopeHostParams = params.HostParamsType(graph_dflash2_kv_norm_rope_bf16.single);
 pub const KvNormRopeRingHostParams = params.HostParamsType(graph_dflash2_kv_norm_rope_ring_bf16.single);
+pub const KvNormRopeRingPoolHostParams = params.HostParamsType(graph_dflash2_kv_norm_rope_ring_pool_bf16.single);
 pub const QkvNormRopeHostParams = params.HostParamsType(graph_dflash2_qkv_norm_rope_bf16.single);
 pub const SwigluHostParams = params.HostParamsType(graph_dflash2_swiglu_bf16.single);
 pub const AttnPartHostParams = params.HostParamsType(graph_dflash2_attn_part_bf16.single);
@@ -669,6 +686,7 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_dflash2_dyn_conv_v2_s0_ragged_bf16, .served_base_name = "msv_q4dflash2_dyn_conv_v2" },
     .{ .graph = graph_dflash2_kv_norm_rope_bf16, .served_base_name = "msv_q4dflash2_kv_norm_rope" },
     .{ .graph = graph_dflash2_kv_norm_rope_ring_bf16 },
+    .{ .graph = graph_dflash2_kv_norm_rope_ring_pool_bf16, .served_base_name = "msv_q4dflash2_kv_norm_rope" },
     .{ .graph = graph_dflash2_qkv_norm_rope_bf16, .served_base_name = "msv_q4dflash2_qkv_norm_rope" },
     .{ .graph = graph_dflash2_qkv_norm_rope_ragged_bf16, .served_base_name = "msv_q4dflash2_qkv_norm_rope" },
     .{ .graph = graph_dflash2_swiglu_bf16, .served_base_name = "msv_q4dflash2_swiglu" },

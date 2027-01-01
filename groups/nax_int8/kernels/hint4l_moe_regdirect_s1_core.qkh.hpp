@@ -25,6 +25,7 @@
 #include "nax_int8/hint4l_lut_g16.qkh.hpp"
 #include "nax_int8/hint4l_lut_g16_pair.qkh.hpp"
 #include "nax_int8/hint4v2_halfbits_decode.qkh.hpp"
+#include "nax_int8/hint4v2_lut_s16d16.qkh.hpp"
 
 #ifndef TNX_SUPPORTED_K_OUT
 #error "TNX_SUPPORTED_K_OUT must be defined by turbonax-fusion-gen"
@@ -156,17 +157,8 @@ struct Hint4v2S16D16MoeRegdirectS1Loader {
     ) {
         const uint mw = (s < 2) ? m.x : m.y;
         const uint mb = (mw >> (16u * uint(s & 1))) & 0xFFFFu;
-        float s_lo, d_lo, s_hi, d_hi;
-        Hint4v2S16D16Params::decode_sd(mb & 0xFFu, s_lo, d_lo);
-        Hint4v2S16D16Params::decode_sd(mb >> 8u, s_hi, d_hi);
-        const uint4 t = uint4(lh) >> uint4(0u, 4u, 8u, 12u);
-        const uint4 h = ((t & 0x00070007u) * 384u + 0x00C000C0u) | ((t & 0x00080008u) << 12u);
-        const metal::float4 w_lo = metal::rint(metal::fma(
-            metal::float4(as_type<metal::half4>(metal::ushort4(h))), s_lo, d_lo));
-        const metal::float4 w_hi = metal::rint(metal::fma(
-            metal::float4(as_type<metal::half4>(metal::ushort4(h >> 16u))), s_hi, d_hi));
-        b_lo = as_type<uint>(metal::char4(w_lo));
-        b_hi = as_type<uint>(metal::char4(w_hi));
+        b_lo = ::qs_hooks::tnx_hint4v2_s16d16_decode4((mb & 0xFFu) << 4u, lh);
+        b_hi = ::qs_hooks::tnx_hint4v2_s16d16_decode4((mb >> 8u) << 4u, lh >> 16u);
     }
 
     template <typename Bindings>
@@ -305,11 +297,22 @@ struct Hint4lMoeRegdirectS1Core {
             uint a_hi1 = *reinterpret_cast<const device uint*>(xb_base + 16);
 
             for (int g = 0; g < KG; ++g) {
+                uint4 m0_g = uint4(0u), m1_g = uint4(0u);
+                if constexpr (LoaderT::kIsHint4v2) {
+                    m0_g = *reinterpret_cast<const device uint4*>(wm_ptr + size_t(g * 2));
+                    m1_g = *reinterpret_cast<const device uint4*>(wm_ptr + size_t(INTER) * ROW_WM_U32_STRIDE + size_t(g * 2));
+                }
                 #pragma clang loop unroll(full)
                 for (int h = 0; h < 2; ++h) {
                     const int gh = g * 2 + h;
-                    const WmWord m0 = wm_ptr[size_t(gh)];
-                    const WmWord m1 = wm_ptr[size_t(INTER) * ROW_WM_U32_STRIDE + size_t(gh)];
+                    WmWord m0, m1;
+                    if constexpr (LoaderT::kIsHint4v2) {
+                        m0 = (h == 0) ? m0_g.xy : m0_g.zw;
+                        m1 = (h == 0) ? m1_g.xy : m1_g.zw;
+                    } else {
+                        m0 = wm_ptr[size_t(gh)];
+                        m1 = wm_ptr[size_t(INTER) * ROW_WM_U32_STRIDE + size_t(gh)];
+                    }
                     const size_t kh_u4 = size_t(gh) * 4ul;
                     const uint4 pw0 = w_u4_g0[kh_u4];
                     const uint4 pw1 = w_u4_g0[size_t(INTER) * ROW_U4_STRIDE + kh_u4];
@@ -398,11 +401,22 @@ struct Hint4lMoeRegdirectS1Core {
             uint a_hi1 = *reinterpret_cast<const device uint*>(x1_0 + 16);
 
             for (int g = 0; g < KG; ++g) {
+                uint4 m0_g = uint4(0u), m1_g = uint4(0u);
+                if constexpr (LoaderT::kIsHint4v2) {
+                    m0_g = *reinterpret_cast<const device uint4*>(wm_ptr + size_t(g * 2));
+                    m1_g = *reinterpret_cast<const device uint4*>(wm_ptr + size_t(INTER) * ROW_WM_U32_STRIDE + size_t(g * 2));
+                }
                 #pragma clang loop unroll(full)
                 for (int h = 0; h < 2; ++h) {
                     const int gh = g * 2 + h;
-                    const WmWord m0 = wm_ptr[size_t(gh)];
-                    const WmWord m1 = wm_ptr[size_t(INTER) * ROW_WM_U32_STRIDE + size_t(gh)];
+                    WmWord m0, m1;
+                    if constexpr (LoaderT::kIsHint4v2) {
+                        m0 = (h == 0) ? m0_g.xy : m0_g.zw;
+                        m1 = (h == 0) ? m1_g.xy : m1_g.zw;
+                    } else {
+                        m0 = wm_ptr[size_t(gh)];
+                        m1 = wm_ptr[size_t(INTER) * ROW_WM_U32_STRIDE + size_t(gh)];
+                    }
                     const size_t kh_u4 = size_t(gh) * 4ul;
                     const uint4 pw0 = w_u4_g0[kh_u4];
                     const uint4 pw1 = w_u4_g0[size_t(INTER) * ROW_U4_STRIDE + kh_u4];

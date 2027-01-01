@@ -23,6 +23,7 @@
 #include "nax_int8/hint4l_lut_g16.qkh.hpp"
 #include "nax_int8/hint4l_lut_g16_pair.qkh.hpp"
 #include "nax_int8/hint4v2_halfbits_decode.qkh.hpp"
+#include "nax_int8/hint4v2_lut_s16d16.qkh.hpp"
 
 #ifndef TNX_SUPPORTED_K_OUT
 #error "TNX_SUPPORTED_K_OUT must be defined by turbonax-fusion-gen"
@@ -85,17 +86,8 @@ struct Hint4v2S16D16MoeRegdirectS2Loader {
     ) {
         const uint mw = (s < 2) ? m.x : m.y;
         const uint mb = (mw >> (16u * uint(s & 1))) & 0xFFFFu;
-        float s_lo, d_lo, s_hi, d_hi;
-        Hint4v2S16D16Params::decode_sd(mb & 0xFFu, s_lo, d_lo);
-        Hint4v2S16D16Params::decode_sd(mb >> 8u, s_hi, d_hi);
-        const uint4 t = uint4(lh) >> uint4(0u, 4u, 8u, 12u);
-        const uint4 h = ((t & 0x00070007u) * 384u + 0x00C000C0u) | ((t & 0x00080008u) << 12u);
-        const metal::float4 w_lo = metal::rint(metal::fma(
-            metal::float4(as_type<metal::half4>(metal::ushort4(h))), s_lo, d_lo));
-        const metal::float4 w_hi = metal::rint(metal::fma(
-            metal::float4(as_type<metal::half4>(metal::ushort4(h >> 16u))), s_hi, d_hi));
-        b_lo = as_type<uint>(metal::char4(w_lo));
-        b_hi = as_type<uint>(metal::char4(w_hi));
+        b_lo = ::qs_hooks::tnx_hint4v2_s16d16_decode4((mb & 0xFFu) << 4u, lh);
+        b_hi = ::qs_hooks::tnx_hint4v2_s16d16_decode4((mb >> 8u) << 4u, lh >> 16u);
     }
 #endif
 };
@@ -282,13 +274,23 @@ struct Hint4lMoeRegdirectS2Core {
           }
 
           for (int g = 0; g < KG; ++g) {
+            uint4 m0_g = uint4(0u), m1_g = uint4(0u);
+            if constexpr (W_PREF_T == 0 && LoaderT::kIsHint4v2) {
+              m0_g = *reinterpret_cast<const device uint4*>(wm_ptr + size_t(g * 2));
+              m1_g = *reinterpret_cast<const device uint4*>(wm_ptr + 8u * ROW_WM_U32_STRIDE + size_t(g * 2));
+            }
             #pragma clang loop unroll(full)
             for (int h = 0; h < 2; ++h) {
               const int gh = g * 2 + h;
               if constexpr (W_PREF_T == 0) {
-                const size_t wm_gh = size_t(gh);
-                m0 = wm_ptr[wm_gh];
-                m1 = wm_ptr[8u * ROW_WM_U32_STRIDE + wm_gh];
+                if constexpr (LoaderT::kIsHint4v2) {
+                  m0 = (h == 0) ? m0_g.xy : m0_g.zw;
+                  m1 = (h == 0) ? m1_g.xy : m1_g.zw;
+                } else {
+                  const size_t wm_gh = size_t(gh);
+                  m0 = wm_ptr[wm_gh];
+                  m1 = wm_ptr[8u * ROW_WM_U32_STRIDE + wm_gh];
+                }
                 const size_t kh_u4 = size_t(gh) * 4u;
                 pw0 = w_u4_0[kh_u4];
                 pw1 = w_u4_0[8u * ROW_U4_STRIDE + kh_u4];
@@ -422,6 +424,12 @@ struct Hint4lMoeRegdirectS2Core {
           (void)acc0; (void)acc1; (void)acc0_lo; (void)acc0_hi; (void)acc1_lo; (void)acc1_hi;
           const device int8_t* x0_0 = ACT_Q + size_t(row0) * size_t(K_IN) + size_t(fn);
           const device int8_t* x1_0 = ACT_Q + size_t(row1) * size_t(K_IN) + size_t(fn);
+          const device int8_t* x2_0 = nullptr;
+          const device int8_t* x3_0 = nullptr;
+          if constexpr (LoaderT::kIsHint4v2) {
+            x2_0 = ACT_Q + size_t(row2) * size_t(K_IN) + size_t(fn);
+            x3_0 = ACT_Q + size_t(row3) * size_t(K_IN) + size_t(fn);
+          }
           uint a_lo0 = *(const device uint*)(x0_0);
           uint a_lo1 = *(const device uint*)(x1_0);
           uint a_hi0 = *(const device uint*)(x0_0 + 16);
@@ -437,13 +445,23 @@ struct Hint4lMoeRegdirectS2Core {
           }
 
           for (int g = 0; g < KG; ++g) {
+            uint4 m0_g = uint4(0u), m1_g = uint4(0u);
+            if constexpr (W_PREF_T == 0 && LoaderT::kIsHint4v2) {
+              m0_g = *reinterpret_cast<const device uint4*>(wm_ptr + size_t(g * 2));
+              m1_g = *reinterpret_cast<const device uint4*>(wm_ptr + 8u * ROW_WM_U32_STRIDE + size_t(g * 2));
+            }
             #pragma clang loop unroll(full)
             for (int h = 0; h < 2; ++h) {
               const int gh = g * 2 + h;
               if constexpr (W_PREF_T == 0) {
-                const size_t wm_gh = size_t(gh);
-                m0 = wm_ptr[wm_gh];
-                m1 = wm_ptr[8u * ROW_WM_U32_STRIDE + wm_gh];
+                if constexpr (LoaderT::kIsHint4v2) {
+                  m0 = (h == 0) ? m0_g.xy : m0_g.zw;
+                  m1 = (h == 0) ? m1_g.xy : m1_g.zw;
+                } else {
+                  const size_t wm_gh = size_t(gh);
+                  m0 = wm_ptr[wm_gh];
+                  m1 = wm_ptr[8u * ROW_WM_U32_STRIDE + wm_gh];
+                }
                 const size_t kh_u4 = size_t(gh) * 4u;
                 pw0 = w_u4_0[kh_u4];
                 pw1 = w_u4_0[8u * ROW_U4_STRIDE + kh_u4];
@@ -479,8 +497,16 @@ struct Hint4lMoeRegdirectS2Core {
                 TNX_L278_REGDIR_DECODE_ROW_U32_S(LoaderT, bT, 0, 8, m0, s, ws0[s]);
                 TNX_L278_REGDIR_DECODE_ROW_U32_S(LoaderT, bT, 1, 8, m1, s, ws1[s]);
 
-                const device int8_t* x2p = ACT_Q + size_t(row2) * size_t(K_IN) + k_fn;
-                const device int8_t* x3p = ACT_Q + size_t(row3) * size_t(K_IN) + k_fn;
+                const device int8_t* x2p;
+                const device int8_t* x3p;
+                if constexpr (LoaderT::kIsHint4v2) {
+                  const int k_off = sl * 32;
+                  x2p = x2_0 + k_off;
+                  x3p = x3_0 + k_off;
+                } else {
+                  x2p = ACT_Q + size_t(row2) * size_t(K_IN) + k_fn;
+                  x3p = ACT_Q + size_t(row3) * size_t(K_IN) + k_fn;
+                }
                 const uint b_lo0 = *(const device uint*)(x2p);
                 const uint b_lo1 = *(const device uint*)(x3p);
                 const uint b_hi0 = *(const device uint*)(x2p + 16);
@@ -496,9 +522,17 @@ struct Hint4lMoeRegdirectS2Core {
 
                 uint n_lo0 = 0u, n_lo1 = 0u, n_hi0 = 0u, n_hi1 = 0u;
                 if (has_nxt) {
-                  const size_t kn_fn = size_t(sl + 1) * 32u + size_t(fn);
-                  const device int8_t* x0p = ACT_Q + size_t(row0) * size_t(K_IN) + kn_fn;
-                  const device int8_t* x1p = ACT_Q + size_t(row1) * size_t(K_IN) + kn_fn;
+                  const device int8_t* x0p;
+                  const device int8_t* x1p;
+                  if constexpr (LoaderT::kIsHint4v2) {
+                    const int kn_off = (sl + 1) * 32;
+                    x0p = x0_0 + kn_off;
+                    x1p = x1_0 + kn_off;
+                  } else {
+                    const size_t kn_fn = size_t(sl + 1) * 32u + size_t(fn);
+                    x0p = ACT_Q + size_t(row0) * size_t(K_IN) + kn_fn;
+                    x1p = ACT_Q + size_t(row1) * size_t(K_IN) + kn_fn;
+                  }
                   n_lo0 = *(const device uint*)(x0p);
                   n_lo1 = *(const device uint*)(x1p);
                   n_hi0 = *(const device uint*)(x0p + 16);

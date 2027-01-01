@@ -2414,7 +2414,7 @@ test "gpu-hc-unified-parity: compiled GPU shader mutants across HINT8 and oQ4e (
     );
 }
 
-test "gpu-hc-unified-parity: native 9..16-row HcL2Unified16Core (NSG=4, 256 TGs) 0-ULP parity vs M=1 (cancelling sums & -0.0 row), prewarm rt_jit==0, occupancy >= M=8, and live mutant kills" {
+test "gpu-hc-unified-parity: served 9..16-row HINT8 L2 (side-by-side 8-row slices; native16 unserved) 0-ULP parity vs M=1 (cancelling sums & -0.0 row), prewarm rt_jit==0, and occupancy >= M=8" {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
@@ -2540,11 +2540,11 @@ test "gpu-hc-unified-parity: native 9..16-row HcL2Unified16Core (NSG=4, 256 TGs)
             try std.testing.expect(res.metrics.max_total_threads_per_threadgroup >= h8_m8_occ);
             try std.testing.expectEqual(cached_after_prewarm, ctx.pipelines.map.count());
 
-            const c = CheckCtx{ .phase = "L2-native16", .quant = .hint8, .m = m, .with_write = false, .with_inj = with_inj, .output = "mixed" };
+            const c = CheckCtx{ .phase = "L2-m9..16", .quant = .hint8, .m = m, .with_write = false, .with_inj = with_inj, .output = "mixed" };
             try expectBitsEqU16(c, got_mx.hostSlice(u16).?[0 .. m_us * H], ref_mx.hostSlice(u16).?[0 .. m_us * H]);
             try checkGuardBf16(c, got_mx);
             if (with_inj) {
-                const ci = CheckCtx{ .phase = "L2-native16", .quant = .hint8, .m = m, .with_write = false, .with_inj = true, .output = "inj" };
+                const ci = CheckCtx{ .phase = "L2-m9..16", .quant = .hint8, .m = m, .with_write = false, .with_inj = true, .output = "inj" };
                 try expectBitsEqU16(ci, got_ij.hostSlice(u16).?[0 .. m_us * HC], ref_ij.hostSlice(u16).?[0 .. m_us * HC]);
                 try checkGuardBf16(ci, got_ij);
             }
@@ -2583,7 +2583,8 @@ test "gpu-hc-unified-parity: native 9..16-row HcL2Unified16Core (NSG=4, 256 TGs)
             .expect_unchanged_mask = 0b0001, // mixed
         },
     };
-    if (hc.hc_unified.l2MaxKernelRows(.hint8) > hc.hc_unified.MAX_KERNEL_M_ROWS) {
+    const ran_native16_mutants = hc.hc_unified.l2MaxKernelRows(.hint8) > hc.hc_unified.MAX_KERNEL_M_ROWS;
+    if (ran_native16_mutants) {
         for ([_]u32{ 9, 16 }) |m| {
             const mi: i32 = @intCast(m);
             const m_us: usize = @intCast(m);
@@ -2642,7 +2643,11 @@ test "gpu-hc-unified-parity: native 9..16-row HcL2Unified16Core (NSG=4, 256 TGs)
         }
     }
     std.debug.print(
-        "[HC-L2-NATIVE16] PASS M=9,12,13,16 0-ULP vs M=1 (cancelling sums + -0.0 rows), prewarm rt_jit==0 (cache={d}), occ>={d}, 8/8 GPU mutants killed (incl. half-1 row_base)\n",
-        .{ cached_after_prewarm, h8_m8_occ },
+        "[HC-L2-M9..16] PASS M=9,12,13,16 0-ULP vs M=1 (cancelling sums + -0.0 rows), prewarm rt_jit==0 (cache={d}), occ>={d}, native16 mutants: {s}\n",
+        .{
+            cached_after_prewarm,
+            h8_m8_occ,
+            if (ran_native16_mutants) "8/8 GPU mutants killed (incl. half-1 row_base)" else "skipped (native16 unserved)",
+        },
     );
 }

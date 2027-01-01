@@ -32,6 +32,7 @@ pub const MAX_EDGES_DRAFT_ROWS: u32 = MAX_DRAFT_BLOCK_ROWS - 1; // 7 (draft mask
 pub const ATTN_META_WORDS: u32 = 4; // { ctx_start, eff_ctx_len, kps, req_splits }
 
 pub const DynConvRaggedParams = paramsType(graphs.graph_dflash2_dyn_conv_v2_s0_ragged_bf16.single);
+pub const KvNormRopeRingPoolParams = graphs.KvNormRopeRingPoolHostParams;
 pub const AttnPartPoolParams = graphs.AttnPartPoolHostParams;
 pub const EdgesProbsBatchParams = graphs.EdgesProbsBatchHostParams;
 
@@ -54,6 +55,7 @@ fn assertParamsAbiMatches(comptime T: type, comptime root: fusion.tree.Root) voi
 
 comptime {
     assertParamsAbiMatches(DynConvRaggedParams, graphs.graph_dflash2_dyn_conv_v2_s0_ragged_bf16.single);
+    assertParamsAbiMatches(KvNormRopeRingPoolParams, graphs.graph_dflash2_kv_norm_rope_ring_pool_bf16.single);
     assertParamsAbiMatches(AttnPartPoolParams, graphs.graph_dflash2_attn_part_pool_bf16.single);
     assertParamsAbiMatches(EdgesProbsBatchParams, graphs.graph_dflash2_edges_probs_batch_bf16.single);
 }
@@ -78,6 +80,12 @@ pub const attn_part_pool_bundle: qs.KernelBundle = .{
     .math_mode = gen.dflash2_attn_part_pool_bf16_metal_math_mode,
 };
 
+pub const kv_norm_rope_ring_pool_bundle: qs.KernelBundle = .{
+    .fn_name_z = gen.dflash2_kv_norm_rope_ring_pool_bf16_metal_fn,
+    .msl_source = gen.dflash2_kv_norm_rope_ring_pool_bf16_metal_msl,
+    .math_mode = gen.dflash2_kv_norm_rope_ring_pool_bf16_metal_math_mode,
+};
+
 pub const edges_probs_batch_bundle: qs.KernelBundle = .{
     .fn_name_z = gen.dflash2_edges_probs_batch_bf16_metal_fn,
     .msl_source = gen.dflash2_edges_probs_batch_bf16_metal_msl,
@@ -89,6 +97,7 @@ pub fn allServedPoolBundles() []const qs.KernelBundle {
         const bundles = [_]qs.KernelBundle{
             qkv_norm_rope_ragged_bundle,
             dyn_conv_s0_ragged_bundle,
+            kv_norm_rope_ring_pool_bundle,
             attn_part_pool_bundle,
             edges_probs_batch_bundle,
         };
@@ -743,6 +752,139 @@ pub fn encodeEdgesProbsBatchWithPso(
 }
 
 // ============================================================================
+// 5. Pooled Multi-Request Context KV Norm+RoPE Circular Ring Write
+// ============================================================================
+
+pub const ROW_META_WORDS: u32 = 4; // { src_row, place, dst_row, pos }
+
+pub const KvNormRopeRingPoolRow = struct {
+    /// Row index in packed `kv [total_kv_rows, 512]`.
+    src_row: u32,
+    /// Pool-local place index (`0..places-1`) inside `k_ring`/`v_ring [places, 2, ring_cap, 128]`.
+    place: u32,
+    /// Wrapped destination ring position (`0..ring_cap-1`).
+    dst_row: u32,
+    /// Absolute RoPE position for this context token.
+    pos: u32,
+};
+
+pub const KvNormRopeRingPoolSpec = struct {
+    rows: []const KvNormRopeRingPoolRow,
+    total_kv_rows: u32,
+    places: u32,
+    ring_cap: u32,
+    eps: f32,
+    rope_theta: f32,
+};
+
+const KvNormRopeRingPoolArg = enum { kv, k_norm, row_meta, k_ring, v_ring };
+const KV_NORM_ROPE_RING_POOL_CONTRACT = makePoolContract(
+    KvNormRopeRingPoolArg,
+    gen.dflash2_kv_norm_rope_ring_pool_bf16_metal_fn,
+    .init(.{
+        .kv = roArg(.bfloat16),
+        .k_norm = roArg(.bfloat16),
+        .row_meta = roArg(.uint32),
+        .k_ring = woArg(.bfloat16),
+        .v_ring = woArg(.bfloat16),
+    }),
+);
+
+fn writeRingPoolRowMeta(dst: Tensor, rows: []const KvNormRopeRingPoolRow) Error!void {
+    const out = dst.hostSlice(u32) orelse return error.InvalidShape;
+    const need: usize = rows.len * ROW_META_WORDS;
+    if (out.len < need) return error.BufferTooSmall;
+    for (rows, 0..) |r, i| {
+        const base = i * ROW_META_WORDS;
+        out[base + 0] = r.src_row;
+        out[base + 1] = r.place;
+        out[base + 2] = r.dst_row;
+        out[base + 3] = r.pos;
+    }
+}
+
+pub fn validateKvNormRopeRingPool(
+    spec: KvNormRopeRingPoolSpec,
+    kv: Tensor,
+    k_norm: Tensor,
+    row_meta: Tensor,
+    k_ring: Tensor,
+    v_ring: Tensor,
+) Error!void {
+    if (spec.rows.len == 0 or spec.total_kv_rows == 0 or spec.places == 0 or spec.ring_cap == 0) {
+        return error.InvalidShape;
+    }
+    if (!std.math.isFinite(spec.eps) or spec.eps < 0.0) return error.InvalidShape;
+    if (!std.math.isFinite(spec.rope_theta) or spec.rope_theta <= 0.0) return error.InvalidShape;
+    if (spec.rows.len > std.math.maxInt(i32)) return error.InvalidShape;
+    for (spec.rows, 0..) |a, i| {
+        if (a.src_row >= spec.total_kv_rows or a.place >= spec.places or a.dst_row >= spec.ring_cap) {
+            return error.InvalidShape;
+        }
+        if (a.pos > std.math.maxInt(i32)) return error.InvalidShape;
+        // Refuse duplicate `(place, dst_row)` writes inside one launch so output is deterministic.
+        for (spec.rows[i + 1 ..]) |b| {
+            if (a.place == b.place and a.dst_row == b.dst_row) return error.InvalidShape;
+        }
+    }
+    const kv_dim: usize = 2 * graphs.SUPPORTED_HKV * graphs.SUPPORTED_HEAD_DIM;
+    const kv_bytes = std.math.mul(usize, @as(usize, spec.total_kv_rows), kv_dim * 2) catch return error.InvalidShape;
+    const kn_bytes = graphs.SUPPORTED_HEAD_DIM * 2;
+    const meta_bytes = std.math.mul(usize, spec.rows.len, ROW_META_WORDS * 4) catch return error.InvalidShape;
+    const ring_rows = std.math.mul(usize, @as(usize, spec.places), @as(usize, spec.ring_cap)) catch return error.InvalidShape;
+    const ring_bytes = std.math.mul(usize, ring_rows, graphs.SUPPORTED_HKV * graphs.SUPPORTED_HEAD_DIM * 2) catch return error.InvalidShape;
+    try checkBuf(kv, .bfloat16, kv_bytes, 2);
+    try checkBuf(k_norm, .bfloat16, kn_bytes, 2);
+    try checkBuf(row_meta, .uint32, meta_bytes, 16);
+    try checkBuf(k_ring, .bfloat16, ring_bytes, 2);
+    try checkBuf(v_ring, .bfloat16, ring_bytes, 2);
+    try checkNoAlias(k_ring, ring_bytes, &.{ kv, k_norm, row_meta, v_ring });
+    try checkNoAlias(v_ring, ring_bytes, &.{ kv, k_norm, row_meta, k_ring });
+}
+
+/// Encodes pooled multi-request DFlash2 context KV Norm+RoPE ring write across all rows of one
+/// pool block (`Grid = (1, rows.len, 2 * HKV)`, `TG = (32, 1, 1)`). Writes 16B-aligned `row_meta`
+/// from validated `spec.rows` before bind.
+pub fn encodeKvNormRopeRingPoolWithPso(
+    enc: *qs.Encoder,
+    pso: qs.Pipeline,
+    spec: KvNormRopeRingPoolSpec,
+    kv: Tensor,
+    k_norm: Tensor,
+    row_meta: Tensor,
+    k_ring: Tensor,
+    v_ring: Tensor,
+) Error!void {
+    try validateKvNormRopeRingPool(spec, kv, k_norm, row_meta, k_ring, v_ring);
+    try checkPso(pso, kv_norm_rope_ring_pool_bundle, 32);
+    const facts: op_contract.Facts(KvNormRopeRingPoolArg) = .init(.{
+        .kv = kv.facts(),
+        .k_norm = k_norm.facts(),
+        .row_meta = row_meta.facts(),
+        .k_ring = k_ring.facts(),
+        .v_ring = v_ring.facts(),
+    });
+    const v = try op_contract.validate(&KV_NORM_ROPE_RING_POOL_CONTRACT, .metal, &facts, {});
+    try writeRingPoolRowMeta(row_meta, spec.rows);
+    const log_theta: f32 = @floatCast(@log(@as(f64, spec.rope_theta)));
+    const p: KvNormRopeRingPoolParams = .{
+        .m_rows = @intCast(spec.rows.len),
+        .ring_cap = spec.ring_cap,
+        .eps_bits = @bitCast(spec.eps),
+        .log_theta_bits = @bitCast(log_theta),
+    };
+    const root = graphs.graph_dflash2_kv_norm_rope_ring_pool_bf16.single;
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(kv, comptime bufSlot(root, "kv"));
+    try enc.setTensorReadOnly(k_norm, comptime bufSlot(root, "k_norm"));
+    try enc.setTensorReadOnly(row_meta, comptime bufSlot(root, "row_meta"));
+    try enc.setTensor(k_ring, comptime bufSlot(root, "k_ring"));
+    try enc.setTensor(v_ring, comptime bufSlot(root, "v_ring"));
+    try enc.setValue(KvNormRopeRingPoolParams, &p, comptime paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), .{ 1, @intCast(spec.rows.len), 2 * graphs.SUPPORTED_HKV }, .{ 32, 1, 1 });
+}
+
+// ============================================================================
 // Host Unit & Fail-Closed Refusal Tests
 // ============================================================================
 
@@ -801,6 +943,95 @@ test "pool_dispatch: checkPackedRequests & planAttnPoolSplits contracts" {
     };
     try std.testing.expectError(error.InvalidShape, planAttnPoolSplits(&ok, &bad_len, 2048, 0));
 
-    // allServedPoolBundles exposes all 4 served pool/ragged bundles
-    try std.testing.expectEqual(@as(usize, 4), allServedPoolBundles().len);
+    // allServedPoolBundles exposes all 5 served pool/ragged bundles
+    try std.testing.expectEqual(@as(usize, 5), allServedPoolBundles().len);
+}
+
+test "pool_dispatch: validateKvNormRopeRingPool fail-closed contracts" {
+    const kv = try Tensor.initContiguous(null, 0, null, &.{ 8, 512 }, .bfloat16);
+    const kn = try Tensor.initContiguous(null, 0, null, &.{128}, .bfloat16);
+    const meta = try Tensor.initContiguous(null, 0, null, &.{ 4, 4 }, .uint32);
+    const kr = try Tensor.initContiguous(null, 0, null, &.{ 4, 2, 16, 128 }, .bfloat16);
+    const vr = try Tensor.initContiguous(null, 0, null, &.{ 4, 2, 16, 128 }, .bfloat16);
+
+    const ok_rows = [_]KvNormRopeRingPoolRow{
+        .{ .src_row = 0, .place = 3, .dst_row = 15, .pos = 100 },
+        .{ .src_row = 1, .place = 3, .dst_row = 0, .pos = 101 },
+        .{ .src_row = 5, .place = 0, .dst_row = 7, .pos = 42 },
+    };
+    try validateKvNormRopeRingPool(.{
+        .rows = &ok_rows,
+        .total_kv_rows = 8,
+        .places = 4,
+        .ring_cap = 16,
+        .eps = 1e-6,
+        .rope_theta = 10_000_000.0,
+    }, kv, kn, meta, kr, vr);
+
+    // Empty rows refused
+    try std.testing.expectError(error.InvalidShape, validateKvNormRopeRingPool(.{
+        .rows = &.{},
+        .total_kv_rows = 8,
+        .places = 4,
+        .ring_cap = 16,
+        .eps = 1e-6,
+        .rope_theta = 10_000_000.0,
+    }, kv, kn, meta, kr, vr));
+
+    // Out-of-range src_row / place / dst_row refused
+    const bad_src = [_]KvNormRopeRingPoolRow{.{ .src_row = 8, .place = 0, .dst_row = 0, .pos = 0 }};
+    try std.testing.expectError(error.InvalidShape, validateKvNormRopeRingPool(.{
+        .rows = &bad_src,
+        .total_kv_rows = 8,
+        .places = 4,
+        .ring_cap = 16,
+        .eps = 1e-6,
+        .rope_theta = 10_000_000.0,
+    }, kv, kn, meta, kr, vr));
+
+    const bad_place = [_]KvNormRopeRingPoolRow{.{ .src_row = 0, .place = 4, .dst_row = 0, .pos = 0 }};
+    try std.testing.expectError(error.InvalidShape, validateKvNormRopeRingPool(.{
+        .rows = &bad_place,
+        .total_kv_rows = 8,
+        .places = 4,
+        .ring_cap = 16,
+        .eps = 1e-6,
+        .rope_theta = 10_000_000.0,
+    }, kv, kn, meta, kr, vr));
+
+    const bad_dst = [_]KvNormRopeRingPoolRow{.{ .src_row = 0, .place = 0, .dst_row = 16, .pos = 0 }};
+    try std.testing.expectError(error.InvalidShape, validateKvNormRopeRingPool(.{
+        .rows = &bad_dst,
+        .total_kv_rows = 8,
+        .places = 4,
+        .ring_cap = 16,
+        .eps = 1e-6,
+        .rope_theta = 10_000_000.0,
+    }, kv, kn, meta, kr, vr));
+
+    // Duplicate (place, dst_row) refused
+    const dup = [_]KvNormRopeRingPoolRow{
+        .{ .src_row = 0, .place = 2, .dst_row = 5, .pos = 10 },
+        .{ .src_row = 1, .place = 2, .dst_row = 5, .pos = 11 },
+    };
+    try std.testing.expectError(error.InvalidShape, validateKvNormRopeRingPool(.{
+        .rows = &dup,
+        .total_kv_rows = 8,
+        .places = 4,
+        .ring_cap = 16,
+        .eps = 1e-6,
+        .rope_theta = 10_000_000.0,
+    }, kv, kn, meta, kr, vr));
+
+    // Unaligned row_meta (must be 16B aligned for uint4 load) refused
+    var dummy_mtl: u8 = 0;
+    const unaligned_meta = try Tensor.initContiguous(@ptrCast(&dummy_mtl), 4, null, &.{ 4, 4 }, .uint32);
+    try std.testing.expectError(error.UnalignedBuffer, validateKvNormRopeRingPool(.{
+        .rows = &ok_rows,
+        .total_kv_rows = 8,
+        .places = 4,
+        .ring_cap = 16,
+        .eps = 1e-6,
+        .rope_theta = 10_000_000.0,
+    }, kv, kn, unaligned_meta, kr, vr));
 }

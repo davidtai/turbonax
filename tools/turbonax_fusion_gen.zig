@@ -525,6 +525,24 @@ noinline fn emitOneGraph(
     );
     defer allocator.free(hc_defs);
     try msl.appendSlice(allocator, hc_defs);
+    // Emit Small-M grouping define only for units that consume it so unrelated shaders stay byte-identical.
+    const needs_small_m_defs = comptime blk_sm: {
+        for (unique_headers) |hname| {
+            if (std.mem.eql(u8, hname, "nax_int8/moe_group_small_m_core.qkh.hpp")) {
+                break :blk_sm true;
+            }
+        }
+        break :blk_sm false;
+    };
+    if (needs_small_m_defs) {
+        const sm_defs = try std.fmt.allocPrint(
+            allocator,
+            "#define TNX_ROUTE_SMALL_M_MAX_PAIRS {d}\n",
+            .{nax_int8_graphs.ROUTE_SMALL_M_MAX_PAIRS},
+        );
+        defer allocator.free(sm_defs);
+        try msl.appendSlice(allocator, sm_defs);
+    }
     // Emit HINT4L decode/hybrid MoE defines only for units that consume them so unrelated shaders stay byte-identical.
     const needs_h4_decode_defs = comptime blk_h4: {
         for (unique_headers) |hname| {

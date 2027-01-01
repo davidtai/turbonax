@@ -74,6 +74,26 @@ struct Hint4lGroupedS2Bf16Loader {
     }
 };
 
+struct Hint4v2S16D16GroupedS2Bf16Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool is_cold_offset = false;
+    QS_STATIC_CONSTEXPR bool is_sorted_x = false;
+    QS_STATIC_CONSTEXPR qs_u32 kHint4Format = 2u;
+    QS_STATIC_CONSTEXPR qs_u32 kBits = 4u;
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE qs_u32 expert_u(QS_CONST_REF(Bindings) b, qs_u32 z) {
+        (void)b;
+        return z;
+    }
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_rot[(size_t)ctx.row_idx * (size_t)TNX_H4_DECODE_S2_INTER + (size_t)ctx.col_idx];
+    }
+};
+
 struct Hint4lColdS2Bf16Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
@@ -474,6 +494,14 @@ struct Hint4lMoeGroupedS2Core {
                             const float sc_ = float(SCORES[id_]);                   \
                             Store::store_pair(b, size_t(id_) * size_t(N) + size_t(n0), v_ * sc_, v1_ * sc_); \
                         }                                                           \
+                    } else if constexpr (Loader::kHint4Format == 2u) {              \
+                        const float v1_ = simd_shuffle(v_, ushort(16));             \
+                        if (lane == 0u) {                                           \
+                            const float sc_ = float(SCORES[id_]);                   \
+                            device bfloat* Y_ = reinterpret_cast<device bfloat*>(b.qs__op_y); \
+                            *reinterpret_cast<device uint*>(Y_ + size_t(id_) * size_t(N) + size_t(n0)) = \
+                                as_type<uint>(vec<bfloat, 2>(bfloat(v_ * sc_), bfloat(v1_ * sc_))); \
+                        }                                                           \
                     } else {                                                        \
                         if (sub16 == 0u) {                                          \
                             v_ *= float(SCORES[id_]);                               \
@@ -537,6 +565,14 @@ struct Hint4lMoeGroupedS2Core {
                     if (lane == 0u) {
                         const float sc = float(SCORES[id]);
                         Store::store_pair(b, size_t(id) * size_t(N) + size_t(n0), tot * sc, tot1 * sc);
+                    }
+                } else if constexpr (Loader::kHint4Format == 2u) {
+                    const float tot1 = simd_shuffle(tot, ushort(16));
+                    if (lane == 0u) {
+                        const float sc = float(SCORES[id]);
+                        device bfloat* Y_ = reinterpret_cast<device bfloat*>(b.qs__op_y);
+                        *reinterpret_cast<device uint*>(Y_ + size_t(id) * size_t(N) + size_t(n0)) =
+                            as_type<uint>(vec<bfloat, 2>(bfloat(tot * sc), bfloat(tot1 * sc)));
                     }
                 } else {
                     if (sub16 == 0u) {
