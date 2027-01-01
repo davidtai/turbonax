@@ -2450,8 +2450,8 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\}
         \\
         ,
-        .mut_needle = "const uint dst_row = meta.z;",
-        .mut_replacement = "const uint dst_row = meta.z ^ 1u;",
+        .mut_needle = "Store::pool_k_row_ptr(b, p, meta.y, gh, meta.z)",
+        .mut_replacement = "Store::pool_k_row_ptr(b, p, meta.y, gh, meta.z ^ 1u)",
         .file_gen = "air_df2_kv_norm_rope_ring_pool_gen.metal",
         .file_dir = "air_df2_kv_norm_rope_ring_pool_dir.metal",
         .file_mut = "air_df2_kv_norm_rope_ring_pool_mut.metal",
