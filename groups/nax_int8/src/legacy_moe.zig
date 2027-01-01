@@ -770,7 +770,8 @@ pub fn regdirectHint4v2Bundles() [2]qs.KernelBundle {
 pub fn prewarmRegdirectHint4v2(dev: qs.Device, cache: *qs.PipelineCache) dispatch.DispatchError!void {
     if (dev.vt.kind != .metal or !dev.info.supportsNax()) return error.UnsupportedOperation;
     for (regdirectHint4v2Bundles()) |b| {
-        _ = try cache.getOrCompileBundle(dev, b);
+        const pso = try cache.getOrCompileBundle(dev, b);
+        if (pso.simd_width != dispatch.SIMD_WIDTH or pso.max_tg_threads < 128) return error.OccupancyFloorFailed;
     }
 }
 
@@ -1371,4 +1372,47 @@ test "legacy_moe: contract validators enforce byte_offset alignment per slot" {
         try checkAlign(&REGDIR_HINT4V2_S2_CONTRACT, f, 8, .scores, 2);
         try checkAlign(&REGDIR_HINT4V2_S2_CONTRACT, f, 8, .y2_sorted, 8);
     }
+}
+
+test "hint4v2_lut_s16d16.qkh.hpp matches Hint4v2S16D16Params::decode_sd + HalfBitsDecode across all 4096 entries" {
+    const src = fusion_gen.nax_int8_hint4v2_s16d16_moe_regdirect_s1_swiglu_bf16_metal_msl;
+    const marker = "TNX_HINT4V2_S16D16_LUT_U8[4096]";
+    const start_pos = std.mem.indexOf(u8, src, marker) orelse return error.MissingLutMarker;
+    const brace_open = std.mem.indexOfScalarPos(u8, src, start_pos, '{') orelse return error.MissingLutBrace;
+    const brace_close = std.mem.indexOfScalarPos(u8, src, brace_open, '}') orelse return error.MissingLutBrace;
+    const body = src[brace_open + 1 .. brace_close];
+
+    const kScale: f32 = 0x1.0f06b0p+14;
+    const kShift: f32 = 0x1.4a1c1ep+0;
+
+    var count: usize = 0;
+    var it = std.mem.tokenizeAny(u8, body, " ,\r\n\t");
+    while (it.next()) |tok| {
+        try std.testing.expect(std.mem.startsWith(u8, tok, "0x"));
+        try std.testing.expect(std.mem.endsWith(u8, tok, "u"));
+        const got = try std.fmt.parseInt(u8, tok[2 .. tok.len - 1], 16);
+        const sel: u32 = @intCast(count >> 4);
+        const code: u32 = @intCast(count & 0xF);
+        const s: f32 = @as(f32, @floatFromInt((sel & 0xF) + 13)) * kScale;
+        const d: f32 = @mulAdd(f32, @as(f32, @floatFromInt(sel >> 4)), 2.0 * kShift, -15.0 * kShift);
+        const hbits: u16 = @intCast(((code & 7) * 384 + 192) | ((code & 8) << 12));
+        const hf: f16 = @bitCast(hbits);
+        const wf: f32 = @mulAdd(f32, @as(f32, @floatCast(hf)), s, d);
+        // IEEE-754 round-to-nearest-even (`rint`), matching Metal `metal::rint`.
+        const floor_v = @floor(wf);
+        const frac = wf - floor_v;
+        const rounded: f32 = if (frac > 0.5)
+            floor_v + 1.0
+        else if (frac < 0.5)
+            floor_v
+        else if (@mod(@as(i32, @intFromFloat(floor_v)), 2) != 0)
+            floor_v + 1.0
+        else
+            floor_v;
+        const wi: i8 = @intFromFloat(rounded);
+        const expected: u8 = @bitCast(wi);
+        try std.testing.expectEqual(expected, got);
+        count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 4096), count);
 }
