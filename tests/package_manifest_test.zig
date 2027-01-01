@@ -51,8 +51,8 @@ test "package manifest: version and quicksilver commit are the same in quickpack
 }
 
 test "package manifest: the check catches another version, another commit, a short commit and an old lock" {
-    const a = "a" ** 40;
-    const b = "b" ** 40;
+    const a: [40]u8 = @splat('a');
+    const b: [40]u8 = @splat('b');
     const manifest = "package:\n  version: 3.0.0\nlibs:\n  quicksilver:\n    " ++ REV_KEY ++ a ++ "\n";
     const zon = ".{\n    .version = \"3.0.0\",\n    .url = \"git+https://github.com/quicksilver-ai/quicksilver.git#" ++ a ++ "\",\n}\n";
     const lock = "packages:\n        commit: " ++ a ++ "\n";
