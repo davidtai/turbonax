@@ -25,10 +25,8 @@ builds the exact same inputs and verifies the trailing u64 checksum.
 
 import argparse
 import hashlib
-import math
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 sys.path.insert(0, sys.argv[1])
 import mlx.core as mx  # noqa: E402
@@ -38,7 +36,7 @@ import numpy as np  # noqa: E402
 from omlx.patches.mlx_vlm_qwen4_exp_compat import apply_mlx_vlm_qwen4_exp_compat_patch  # noqa: E402
 
 apply_mlx_vlm_qwen4_exp_compat_patch()
-from mlx_vlm.models.qwen4_exp import attn_fused, language as L  # noqa: E402
+from mlx_vlm.models.qwen4_exp import attn_fused  # noqa: E402
 from omlx.patches import qwen35_gdn_prework as gdn_pw  # noqa: E402
 from omlx.patches import row_exact_qmv  # noqa: E402
 from mlx_lm.models import gated_delta  # noqa: E402

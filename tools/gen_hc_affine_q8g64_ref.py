@@ -15,8 +15,6 @@ from __future__ import annotations
 
 import hashlib
 import pathlib
-import struct
-import sys
 
 import mlx.core as mx
 import numpy as np
