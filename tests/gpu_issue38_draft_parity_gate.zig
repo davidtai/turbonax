@@ -517,6 +517,7 @@ test "gpu-issue38-parity: QsaScoreDecodeExtra matches Metal-pooled QsaScoreDecod
                 .tail = tail_t,
                 .kraw = kraw_t,
                 .knorm = knorm_t,
+                .norm_add = 0.0,
                 .gids = gids_t,
                 .vflags = vflags_t,
                 .out = out_extra,

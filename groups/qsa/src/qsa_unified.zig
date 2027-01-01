@@ -1580,7 +1580,7 @@ pub const PoolKPrepWithTailSpec = struct {
     /// `[128]` bf16 indexer K RMSNorm weight.
     norm_w: Tensor,
     /// The norm scale is `norm_add + norm_w` in F32 (see `PrepIdxQSpec.norm_add`).
-    norm_add: f32 = 0.0,
+    norm_add: f32,
     /// Persistent pooled keys `[pool_cap, 128]` bf16 (`pool_cap >= nb_cached + n_blocks`).
     k_pool: Tensor,
     t_len: u32,
@@ -1800,7 +1800,7 @@ pub const PoolKPrepWithTailDynSpec = struct {
     /// `[128]` bf16 indexer K RMSNorm weight.
     norm_w: Tensor,
     /// The norm scale is `norm_add + norm_w` in F32 (see `PrepIdxQSpec.norm_add`).
-    norm_add: f32 = 0.0,
+    norm_add: f32,
     /// `[>= 1]` i32 device buffer holding `k_commit` (`<= 0` performs zero writes).
     n_path: Tensor,
     /// Persistent pooled keys `[pool_cap, 128]` bf16.

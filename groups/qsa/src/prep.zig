@@ -90,7 +90,8 @@ pub const PrepIdxQSpec = struct {
     /// `[128]` BF16, row-contiguous.
     q_norm: qs.Tensor,
     /// The norm scale is `norm_add + q_norm` in F32: 1 for a weight as stored (stock's rounding), 0 for one that holds `1 + w`.
-    norm_add: f32 = 0.0,
+    /// No default: the wrong value gives a wrong scale and no error.
+    norm_add: f32,
     /// `[n_q]` I32 (or `[1]` dummy when `use_offset == true`).
     pos: qs.Tensor,
     /// `[1, 4, n_q, 128]` BF16, row-contiguous, non-aliasing.

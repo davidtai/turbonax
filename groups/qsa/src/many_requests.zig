@@ -74,7 +74,7 @@ pub const CommitRequestsSpec = struct {
     raw_tail: Tensor,
     eps: f32,
     /// The norm scale is `norm_add + norm_w` in F32 (see `prep.PrepIdxQSpec.norm_add`).
-    norm_add: f32 = 0.0,
+    norm_add: f32,
     rope_theta: f32,
 };
 
@@ -426,7 +426,7 @@ pub const ScoreSelectRequestsSpec = struct {
     rope_dims: u32 = 64,
     eps: f32,
     /// The norm scale is `norm_add + norm_w` in F32 (see `prep.PrepIdxQSpec.norm_add`).
-    norm_add: f32 = 0.0,
+    norm_add: f32,
     rope_theta: f32,
 };
 

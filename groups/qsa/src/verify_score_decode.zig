@@ -213,7 +213,7 @@ pub const ScoreDecodeExtraSpec = struct {
     /// `[128]` bf16 indexer K RMSNorm weight.
     knorm: qs.Tensor,
     /// The norm scale is `norm_add + knorm` in F32 (see `prep.PrepIdxQSpec.norm_add`).
-    norm_add: f32 = 0.0,
+    norm_add: f32,
     /// `[n_extra * n_q * ratio]` (1D/2D/3D) i32 gather indices into `[tail; kraw]`.
     gids: qs.Tensor,
     /// `[n_extra * n_q]` (1D/2D) i32 visibility flags (`0` => `-INF`).

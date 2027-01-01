@@ -197,6 +197,7 @@ test "gpu-qsa-relu-nonfinite: QsaScoreDecodeExtra dynamic extra block propagates
             .tail = tail,
             .kraw = kraw,
             .knorm = knorm,
+            .norm_add = 0.0,
             .gids = gids,
             .vflags = vflags,
             .out = out,
