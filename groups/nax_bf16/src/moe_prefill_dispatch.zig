@@ -222,9 +222,11 @@ pub fn maxActiveTilesBoundBm64(ta: u32, num_experts: u32) u32 {
     return maxActiveTilesBoundForBm(ta, num_experts, mg.COMPACT_BM64);
 }
 
-/// Tight worst-case upper bound on `uint4` tile slots required in `tiles` (matches `main`'s
-/// exact `BM=64` bound; since `BM=128` bound `<= BM=64` bound for every `(ta, E)`, one buffer
-/// covers both regimes with +0 bytes growth).
+/// Tight worst-case upper bound on `uint4` tile slots required in `tiles` (the `BM=64` bound).
+/// Required on both sides of `COMPACT_BM128_MAX_TOKENS` (`1024` rows): callers must size `tiles`
+/// and `plan.max_active_tiles` with `maxActiveTilesBound` in both the `BM=128` and `BM=64`
+/// regimes (smaller buffers are refused with `error.InvalidShape`); since the `BM=128` bound is
+/// always `<= BM=64` bound for every `(ta, E)`, one buffer covers both regimes with +0 bytes growth.
 pub fn maxActiveTilesBound(ta: u32, num_experts: u32) u32 {
     return maxActiveTilesBoundBm64(ta, num_experts);
 }
