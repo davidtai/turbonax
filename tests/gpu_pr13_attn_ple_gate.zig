@@ -23,12 +23,8 @@ const f32ToBf16Bits = harness.f32ToBf16Bits;
 const bf16BitsToF32 = harness.bf16BitsToF32;
 const splitmix64 = harness.splitmix64;
 
-const v1_qk256_src = @embedFile("v1_qk_norm_rope_256_metal");
-const v1_kit_digests_txt = @embedFile("v1_kit_digests_txt");
+const v1_qk256_src = @embedFile("ref/v1/kit/rope/qk_norm_rope_256.metal");
 const v1_ple_src = @embedFile("ref/v1/qwen4/ple.metal");
-
-// Pinned mlx_serve_kit-26.11.4 SHA-256 digest from src/kernels/digests.txt.
-const PINNED_QK256_SHA256 = "b796ce135b8d63666a8896ffbf85ef82feb6628d09f6bc216fc2db2e21aed931";
 
 fn toQsMathMode(m: table.MathMode) qs.MathMode {
     return switch (m) {
@@ -36,41 +32,6 @@ fn toQsMathMode(m: table.MathMode) qs.MathMode {
         .fast => .fast,
         .precise => .precise,
     };
-}
-
-fn verifyKitKernelDigest(
-    digests_txt: []const u8,
-    rel_path: []const u8,
-    source: []const u8,
-    pinned_hex: []const u8,
-) !void {
-    if (source.len == 0 or digests_txt.len == 0) {
-        std.debug.print("[PR13-QK256] FAIL: MissingV1Qk256Source ({s}) — pass -Dv1-kit=<mlx_serve_kit dir> or -Dsuite\n", .{rel_path});
-        return error.MissingV1Qk256Source;
-    }
-    var h: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(source, &h, .{});
-    const hex = std.fmt.bytesToHex(h, .lower);
-    if (!std.mem.eql(u8, &hex, pinned_hex)) {
-        std.debug.print("[PR13-QK256] FAIL: KitKernelDigestMismatch ({s}) got={s} want={s}\n", .{ rel_path, &hex, pinned_hex });
-        return error.KitKernelDigestMismatch;
-    }
-
-    var found = false;
-    var lines = std.mem.tokenizeScalar(u8, digests_txt, '\n');
-    while (lines.next()) |raw_line| {
-        const line = std.mem.trimEnd(u8, raw_line, "\r");
-        if (line.len < 67 or line[64] != ' ' or line[65] != ' ') continue;
-        if (std.mem.eql(u8, line[66..], rel_path)) {
-            if (!std.mem.eql(u8, line[0..64], &hex)) return error.KitKernelDigestMismatch;
-            found = true;
-            break;
-        }
-    }
-    if (!found) {
-        std.debug.print("[PR13-QK256] FAIL: KitKernelDigestNotListed ({s})\n", .{rel_path});
-        return error.KitKernelDigestNotListed;
-    }
 }
 
 fn scalarView(base: qs.Tensor) !qs.Tensor {
@@ -268,13 +229,6 @@ fn verifyQk256Family(
     run_timing: bool,
     speed_gate: *harness.SpeedGate,
 ) !usize {
-    try verifyKitKernelDigest(
-        v1_kit_digests_txt,
-        "kernels/rope/qk_norm_rope_256.metal",
-        v1_qk256_src,
-        PINNED_QK256_SHA256,
-    );
-
     const v2_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, qk256.qkNormRope256Bundle());
     const eps: f32 = 1e-6;
 
@@ -1398,7 +1352,6 @@ pub fn runPr13AttnPleVerification(run_timing: bool) !void {
     defer arena.deinit();
 
     var speed_gate: harness.SpeedGate = .{};
-    // Run the kit-free PLE family first so missing -Dv1-kit does not block PLE verification.
     const ple_visited = try verifyPleFamily(allocator, &ctx, &arena, run_timing, &speed_gate);
     std.debug.print("[PR13-PLE] PASS (5/5 served rows L103/L110/L296/L311/L753 + M/S max boundaries + S=128 window mutant)\n", .{});
     const qk_visited = try verifyQk256Family(allocator, &ctx, &arena, run_timing, &speed_gate);

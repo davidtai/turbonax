@@ -33,8 +33,7 @@ const nax_bf16 = @import("turbonax_nax_bf16");
 const fusion_gen = @import("turbonax_fusion_generated");
 const harness = @import("gpu_gate_harness.zig");
 
-const v1_kit_digests_txt = @embedFile("v1_kit_digests_txt");
-const v1_fp4_scale_metal = @embedFile("v1_fp4_scale_metal");
+// MLX's own headers, from the quicksilver package (build.zig).
 const v1_steel_defines_h = @embedFile("v1_steel_defines_h");
 const v1_steel_type_traits_h = @embedFile("v1_steel_type_traits_h");
 const v1_steel_integral_constant_h = @embedFile("v1_steel_integral_constant_h");
@@ -42,6 +41,7 @@ const v1_steel_nax_h = @embedFile("v1_steel_nax_h");
 
 const v1_mpp_metal = @embedFile("v1_mpp_metal");
 // v1's kernel texts, kept unchanged as the bit reference (`ref/v1/ORIGIN.txt`, `v1_reference_test.zig`).
+const v1_fp4_scale_metal = @embedFile("ref/v1/kit/common/fp4_scale.metal");
 const v1_gemm_n32_metal = @embedFile("ref/v1/narrow/gemm_n32.metal");
 const v1_mlx_gemm_loop_metal = @embedFile("ref/v1/mlx_gemm/mlx_gemm_loop.metal");
 const v1_mlx_gemm_nt_metal = @embedFile("ref/v1/mlx_gemm/mlx_gemm_nt.metal");
@@ -55,38 +55,24 @@ const v1_gqmm_plain_metal = @embedFile("ref/v1/gather/gather_qmm_nax.metal");
 const v1_gqmm_mapped_metal = @embedFile("ref/v1/gather/gather_qmm_nax_mapped.metal");
 const v1_gqmm_staged_metal = @embedFile("ref/v1/gather/gather_qmm_nax_staged.metal");
 
-// Pinned mlx_serve_kit-26.11.4 SHA-256 digests for served v1 headers (fail-closed).
-const PINNED_FP4_SCALE_SHA256 = "47b7312d892f23a05c0d5856f036c9dc34600225af96b58172b8fb88444180da";
+// The headers that v1 was served with. A quicksilver with another MLX must not change the reference.
 const PINNED_STEEL_DEFINES_SHA256 = "b03cea6a7d5cfe814e6838d8536e2aacdcafd2744cb408e954fda336ce21759a";
 const PINNED_STEEL_TYPE_TRAITS_SHA256 = "4766c5a3809d3cf7740e63acc5703ef76b6b4e85d8baf16602c9d517a2fd426c";
 const PINNED_STEEL_INTEGRAL_CONSTANT_SHA256 = "748d04212ae45c82fe227355235d25422f8e24a52568d372f59da28a76244e56";
 const PINNED_STEEL_NAX_SHA256 = "fb10bcae44095e9fed5c81213d03527dd5fe5ac11be11ec7784bd357c6f317ec";
 
 fn checkSha256(bytes: []const u8, expected_hex: []const u8) !void {
-    if (bytes.len == 0) return error.MissingV1KitHeaders;
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
     const got_hex = std.fmt.bytesToHex(digest, .lower);
-    if (!std.mem.eql(u8, &got_hex, expected_hex)) return error.KitHeaderDigestMismatch;
+    if (!std.mem.eql(u8, &got_hex, expected_hex)) return error.SteelHeaderDigestMismatch;
 }
 
-fn verifyServedKitHeaders() !void {
-    if (v1_fp4_scale_metal.len == 0 or v1_steel_nax_h.len == 0 or v1_kit_digests_txt.len == 0) {
-        std.debug.print("[PKG-C] FAIL: served v1 kit headers missing; rebuild with `-Dsuite` or `-Dv1-kit=<dir>`\n", .{});
-        return error.MissingV1KitHeaders;
-    }
-    try checkSha256(v1_fp4_scale_metal, PINNED_FP4_SCALE_SHA256);
+fn buildV1MlxSteelHeader(allocator: std.mem.Allocator) ![]u8 {
     try checkSha256(v1_steel_defines_h, PINNED_STEEL_DEFINES_SHA256);
     try checkSha256(v1_steel_type_traits_h, PINNED_STEEL_TYPE_TRAITS_SHA256);
     try checkSha256(v1_steel_integral_constant_h, PINNED_STEEL_INTEGRAL_CONSTANT_SHA256);
     try checkSha256(v1_steel_nax_h, PINNED_STEEL_NAX_SHA256);
-    // Cross-check fp4_scale.metal against the kit's own digests.txt.
-    const want_line = PINNED_FP4_SCALE_SHA256 ++ "  kernels/common/fp4_scale.metal";
-    if (std.mem.indexOf(u8, v1_kit_digests_txt, want_line) == null) return error.KitHeaderDigestMismatch;
-}
-
-fn buildV1MlxSteelHeader(allocator: std.mem.Allocator) ![]u8 {
-    try verifyServedKitHeaders();
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     for ([_][]const u8{ v1_steel_defines_h, v1_steel_type_traits_h, v1_steel_integral_constant_h, v1_steel_nax_h }) |text| {
@@ -105,7 +91,6 @@ fn buildV1MlxSteelHeader(allocator: std.mem.Allocator) ![]u8 {
 }
 
 fn buildV1Fp4Header(allocator: std.mem.Allocator) ![]u8 {
-    try verifyServedKitHeaders();
     return std.fmt.allocPrint(
         allocator,
         "#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n{s}\n{s}\n",

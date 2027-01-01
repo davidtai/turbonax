@@ -38,17 +38,11 @@ const bf16BitsToF32 = harness.bf16BitsToF32;
 const fillDeterministicBf16 = harness.fillDeterministicBf16;
 
 const v1_hint4l_moe_src = @embedFile("ref/v1/hint4l/moe.metal");
-const v1_router_fmt_src = @embedFile("v1_router_fmt_metal");
-const v1_router_gate_dot_src = @embedFile("v1_router_gate_dot_metal");
-const v1_router_softmax_sum_src = @embedFile("v1_router_softmax_sum_metal");
-const v1_router_gate_store_src = @embedFile("v1_router_gate_store_metal");
-const v1_kit_digests_txt = @embedFile("v1_kit_digests_txt");
+const v1_router_fmt_src = @embedFile("ref/v1/kit/moe/router.fmt.metal");
+const v1_router_gate_dot_src = @embedFile("ref/v1/kit/moe/router_gate_dot.metal");
+const v1_router_softmax_sum_src = @embedFile("ref/v1/kit/moe/router_softmax_sum.metal");
+const v1_router_gate_store_src = @embedFile("ref/v1/kit/moe/router_gate_store.metal");
 
-// Pinned SHA-256 digests from mlx_serve_kit 26.11.4 `src/kernels/digests.txt`.
-const PINNED_ROUTER_FMT_SHA256 = "8f19498a00398764cebccf0f08e9af93628a7de85d7d8be1b56a891e7f7b2066";
-const PINNED_ROUTER_GATE_DOT_SHA256 = "4696a902160fa2b3946bc87e0aba85b2c96de58a16357e1c39f79199855b5260";
-const PINNED_ROUTER_SOFTMAX_SUM_SHA256 = "9661db81b6cc8a20f4a4752b35a4a4086a80eceba96a4df3819843c4203da78b";
-const PINNED_ROUTER_GATE_STORE_SHA256 = "5d1c1c10ff9e63ef82866b1f12eb822668cee241f783d34feff9ec832c5ea6d5";
 // Pinned SHA-256 digests of the assembled v1 sources produced by kit 26.11.4
 // `src/sdk/blocks/moe/router_kernel.zig:70-150` (`moeRouterSource`), so no edit to the 10
 // comptimePrint format arguments can silently drift from v1.
@@ -75,47 +69,9 @@ fn assertPipelineMatches(expected: []const u8, actual_z: [:0]const u8) !void {
     try std.testing.expectEqualStrings(expected, actual_z);
 }
 
-fn verifyKitKernelDigest(
-    digests_txt: []const u8,
-    rel_path: []const u8,
-    content: []const u8,
-    pinned_hex: []const u8,
-) !void {
-    if (content.len == 0 or digests_txt.len == 0) {
-        std.debug.print("[RS-GATE] FAIL: MissingV1RouterSource ({s}) — pass -Dv1-kit=<mlx_serve_kit dir> or -Dsuite\n", .{rel_path});
-        return error.MissingV1RouterSource;
-    }
-    var hash: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(content, &hash, .{});
-    const actual_hex = std.fmt.bytesToHex(hash, .lower);
-    if (!std.mem.eql(u8, &actual_hex, pinned_hex)) return error.KitKernelDigestMismatch;
-    var it = std.mem.splitScalar(u8, digests_txt, '\n');
-    var found = false;
-    while (it.next()) |raw_line| {
-        const line = std.mem.trimEnd(u8, raw_line, "\r");
-        if (line.len < 66) continue;
-        const hex_part = line[0..64];
-        const path_part = std.mem.trimStart(u8, line[64..], " \t");
-        if (std.mem.eql(u8, path_part, rel_path)) {
-            if (!std.mem.eql(u8, hex_part, &actual_hex)) return error.KitKernelDigestMismatch;
-            found = true;
-            break;
-        }
-    }
-    if (!found) return error.KitKernelDigestMismatch;
-}
-
-fn verifyAllKitRouterSources() !void {
-    try verifyKitKernelDigest(v1_kit_digests_txt, "kernels/moe/router.fmt.metal", v1_router_fmt_src, PINNED_ROUTER_FMT_SHA256);
-    try verifyKitKernelDigest(v1_kit_digests_txt, "kernels/moe/router_gate_dot.metal", v1_router_gate_dot_src, PINNED_ROUTER_GATE_DOT_SHA256);
-    try verifyKitKernelDigest(v1_kit_digests_txt, "kernels/moe/router_softmax_sum.metal", v1_router_softmax_sum_src, PINNED_ROUTER_SOFTMAX_SUM_SHA256);
-    try verifyKitKernelDigest(v1_kit_digests_txt, "kernels/moe/router_gate_store.metal", v1_router_gate_store_src, PINNED_ROUTER_GATE_STORE_SHA256);
-}
-
 /// Reproduces `mlx_serve_kit/src/sdk/blocks/moe/router_kernel.zig` `moeRouterSource` formatting
 /// (`std.fmt.comptimePrint` over verbatim `router.fmt.metal` with 10 `{s}` placeholders and `{{`/`}}`).
 fn formatV1RouterSource(allocator: std.mem.Allocator, has_gate: bool) ![]u8 {
-    try verifyAllKitRouterSources();
     const args = [10][]const u8{
         "",
         if (has_gate) "threadgroup float gp[TG / 32];" else "",
@@ -233,24 +189,7 @@ pub fn runRouterSortHostContractTests() !void {
     try std.testing.expectEqual(@as(usize, 2), rs_rows);
     try std.testing.expectEqual(@as(usize, 1), hyb_rows);
 
-    // Host proof that kit digest verifier fails closed on empty/tampered router sources.
-    try std.testing.expectError(
-        error.MissingV1RouterSource,
-        verifyKitKernelDigest("", "kernels/moe/router.fmt.metal", "", PINNED_ROUTER_FMT_SHA256),
-    );
-    const fake_src = "kernel void fake_router() {}";
-    var fake_h: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(fake_src, &fake_h, .{});
-    const fake_hex = std.fmt.bytesToHex(fake_h, .lower);
-    const fake_dig = fake_hex ++ "  kernels/moe/router.fmt.metal\n";
-    try verifyKitKernelDigest(fake_dig, "kernels/moe/router.fmt.metal", fake_src, &fake_hex);
-    try std.testing.expectError(
-        error.KitKernelDigestMismatch,
-        verifyKitKernelDigest(fake_dig, "kernels/moe/router.fmt.metal", "kernel void bad() {}", &fake_hex),
-    );
-    if (v1_router_fmt_src.len > 0) {
-        try verifyAllKitRouterSources();
-    }
+    for ([_]bool{ false, true }) |has_gate| std.testing.allocator.free(try formatV1RouterSource(std.testing.allocator, has_gate));
 }
 
 // ============================================================================
@@ -561,7 +500,6 @@ fn verifyRouterSoftmaxRow(
     comptime run_timing: bool,
     speed_gate: *harness.SpeedGate,
 ) !void {
-    try verifyAllKitRouterSources();
     const sp = row.router_softmax orelse return error.MissingRouterSoftmaxSpec;
     const v2_id = row.v2_graph orelse return error.MissingV2Graph;
     var arena = try ctx.createArena(32 * 1024 * 1024);

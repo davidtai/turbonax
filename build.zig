@@ -3,13 +3,13 @@
 //! Composable Metal 4.0 kernel-group DAGs (`groups/`):
 //! - `zig build test`: MLX-free host tests + generated served-dispatch table freshness/self-test +
 //!   v1 reference/attribution checks + Metal 4.0 AIR zero-overhead proof & all-shader lint.
-//! - `zig build gpu-gates-compile` (or `-Dsuite`): compile every GPU gate and parity test binary
+//! - `zig build gpu-gates-compile`: compile every GPU gate and parity test binary
 //!   registered in `build.zig` without executing them (offline).
 //! - `zig build gpu-pr1-compile`: compile the PR 1 per-row GPU gate without executing it (offline).
-//! - `zig build gpu-pr1-parity -Dsuite` (or `-Dv1-kit=<dir>`): run per-row 0-ULP + f64 oracle + GPU
-//!   kernel mutants across all covered v2 rows (GDN L16 `decode_replay` requires the pinned kit).
-//! - `zig build gpu-pr1-gate -Dsuite` (or `-Dv1-kit=<dir>`): run per-row 0-ULP + count-weighted A/B/B/A
-//!   against frozen v1 Metal sources + `f64` oracle parity (GDN L16 requires the pinned kit).
+//! - `zig build gpu-pr1-parity`: run per-row 0-ULP + f64 oracle + GPU kernel mutants across all
+//!   covered v2 rows.
+//! - `zig build gpu-pr1-gate`: run per-row 0-ULP + count-weighted A/B/B/A against frozen v1 Metal
+//!   sources + `f64` oracle parity.
 const std = @import("std");
 
 fn collectTrackedDirFiles(
@@ -943,7 +943,6 @@ pub fn build(b: *std.Build) void {
     const air_check_step = b.step("air-check", "Run the Metal 4.0 AIR proofs and shader lint, and the non-finite lint");
     air_check_step.dependOn(&run_air_check.step);
 
-    const fetch = b.option(bool, "suite", "Fetch the pinned kit (build.zig.zon mlx_serve_kit) for the suite and GDN L16 gate steps") orelse false;
     const microbench_dir = b.option([]const u8, "microbench", "Path to external microbench core directory containing SHA-256 pinned core.zig, gputime.zig, pipeinfo_core.zig (required for GPU speed gates)");
     const mb_core_mod: *std.Build.Module = if (microbench_dir) |mb_dir| blk: {
         if (microbenchPinRefusal(b, mb_dir)) |why| {
@@ -971,7 +970,6 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         });
     };
-    const v1_kit_dir = b.option([]const u8, "v1-kit", "Optional local path to the pinned mlx_serve_kit directory for offline GDN L16 decode_replay gating (SHA-256 verified against kit digests.txt)");
 
     const pr1_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_served_dispatch_gate.zig"),
@@ -990,76 +988,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "v1_w8a8_block_f64", .module = w8a8_block_f64_mod },
         },
     });
-    const v1_kit_wf = b.addWriteFiles();
-    var v1_decode_k1r_path: std.Build.LazyPath = v1_kit_wf.add("empty_decode_k1r.metal", "");
-    var v1_log1p_path: std.Build.LazyPath = v1_kit_wf.add("empty_log1p.metal", "");
-    var v1_router_fmt_path: std.Build.LazyPath = v1_kit_wf.add("empty_router.fmt.metal", "");
-    var v1_router_gate_dot_path: std.Build.LazyPath = v1_kit_wf.add("empty_router_gate_dot.metal", "");
-    var v1_router_softmax_sum_path: std.Build.LazyPath = v1_kit_wf.add("empty_router_softmax_sum.metal", "");
-    var v1_router_gate_store_path: std.Build.LazyPath = v1_kit_wf.add("empty_router_gate_store.metal", "");
-    var v1_qk_norm_rope_256_path: std.Build.LazyPath = v1_kit_wf.add("empty_qk_norm_rope_256.metal", "");
-    var v1_kit_digests_path: std.Build.LazyPath = v1_kit_wf.add("empty_kit_digests.txt", "");
-    var v1_fp4_scale_path: std.Build.LazyPath = v1_kit_wf.add("empty_fp4_scale.metal", "");
-    var v1_steel_defines_path: std.Build.LazyPath = v1_kit_wf.add("empty_steel_defines.h", "");
-    var v1_steel_type_traits_path: std.Build.LazyPath = v1_kit_wf.add("empty_steel_type_traits.h", "");
-    var v1_steel_integral_constant_path: std.Build.LazyPath = v1_kit_wf.add("empty_steel_integral_constant.h", "");
-    var v1_steel_nax_path: std.Build.LazyPath = v1_kit_wf.add("empty_steel_nax.h", "");
-    if (v1_kit_dir) |dir| {
-        v1_decode_k1r_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/gdn/decode_k1r.metal" }) };
-        v1_log1p_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/gdn/log1p.metal" }) };
-        v1_router_fmt_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/moe/router.fmt.metal" }) };
-        v1_router_gate_dot_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/moe/router_gate_dot.metal" }) };
-        v1_router_softmax_sum_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/moe/router_softmax_sum.metal" }) };
-        v1_router_gate_store_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/moe/router_gate_store.metal" }) };
-        v1_qk_norm_rope_256_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/rope/qk_norm_rope_256.metal" }) };
-        v1_kit_digests_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/digests.txt" }) };
-        v1_fp4_scale_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/common/fp4_scale.metal" }) };
-        v1_steel_defines_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "lib/mlx-src/mlx/backend/metal/kernels/steel/defines.h" }) };
-        v1_steel_type_traits_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "lib/mlx-src/mlx/backend/metal/kernels/steel/utils/type_traits.h" }) };
-        v1_steel_integral_constant_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "lib/mlx-src/mlx/backend/metal/kernels/steel/utils/integral_constant.h" }) };
-        v1_steel_nax_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "lib/mlx-src/mlx/backend/metal/kernels/steel/gemm/nax.h" }) };
-    } else if (fetch) {
-        const kit = b.dependencyLazy("mlx_serve_kit", .{}) catch return;
-        v1_decode_k1r_path = kit.path("src/kernels/gdn/decode_k1r.metal");
-        v1_log1p_path = kit.path("src/kernels/gdn/log1p.metal");
-        v1_router_fmt_path = kit.path("src/kernels/moe/router.fmt.metal");
-        v1_router_gate_dot_path = kit.path("src/kernels/moe/router_gate_dot.metal");
-        v1_router_softmax_sum_path = kit.path("src/kernels/moe/router_softmax_sum.metal");
-        v1_router_gate_store_path = kit.path("src/kernels/moe/router_gate_store.metal");
-        v1_qk_norm_rope_256_path = kit.path("src/kernels/rope/qk_norm_rope_256.metal");
-        v1_kit_digests_path = kit.path("src/kernels/digests.txt");
-        v1_fp4_scale_path = kit.path("src/kernels/common/fp4_scale.metal");
-        v1_steel_defines_path = kit.path("lib/mlx-src/mlx/backend/metal/kernels/steel/defines.h");
-        v1_steel_type_traits_path = kit.path("lib/mlx-src/mlx/backend/metal/kernels/steel/utils/type_traits.h");
-        v1_steel_integral_constant_path = kit.path("lib/mlx-src/mlx/backend/metal/kernels/steel/utils/integral_constant.h");
-        v1_steel_nax_path = kit.path("lib/mlx-src/mlx/backend/metal/kernels/steel/gemm/nax.h");
-    }
     pr1_gate_mod.addAnonymousImport("v1_mpp_metal", .{
         .root_source_file = b.path("groups/common/mpp.metal"),
-    });
-    pr1_gate_mod.addAnonymousImport("v1_decode_k1r_metal", .{
-        .root_source_file = v1_decode_k1r_path,
-    });
-    pr1_gate_mod.addAnonymousImport("v1_log1p_metal", .{
-        .root_source_file = v1_log1p_path,
-    });
-    pr1_gate_mod.addAnonymousImport("v1_router_fmt_metal", .{
-        .root_source_file = v1_router_fmt_path,
-    });
-    pr1_gate_mod.addAnonymousImport("v1_router_gate_dot_metal", .{
-        .root_source_file = v1_router_gate_dot_path,
-    });
-    pr1_gate_mod.addAnonymousImport("v1_router_softmax_sum_metal", .{
-        .root_source_file = v1_router_softmax_sum_path,
-    });
-    pr1_gate_mod.addAnonymousImport("v1_router_gate_store_metal", .{
-        .root_source_file = v1_router_gate_store_path,
-    });
-    pr1_gate_mod.addAnonymousImport("v1_qk_norm_rope_256_metal", .{
-        .root_source_file = v1_qk_norm_rope_256_path,
-    });
-    pr1_gate_mod.addAnonymousImport("v1_kit_digests_txt", .{
-        .root_source_file = v1_kit_digests_path,
     });
 
     // Shared GPU gate harness host unit tests (mutant runner, guarded sentinels, branch tracker, standard speed gate interface).
@@ -3235,12 +3165,14 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
         },
     });
-    pkg_c_gate_mod.addAnonymousImport("v1_kit_digests_txt", .{ .root_source_file = v1_kit_digests_path });
-    pkg_c_gate_mod.addAnonymousImport("v1_fp4_scale_metal", .{ .root_source_file = v1_fp4_scale_path });
-    pkg_c_gate_mod.addAnonymousImport("v1_steel_defines_h", .{ .root_source_file = v1_steel_defines_path });
-    pkg_c_gate_mod.addAnonymousImport("v1_steel_type_traits_h", .{ .root_source_file = v1_steel_type_traits_path });
-    pkg_c_gate_mod.addAnonymousImport("v1_steel_integral_constant_h", .{ .root_source_file = v1_steel_integral_constant_path });
-    pkg_c_gate_mod.addAnonymousImport("v1_steel_nax_h", .{ .root_source_file = v1_steel_nax_path });
+    for ([_][2][]const u8{
+        .{ "v1_steel_defines_h", "defines.h" },
+        .{ "v1_steel_type_traits_h", "utils/type_traits.h" },
+        .{ "v1_steel_integral_constant_h", "utils/integral_constant.h" },
+        .{ "v1_steel_nax_h", "gemm/nax.h" },
+    }) |entry| pkg_c_gate_mod.addAnonymousImport(entry[0], .{
+        .root_source_file = qs_dep.path(b.fmt("packages/mlx_stock_metal/mlx/backend/metal/kernels/steel/{s}", .{entry[1]})),
+    });
     pkg_c_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("groups/common/mpp.metal") });
 
     const pkg_c_parity_test = addStrictTest(b, .{

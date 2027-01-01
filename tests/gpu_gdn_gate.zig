@@ -9,12 +9,10 @@
 //!   4. `tnx_gdn_wy_prep_prework_fused_v6`       (L184, L344, L345; 3 rows, mixed ok/!ok decay & +-softplus clamps)
 //!   5. `tnx_gdn_wy_state_out_fused_v6_dv8_smem` (L185, L744..L747; 5 rows + synthetic f32_tail_init S=1279)
 //!
-//! For EVERY GDN kernel (including L16 `decode_replay` from the SHA-256 verified pinned kit):
-//!   - Compiles verbatim v1 via `qmlx.custom_kernel.generateSource` over the in-tree `.metal` or
-//!     SHA-256 verified kit `decode_k1r.metal` + `log1p.metal`, asserting `gen.fn_name_z == row.pipeline`
-//!     (or exact 255-byte prefix match for the 255-char truncated `wy_prep_v6` names).
-//!   - Fails closed if the pinned kit `decode_k1r.metal` / `log1p.metal` / `digests.txt` is absent
-//!     or fails SHA-256 verification (never skips L16 0-ULP comparison or A/B/B/A).
+//! For EVERY GDN kernel:
+//!   - Compiles verbatim v1 (`ref/v1/`) via `qmlx.custom_kernel.generateSource`, asserting
+//!     `gen.fn_name_z == row.pipeline` (or exact 255-byte prefix match for the 255-char truncated
+//!     `wy_prep_v6` names).
 //!   - Runs v1 and v2 into distinct-sentinel guarded outputs (`0x5A5A` vs `0xA5A5` for bf16,
 //!     `0x5A` vs `0xA5` for i8, `0x5A5A5A5A` vs `0xA5A5A5A5` for f32), asserts 0-ULP bit-exact
 //!     equality across ALL output tensors and untouched guard tails.
@@ -33,14 +31,9 @@ const harness = @import("gpu_gate_harness.zig");
 const v1_epilogue_src = @embedFile("ref/v1/qwen4/epilogue.metal");
 const v1_gdn_chunk_src = @embedFile("ref/v1/qwen4/gdn_chunk.metal");
 const v1_mpp_header = @embedFile("v1_mpp_metal");
-const v1_decode_k1r_src = @embedFile("v1_decode_k1r_metal");
-const v1_log1p_src = @embedFile("v1_log1p_metal");
-const v1_kit_digests_txt = @embedFile("v1_kit_digests_txt");
+const v1_decode_k1r_src = @embedFile("ref/v1/kit/gdn/decode_k1r.metal");
+const v1_log1p_src = @embedFile("ref/v1/kit/gdn/log1p.metal");
 const v1_sign_lut = @import("v1_sign_lut");
-
-// Pinned mlx_serve_kit-26.11.4 (build.zig.zon) SHA-256 digests from src/kernels/digests.txt.
-const PINNED_DECODE_K1R_SHA256 = "ce240e36858ca17ebf1f6e63b339c9bb484bb0b1a7c7864a7e67e054abd334ad";
-const PINNED_LOG1P_SHA256 = "d75a6d23e5d91f83a10edcdf255f6850316ec28e1e3f74e214d935ffc3dfe95c";
 
 const f32ToBf16Bits = harness.f32ToBf16Bits;
 const bf16BitsToF32 = harness.bf16BitsToF32;
@@ -122,34 +115,6 @@ fn assertPipelineMatches(recorded: []const u8, generated: []const u8) !void {
     } else {
         try std.testing.expectEqualStrings(recorded, generated);
     }
-}
-
-/// Verifies a kit Metal source file against both the kit's `src/kernels/digests.txt` AND the
-/// pinned SHA-256 digest matching `build.zig.zon`. Fails closed on missing or mismatched bytes.
-fn verifyKitKernelDigest(
-    digests_txt: []const u8,
-    rel_path: []const u8,
-    source: []const u8,
-    pinned_hex: []const u8,
-) !void {
-    if (source.len == 0 or digests_txt.len == 0) return error.MissingV1DecodeK1rSource;
-    var h: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(source, &h, .{});
-    const hex = std.fmt.bytesToHex(h, .lower);
-    if (!std.mem.eql(u8, &hex, pinned_hex)) return error.KitKernelDigestMismatch;
-
-    var found = false;
-    var lines = std.mem.tokenizeScalar(u8, digests_txt, '\n');
-    while (lines.next()) |raw_line| {
-        const line = std.mem.trimEnd(u8, raw_line, "\r");
-        if (line.len < 67 or line[64] != ' ' or line[65] != ' ') continue;
-        if (std.mem.eql(u8, line[66..], rel_path)) {
-            if (!std.mem.eql(u8, line[0..64], &hex)) return error.KitKernelDigestMismatch;
-            found = true;
-            break;
-        }
-    }
-    if (!found) return error.KitKernelDigestMismatch;
 }
 
 pub fn runGdnHostContractTests() !void {
@@ -271,31 +236,6 @@ pub fn runGdnHostContractTests() !void {
     try std.testing.expectEqual(table.GDN_SUPPORTED_ROT_K, gdn.graphs.SUPPORTED_ROT_K);
     try std.testing.expectEqual(@as(usize, 10), gdn_rows);
     try std.testing.expectEqual(@as(usize, 10), covered_gdn_rows);
-
-    // Host proof that verifyKitKernelDigest fails closed on empty/tampered kit sources or digests.
-    try std.testing.expectError(
-        error.MissingV1DecodeK1rSource,
-        verifyKitKernelDigest("", "kernels/gdn/decode_k1r.metal", "", PINNED_DECODE_K1R_SHA256),
-    );
-    const fake_src = "kernel void fake() {}";
-    var fake_h: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(fake_src, &fake_h, .{});
-    const fake_hex = std.fmt.bytesToHex(fake_h, .lower);
-    const fake_digests = fake_hex ++ "  kernels/gdn/decode_k1r.metal\n";
-    try verifyKitKernelDigest(fake_digests, "kernels/gdn/decode_k1r.metal", fake_src, &fake_hex);
-    try std.testing.expectError(
-        error.KitKernelDigestMismatch,
-        verifyKitKernelDigest(fake_digests, "kernels/gdn/decode_k1r.metal", "kernel void fake2() {}", &fake_hex),
-    );
-    try std.testing.expectError(
-        error.KitKernelDigestMismatch,
-        verifyKitKernelDigest(fake_digests, "kernels/gdn/decode_k1r.metal", fake_src, PINNED_DECODE_K1R_SHA256),
-    );
-    // If built with -Dsuite or -Dv1-kit, verify the embedded kit files right on the host too.
-    if (v1_decode_k1r_src.len > 0) {
-        try verifyKitKernelDigest(v1_kit_digests_txt, "kernels/gdn/decode_k1r.metal", v1_decode_k1r_src, PINNED_DECODE_K1R_SHA256);
-        try verifyKitKernelDigest(v1_kit_digests_txt, "kernels/gdn/log1p.metal", v1_log1p_src, PINNED_LOG1P_SHA256);
-    }
 }
 
 // ============================================================================
@@ -643,23 +583,6 @@ fn verifyDecodeReplayRow(
     comptime run_timing: bool,
     speed_gate: *harness.SpeedGate,
 ) !void {
-    // Fail closed if the pinned kit's decode_k1r.metal or log1p.metal is missing or fails SHA-256.
-    // Never skip L16 0-ULP comparison or report PASS without v1.
-    verifyKitKernelDigest(v1_kit_digests_txt, "kernels/gdn/decode_k1r.metal", v1_decode_k1r_src, PINNED_DECODE_K1R_SHA256) catch |e| {
-        std.debug.print(
-            "  [GDN-FAIL] L{d} decode_replay requires SHA-256 verified pinned mlx_serve_kit decode_k1r.metal (pass -Dsuite or -Dv1-kit=<dir>): {t}\n",
-            .{ row.record_line, e },
-        );
-        return e;
-    };
-    verifyKitKernelDigest(v1_kit_digests_txt, "kernels/gdn/log1p.metal", v1_log1p_src, PINNED_LOG1P_SHA256) catch |e| {
-        std.debug.print(
-            "  [GDN-FAIL] L{d} decode_replay requires SHA-256 verified pinned mlx_serve_kit log1p.metal (pass -Dsuite or -Dv1-kit=<dir>): {t}\n",
-            .{ row.record_line, e },
-        );
-        return e;
-    };
-
     var arena = try ctx.createArena(64 * 1024 * 1024);
     defer arena.deinit();
 

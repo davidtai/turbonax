@@ -1,5 +1,6 @@
 # The v1 kernel texts that GPU gates still compare with. Not a second v1: only code under tests/ may read this folder.
 # The files are byte for byte what src/ held on main before v1 left. Never edit one; tests/v1_reference_test.zig checks.
+# kit/ holds the texts of mlx-serve that v1 was served with, byte for byte, at davidtai/mlx-serve 9ad54445.
 # A line: sha256, path from here, "mlx" if the text derives from MLX (then NOTICE names it) or "own", then its origin.
 c70850da826625a445e7ed7e6f241de97412232df2dd180063e7e3c5e4e03c97  attention/lane_attn_merge.metal  own  src/attention/lane_attn_merge.metal at main 82634d5c
 637e0641b1dbb7c65fef72cbe8cf802a874d8378b2545808613fc678b68e155f  attention/lane_attn_partial.metal  own  src/attention/lane_attn_partial.metal at main 82634d5c
@@ -29,6 +30,14 @@ b35e95a1cf9d582bd08924e220f2ec11acb79d6bea7a295b9520c31dbd063a13  gather/gather_
 f0654ac11354589aedcc10302e10c79c37240c4ad990b30f2104740629144afa  hint4l/moe.zig  own  src/hint4l/moe.zig at main 7ce97898
 3ec8a1e04aa27024062d401579af29771b795b7de70dab67b995f675bd4d8b3e  kernels/gemm.metal  own  src/kernels/gemm.metal at main 7ce97898
 25ec289ae9d1a39b24d9e4cf389f9bbde499428cb7b337df951743c07079cc99  kernels/reduce.metal  own  src/kernels/reduce.metal at main 7ce97898
+47b7312d892f23a05c0d5856f036c9dc34600225af96b58172b8fb88444180da  kit/common/fp4_scale.metal  mlx  mlx-serve src/kernels/common/fp4_scale.metal at 9ad54445
+ce240e36858ca17ebf1f6e63b339c9bb484bb0b1a7c7864a7e67e054abd334ad  kit/gdn/decode_k1r.metal  own  mlx-serve src/kernels/gdn/decode_k1r.metal at 9ad54445
+d75a6d23e5d91f83a10edcdf255f6850316ec28e1e3f74e214d935ffc3dfe95c  kit/gdn/log1p.metal  own  mlx-serve src/kernels/gdn/log1p.metal at 9ad54445
+8f19498a00398764cebccf0f08e9af93628a7de85d7d8be1b56a891e7f7b2066  kit/moe/router.fmt.metal  own  mlx-serve src/kernels/moe/router.fmt.metal at 9ad54445
+4696a902160fa2b3946bc87e0aba85b2c96de58a16357e1c39f79199855b5260  kit/moe/router_gate_dot.metal  own  mlx-serve src/kernels/moe/router_gate_dot.metal at 9ad54445
+5d1c1c10ff9e63ef82866b1f12eb822668cee241f783d34feff9ec832c5ea6d5  kit/moe/router_gate_store.metal  own  mlx-serve src/kernels/moe/router_gate_store.metal at 9ad54445
+9661db81b6cc8a20f4a4752b35a4a4086a80eceba96a4df3819843c4203da78b  kit/moe/router_softmax_sum.metal  own  mlx-serve src/kernels/moe/router_softmax_sum.metal at 9ad54445
+b796ce135b8d63666a8896ffbf85ef82feb6628d09f6bc216fc2db2e21aed931  kit/rope/qk_norm_rope_256.metal  own  mlx-serve src/kernels/rope/qk_norm_rope_256.metal at 9ad54445
 4df10eb5b1d10fababb31f4286db20b7c700be76fc9630e1fe00dd4cadd43c8b  mlx_gemm/mlx_gemm_loop.metal  mlx  src/mlx_gemm/mlx_gemm_loop.metal at main 15d73e71
 0706090a88338971faa1c1399d09e707fbad91aa1229174f6c36769452a0504c  mlx_gemm/mlx_gemm_nt.metal  mlx  src/mlx_gemm/mlx_gemm_nt.metal at main 15d73e71
 edef43ae9efe927dc66a9311cfb8fcf31f5e49b2b757b92d83d211e601826c73  narrow/gemm_n32.metal  own  src/narrow/gemm_n32.metal at main 15d73e71

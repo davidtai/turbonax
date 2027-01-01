@@ -75,7 +75,7 @@ jobs:
         run: bash scripts/test-build-dir-watch.sh
       - name: Compile every GPU gate
         if: matrix.part == 'gpu-gates-compile'
-        run: zig build gpu-gates-compile -Dsuite --summary all
+        run: zig build gpu-gates-compile --summary all
 
   # The required check. It always runs, because a skipped check counts as passed for the branch rule. The result of `part` is
   # "success" only if each of its parts is; failed, cancelled and skipped are not.

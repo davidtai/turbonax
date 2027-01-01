@@ -43,7 +43,10 @@ Moved from mlx-serve (MIT), unchanged but for their imports:
     `rowqmv_qmv.metal` (Copyright (c) 2026 David Dalcu, MIT License).
   * tests/ref/oq4e_gdn/*.metal: the GatedDeltaNet prework and its log1p, unchanged (from
     src/kernels/gdn/), run by tools/gen_oq4e_gdn_attn_lm_reference.py.
-groups/gemm_gather/ ports the four tests/ref/v1/ entries to kernel graphs.
+  * tests/ref/v1/kit/: the GDN decode replay and its log1p, the MoE router, the hd-256 QK norm and
+    rope, and the fp4 group scale, unchanged (from src/kernels/).
+groups/gemm_gather/ ports the mlx_gemm/, narrow/, decoded_gather/ and gather/ texts of tests/ref/v1/ to
+kernel graphs.
 
 --------------------------------------------------------------------------------
 oMLX, by jundot
@@ -81,6 +84,7 @@ The following files under `groups/` and `tests/` incorporate or adapt MLX Metal 
     tests/ref/v1/gather/gather_qmm_nax_mapped_header.metal,
     tests/ref/v1/gather/gather_qmm_nax_staged_header.metal
     (from steel/gemm/nax.h and fp_quantized_nax.h, via oMLX/mlx-serve).
+  * tests/ref/v1/kit/common/fp4_scale.metal (from fp8.h and fp_quantized.h, via mlx-serve).
   * groups/attn/kernels/attn_tiles.qkh.hpp,
     groups/attn/kernels/attn_dense_nax_core.qkh.hpp,
     groups/attn/kernels/attn_dense_nax_256q8_core.qkh.hpp

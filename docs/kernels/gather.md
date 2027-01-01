@@ -55,7 +55,7 @@ These kernels decode to float and multiply on the float matrix units. They use n
 | `gpu-pkg-c-parity: 5/5 compiled GPU mutants ...` | Planted errors in the kernels fail the comparison. |
 | `refusal-parity: ...` (`zig build v2-test`) | The contracts take and refuse the same boundary shapes as v1, except for the differences that the test names. |
 
-`zig build gpu-pkg-c-parity -Dsuite` runs the GPU tests, and `gpu-pkg-c-compile` only builds them.
+`zig build gpu-pkg-c-parity` runs the GPU tests, and `gpu-pkg-c-compile` only builds them.
 
 ## Entry points
 

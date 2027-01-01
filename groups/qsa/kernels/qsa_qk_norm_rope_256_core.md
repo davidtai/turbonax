@@ -61,7 +61,7 @@ The core ignores which structs fill the two slots: it reads the bound buffers by
 - Math mode: `mlx_safe` (the served rows for `mlxserve_qk_norm_rope_256` / `qsa_qk_norm_rope_256_bf16` in the generated dispatch table).
 - RMSNorm: each thread sums `v*v` over its 4 elements with `simd_sum`, the two simdgroup sums are added and divided by 256.0, `eps` is added, and `inv = metal::precise::rsqrt(...)`. Each output is `bfloat(wv[i] * bfloat(float(sv[i]) * inv))` (two bfloat16 roundings, weight multiply in bfloat16).
 - RoPE: simdgroup 0 exchanges `nv[i]` between lanes `8` apart (`simd_shuffle_xor(x, 8)`), which pairs rotary dims below 32 with their partner above 32. Threads `tid < 8` compute `bfloat(n * cos - p * sin)` from `angles[seq*64 + base]` and `angles[seq*64 + base + 32]`. Threads `8..15` compute `bfloat(p * sin + n * cos)` from `angles[seq*64 + base]` (`sin`) and `angles[seq*64 + base - 32]` (`cos`). Only the first 64 of the 256 dims are rotated.
-- The file header states 0-ULP equivalence with `mlxserve_qk_norm_rope_256`. The GPU gate requires bit equality with the pinned v1 kernel `src/kernels/rope/qk_norm_rope_256.metal` from the external kit (`build.zig:525, 535`); that file is not in this repository.
+- The file header states 0-ULP equivalence with `mlxserve_qk_norm_rope_256`. The GPU gate requires bit equality with mlx-serve's `src/kernels/rope/qk_norm_rope_256.metal`, which `tests/` holds unchanged.
 
 ## Tests
 
