@@ -49,7 +49,7 @@ pub const DENSE_SDPA_P2_BLOCKS: u32 = ug.DENSE_SDPA_P2_BLOCKS;
 pub const MAX_DENSE_VERIFY_KV_POS: u32 = ug.MAX_DENSE_VERIFY_KV_POS;
 pub const MAX_MERGE_SPLITS: u32 = ug.MAX_MERGE_SPLITS;
 pub const MAX_PREFILL_ROWS: u32 = 65536;
-pub const MAX_PREP_SEQ: u32 = 32;
+pub const MAX_PREP_SEQ: u32 = 256;
 pub const ATTN_PREP_JOINED_MAX_S: u32 = MAX_PREP_SEQ;
 
 const DT_BF16 = op_contract.DTypeSet.only(.bfloat16);
@@ -2845,6 +2845,48 @@ test "qsa_unified: QsaPoolKPrepWithTailCore and QsaAttnPrepJoinedDirectKvCore fa
     try std.testing.expect(apjv.dims.has_idxq);
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&ATTN_PREP_DIRECT_KV_CONTRACT, .metal, &apj_ok, .{
         .kv_write_off = 1021,
+        .eps = 1e-6,
+    }));
+
+    // Direct KV prep max-sequence boundary: `S == MAX_PREP_SEQ` (256) passes, `S == MAX_PREP_SEQ + 1` fails closed.
+    const max_s_i32: i32 = @intCast(MAX_PREP_SEQ);
+    const apj_max_ok: op_contract.Facts(AttnPrepDirectKvArg) = .init(.{
+        .j_all = prep.makeFakeFacts(&.{ max_s_i32, JOINED_Q_STRIDE }, .bfloat16, 1),
+        .qw = prep.makeFakeFacts(&.{HEAD_DIM}, .bfloat16, 2),
+        .kw = prep.makeFakeFacts(&.{HEAD_DIM}, .bfloat16, 3),
+        .iqw = prep.makeFakeFacts(&.{IDX_DIM}, .bfloat16, 4),
+        .angles = prep.makeFakeFacts(&.{ max_s_i32, ROPE_DIM }, .float32, 5),
+        .oq = prep.makeFakeFacts(&.{ 1, HQ, max_s_i32, HEAD_DIM }, .bfloat16, 6),
+        .kv_k_cache = prep.makeFakeFacts(&.{ 1, HKV, 1024, HEAD_DIM }, .bfloat16, 7),
+        .kv_v_cache = prep.makeFakeFacts(&.{ 1, HKV, 1024, HEAD_DIM }, .bfloat16, 8),
+        .ok_raw = prep.makeFakeFacts(&.{ max_s_i32, IDX_DIM }, .bfloat16, 9),
+        .oq_idx = prep.makeFakeFacts(&.{ 1, IDX_HEADS, max_s_i32, IDX_DIM }, .bfloat16, 10),
+    });
+    const apj_max_v = try op_contract.validate(&ATTN_PREP_DIRECT_KV_CONTRACT, .metal, &apj_max_ok, .{
+        .kv_write_off = 1024 - MAX_PREP_SEQ,
+        .eps = 1e-6,
+    });
+    try std.testing.expectEqual(MAX_PREP_SEQ, apj_max_v.dims.seq_len);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&ATTN_PREP_DIRECT_KV_CONTRACT, .metal, &apj_max_ok, .{
+        .kv_write_off = 1024 - MAX_PREP_SEQ + 1,
+        .eps = 1e-6,
+    }));
+
+    const over_s_i32: i32 = @intCast(MAX_PREP_SEQ + 1);
+    const apj_over: op_contract.Facts(AttnPrepDirectKvArg) = .init(.{
+        .j_all = prep.makeFakeFacts(&.{ over_s_i32, JOINED_Q_STRIDE }, .bfloat16, 1),
+        .qw = prep.makeFakeFacts(&.{HEAD_DIM}, .bfloat16, 2),
+        .kw = prep.makeFakeFacts(&.{HEAD_DIM}, .bfloat16, 3),
+        .iqw = prep.makeFakeFacts(&.{IDX_DIM}, .bfloat16, 4),
+        .angles = prep.makeFakeFacts(&.{ over_s_i32, ROPE_DIM }, .float32, 5),
+        .oq = prep.makeFakeFacts(&.{ 1, HQ, over_s_i32, HEAD_DIM }, .bfloat16, 6),
+        .kv_k_cache = prep.makeFakeFacts(&.{ 1, HKV, 1024, HEAD_DIM }, .bfloat16, 7),
+        .kv_v_cache = prep.makeFakeFacts(&.{ 1, HKV, 1024, HEAD_DIM }, .bfloat16, 8),
+        .ok_raw = prep.makeFakeFacts(&.{ over_s_i32, IDX_DIM }, .bfloat16, 9),
+        .oq_idx = prep.makeFakeFacts(&.{ 1, IDX_HEADS, over_s_i32, IDX_DIM }, .bfloat16, 10),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&ATTN_PREP_DIRECT_KV_CONTRACT, .metal, &apj_over, .{
+        .kv_write_off = 0,
         .eps = 1e-6,
     }));
 

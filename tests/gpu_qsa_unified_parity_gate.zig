@@ -1100,6 +1100,128 @@ test "gpu-qsa-unified-parity: QsaAttnPrepJoinedDirectKvCore 0-ULP vs QsaAttnPrep
     }
 }
 
+test "gpu-qsa-unified-parity: QsaAttnPrepJoinedDirectKvCore wide S=64,128,256 0-ULP row parity vs S=1" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const sliceView = struct {
+        fn run(base: qs.Tensor, first_elem: usize, shape: []const i32) !qs.Tensor {
+            const bytes = first_elem * base.dtype.byteSize();
+            const host: [*]u8 = @ptrCast(base.hostPtr().?);
+            var v = try qs.Tensor.initContiguous(base.mtlBuf(), base.byteOffset() + bytes, host + bytes, shape, base.dtype);
+            v.owner = base.owner;
+            return v;
+        }
+    }.run;
+
+    const kv_max_seq: u32 = 512;
+    const kv_write_off: u32 = 137;
+    const sentinel: u16 = 0xBEEF;
+
+    for ([_]u32{ 64, 128, qsa_u.MAX_PREP_SEQ }) |s| {
+        var arena = try ctx.createArena(32 * 1024 * 1024);
+        defer arena.deinit();
+
+        const j_all = try arena.allocTensor(&.{ @intCast(s), @intCast(qsa_u.JOINED_Q_STRIDE) }, .bfloat16);
+        const qw = try arena.allocTensor(&.{@intCast(HD)}, .bfloat16);
+        const kw = try arena.allocTensor(&.{@intCast(HD)}, .bfloat16);
+        const iqw = try arena.allocTensor(&.{@intCast(IDX_DIM)}, .bfloat16);
+        const angles = try arena.allocTensor(&.{ @intCast(s), @intCast(ROPE_DIM) }, .float32);
+        const seed_salt: u64 = @as(u64, s) * 131 + 19;
+        fillBf16Prng(j_all.hostSlice(u16).?, 0x7101 + seed_salt, 1.5);
+        fillBf16Prng(qw.hostSlice(u16).?, 0x7202 + seed_salt, 1.0);
+        fillBf16Prng(kw.hostSlice(u16).?, 0x7303 + seed_salt, 1.0);
+        fillBf16Prng(iqw.hostSlice(u16).?, 0x7404 + seed_salt, 1.0);
+        fillF32Prng(angles.hostSlice(f32).?, 0x7505 + seed_salt, -1.0, 1.0);
+
+        const got_oq = try arena.allocTensor(&.{ 1, @intCast(HQ), @intCast(s), @intCast(HD) }, .bfloat16);
+        const got_kv_k = try arena.allocTensor(&.{ 1, @intCast(HKV), @intCast(kv_max_seq), @intCast(HD) }, .bfloat16);
+        const got_kv_v = try arena.allocTensor(&.{ 1, @intCast(HKV), @intCast(kv_max_seq), @intCast(HD) }, .bfloat16);
+        const got_kraw = try arena.allocTensor(&.{ @intCast(s), @intCast(IDX_DIM) }, .bfloat16);
+        const got_idxq = try arena.allocTensor(&.{ 1, @intCast(IDX_HEADS), @intCast(s), @intCast(IDX_DIM) }, .bfloat16);
+        @memset(got_kv_k.hostSlice(u16).?, sentinel);
+        @memset(got_kv_v.hostSlice(u16).?, sentinel);
+
+        const ref_oq_rows = try arena.allocTensor(&.{ @intCast(s), @intCast(HQ), 1, @intCast(HD) }, .bfloat16);
+        const ref_kv_k = try arena.allocTensor(&.{ 1, @intCast(HKV), @intCast(kv_max_seq), @intCast(HD) }, .bfloat16);
+        const ref_kv_v = try arena.allocTensor(&.{ 1, @intCast(HKV), @intCast(kv_max_seq), @intCast(HD) }, .bfloat16);
+        const ref_kraw = try arena.allocTensor(&.{ @intCast(s), @intCast(IDX_DIM) }, .bfloat16);
+        const ref_idxq_rows = try arena.allocTensor(&.{ @intCast(s), @intCast(IDX_HEADS), 1, @intCast(IDX_DIM) }, .bfloat16);
+        @memset(ref_kv_k.hostSlice(u16).?, sentinel);
+        @memset(ref_kv_v.hostSlice(u16).?, sentinel);
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try qsa_u.encodeAttnPrepJoinedDirectKv(ctx.dev, &ctx.pipelines, &enc, .{
+            .j_all = j_all,
+            .qw = qw,
+            .kw = kw,
+            .iqw = iqw,
+            .angles = angles,
+            .oq = got_oq,
+            .kv_k_cache = got_kv_k,
+            .kv_v_cache = got_kv_v,
+            .ok_raw = got_kraw,
+            .oq_idx = got_idxq,
+            .kv_write_off = kv_write_off,
+            .eps = 1e-6,
+        });
+        for (0..s) |row| {
+            _ = try qsa_u.encodeAttnPrepJoinedDirectKv(ctx.dev, &ctx.pipelines, &enc, .{
+                .j_all = try sliceView(j_all, row * qsa_u.JOINED_Q_STRIDE, &.{ 1, @intCast(qsa_u.JOINED_Q_STRIDE) }),
+                .qw = qw,
+                .kw = kw,
+                .iqw = iqw,
+                .angles = try sliceView(angles, row * ROPE_DIM, &.{ 1, @intCast(ROPE_DIM) }),
+                .oq = try sliceView(ref_oq_rows, row * HQ * HD, &.{ 1, @intCast(HQ), 1, @intCast(HD) }),
+                .kv_k_cache = ref_kv_k,
+                .kv_v_cache = ref_kv_v,
+                .ok_raw = try sliceView(ref_kraw, row * IDX_DIM, &.{ 1, @intCast(IDX_DIM) }),
+                .oq_idx = try sliceView(ref_idxq_rows, row * IDX_HEADS * IDX_DIM, &.{ 1, @intCast(IDX_HEADS), 1, @intCast(IDX_DIM) }),
+                .kv_write_off = kv_write_off + @as(u32, @intCast(row)),
+                .eps = 1e-6,
+            });
+        }
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const got_oq_sl = got_oq.hostSlice(u16).?;
+        const ref_oq_sl = ref_oq_rows.hostSlice(u16).?;
+        for (0..HQ) |h| {
+            for (0..s) |row| {
+                const got_off = (h * s + row) * HD;
+                const ref_off = (row * HQ + h) * HD;
+                try std.testing.expectEqualSlices(u16, ref_oq_sl[ref_off .. ref_off + HD], got_oq_sl[got_off .. got_off + HD]);
+            }
+        }
+        const got_idx_sl = got_idxq.hostSlice(u16).?;
+        const ref_idx_sl = ref_idxq_rows.hostSlice(u16).?;
+        for (0..IDX_HEADS) |ih| {
+            for (0..s) |row| {
+                const got_off = (ih * s + row) * IDX_DIM;
+                const ref_off = (row * IDX_HEADS + ih) * IDX_DIM;
+                try std.testing.expectEqualSlices(u16, ref_idx_sl[ref_off .. ref_off + IDX_DIM], got_idx_sl[got_off .. got_off + IDX_DIM]);
+            }
+        }
+        try std.testing.expectEqualSlices(u16, ref_kraw.hostSlice(u16).?, got_kraw.hostSlice(u16).?);
+        try std.testing.expectEqualSlices(u16, ref_kv_k.hostSlice(u16).?, got_kv_k.hostSlice(u16).?);
+        try std.testing.expectEqualSlices(u16, ref_kv_v.hostSlice(u16).?, got_kv_v.hostSlice(u16).?);
+
+        const k_sl = got_kv_k.hostSlice(u16).?;
+        const v_sl = got_kv_v.hostSlice(u16).?;
+        for (0..HKV) |hk| {
+            const head_base = hk * kv_max_seq * HD;
+            const got_off = head_base + kv_write_off * HD;
+            const end_off = head_base + (kv_write_off + s) * HD;
+            const head_end = (hk + 1) * kv_max_seq * HD;
+            for (k_sl[head_base..got_off]) |w| try std.testing.expectEqual(sentinel, w);
+            for (k_sl[end_off..head_end]) |w| try std.testing.expectEqual(sentinel, w);
+            for (v_sl[head_base..got_off]) |w| try std.testing.expectEqual(sentinel, w);
+            for (v_sl[end_off..head_end]) |w| try std.testing.expectEqual(sentinel, w);
+        }
+    }
+}
+
 // ── 5. QsaPoolKPrepWithTailCore 0-ULP GPU Parity vs Main's Served Chain (B2) ──
 
 test "gpu-qsa-unified-parity: QsaPoolKPrepWithTailCore in-place tail & k_pool parity across t_len/k_commit" {

@@ -44,10 +44,10 @@ flowchart LR
 | 10 | `params` | `AttnPrepJoinedDirectKvParams` | RO | `{ seq_len, kv_write_off, kv_max_seq, eps_bits }` |
 
 - **Function constants**: none.
-- **Launch geometry**: `grid = (25, S, 1)`, `tg = (64, 1, 1)` (2 simdgroups), `SMEM = 16 B` (1 threadgroup barrier for cross-simdgroup RMS reduction).
+- **Launch geometry**: `grid = (25, S, 1)` (`1 <= S <= 256`, `MAX_PREP_SEQ`), `tg = (64, 1, 1)` (2 simdgroups), `SMEM = 16 B` (1 threadgroup barrier for cross-simdgroup RMS reduction).
 
 ## Verification
 
-- Host contract and layout tests in `groups/qsa/src/qsa_unified.zig`.
-- Bit-exact GPU parity against digests (`qsa_dkv_s{1,4,8}` in `tests/n4_sha256_fixture.zig`) recorded from standalone `attn_prep` + `kv_append` in `gpu-qsa-unified-parity`.
+- Host contract and layout tests in `groups/qsa/src/qsa_unified.zig` (including `S == 256` accept and `S == 257` fail-closed).
+- Bit-exact GPU parity against digests (`qsa_dkv_s{1,4,8}` in `tests/n4_sha256_fixture.zig`) recorded from standalone `attn_prep` + `kv_append`, plus wide `S = 64, 128, 256` 0-ULP row parity vs `S = 1` in `gpu-qsa-unified-parity`.
 - Bit-exact GPU parity (`S = 1..8` and 32) against the frozen v1 text in `gpu-hint-verify-v1-parity`.
