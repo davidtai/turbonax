@@ -1112,6 +1112,194 @@ test "gpu-dflash2-pool-parity: 3. live GPU mutants caught across dyn_conv, attn_
     }
 }
 
+test "gpu-dflash2-pool-parity: 4. kv_norm_rope_ring_pool 0-ULP parity vs solo ring, guard sentinels, NaN isolation, and repeat determinism" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+    const pool_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.kv_norm_rope_ring_pool_bundle);
+    const solo_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.kv_norm_rope_ring_bundle);
+
+    const eps: f32 = 1e-6;
+    const theta: f32 = 10_000_000.0;
+    const SENTINEL_K: u16 = 0x3D55;
+    const SENTINEL_V: u16 = 0xBEAA;
+
+    // 4A. 0-ULP parity vs N solo `encodeKvNormRopeRingWithPso` across B = {1, 4, 16, 64},
+    // ragged keep lengths (1..8), wrap-around ring starts, non-contiguous src_row subsets,
+    // and untouched sentinel places/rows.
+    for ([_]u32{ 1, 4, 16, 64 }) |b_cnt| {
+        const mark = arena.offset;
+        defer arena.offset = mark;
+        var rng: Rng = .{ .s = 0x700 + b_cnt };
+        const places: u32 = b_cnt + 2; // leave extra sentinel places untouched
+        const rc: u32 = 256;
+
+        // Build ragged requests with intentional gaps in src_row (simulating multi-block subsets).
+        var rows_buf: [512]dflash2.KvNormRopeRingPoolRow = undefined;
+        var n_rows: usize = 0;
+        var src_cursor: u32 = 0;
+        var req_src0: [64]u32 = undefined;
+        var req_len: [64]u32 = undefined;
+        var req_place: [64]u32 = undefined;
+        var req_wstart: [64]u32 = undefined;
+        var req_pos0: [64]u32 = undefined;
+
+        for (0..b_cnt) |bi| {
+            const keep: u32 = 1 + @as(u32, @intCast(rng.nextU32() % 8));
+            const gap: u32 = @intCast(rng.nextU32() % 2);
+            src_cursor += gap;
+            const pl: u32 = (places - 1) - @as(u32, @intCast(bi)); // reverse place order
+            const wstart: u32 = if (bi % 2 == 0) (rc - 1 - @as(u32, @intCast(bi % 5))) else @as(u32, @intCast((bi * 19) % rc));
+            const pos0: u32 = @intCast((bi * 137 + 7) % 10000);
+            req_src0[bi] = src_cursor;
+            req_len[bi] = keep;
+            req_place[bi] = pl;
+            req_wstart[bi] = wstart;
+            req_pos0[bi] = pos0;
+            for (0..keep) |ri| {
+                const ri_u: u32 = @intCast(ri);
+                rows_buf[n_rows] = .{
+                    .src_row = src_cursor + ri_u,
+                    .place = pl,
+                    .dst_row = (wstart + ri_u) % rc,
+                    .pos = pos0 + ri_u,
+                };
+                n_rows += 1;
+            }
+            src_cursor += keep;
+        }
+        const total_kv_rows = src_cursor + 2;
+
+        const kv_all = try arena.allocTensor(&.{ @intCast(total_kv_rows), @intCast(2 * HKV * D) }, .bfloat16);
+        const k_norm = try arena.allocTensor(&.{@intCast(D)}, .bfloat16);
+        const row_meta = try arena.allocTensor(&.{ @intCast(n_rows), 4 }, .uint32);
+        const k_pool = try arena.allocTensor(&.{ @intCast(places), @intCast(HKV), @intCast(rc), @intCast(D) }, .bfloat16);
+        const v_pool = try arena.allocTensor(&.{ @intCast(places), @intCast(HKV), @intCast(rc), @intCast(D) }, .bfloat16);
+        const k_ref = try arena.allocTensor(&.{ @intCast(places), @intCast(HKV), @intCast(rc), @intCast(D) }, .bfloat16);
+        const v_ref = try arena.allocTensor(&.{ @intCast(places), @intCast(HKV), @intCast(rc), @intCast(D) }, .bfloat16);
+        const pos_solo = try arena.allocTensor(&.{ @intCast(b_cnt), 2 }, .int32);
+        try fillBf16(kv_all, &rng, 0.9);
+        try fillBf16(k_norm, &rng, 0.8);
+        @memset(k_pool.hostSlice(u16).?, SENTINEL_K);
+        @memset(v_pool.hostSlice(u16).?, SENTINEL_V);
+        @memset(k_ref.hostSlice(u16).?, SENTINEL_K);
+        @memset(v_ref.hostSlice(u16).?, SENTINEL_V);
+
+        const spec: dflash2.KvNormRopeRingPoolSpec = .{
+            .rows = rows_buf[0..n_rows],
+            .total_kv_rows = total_kv_rows,
+            .places = places,
+            .ring_cap = rc,
+            .eps = eps,
+            .rope_theta = theta,
+        };
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        try dflash2.encodeKvNormRopeRingPoolWithPso(&enc, pool_pso, spec, kv_all, k_norm, row_meta, k_pool, v_pool);
+        for (0..b_cnt) |bi| {
+            const p_slice = try pos_solo.advanceBytes(bi * 2 * 4);
+            var pos_t = try qs.Tensor.initContiguous(p_slice.mtlBuf(), p_slice.byteOffset(), p_slice.hostPtr(), &.{2}, .int32);
+            pos_t.owner = pos_solo.owner;
+            pos_t.hostSlice(i32).?[0] = @intCast(req_pos0[bi]);
+            pos_t.hostSlice(i32).?[1] = @intCast(req_len[bi]);
+
+            const kv_off_b: usize = @as(usize, req_src0[bi]) * 2 * HKV * D * 2;
+            const kv_raw = try kv_all.advanceBytes(kv_off_b);
+            var kv_t = try qs.Tensor.initContiguous(kv_raw.mtlBuf(), kv_raw.byteOffset(), kv_raw.hostPtr(), &.{ @intCast(req_len[bi]), @intCast(2 * HKV * D) }, .bfloat16);
+            kv_t.owner = kv_all.owner;
+
+            const place_bytes: usize = HKV * @as(usize, rc) * D * 2;
+            const kr_raw = try k_ref.advanceBytes(@as(usize, req_place[bi]) * place_bytes);
+            var kr_t = try qs.Tensor.initContiguous(kr_raw.mtlBuf(), kr_raw.byteOffset(), kr_raw.hostPtr(), &.{ @intCast(HKV), @intCast(rc), @intCast(D) }, .bfloat16);
+            kr_t.owner = k_ref.owner;
+            const vr_raw = try v_ref.advanceBytes(@as(usize, req_place[bi]) * place_bytes);
+            var vr_t = try qs.Tensor.initContiguous(vr_raw.mtlBuf(), vr_raw.byteOffset(), vr_raw.hostPtr(), &.{ @intCast(HKV), @intCast(rc), @intCast(D) }, .bfloat16);
+            vr_t.owner = v_ref.owner;
+
+            try dflash2.encodeKvNormRopeRingWithPso(&enc, solo_pso, .{
+                .b_len = req_len[bi],
+                .write_start = req_wstart[bi],
+                .ring_cap = rc,
+                .eps = eps,
+                .rope_theta = theta,
+            }, kv_t, k_norm, pos_t, kr_t, vr_t);
+        }
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try expectSlicesEqualU16("kv_norm_rope_ring_pool.k", k_pool.hostSlice(u16).?, k_ref.hostSlice(u16).?);
+        try expectSlicesEqualU16("kv_norm_rope_ring_pool.v", v_pool.hostSlice(u16).?, v_ref.hostSlice(u16).?);
+
+        // Repeat determinism: run a second time into a fresh buffer and verify 0-bit diff.
+        const k_pool2 = try arena.allocTensor(&.{ @intCast(places), @intCast(HKV), @intCast(rc), @intCast(D) }, .bfloat16);
+        const v_pool2 = try arena.allocTensor(&.{ @intCast(places), @intCast(HKV), @intCast(rc), @intCast(D) }, .bfloat16);
+        @memset(k_pool2.hostSlice(u16).?, SENTINEL_K);
+        @memset(v_pool2.hostSlice(u16).?, SENTINEL_V);
+        var cb2 = try ctx.beginCommandBuffer(false);
+        var enc2 = try cb2.beginCompute();
+        try dflash2.encodeKvNormRopeRingPoolWithPso(&enc2, pool_pso, spec, kv_all, k_norm, row_meta, k_pool2, v_pool2);
+        enc2.end();
+        _ = try cb2.commitAndWait();
+        try expectSlicesEqualU16("kv_norm_rope_ring_pool.repeat.k", k_pool2.hostSlice(u16).?, k_pool.hostSlice(u16).?);
+        try expectSlicesEqualU16("kv_norm_rope_ring_pool.repeat.v", v_pool2.hostSlice(u16).?, v_pool.hostSlice(u16).?);
+    }
+
+    // 4B. Per-row NaN / +Inf isolation: poison row 1 (place 1) with NaN/+Inf; healthy places 0 and 2 stay 0-ULP identical.
+    {
+        const mark = arena.offset;
+        defer arena.offset = mark;
+        var rng: Rng = .{ .s = 0x777 };
+        const rc: u32 = 32;
+        const rows = [_]dflash2.KvNormRopeRingPoolRow{
+            .{ .src_row = 0, .place = 0, .dst_row = 31, .pos = 10 },
+            .{ .src_row = 1, .place = 0, .dst_row = 0, .pos = 11 },
+            .{ .src_row = 2, .place = 1, .dst_row = 5, .pos = 20 },
+            .{ .src_row = 3, .place = 2, .dst_row = 15, .pos = 30 },
+        };
+        const kv_clean = try arena.allocTensor(&.{ 4, @intCast(2 * HKV * D) }, .bfloat16);
+        const kv_pois = try arena.allocTensor(&.{ 4, @intCast(2 * HKV * D) }, .bfloat16);
+        const k_norm = try arena.allocTensor(&.{@intCast(D)}, .bfloat16);
+        const row_meta = try arena.allocTensor(&.{ 4, 4 }, .uint32);
+        const k_clean = try arena.allocTensor(&.{ 3, @intCast(HKV), @intCast(rc), @intCast(D) }, .bfloat16);
+        const v_clean = try arena.allocTensor(&.{ 3, @intCast(HKV), @intCast(rc), @intCast(D) }, .bfloat16);
+        const k_pois = try arena.allocTensor(&.{ 3, @intCast(HKV), @intCast(rc), @intCast(D) }, .bfloat16);
+        const v_pois = try arena.allocTensor(&.{ 3, @intCast(HKV), @intCast(rc), @intCast(D) }, .bfloat16);
+        try fillBf16(kv_clean, &rng, 0.8);
+        @memcpy(kv_pois.hostSlice(u16).?, kv_clean.hostSlice(u16).?);
+        kv_pois.hostSlice(u16).?[2 * (2 * HKV * D) + 0] = 0x7FC0; // NaN in K of place 1
+        kv_pois.hostSlice(u16).?[2 * (2 * HKV * D) + 2 * D] = 0x7F80; // +Inf in V of place 1
+        try fillBf16(k_norm, &rng, 0.8);
+        @memset(k_clean.hostSlice(u16).?, SENTINEL_K);
+        @memset(v_clean.hostSlice(u16).?, SENTINEL_V);
+        @memset(k_pois.hostSlice(u16).?, SENTINEL_K);
+        @memset(v_pois.hostSlice(u16).?, SENTINEL_V);
+
+        const spec: dflash2.KvNormRopeRingPoolSpec = .{
+            .rows = &rows,
+            .total_kv_rows = 4,
+            .places = 3,
+            .ring_cap = rc,
+            .eps = eps,
+            .rope_theta = theta,
+        };
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        try dflash2.encodeKvNormRopeRingPoolWithPso(&enc, pool_pso, spec, kv_clean, k_norm, row_meta, k_clean, v_clean);
+        enc.memoryBarrierBuffers();
+        try dflash2.encodeKvNormRopeRingPoolWithPso(&enc, pool_pso, spec, kv_pois, k_norm, row_meta, k_pois, v_pois);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const p_elems: usize = HKV * rc * D;
+        try expectSlicesEqualU16("kv_norm_rope_ring_pool.nan.place0.k", k_pois.hostSlice(u16).?[0..p_elems], k_clean.hostSlice(u16).?[0..p_elems]);
+        try expectSlicesEqualU16("kv_norm_rope_ring_pool.nan.place0.v", v_pois.hostSlice(u16).?[0..p_elems], v_clean.hostSlice(u16).?[0..p_elems]);
+        try expectSlicesEqualU16("kv_norm_rope_ring_pool.nan.place2.k", k_pois.hostSlice(u16).?[2 * p_elems .. 3 * p_elems], k_clean.hostSlice(u16).?[2 * p_elems .. 3 * p_elems]);
+        try expectSlicesEqualU16("kv_norm_rope_ring_pool.nan.place2.v", v_pois.hostSlice(u16).?[2 * p_elems .. 3 * p_elems], v_clean.hostSlice(u16).?[2 * p_elems .. 3 * p_elems]);
+    }
+}
+
 // ============================================================================
 // PairedGate (4 deciding rows: attn_16_pool_v1, attn_64_pool_v1, attn_64_solo, edges_64_solo)
 // Driven externally by `paired.py` via `TNX_PAIRED_CASE`.
