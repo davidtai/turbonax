@@ -16,5 +16,5 @@ libs:
   quicksilver:
     source: github
     repo: quicksilver-ai/quicksilver
-    rev: a7062ea296e2ed53718a89c65d6dc5a24aa66aa9
+    rev: 419ec0636cc1bb13451fd7f7282abcb4f4252117
     source_only: true
