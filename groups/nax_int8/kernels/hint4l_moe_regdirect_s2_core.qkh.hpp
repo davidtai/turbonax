@@ -22,6 +22,7 @@
 
 #include "nax_int8/hint4l_lut_g16.qkh.hpp"
 #include "nax_int8/hint4l_lut_g16_pair.qkh.hpp"
+#include "nax_int8/hint4v2_halfbits_decode.qkh.hpp"
 
 #ifndef TNX_SUPPORTED_K_OUT
 #error "TNX_SUPPORTED_K_OUT must be defined by turbonax-fusion-gen"
@@ -35,11 +36,68 @@ namespace qs_hooks {
 struct Hint4lMoeRegdirectS2Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool kIsHint4v2 = false;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_i8 apply(QS_CONST_REF(CtxT) ctx) {
         return ctx.qs__op_act_q[(size_t)ctx.col_idx];
     }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    typedef uint WmWord;
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE const device WmWord* w_dn_m_ptr(QS_CONST_REF(Bindings) b, size_t u32_off) {
+        return reinterpret_cast<const device uint*>(b.qs__op_w_dn_m) + u32_off;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void decode_row_pair(
+        WmWord m32, int s, uint lh, thread uint& b_lo, thread uint& b_hi
+    ) {
+        const uint mb = (m32 >> (8u * uint(s))) & 0xFFu;
+        b_lo = ::qs_hooks::tnx_hint4l_g16_decode4_pair((mb & 0xFu) << 8, lh);
+        b_hi = ::qs_hooks::tnx_hint4l_g16_decode4_pair((mb & 0xF0u) << 4, lh >> 16);
+    }
+#endif
+};
+
+/// HINT4v2 (16s x 16d, `hint4v2-g16-m8`) decoder slot for `Hint4lMoeRegdirectS2Core`.
+struct Hint4v2S16D16MoeRegdirectS2Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool kIsHint4v2 = true;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_i8 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_act_q[(size_t)ctx.col_idx];
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    typedef uint2 WmWord;
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE const device WmWord* w_dn_m_ptr(QS_CONST_REF(Bindings) b, size_t u2_off) {
+        return reinterpret_cast<const device uint2*>(b.qs__op_w_dn_m) + u2_off;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void decode_row_pair(
+        WmWord m, int s, uint lh, thread uint& b_lo, thread uint& b_hi
+    ) {
+        const uint mw = (s < 2) ? m.x : m.y;
+        const uint mb = (mw >> (16u * uint(s & 1))) & 0xFFFFu;
+        float s_lo, d_lo, s_hi, d_hi;
+        Hint4v2S16D16Params::decode_sd(mb & 0xFFu, s_lo, d_lo);
+        Hint4v2S16D16Params::decode_sd(mb >> 8u, s_hi, d_hi);
+        const uint4 t = uint4(lh) >> uint4(0u, 4u, 8u, 12u);
+        const uint4 h = ((t & 0x00070007u) * 384u + 0x00C000C0u) | ((t & 0x00080008u) << 12u);
+        const metal::float4 w_lo = metal::rint(metal::fma(
+            metal::float4(as_type<metal::half4>(metal::ushort4(h))), s_lo, d_lo));
+        const metal::float4 w_hi = metal::rint(metal::fma(
+            metal::float4(as_type<metal::half4>(metal::ushort4(h >> 16u))), s_hi, d_hi));
+        b_lo = as_type<uint>(metal::char4(w_lo));
+        b_hi = as_type<uint>(metal::char4(w_hi));
+    }
+#endif
 };
 
 struct Hint4lMoeRegdirectS2Bf16Store {
@@ -88,16 +146,23 @@ struct Hint4lMoeRegdirectS2Bf16Store {
     (CT_)[(OFF_) + 3] = c4_[3];                                                                   \
   } while (0)
 
-#define TNX_L278_REGDIR_DECODE_ROW_U32_S(BT_, R_, HI_OFF_, M32_, S_, LH_)                         \
+#define TNX_L278_REGDIR_DECODE_ROW_U32_S(LOADER_, BT_, R_, HI_OFF_, M_, S_, LH_)                  \
   do {                                                                                            \
-    const uint mb_ = ((M32_) >> (8u * uint(S_))) & 0xFFu;                                         \
-    const uint m4_lo_ = (mb_ & 0xFu) << 8;                                                        \
-    const uint m4_hi_ = (mb_ & 0xF0u) << 4;                                                       \
-    const uint lh_ = (LH_);                                                                       \
-    const uint b_lo_ = ::qs_hooks::tnx_hint4l_g16_decode4_pair(m4_lo_, lh_);                      \
-    const uint b_hi_ = ::qs_hooks::tnx_hint4l_g16_decode4_pair(m4_hi_, lh_ >> 16);                \
-    TNX_L278_REGDIR_STORE4(BT_, 0 + (R_) * 4, b_lo_);                                             \
-    TNX_L278_REGDIR_STORE4(BT_, (HI_OFF_) + (R_) * 4, b_hi_);                                     \
+    if constexpr (!LOADER_::kIsHint4v2) {                                                         \
+      const uint mb_ = ((M_) >> (8u * uint(S_))) & 0xFFu;                                         \
+      const uint m4_lo_ = (mb_ & 0xFu) << 8;                                                      \
+      const uint m4_hi_ = (mb_ & 0xF0u) << 4;                                                     \
+      const uint lh_ = (LH_);                                                                     \
+      const uint b_lo_ = ::qs_hooks::tnx_hint4l_g16_decode4_pair(m4_lo_, lh_);                    \
+      const uint b_hi_ = ::qs_hooks::tnx_hint4l_g16_decode4_pair(m4_hi_, lh_ >> 16);              \
+      TNX_L278_REGDIR_STORE4(BT_, 0 + (R_) * 4, b_lo_);                                           \
+      TNX_L278_REGDIR_STORE4(BT_, (HI_OFF_) + (R_) * 4, b_hi_);                                   \
+    } else {                                                                                      \
+      uint b_lo_, b_hi_;                                                                          \
+      LOADER_::decode_row_pair((M_), (S_), (LH_), b_lo_, b_hi_);                                  \
+      TNX_L278_REGDIR_STORE4(BT_, 0 + (R_) * 4, b_lo_);                                           \
+      TNX_L278_REGDIR_STORE4(BT_, (HI_OFF_) + (R_) * 4, b_hi_);                                   \
+    }                                                                                             \
   } while (0)
 #endif
 
@@ -119,6 +184,8 @@ struct Hint4lMoeRegdirectS2Core {
         using namespace metal;
         using namespace mpp::tensor_ops;
         using T = bfloat;
+        typedef typename Binding::in_t LoaderT;
+        typedef typename LoaderT::WmWord WmWord;
 
         constexpr int K_IN = TNX_SUPPORTED_INTER;  // 512
         constexpr int N_OUT = TNX_SUPPORTED_K_OUT; // 2048
@@ -135,7 +202,6 @@ struct Hint4lMoeRegdirectS2Core {
 
         const device int8_t* ACT_Q = reinterpret_cast<const device int8_t*>(b.qs__op_act_q);
         const device uint8_t* W_DN_Q = reinterpret_cast<const device uint8_t*>(b.qs__op_w_dn_q);
-        const device uint64_t* W_DN_M = reinterpret_cast<const device uint64_t*>(b.qs__op_w_dn_m);
         const device float* ACT_S = reinterpret_cast<const device float*>(b.qs__op_act_s);
         const device float* WS_DN = reinterpret_cast<const device float*>(b.qs__op_ws_dn);
         const device uint32_t* TILES = reinterpret_cast<const device uint32_t*>(b.qs__op_tiles);
@@ -176,7 +242,7 @@ struct Hint4lMoeRegdirectS2Core {
 
         const size_t w_row0 = ex_row_base + size_t(n_sg + int(fm));
         const device uint4* w_u4_0 = (const device uint4*)(W_DN_Q + w_row0 * size_t(K_IN / 2)) + size_t(fn_idx);
-        const device uint* wm_u32 = ((const device uint*)W_DN_M) + w_row0 * ROW_WM_U32_STRIDE;
+        const device WmWord* wm_ptr = LoaderT::w_dn_m_ptr(b, w_row0 * ROW_WM_U32_STRIDE);
         const size_t ws0_base = (ex_row_base + size_t(n_sg + int(fn))) * size_t(KG);
 
         constexpr auto desc_m = matmul2d_descriptor(16, BN_SG_T, 32, false, true, false, matmul2d_descriptor::mode::multiply);
@@ -198,16 +264,19 @@ struct Hint4lMoeRegdirectS2Core {
           const device int8_t* xb_base = ACT_Q + size_t(row1) * size_t(K_IN) + size_t(fn);
 
           float acc[8];
+          float4 acc_lo = float4(0.0f);
+          float4 acc_hi = float4(0.0f);
+          (void)acc; (void)acc_lo; (void)acc_hi;
           uint a_lo0 = *(const device uint*)(xa_base);
           uint a_lo1 = *(const device uint*)(xb_base);
           uint a_hi0 = *(const device uint*)(xa_base + 16);
           uint a_hi1 = *(const device uint*)(xb_base + 16);
 
-          uint m0 = 0u, m1 = 0u;
+          WmWord m0 = WmWord(0u), m1 = WmWord(0u);
           uint4 pw0 = uint4(0u), pw1 = uint4(0u);
           if constexpr (W_PREF_T != 0) {
-            m0 = wm_u32[0];
-            m1 = wm_u32[8u * ROW_WM_U32_STRIDE];
+            m0 = wm_ptr[0];
+            m1 = wm_ptr[8u * ROW_WM_U32_STRIDE];
             pw0 = w_u4_0[0];
             pw1 = w_u4_0[8u * ROW_U4_STRIDE];
           }
@@ -218,8 +287,8 @@ struct Hint4lMoeRegdirectS2Core {
               const int gh = g * 2 + h;
               if constexpr (W_PREF_T == 0) {
                 const size_t wm_gh = size_t(gh);
-                m0 = wm_u32[wm_gh];
-                m1 = wm_u32[8u * ROW_WM_U32_STRIDE + wm_gh];
+                m0 = wm_ptr[wm_gh];
+                m1 = wm_ptr[8u * ROW_WM_U32_STRIDE + wm_gh];
                 const size_t kh_u4 = size_t(gh) * 4u;
                 pw0 = w_u4_0[kh_u4];
                 pw1 = w_u4_0[8u * ROW_U4_STRIDE + kh_u4];
@@ -229,13 +298,13 @@ struct Hint4lMoeRegdirectS2Core {
               TNX_L278_REGDIR_TRANSPOSE4(pw0, b3, b0, ws0);
               TNX_L278_REGDIR_TRANSPOSE4(pw1, b3, b0, ws1);
 
-              uint m0_nxt = 0u, m1_nxt = 0u;
+              WmWord m0_nxt = WmWord(0u), m1_nxt = WmWord(0u);
               if constexpr (W_PREF_T != 0) {
                 if (gh + 1 < KG * 2) {
                   const size_t wm_nxt = size_t(gh + 1);
                   const size_t kh_nxt = size_t(gh + 1) * 4u;
-                  m0_nxt = wm_u32[wm_nxt];
-                  m1_nxt = wm_u32[8u * ROW_WM_U32_STRIDE + wm_nxt];
+                  m0_nxt = wm_ptr[wm_nxt];
+                  m1_nxt = wm_ptr[8u * ROW_WM_U32_STRIDE + wm_nxt];
                   pw0 = w_u4_0[kh_nxt];
                   pw1 = w_u4_0[8u * ROW_U4_STRIDE + kh_nxt];
                 }
@@ -251,8 +320,8 @@ struct Hint4lMoeRegdirectS2Core {
                 TNX_L278_REGDIR_STORE4(ct_a, 8,  a_hi0);
                 TNX_L278_REGDIR_STORE4(ct_a, 12, a_hi1);
 
-                TNX_L278_REGDIR_DECODE_ROW_U32_S(bT, 0, 8, m0, s, ws0[s]);
-                TNX_L278_REGDIR_DECODE_ROW_U32_S(bT, 1, 8, m1, s, ws1[s]);
+                TNX_L278_REGDIR_DECODE_ROW_U32_S(LoaderT, bT, 0, 8, m0, s, ws0[s]);
+                TNX_L278_REGDIR_DECODE_ROW_U32_S(LoaderT, bT, 1, 8, m1, s, ws1[s]);
 
                 uint n_lo0 = 0u, n_lo1 = 0u, n_hi0 = 0u, n_hi1 = 0u;
                 if (has_nxt) {
@@ -286,15 +355,25 @@ struct Hint4lMoeRegdirectS2Core {
               #pragma clang loop unroll(full)
               for (short c = 0; c < 4; ++c) {
                 const float w0 = WS_DN[ws0_base + size_t(c) * size_t(KG) + size_t(g)];
-                acc[0 + c] = float(cT[0 + c]) * (as0 * w0);
-                acc[4 + c] = float(cT[4 + c]) * (as1 * w0);
+                if constexpr (LoaderT::kIsHint4v2) {
+                  acc_lo[c] = float(cT[0 + c]) * (as0 * w0);
+                  acc_hi[c] = float(cT[4 + c]) * (as1 * w0);
+                } else {
+                  acc[0 + c] = float(cT[0 + c]) * (as0 * w0);
+                  acc[4 + c] = float(cT[4 + c]) * (as1 * w0);
+                }
               }
             } else {
               #pragma clang loop unroll(full)
               for (short c = 0; c < 4; ++c) {
                 const float w0 = WS_DN[ws0_base + size_t(c) * size_t(KG) + size_t(g)];
-                acc[0 + c] = metal::fma(float(cT[0 + c]), as0 * w0, acc[0 + c]);
-                acc[4 + c] = metal::fma(float(cT[4 + c]), as1 * w0, acc[4 + c]);
+                if constexpr (LoaderT::kIsHint4v2) {
+                  acc_lo[c] = metal::fma(float(cT[0 + c]), as0 * w0, acc_lo[c]);
+                  acc_hi[c] = metal::fma(float(cT[4 + c]), as1 * w0, acc_hi[c]);
+                } else {
+                  acc[0 + c] = metal::fma(float(cT[0 + c]), as0 * w0, acc[0 + c]);
+                  acc[4 + c] = metal::fma(float(cT[4 + c]), as1 * w0, acc[4 + c]);
+                }
               }
             }
           }
@@ -302,14 +381,24 @@ struct Hint4lMoeRegdirectS2Core {
           if (int(fm) < cnt) {
             const float sc0 = float(SCORES[SORTED_PAIR[row0]]);
             device T* y0 = y2_out + size_t(row0) * size_t(N_OUT) + size_t(n_sg + int(fn));
-            *(device metal::vec<T, 4>*)(y0) = metal::vec<T, 4>(
-                T(acc[0] * sc0), T(acc[1] * sc0), T(acc[2] * sc0), T(acc[3] * sc0));
+            if constexpr (LoaderT::kIsHint4v2) {
+              *(device metal::vec<T, 4>*)(y0) = metal::vec<T, 4>(
+                  T(acc_lo[0] * sc0), T(acc_lo[1] * sc0), T(acc_lo[2] * sc0), T(acc_lo[3] * sc0));
+            } else {
+              *(device metal::vec<T, 4>*)(y0) = metal::vec<T, 4>(
+                  T(acc[0] * sc0), T(acc[1] * sc0), T(acc[2] * sc0), T(acc[3] * sc0));
+            }
           }
           if (int(fm) + 8 < cnt) {
             const float sc1 = float(SCORES[SORTED_PAIR[row1]]);
             device T* y1 = y2_out + size_t(row1) * size_t(N_OUT) + size_t(n_sg + int(fn));
-            *(device metal::vec<T, 4>*)(y1) = metal::vec<T, 4>(
-                T(acc[4] * sc1), T(acc[5] * sc1), T(acc[6] * sc1), T(acc[7] * sc1));
+            if constexpr (LoaderT::kIsHint4v2) {
+              *(device metal::vec<T, 4>*)(y1) = metal::vec<T, 4>(
+                  T(acc_hi[0] * sc1), T(acc_hi[1] * sc1), T(acc_hi[2] * sc1), T(acc_hi[3] * sc1));
+            } else {
+              *(device metal::vec<T, 4>*)(y1) = metal::vec<T, 4>(
+                  T(acc[4] * sc1), T(acc[5] * sc1), T(acc[6] * sc1), T(acc[7] * sc1));
+            }
           }
         } else if constexpr (TILE_BM_T == 32) {
           auto cT0 = op_m.template get_destination_cooperative_tensor<
@@ -328,6 +417,9 @@ struct Hint4lMoeRegdirectS2Core {
 
           float acc0[8];
           float acc1[8];
+          float4 acc0_lo = float4(0.0f), acc0_hi = float4(0.0f);
+          float4 acc1_lo = float4(0.0f), acc1_hi = float4(0.0f);
+          (void)acc0; (void)acc1; (void)acc0_lo; (void)acc0_hi; (void)acc1_lo; (void)acc1_hi;
           const device int8_t* x0_0 = ACT_Q + size_t(row0) * size_t(K_IN) + size_t(fn);
           const device int8_t* x1_0 = ACT_Q + size_t(row1) * size_t(K_IN) + size_t(fn);
           uint a_lo0 = *(const device uint*)(x0_0);
@@ -335,11 +427,11 @@ struct Hint4lMoeRegdirectS2Core {
           uint a_hi0 = *(const device uint*)(x0_0 + 16);
           uint a_hi1 = *(const device uint*)(x1_0 + 16);
 
-          uint m0 = 0u, m1 = 0u;
+          WmWord m0 = WmWord(0u), m1 = WmWord(0u);
           uint4 pw0 = uint4(0u), pw1 = uint4(0u);
           if constexpr (W_PREF_T != 0) {
-            m0 = wm_u32[0];
-            m1 = wm_u32[8u * ROW_WM_U32_STRIDE];
+            m0 = wm_ptr[0];
+            m1 = wm_ptr[8u * ROW_WM_U32_STRIDE];
             pw0 = w_u4_0[0];
             pw1 = w_u4_0[8u * ROW_U4_STRIDE];
           }
@@ -350,8 +442,8 @@ struct Hint4lMoeRegdirectS2Core {
               const int gh = g * 2 + h;
               if constexpr (W_PREF_T == 0) {
                 const size_t wm_gh = size_t(gh);
-                m0 = wm_u32[wm_gh];
-                m1 = wm_u32[8u * ROW_WM_U32_STRIDE + wm_gh];
+                m0 = wm_ptr[wm_gh];
+                m1 = wm_ptr[8u * ROW_WM_U32_STRIDE + wm_gh];
                 const size_t kh_u4 = size_t(gh) * 4u;
                 pw0 = w_u4_0[kh_u4];
                 pw1 = w_u4_0[8u * ROW_U4_STRIDE + kh_u4];
@@ -361,13 +453,13 @@ struct Hint4lMoeRegdirectS2Core {
               TNX_L278_REGDIR_TRANSPOSE4(pw0, b3, b0, ws0);
               TNX_L278_REGDIR_TRANSPOSE4(pw1, b3, b0, ws1);
 
-              uint m0_nxt = 0u, m1_nxt = 0u;
+              WmWord m0_nxt = WmWord(0u), m1_nxt = WmWord(0u);
               if constexpr (W_PREF_T != 0) {
                 if (gh + 1 < KG * 2) {
                   const size_t wm_nxt = size_t(gh + 1);
                   const size_t kh_nxt = size_t(gh + 1) * 4u;
-                  m0_nxt = wm_u32[wm_nxt];
-                  m1_nxt = wm_u32[8u * ROW_WM_U32_STRIDE + wm_nxt];
+                  m0_nxt = wm_ptr[wm_nxt];
+                  m1_nxt = wm_ptr[8u * ROW_WM_U32_STRIDE + wm_nxt];
                   pw0 = w_u4_0[kh_nxt];
                   pw1 = w_u4_0[8u * ROW_U4_STRIDE + kh_nxt];
                 }
@@ -384,8 +476,8 @@ struct Hint4lMoeRegdirectS2Core {
                 TNX_L278_REGDIR_STORE4(ct_a, 8,  a_hi0);
                 TNX_L278_REGDIR_STORE4(ct_a, 12, a_hi1);
 
-                TNX_L278_REGDIR_DECODE_ROW_U32_S(bT, 0, 8, m0, s, ws0[s]);
-                TNX_L278_REGDIR_DECODE_ROW_U32_S(bT, 1, 8, m1, s, ws1[s]);
+                TNX_L278_REGDIR_DECODE_ROW_U32_S(LoaderT, bT, 0, 8, m0, s, ws0[s]);
+                TNX_L278_REGDIR_DECODE_ROW_U32_S(LoaderT, bT, 1, 8, m1, s, ws1[s]);
 
                 const device int8_t* x2p = ACT_Q + size_t(row2) * size_t(K_IN) + k_fn;
                 const device int8_t* x3p = ACT_Q + size_t(row3) * size_t(K_IN) + k_fn;
@@ -437,19 +529,33 @@ struct Hint4lMoeRegdirectS2Core {
               #pragma clang loop unroll(full)
               for (short c = 0; c < 4; ++c) {
                 const float w0 = WS_DN[ws0_base + size_t(c) * size_t(KG) + size_t(g)];
-                acc0[0 + c] = float(cT0[0 + c]) * (as0 * w0);
-                acc0[4 + c] = float(cT0[4 + c]) * (as1 * w0);
-                acc1[0 + c] = float(cT1[0 + c]) * (as2 * w0);
-                acc1[4 + c] = float(cT1[4 + c]) * (as3 * w0);
+                if constexpr (LoaderT::kIsHint4v2) {
+                  acc0_lo[c] = float(cT0[0 + c]) * (as0 * w0);
+                  acc0_hi[c] = float(cT0[4 + c]) * (as1 * w0);
+                  acc1_lo[c] = float(cT1[0 + c]) * (as2 * w0);
+                  acc1_hi[c] = float(cT1[4 + c]) * (as3 * w0);
+                } else {
+                  acc0[0 + c] = float(cT0[0 + c]) * (as0 * w0);
+                  acc0[4 + c] = float(cT0[4 + c]) * (as1 * w0);
+                  acc1[0 + c] = float(cT1[0 + c]) * (as2 * w0);
+                  acc1[4 + c] = float(cT1[4 + c]) * (as3 * w0);
+                }
               }
             } else {
               #pragma clang loop unroll(full)
               for (short c = 0; c < 4; ++c) {
                 const float w0 = WS_DN[ws0_base + size_t(c) * size_t(KG) + size_t(g)];
-                acc0[0 + c] = metal::fma(float(cT0[0 + c]), as0 * w0, acc0[0 + c]);
-                acc0[4 + c] = metal::fma(float(cT0[4 + c]), as1 * w0, acc0[4 + c]);
-                acc1[0 + c] = metal::fma(float(cT1[0 + c]), as2 * w0, acc1[0 + c]);
-                acc1[4 + c] = metal::fma(float(cT1[4 + c]), as3 * w0, acc1[4 + c]);
+                if constexpr (LoaderT::kIsHint4v2) {
+                  acc0_lo[c] = metal::fma(float(cT0[0 + c]), as0 * w0, acc0_lo[c]);
+                  acc0_hi[c] = metal::fma(float(cT0[4 + c]), as1 * w0, acc0_hi[c]);
+                  acc1_lo[c] = metal::fma(float(cT1[0 + c]), as2 * w0, acc1_lo[c]);
+                  acc1_hi[c] = metal::fma(float(cT1[4 + c]), as3 * w0, acc1_hi[c]);
+                } else {
+                  acc0[0 + c] = metal::fma(float(cT0[0 + c]), as0 * w0, acc0[0 + c]);
+                  acc0[4 + c] = metal::fma(float(cT0[4 + c]), as1 * w0, acc0[4 + c]);
+                  acc1[0 + c] = metal::fma(float(cT1[0 + c]), as2 * w0, acc1[0 + c]);
+                  acc1[4 + c] = metal::fma(float(cT1[4 + c]), as3 * w0, acc1[4 + c]);
+                }
               }
             }
           }
@@ -457,28 +563,48 @@ struct Hint4lMoeRegdirectS2Core {
           {
             const float sc0 = float(SCORES[SORTED_PAIR[row0]]);
             device T* y0 = y2_out + size_t(row0) * size_t(N_OUT) + size_t(n_sg + int(fn));
-            *(device metal::vec<T, 4>*)(y0) = metal::vec<T, 4>(
-                T(acc0[0] * sc0), T(acc0[1] * sc0), T(acc0[2] * sc0), T(acc0[3] * sc0));
+            if constexpr (LoaderT::kIsHint4v2) {
+              *(device metal::vec<T, 4>*)(y0) = metal::vec<T, 4>(
+                  T(acc0_lo[0] * sc0), T(acc0_lo[1] * sc0), T(acc0_lo[2] * sc0), T(acc0_lo[3] * sc0));
+            } else {
+              *(device metal::vec<T, 4>*)(y0) = metal::vec<T, 4>(
+                  T(acc0[0] * sc0), T(acc0[1] * sc0), T(acc0[2] * sc0), T(acc0[3] * sc0));
+            }
           }
           {
             const float sc1 = float(SCORES[SORTED_PAIR[row1]]);
             device T* y1 = y2_out + size_t(row1) * size_t(N_OUT) + size_t(n_sg + int(fn));
-            *(device metal::vec<T, 4>*)(y1) = metal::vec<T, 4>(
-                T(acc0[4] * sc1), T(acc0[5] * sc1), T(acc0[6] * sc1), T(acc0[7] * sc1));
+            if constexpr (LoaderT::kIsHint4v2) {
+              *(device metal::vec<T, 4>*)(y1) = metal::vec<T, 4>(
+                  T(acc0_hi[0] * sc1), T(acc0_hi[1] * sc1), T(acc0_hi[2] * sc1), T(acc0_hi[3] * sc1));
+            } else {
+              *(device metal::vec<T, 4>*)(y1) = metal::vec<T, 4>(
+                  T(acc0[4] * sc1), T(acc0[5] * sc1), T(acc0[6] * sc1), T(acc0[7] * sc1));
+            }
           }
           if (16 + int(fm) < cnt) {
             const uint r2 = p0 + 16u + uint(fm);
             const float sc2 = float(SCORES[SORTED_PAIR[r2]]);
             device T* y2 = y2_out + size_t(r2) * size_t(N_OUT) + size_t(n_sg + int(fn));
-            *(device metal::vec<T, 4>*)(y2) = metal::vec<T, 4>(
-                T(acc1[0] * sc2), T(acc1[1] * sc2), T(acc1[2] * sc2), T(acc1[3] * sc2));
+            if constexpr (LoaderT::kIsHint4v2) {
+              *(device metal::vec<T, 4>*)(y2) = metal::vec<T, 4>(
+                  T(acc1_lo[0] * sc2), T(acc1_lo[1] * sc2), T(acc1_lo[2] * sc2), T(acc1_lo[3] * sc2));
+            } else {
+              *(device metal::vec<T, 4>*)(y2) = metal::vec<T, 4>(
+                  T(acc1[0] * sc2), T(acc1[1] * sc2), T(acc1[2] * sc2), T(acc1[3] * sc2));
+            }
           }
           if (24 + int(fm) < cnt) {
             const uint r3 = p0 + 24u + uint(fm);
             const float sc3 = float(SCORES[SORTED_PAIR[r3]]);
             device T* y3 = y2_out + size_t(r3) * size_t(N_OUT) + size_t(n_sg + int(fn));
-            *(device metal::vec<T, 4>*)(y3) = metal::vec<T, 4>(
-                T(acc1[4] * sc3), T(acc1[5] * sc3), T(acc1[6] * sc3), T(acc1[7] * sc3));
+            if constexpr (LoaderT::kIsHint4v2) {
+              *(device metal::vec<T, 4>*)(y3) = metal::vec<T, 4>(
+                  T(acc1_hi[0] * sc3), T(acc1_hi[1] * sc3), T(acc1_hi[2] * sc3), T(acc1_hi[3] * sc3));
+            } else {
+              *(device metal::vec<T, 4>*)(y3) = metal::vec<T, 4>(
+                  T(acc1[4] * sc3), T(acc1[5] * sc3), T(acc1[6] * sc3), T(acc1[7] * sc3));
+            }
           }
         }
 #else

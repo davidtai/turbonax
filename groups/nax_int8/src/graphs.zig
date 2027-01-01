@@ -5498,6 +5498,7 @@ pub const GRAPHS: [TOTAL_GEMV_GRAPHS + TOTAL_HINTV2_GEMV_GRAPHS + INLROT_GEMV_GR
             .graph = lg.graph,
             .gemv_tile = null,
             .served_base_name = lg.served_base_name,
+            .unserved_math_mode = lg.unserved_math_mode,
         };
         idx += 1;
     }
@@ -5644,6 +5645,10 @@ comptime {
             @sizeOf(legacy_moe_graphs.Hint4lMoeRegdirectS1Params)
         else if (std.mem.eql(u8, rid, "nax_int8_hint4l_moe_regdirect_s2_sorted_bf16"))
             @sizeOf(legacy_moe_graphs.Hint4lMoeRegdirectS2Params)
+        else if (std.mem.eql(u8, rid, "nax_int8_hint4v2_s16d16_moe_regdirect_s1_swiglu_bf16"))
+            @sizeOf(legacy_moe_graphs.Hint4v2MoeRegdirectS1Params)
+        else if (std.mem.eql(u8, rid, "nax_int8_hint4v2_s16d16_moe_regdirect_s2_sorted_bf16"))
+            @sizeOf(legacy_moe_graphs.Hint4v2MoeRegdirectS2Params)
         else switch (root) {
             .gemv => @sizeOf(GemvParams),
             .map => @sizeOf(SumTopkParams),

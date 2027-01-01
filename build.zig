@@ -3288,6 +3288,43 @@ pub fn build(b: *std.Build) void {
     run_q2_nonfinite_parity.has_side_effects = true;
     gpu_q2_nonfinite_parity_step.dependOn(&run_q2_nonfinite_parity.step);
 
+    // HINT4v2 (`hint4v2-g16-m8`) Register-Direct MoE Stage-1 & Stage-2 GPU Parity & PairedGate
+    const regdirect_hint4v2_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_regdirect_hint4v2_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "quickgroup_fusion", .module = fusion_mod },
+            .{ .name = "microbench_core", .module = mb_core_mod },
+        },
+    });
+    const regdirect_hint4v2_parity_test = addStrictTest(b, .{
+        .name = "turbonax-regdirect-hint4v2-parity",
+        .root_module = regdirect_hint4v2_gate_mod,
+        .filters = &.{"gpu-regdirect-hint4v2:"},
+    });
+    const regdirect_hint4v2_paired_test = addStrictTest(b, .{
+        .name = "turbonax-regdirect-hint4v2-paired",
+        .root_module = regdirect_hint4v2_gate_mod,
+        .filters = &.{"gpu-regdirect-hint4v2-paired:"},
+    });
+    const gpu_regdirect_hint4v2_compile_step = b.step("gpu-regdirect-hint4v2-compile", "Compile HINT4v2 RegDirect S1/S2 GPU parity & PairedGate without running");
+    gpu_regdirect_hint4v2_compile_step.dependOn(&b.addInstallArtifact(regdirect_hint4v2_parity_test, .{}).step);
+    gpu_regdirect_hint4v2_compile_step.dependOn(&b.addInstallArtifact(regdirect_hint4v2_paired_test, .{}).step);
+
+    const gpu_regdirect_hint4v2_parity_step = b.step("gpu-regdirect-hint4v2-parity", "Run HINT4v2 RegDirect S1/S2 GPU 0-ULP parity, row-invariance & non-finite isolation gate");
+    const run_regdirect_hint4v2_parity = b.addRunArtifact(regdirect_hint4v2_parity_test);
+    run_regdirect_hint4v2_parity.has_side_effects = true;
+    gpu_regdirect_hint4v2_parity_step.dependOn(&run_regdirect_hint4v2_parity.step);
+
+    const gpu_regdirect_hint4v2_gate_step = b.step("gpu-regdirect-hint4v2-gate", "Run one process of the HINT4v2 RegDirect S1/S2 PairedGate, case TNX_PAIRED_CASE (a verdict needs paired.py; requires -Dmicrobench=<dir> -Dprecompile-metal=false)");
+    const run_regdirect_hint4v2_paired = b.addRunArtifact(regdirect_hint4v2_paired_test);
+    run_regdirect_hint4v2_paired.has_side_effects = true;
+    gpu_regdirect_hint4v2_gate_step.dependOn(&run_regdirect_hint4v2_paired.step);
+
     // Family 4 (Attention split-merge & softmax) GPU Non-Finite Propagation & Finite-Isolation Test
     const attn_nonfinite_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_attn_nonfinite_test.zig"),
