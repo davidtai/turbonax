@@ -24,6 +24,7 @@
 
 #include "nax_int8/hint4l_lut_g16.qkh.hpp"
 #include "nax_int8/hint4l_lut_g16_pair.qkh.hpp"
+#include "nax_int8/hint4v2_halfbits_decode.qkh.hpp"
 
 #ifndef TNX_SUPPORTED_K_OUT
 #error "TNX_SUPPORTED_K_OUT must be defined by turbonax-fusion-gen"
@@ -37,6 +38,7 @@ namespace qs_hooks {
 struct Hint4lMoeRegdirectS1Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool kIsHint4v2 = false;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_i8 apply(QS_CONST_REF(CtxT) ctx) {
@@ -44,6 +46,8 @@ struct Hint4lMoeRegdirectS1Loader {
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    typedef uint WmWord;
+
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE uint load_tile_cnt(QS_CONST_REF(Bindings) b) {
         return reinterpret_cast<const device uint*>(b.qs__op_tile_meta)[1];
@@ -72,6 +76,97 @@ struct Hint4lMoeRegdirectS1Loader {
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE const device uint* w_m_u32_ptr(QS_CONST_REF(Bindings) b, size_t u32_off) {
         return reinterpret_cast<const device uint*>(b.qs__op_w_m) + u32_off;
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE const device WmWord* w_m_ptr(QS_CONST_REF(Bindings) b, size_t off) {
+        return w_m_u32_ptr(b, off);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void decode_row_pair(
+        WmWord m32, int s, uint lh, thread uint& b_lo, thread uint& b_hi
+    ) {
+        const uint mb = (m32 >> (8u * uint(s))) & 0xFFu;
+        b_lo = ::qs_hooks::tnx_hint4l_g16_decode4_pair((mb & 0xFu) << 8, lh);
+        b_hi = ::qs_hooks::tnx_hint4l_g16_decode4_pair((mb & 0xF0u) << 4, lh >> 16);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE float load_xs(QS_CONST_REF(Bindings) b, size_t idx) {
+        return reinterpret_cast<const device float*>(b.qs__op_xs)[idx];
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE float load_ws(QS_CONST_REF(Bindings) b, size_t idx) {
+        return reinterpret_cast<const device float*>(b.qs__op_ws)[idx];
+    }
+#endif
+};
+
+/// HINT4v2 (16s x 16d, `hint4v2-g16-m8`) decoder slot for `Hint4lMoeRegdirectS1Core`.
+/// Reuses the exact `[E, 2*INTER, K/2]` nibble layout and `tnx_hint4l_regdir_transpose4`,
+/// reading 8-bit selectors (`[E, 2*INTER, K/16]` u8 = `uint2` per 128-weight half-group)
+/// and decoding via `Hint4v2S16D16Params::decode_sd` + packed 2-nibble half-bits formula
+/// (0-ULP bit-exact to `HalfBitsDecode::unpack_chunk16_scale_shift_i8`).
+struct Hint4v2S16D16MoeRegdirectS1Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool kIsHint4v2 = true;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_i8 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_xq[(size_t)ctx.col_idx];
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    typedef uint2 WmWord;
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uint load_tile_cnt(QS_CONST_REF(Bindings) b) {
+        return reinterpret_cast<const device uint*>(b.qs__op_tile_meta)[1];
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uint4 load_tile(QS_CONST_REF(Bindings) b, uint idx) {
+        return reinterpret_cast<const device uint4*>(b.qs__op_tiles)[idx];
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uint load_rmap(QS_CONST_REF(Bindings) b, uint idx) {
+        return reinterpret_cast<const device uint*>(b.qs__op_rmap)[idx];
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE const device int8_t* xq_ptr(QS_CONST_REF(Bindings) b, size_t off) {
+        return reinterpret_cast<const device int8_t*>(b.qs__op_xq) + off;
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE const device uint4* w_q_u4_ptr(QS_CONST_REF(Bindings) b, size_t byte_off) {
+        return reinterpret_cast<const device uint4*>(reinterpret_cast<const device uchar*>(b.qs__op_w_q) + byte_off);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE const device WmWord* w_m_ptr(QS_CONST_REF(Bindings) b, size_t u2_off) {
+        return reinterpret_cast<const device uint2*>(b.qs__op_w_m) + u2_off;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void decode_row_pair(
+        WmWord m, int s, uint lh, thread uint& b_lo, thread uint& b_hi
+    ) {
+        const uint mw = (s < 2) ? m.x : m.y;
+        const uint mb = (mw >> (16u * uint(s & 1))) & 0xFFFFu;
+        float s_lo, d_lo, s_hi, d_hi;
+        Hint4v2S16D16Params::decode_sd(mb & 0xFFu, s_lo, d_lo);
+        Hint4v2S16D16Params::decode_sd(mb >> 8u, s_hi, d_hi);
+        const uint4 t = uint4(lh) >> uint4(0u, 4u, 8u, 12u);
+        const uint4 h = ((t & 0x00070007u) * 384u + 0x00C000C0u) | ((t & 0x00080008u) << 12u);
+        const metal::float4 w_lo = metal::rint(metal::fma(
+            metal::float4(as_type<metal::half4>(metal::ushort4(h))), s_lo, d_lo));
+        const metal::float4 w_hi = metal::rint(metal::fma(
+            metal::float4(as_type<metal::half4>(metal::ushort4(h >> 16u))), s_hi, d_hi));
+        b_lo = as_type<uint>(metal::char4(w_lo));
+        b_hi = as_type<uint>(metal::char4(w_hi));
     }
 
     template <typename Bindings>
@@ -126,6 +221,7 @@ struct Hint4lMoeRegdirectS1Core {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         typedef typename Binding::in_t LoaderT;
         typedef typename Binding::store_t StoreT;
+        typedef typename LoaderT::WmWord WmWord;
 
         constexpr int K = TNX_SUPPORTED_K_OUT;     // 2048
         constexpr int INTER = TNX_SUPPORTED_INTER; // 512
@@ -162,7 +258,7 @@ struct Hint4lMoeRegdirectS1Core {
         const size_t ex_row_base = size_t(ex) * size_t(2 * INTER);
         const size_t w_row0 = ex_row_base + size_t(n_g + int(fm));
         const device uint4* w_u4_g0 = LoaderT::w_q_u4_ptr(b, w_row0 * size_t(K / 2)) + size_t(fn_idx);
-        const device uint* wm_u32 = LoaderT::w_m_u32_ptr(b, w_row0 * ROW_WM_U32_STRIDE);
+        const device WmWord* wm_ptr = LoaderT::w_m_ptr(b, w_row0 * ROW_WM_U32_STRIDE);
 
         constexpr auto desc_m = mpp::tensor_ops::matmul2d_descriptor(
             16, BN_SG, 32, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
@@ -184,10 +280,9 @@ struct Hint4lMoeRegdirectS1Core {
             ct[off + 2] = c4[2];
             ct[off + 3] = c4[3];
         };
-        auto decode_row = [&](int r, uint m32, int s, uint lh) __attribute__((always_inline)) {
-            const uint mb = (m32 >> (8u * uint(s))) & 0xFFu;
-            const uint b_lo = ::qs_hooks::tnx_hint4l_g16_decode4_pair((mb & 0xFu) << 8, lh);
-            const uint b_hi = ::qs_hooks::tnx_hint4l_g16_decode4_pair((mb & 0xF0u) << 4, lh >> 16);
+        auto decode_row = [&](int r, WmWord m_word, int s, uint lh) __attribute__((always_inline)) {
+            uint b_lo, b_hi;
+            LoaderT::decode_row_pair(m_word, s, lh, b_lo, b_hi);
             store4(bT, r * 4, b_lo);
             store4(bT, 8 + r * 4, b_hi);
         };
@@ -213,8 +308,8 @@ struct Hint4lMoeRegdirectS1Core {
                 #pragma clang loop unroll(full)
                 for (int h = 0; h < 2; ++h) {
                     const int gh = g * 2 + h;
-                    const uint m0 = wm_u32[size_t(gh)];
-                    const uint m1 = wm_u32[size_t(INTER) * ROW_WM_U32_STRIDE + size_t(gh)];
+                    const WmWord m0 = wm_ptr[size_t(gh)];
+                    const WmWord m1 = wm_ptr[size_t(INTER) * ROW_WM_U32_STRIDE + size_t(gh)];
                     const size_t kh_u4 = size_t(gh) * 4ul;
                     const uint4 pw0 = w_u4_g0[kh_u4];
                     const uint4 pw1 = w_u4_g0[size_t(INTER) * ROW_U4_STRIDE + kh_u4];
@@ -306,8 +401,8 @@ struct Hint4lMoeRegdirectS1Core {
                 #pragma clang loop unroll(full)
                 for (int h = 0; h < 2; ++h) {
                     const int gh = g * 2 + h;
-                    const uint m0 = wm_u32[size_t(gh)];
-                    const uint m1 = wm_u32[size_t(INTER) * ROW_WM_U32_STRIDE + size_t(gh)];
+                    const WmWord m0 = wm_ptr[size_t(gh)];
+                    const WmWord m1 = wm_ptr[size_t(INTER) * ROW_WM_U32_STRIDE + size_t(gh)];
                     const size_t kh_u4 = size_t(gh) * 4ul;
                     const uint4 pw0 = w_u4_g0[kh_u4];
                     const uint4 pw1 = w_u4_g0[size_t(INTER) * ROW_U4_STRIDE + kh_u4];
