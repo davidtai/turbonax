@@ -91,7 +91,7 @@ pipeline's kernel id.
 
 ## Tests
 
-- `hc ple host: gate_norm_joined accepts M in 1..64 and refuses boundaries, eps, misalignment, aliasing` in `ple.zig`.
+- `hc ple host: gate_norm_joined accepts M in 1..1024 and refuses boundaries, eps, misalignment, aliasing` in `ple.zig`.
 - `hc ple host: dilated_conv_add accepts S in 1..64 (prev and noprev) and refuses out-of-domain` in `ple.zig`.
 - `hc ple host: gate_norm_conv_add_v2 accepts S in 9..32768 and refuses S=8, S=32769, half-write` in `ple.zig`.
 - `hc ple host: WithPso rejects mismatched kernel_id across all 3 PLE dispatchers` in `ple.zig`.
@@ -101,7 +101,7 @@ pipeline's kernel id.
 
 ## Limits
 
-- Joined core: `M` must be 1 to 64. Conv-add: `S` must be 1 to 64. V2: `S` must be 9 to 32768.
+- Joined core: `M` must be 1 to 1024. Conv-add: `S` must be 1 to 64. V2: `S` must be 9 to 32768.
 - `eps` must equal `1e-6f` for the joined and V2 cores. A write without both `prev_out` and `prev_inj` is refused.
 - Inputs must be 8-byte aligned; `prev_inj` must be 2-byte aligned.
 - No `turbonax-air-check` zero-overhead proof exists for these graphs: the proof list has proofs 23 to 27 for the
