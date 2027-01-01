@@ -54,7 +54,7 @@ Slot contracts: `makeMapSlots(tiles, VT_BF16, VT_F32, VT_BF16)`.
 ## Dispatch
 
 - Single-owner policy (`selectCompactTilePolicy(num_tokens)` in `groups/nax_bf16/src/moe_prefill_dispatch.zig`):
-  - `plan.num_tokens <= COMPACT_BM128_MAX_TOKENS` (`1024`): single `BM=128` tile list across route scan, gate+up, and down. Grid `(I / 32, maxActiveTilesBoundForBm(TA, E, 128), 1)` for gate+up and `(H / 64, maxActiveTilesBoundForBm(TA, E, 128), 1)` for down; threadgroup `(256, 1, 1)` (8 simdgroups `4x2`); double-buffered `ws` `2 * 64 * 72` BF16 = `18,432` bytes (`COMPACT_BM128_SMEM_BYTES`), 1 barrier per K=64 step (`uint2` weight prefetch overlapped with NAX MMA).
+  - `plan.num_tokens <= COMPACT_BM128_MAX_TOKENS` (`1024`): single `BM=128` tile list across route scan, gate+up, and down. Grid `(I / 32, maxActiveTilesBoundForBm(TA, E, 128), 1)` for gate+up and `(H / 64, maxActiveTilesBoundForBm(TA, E, 128), 1)` for down; threadgroup `(256, 1, 1)` (8 simdgroups `4x2`); double-buffered `ws` `2 * 64 * 72` BF16 = `18,432` bytes (`COMPACT_SMEM_BYTES`), 1 barrier per K=64 step (`uint2` weight prefetch overlapped with NAX MMA).
   - `plan.num_tokens > COMPACT_BM128_MAX_TOKENS`: single `BM=64` tile list across route scan, gate+up, and down (verbatim `main` `9dbc4e5b` AIR). Grid `(I / 32, maxActiveTilesBoundForBm(TA, E, 64), 1)` for gate+up and `(H / 64, maxActiveTilesBoundForBm(TA, E, 64), 1)` for down; threadgroup `(128, 1, 1)` (4 simdgroups `2x2`); single-buffered `ws` `64 * 72` BF16 = `9,216` bytes (`COMPACT_BM64_SMEM_BYTES`), 2 barriers per K=64 step (`uint4` 32-nibble load).
 - A threadgroup with `gid.y >= tile_count[0]` returns at once.
 - Gate+up: the 64 staged rows are 32 gate and 32 up rows, interleaved in blocks of 16. Each simdgroup holds 16 gate columns in `c0` and the matching 16 up columns in `c1`, and writes 16 `act` columns.
@@ -66,7 +66,7 @@ Slot contracts: `makeMapSlots(tiles, VT_BF16, VT_F32, VT_BF16)`.
 
 Zig dispatchers: `encodeMoeCompactQ4G64GateUpSwiglu` (`groups/nax_bf16/src/moe_prefill_dispatch.zig:675`), `encodeMoeCompactQ4G64GateUpSwigluBundle` (`:684`), `encodeMoeCompactQ4G64Down` (`:725`), `encodeMoeCompactQ4G64DownBundle` (`:734`).
 
-- turbonax production: none. `groups/nax_bf16/src/root.zig:101`, `:102` add both bundles to `allServedBundles`.
+- turbonax production: none. `groups/nax_bf16/src/root.zig:104` adds all four compact bundles via `moe_prefill_dispatch.allServedBundles()` to `allServedBundles`.
 - qwen4 production: `src/routes/forward_dataflow.zig:9081` (gate+up, `x = mixed`, weights `e.gu_w`, `e.gu_s`, `e.gu_b`, `act_out = moe_mid`) and `:9098` (down, weights `e.dn_w`, `e.dn_s`, `e.dn_b`) in `encodeForwardStepIntoEncoder`, on the oq4e compact MoE prefill branch (see `nax_bf16_moe_prefill_route_core.md`).
 - turbonax tests: `tests/gpu_nax_bf16_moe_prefill_gate.zig` gate+up `:485`, `:628`, `:1130`; `encodeMoeCompactQ4G64GateUpSwigluBundle` `:828`; down `:498`, `:641`, `:1143`; `encodeMoeCompactQ4G64DownBundle` `:886`.
 - qwen4 tests: `src/shared/served_capture.zig:2975` checks that both bundles are captured (`:2995`, `:2996`).
@@ -86,13 +86,13 @@ Zig dispatchers: `encodeMoeCompactQ4G64GateUpSwiglu` (`groups/nax_bf16/src/moe_p
 - `gpu-nax-bf16-moe-prefill-parity: route pack, 0-ULP parity, determinism, and mutants` in `tests/gpu_nax_bf16_moe_prefill_gate.zig`. Section 2: one expert, `M = 72`, `K = 256`, `I = 128`, `H = 256`. Section 3: `E = 16`, `K = 256`, `I = 128`, `H = 256`, `TOPK = 8`, `M` in {1, 17, 64, 65, 130}. Both compare with `expectEqualSlices` against stock `affine_qmm_t_nax` plus `encodeSwigluJoined` and check guard words. Section 3 also repeats the run 3 times at `M = 65` and compares the shared `y_out`. The mutants include truncating BF16 store shader mutants for both graphs (at most 1 ULP drift), which the exact compare catches.
 - `gpu-nax-bf16-moe-prefill-speed: Qwen4 M-sweep standard speed gate`: `E = 256`, `K = 2048`, `I = 512`, `H = 2048`, `TOPK = 8`, `M` in {64, 256, 512, 1024, 2048, 4096} (file header), against the served `DET_I32=2` path.
 - `moe_prefill_dispatch: negative contract tests fail closed` and `moe_prefill_dispatch: comptime ABI slots and maxActiveTilesBound` in `groups/nax_bf16/src/moe_prefill_dispatch.zig`.
-- `TURBONAX_AIR_PROOFS` entries `nax_bf16_moe_compact_q4_g64_gateup_swiglu` and `nax_bf16_moe_compact_q4_g64_down` in `tools/turbonax_air_check.zig` (generated against direct kernel, plus a mutant each). Stack alloca budget 0.
+- `TURBONAX_AIR_PROOFS` entries `nax_bf16_moe_compact_q4_g64_gateup_swiglu`, `nax_bf16_moe_compact_q4_g64_gateup_swiglu_bm128`, `nax_bf16_moe_compact_q4_g64_down`, and `nax_bf16_moe_compact_q4_g64_down_bm128` in `tools/turbonax_air_check.zig` (generated against direct kernel, plus a mutant each). Stack alloca budget 0.
 
 ## Limits
 
 - Weights: MLX affine Q4 G64 with BF16 scales and biases only. The expert count of the bank must equal `plan.num_experts`.
 - `K % 64 == 0`. Gate+up: `I % 32 == 0`, `x` rows equal `plan.num_tokens`, `row_map` and `sigtab` required (`sigtab` exactly 65536). Down: `H % 64 == 0`, `x` rows equal `plan.total_assignments`, `row_map` and `sigtab` must be absent.
-- `y` rows equal `plan.total_assignments`. The plan must be consistent (`num_tokens * topk == total_assignments`, `max_active_tiles >= maxActiveTilesBound(TA, E)`).
+- `y` rows equal `plan.total_assignments`. The plan must be consistent (`num_tokens * topk == total_assignments`, `max_active_tiles >= maxActiveTilesBound(TA, E)` in both `BM=128` and `BM=64` regimes).
 - Alignment: `x` and `y` 8 bytes, `w_q` and `tiles` 16 bytes.
 - The kernel trusts the contents of `tiles` and `row_map`; it does not check `row_map` values against the rows of `x`. Rows past `tile_rows` read the last valid row and are not stored.
 - NAX device only; Metal only.

@@ -1300,6 +1300,175 @@ test "gpu-dflash2-pool-parity: 4. kv_norm_rope_ring_pool 0-ULP parity vs solo ri
     }
 }
 
+test "gpu-dflash2-pool-parity: 5. attn_pool ragged gap rows NaN-poisoned and unchanged" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+    var rng: Rng = .{ .s = 0x909 };
+
+    // Two requests separated by a 2-row gap (rows 3..4) plus a trailing gap row (row 9),
+    // with mixed splits (req 0: splits_i = 2, req 1: splits_i = 33) so inactive splits
+    // execute directly adjacent to the gap.
+    const places: u32 = 4;
+    const tr: usize = 10;
+    const reqs = [_]req_table.Request{
+        .{ .place = 3, .row0 = 0, .rows = 3, .pos = 12 },
+        .{ .place = 1, .row0 = 5, .rows = 4, .pos = 2040 },
+    };
+    const am = [_]dflash2.AttnPoolReqMeta{
+        .{ .ctx_start = 2040, .eff_ctx_len = 8 },
+        .{ .ctx_start = 100, .eff_ctx_len = 2040 },
+    };
+    const gap_rows = [_]usize{ 3, 4, 9 };
+
+    const q = try arena.allocTensor(&.{ @intCast(HQ), @intCast(tr), @intCast(D) }, .bfloat16);
+    const kb = try arena.allocTensor(&.{ @intCast(HKV), @intCast(tr), @intCast(D) }, .bfloat16);
+    const vb = try arena.allocTensor(&.{ @intCast(HKV), @intCast(tr), @intCast(D) }, .bfloat16);
+    const kp = try arena.allocTensor(&.{ @intCast(places), @intCast(HKV), @intCast(RING_CAP), @intCast(D) }, .bfloat16);
+    const vp = try arena.allocTensor(&.{ @intCast(places), @intCast(HKV), @intCast(RING_CAP), @intCast(D) }, .bfloat16);
+    const rt_t = try arena.allocTensor(&.{ @intCast(reqs.len), @intCast(req_table.WORDS) }, .uint32);
+    const am_t = try arena.allocTensor(&.{ @intCast(reqs.len), @intCast(dflash2.pool_dispatch.ATTN_META_WORDS) }, .int32);
+    const out = try arena.allocTensor(&.{ @intCast(tr), @intCast(HQ * D) }, .bfloat16);
+
+    try fillBf16(q, &rng, 0.75);
+    try fillBf16(kb, &rng, 0.75);
+    try fillBf16(vb, &rng, 0.75);
+    try fillBf16(kp, &rng, 0.75);
+    try fillBf16(vp, &rng, 0.75);
+
+    const nan_bf16: u16 = 0x7FC0;
+    const part_gap_bits: u32 = 0x7FC0A55A;
+    const ml_gap_bits: u32 = 0x7FC05AA5;
+    const part_gap_nan: f32 = @bitCast(part_gap_bits);
+    const ml_gap_nan: f32 = @bitCast(ml_gap_bits);
+
+    // Poison gap rows in q/kb/vb and unused ring places {0, 2} with NaN.
+    const q_s = q.hostSlice(u16).?;
+    const kb_s = kb.hostSlice(u16).?;
+    const vb_s = vb.hostSlice(u16).?;
+    for (gap_rows) |gr| {
+        for (0..HQ) |h_idx| {
+            @memset(q_s[(h_idx * tr + gr) * D .. (h_idx * tr + gr + 1) * D], nan_bf16);
+        }
+        for (0..HKV) |kh| {
+            @memset(kb_s[(kh * tr + gr) * D .. (kh * tr + gr + 1) * D], nan_bf16);
+            @memset(vb_s[(kh * tr + gr) * D .. (kh * tr + gr + 1) * D], nan_bf16);
+        }
+    }
+    const place_kv_elems: usize = HKV * @as(usize, RING_CAP) * D;
+    for ([_]usize{ 0, 2 }) |unused_p| {
+        @memset(kp.hostSlice(u16).?[unused_p * place_kv_elems .. (unused_p + 1) * place_kv_elems], nan_bf16);
+        @memset(vp.hostSlice(u16).?[unused_p * place_kv_elems .. (unused_p + 1) * place_kv_elems], nan_bf16);
+    }
+
+    const plan = try dflash2.planAttnPoolSplits(&reqs, &am, RING_CAP, 0);
+    try std.testing.expect(plan.max_splits > 2);
+    const part = try arena.allocTensor(&.{ @intCast(plan.max_splits), @intCast(tr * HQ), @intCast(D) }, .float32);
+    const ml = try arena.allocTensor(&.{ @intCast(plan.max_splits), @intCast(tr * HQ), 2 }, .float32);
+    @memset(part.hostSlice(f32).?, part_gap_nan);
+    @memset(ml.hostSlice(f32).?, ml_gap_nan);
+
+    const pool_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.attn_part_pool_bundle);
+    const merge_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.attn_merge_bundle);
+    const solo_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.attn_part_bundle);
+
+    var cb = try ctx.beginCommandBuffer(false);
+    var enc = try cb.beginCompute();
+    _ = try dflash2.encodeAttnPartPoolWithPso(&enc, pool_pso, .{
+        .requests = &reqs,
+        .attn_reqs = &am,
+        .places = places,
+        .total_rows = tr,
+        .ring_cap = RING_CAP,
+        .window = RING_CAP,
+        .splits_cfg = 0,
+        .is_causal = true,
+    }, q, kb, vb, kp, vp, rt_t, am_t, part, ml);
+    enc.memoryBarrierBuffers();
+    try dflash2.encodeAttnMergeWithPso(&enc, merge_pso, .{
+        .splits = plan.max_splits,
+        .rows = tr * dflash2.graphs.SUPPORTED_HQ,
+    }, part, ml, out);
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    // 1) Every NaN-poisoned gap row in `part` and `ml` MUST be bit-for-bit unchanged across all splits and heads.
+    const part_s = part.hostSlice(f32).?;
+    const ml_s = ml.hostSlice(f32).?;
+    for (0..plan.max_splits) |sp_i| {
+        for (gap_rows) |gr| {
+            for (0..HQ) |h_idx| {
+                const row_idx = sp_i * (tr * HQ) + gr * HQ + h_idx;
+                for (part_s[row_idx * D .. (row_idx + 1) * D]) |v| {
+                    try std.testing.expectEqual(part_gap_bits, @as(u32, @bitCast(v)));
+                }
+                try std.testing.expectEqual(ml_gap_bits, @as(u32, @bitCast(ml_s[row_idx * 2 + 0])));
+                try std.testing.expectEqual(ml_gap_bits, @as(u32, @bitCast(ml_s[row_idx * 2 + 1])));
+            }
+        }
+    }
+
+    // 2) Both active requests on either side of the gap MUST match solo 0-ULP and remain 100% finite.
+    const out_got = out.hostSlice(u16).?;
+    for (reqs, am) |r, m| {
+        const smark = arena.offset;
+        defer arena.offset = smark;
+        const ql: usize = r.rows;
+        const sp = try dflash2.planAttnSplits(m.eff_ctx_len + r.rows, 0);
+        const s_splits: u32 = @max(@as(u32, 2), sp.splits);
+
+        const sq = try arena.allocTensor(&.{ @intCast(HQ), @intCast(ql), @intCast(D) }, .bfloat16);
+        const skb = try arena.allocTensor(&.{ @intCast(HKV), @intCast(ql), @intCast(D) }, .bfloat16);
+        const svb = try arena.allocTensor(&.{ @intCast(HKV), @intCast(ql), @intCast(D) }, .bfloat16);
+        const skc = try arena.allocTensor(&.{ @intCast(HKV), @intCast(RING_CAP), @intCast(D) }, .bfloat16);
+        const svc = try arena.allocTensor(&.{ @intCast(HKV), @intCast(RING_CAP), @intCast(D) }, .bfloat16);
+        const smeta = try arena.allocTensor(&.{5}, .int32);
+        const spart = try arena.allocTensor(&.{ @intCast(s_splits), @intCast(ql * HQ), @intCast(D) }, .float32);
+        const sml = try arena.allocTensor(&.{ @intCast(s_splits), @intCast(ql * HQ), 2 }, .float32);
+        const sout = try arena.allocTensor(&.{ @intCast(ql), @intCast(HQ * D) }, .bfloat16);
+
+        for (0..HQ) |h_idx| {
+            const g_off = (h_idx * tr + @as(usize, r.row0)) * D;
+            @memcpy(sq.hostSlice(u16).?[h_idx * ql * D .. (h_idx + 1) * ql * D], q_s[g_off .. g_off + ql * D]);
+        }
+        for (0..HKV) |kh| {
+            const g_off = (kh * tr + @as(usize, r.row0)) * D;
+            @memcpy(skb.hostSlice(u16).?[kh * ql * D .. (kh + 1) * ql * D], kb_s[g_off .. g_off + ql * D]);
+            @memcpy(svb.hostSlice(u16).?[kh * ql * D .. (kh + 1) * ql * D], vb_s[g_off .. g_off + ql * D]);
+        }
+        const p_off = @as(usize, r.place) * place_kv_elems;
+        @memcpy(skc.hostSlice(u16).?, kp.hostSlice(u16).?[p_off .. p_off + place_kv_elems]);
+        @memcpy(svc.hostSlice(u16).?, vp.hostSlice(u16).?[p_off .. p_off + place_kv_elems]);
+        const sm = smeta.hostSlice(i32).?;
+        sm[0] = @intCast(m.ctx_start);
+        sm[1] = @intCast(m.eff_ctx_len);
+        sm[2] = @intCast(RING_CAP);
+        sm[3] = @intCast(sp.kps);
+        sm[4] = @intCast(RING_CAP);
+
+        var scb = try ctx.beginCommandBuffer(false);
+        var senc = try scb.beginCompute();
+        try dflash2.encodeAttnPartWithPso(&senc, solo_pso, .{
+            .q_len = r.rows,
+            .cap = RING_CAP,
+            .splits = s_splits,
+            .is_causal = true,
+        }, sq, skb, svb, skc, svc, smeta, spart, sml);
+        senc.memoryBarrierBuffers();
+        try dflash2.encodeAttnMergeWithPso(&senc, merge_pso, .{
+            .splits = s_splits,
+            .rows = r.rows * dflash2.graphs.SUPPORTED_HQ,
+        }, spart, sml, sout);
+        senc.end();
+        _ = try scb.commitAndWait();
+
+        const got_slice = out_got[@as(usize, r.row0) * HQ * D .. (@as(usize, r.row0) + ql) * HQ * D];
+        try std.testing.expect(!hasNonFiniteBf16(got_slice));
+        try expectSlicesEqualU16("attn_pool.ragged_gap", got_slice, sout.hostSlice(u16).?);
+    }
+}
+
 // ============================================================================
 // PairedGate (4 deciding rows: attn_16_pool_v1, attn_64_pool_v1, attn_64_solo, edges_64_solo)
 // Driven externally by `paired.py` via `TNX_PAIRED_CASE`.
