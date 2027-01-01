@@ -268,8 +268,9 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     // (`BM=32, BN=256, NSG=8 -> CAP=32`).
     .{ "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512", 2 },
     .{ "nax_int8_moe_coop_stage1_pre_b256", 1 },
-    // Cold HINT4L / HINTv2 MoE Stage-1 (`L167`, `HINT4_MOE_MODE==17`): verbatim-v1-matched
+    // Grouped & Cold HINT4L / HINTv2 MoE Stage-1 (`HINT4_MOE_MODE==17`): verbatim-v1-matched
     // lane-0 store arrays (`ids_o[8]`, `v0_o[8]`, `v1_o[8]`, `src/hint4l/moe.metal:6699-6701`).
+    .{ "nax_int8_hint4l_moe_grouped_gemv_fast_bf16", 3 },
     .{ "nax_int8_hint4l_moe_s1_sorted_out_cold_bf16", 3 },
     .{ "nax_int8_hint4v2_s16d16_moe_s1_sorted_out_cold_bf16", 3 },
     .{ "nax_int8_hint2v2_g8m5_moe_s1_sorted_out_cold_bf16", 3 },

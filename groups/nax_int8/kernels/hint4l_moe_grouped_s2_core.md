@@ -24,6 +24,8 @@ flowchart LR
 The loader and store structs are compile-time carriers; the core reads the buffers through the generated `Bindings`:
 
 - `Hint4lColdS2Bf16Loader` (node `nax_int8_h4_cold_s2_loader`) fills `in` as a `source_loader`. Its `expert_u(b, z)` returns `z + hot_meta[0]`; it sets `is_cold_offset = true` and `is_sorted_x = true`.
+- `Hint4lGroupedS2Bf16Loader` / `Hint4v2S16D16GroupedS2Bf16Loader` (nodes `nax_int8_h4_grouped_s2_loader`, `nax_int8_h4v2_s16d16_grouped_s2_loader`) fill `in` for the row-order `M = 4..16` route (`is_cold_offset = false`, `is_sorted_x = false`, paired with `Hint4lGroupedS2Bf16Store` where `is_out_sorted = false`, dispatched by `groups/nax_int8/src/hint4l_moe_grouped.zig`).
+  - **Verbatim plugin lineage vs additions:** The 2-row weight-reuse loops, 4/2/1 unrolling, and XOR-butterfly reduction (`8, 4, 2, 1`) follow verbatim plugin `src/hint4l/moe.metal:6770-6940` (`HINT4_MOE_MODE == 17`, `hint4l_moe_s2_reuse2`). **Our additions (gated on `!is_out_sorted && !is_f32_out && kHint4Format == 2u`, leaving Cold and HINT4L AIR byte-identical):** `Hint4v2S16D16GroupedS2Bf16Loader` (`Hint4v2S16D16Params::decode_sd` + `HalfBitsDecode::decode16_scale_shift`), plus lane-0 `simd_shuffle(v, 16)` single `SCORES[id]` load and packed 32-bit `uint` (`vec<bfloat, 2>`) store (matching the sorted Cold store path instead of two scalar `sub16 == 0` loads/stores), enforced by 4-byte `y` offset alignment in `hint4l_moe_grouped.zig`.
 - `Hint4lMoeGroupedS2Core` calls `Loader::expert_u(b, block_z)`, checks `Loader::is_sorted_x` and reads `Store::is_out_sorted` as compile-time flags.
 - `Hint4lColdS2Bf16Store` (node `nax_int8_h4_cold_s2_store`) fills `store`; `is_out_sorted = true`.
 

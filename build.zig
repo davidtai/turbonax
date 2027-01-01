@@ -3360,6 +3360,41 @@ pub fn build(b: *std.Build) void {
     run_regdirect_hint4v2_paired.has_side_effects = true;
     gpu_regdirect_hint4v2_gate_step.dependOn(&run_regdirect_hint4v2_paired.step);
 
+    // Row-order 4..16 row Grouped HINT4v2 MoE Route GPU Parity + PairedGate
+    const grouped_hint4v2_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_grouped_hint4v2_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_quant", .module = quant_mod },
+            .{ .name = "microbench_core", .module = mb_core_mod },
+        },
+    });
+    const grouped_hint4v2_parity_test = addStrictTest(b, .{
+        .name = "turbonax-grouped-hint4v2-parity",
+        .root_module = grouped_hint4v2_gate_mod,
+        .filters = &.{"gpu-grouped-hint4v2:"},
+    });
+    const grouped_hint4v2_paired_test = addStrictTest(b, .{
+        .name = "turbonax-grouped-hint4v2-paired",
+        .root_module = grouped_hint4v2_gate_mod,
+        .filters = &.{"gpu-grouped-hint4v2-paired:"},
+    });
+    const gpu_grouped_hint4v2_compile_step = b.step("gpu-grouped-hint4v2-compile", "Compile 4..16 row Grouped HINT4v2 MoE GPU parity & PairedGate without running");
+    gpu_grouped_hint4v2_compile_step.dependOn(&b.addInstallArtifact(grouped_hint4v2_parity_test, .{}).step);
+    gpu_grouped_hint4v2_compile_step.dependOn(&b.addInstallArtifact(grouped_hint4v2_paired_test, .{}).step);
+    const gpu_grouped_hint4v2_parity_step = b.step("gpu-grouped-hint4v2-parity", "Run 4..16 row Grouped HINT4v2 MoE GPU parity, row-invariance & non-finite isolation gate");
+    const run_grouped_hint4v2_parity = b.addRunArtifact(grouped_hint4v2_parity_test);
+    run_grouped_hint4v2_parity.has_side_effects = true;
+    gpu_grouped_hint4v2_parity_step.dependOn(&run_grouped_hint4v2_parity.step);
+    const gpu_grouped_hint4v2_gate_step = b.step("gpu-grouped-hint4v2-gate", "Run one process of the 4..16 row Grouped HINT4v2 MoE PairedGate, case TNX_PAIRED_CASE");
+    const run_grouped_hint4v2_paired = b.addRunArtifact(grouped_hint4v2_paired_test);
+    run_grouped_hint4v2_paired.has_side_effects = true;
+    gpu_grouped_hint4v2_gate_step.dependOn(&run_grouped_hint4v2_paired.step);
+
     // Family 4 (Attention split-merge & softmax) GPU Non-Finite Propagation & Finite-Isolation Test
     const attn_nonfinite_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_attn_nonfinite_test.zig"),

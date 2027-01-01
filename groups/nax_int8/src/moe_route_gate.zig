@@ -33,6 +33,7 @@ pub const SIMD_WIDTH: u32 = 32;
 pub const TG_THREADS: u32 = 256;
 pub const MAX_EXPERTS: u32 = graphs.SUPPORTED_EXPERTS;
 pub const SUPPORTED_TOPK: u32 = graphs.SUPPORTED_TOPK;
+pub const MAX_SMALL_M_PAIRS: u32 = graphs.ROUTE_SMALL_M_MAX_PAIRS;
 pub const MAX_HYBRID_PAIRS: u32 = graphs.ROUTE_HYBRID_MAX_PAIRS;
 pub const HYBRID_T_HOT: u32 = graphs.ROUTE_HYBRID_T_HOT;
 pub const ROUTER_K_DIM: u32 = graphs.SUPPORTED_K_OUT;
@@ -571,6 +572,139 @@ pub fn encodeMoeRouterSoftmaxGate(
     };
 }
 
+// ── 5a. `hint8_moe_group_small_m_desc` (E=256, 1..1024 pairs, row-order grouped route) ──
+
+pub const GroupSmallMSpec = struct {
+    /// Flattened expert indices `[total_pairs]`, U32, row-contiguous (`1 <= total_pairs <= MAX_SMALL_M_PAIRS`).
+    inds: qs.Tensor,
+    /// Unique active expert IDs sorted descending by count `[max_u]`, U32 (`max_u = min(256, total_pairs)`).
+    active_exp: qs.Tensor,
+    /// Exclusive prefix offsets per active expert `[max_u + 1]`, U32.
+    exp_off: qs.Tensor,
+    /// Scalar count of active experts `[1]`, U32.
+    num_active: qs.Tensor,
+    /// Deterministic ascending-pair permutation `[total_pairs]`, U32.
+    sorted_pair: qs.Tensor,
+};
+
+pub const GroupSmallMArg = enum(u8) { inds, active_exp, exp_off, num_active, sorted_pair };
+
+pub const GroupSmallMDims = struct {
+    total_pairs: u32,
+    max_u: u32,
+};
+
+fn validateGroupSmallMDims(
+    facts: *const op_contract.Facts(GroupSmallMArg),
+    _: void,
+) op_contract.Error!op_contract.Need(GroupSmallMArg, GroupSmallMDims) {
+    const indf = facts.get(.inds) orelse return error.InvalidShape;
+    const aef = facts.get(.active_exp) orelse return error.InvalidShape;
+    const eof = facts.get(.exp_off) orelse return error.InvalidShape;
+    const naf = facts.get(.num_active) orelse return error.InvalidShape;
+    const spf = facts.get(.sorted_pair) orelse return error.InvalidShape;
+
+    const total_pairs = try op_contract.checkedPosDimU32(indf.shape[0]);
+    if (total_pairs > MAX_SMALL_M_PAIRS) return error.InvalidShape;
+    const max_u: u32 = @min(MAX_EXPERTS, total_pairs);
+
+    if (try op_contract.checkedPosDimU32(aef.shape[0]) != max_u) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(eof.shape[0]) != max_u + 1) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(naf.shape[0]) != 1) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(spf.shape[0]) != total_pairs) return error.InvalidShape;
+
+    return .{
+        .dims = .{ .total_pairs = total_pairs, .max_u = max_u },
+        .elems = .init(.{
+            .inds = total_pairs,
+            .active_exp = max_u,
+            .exp_off = max_u + 1,
+            .num_active = 1,
+            .sorted_pair = total_pairs,
+        }),
+    };
+}
+
+/// Fail-closed contract for `nax_int8_moe_group_small_m_desc_e256`.
+/// Caller MUST place `enc.memoryBarrierBuffers()` before calling `encodeMoeGroupSmallMDesc`
+/// whenever `inds` was written earlier in the same compute encoder.
+pub const GROUP_SMALL_M_CONTRACT: op_contract.OpContract(GroupSmallMArg, dispatch.Route, void, GroupSmallMDims) = .{
+    .args = .init(.{
+        .inds = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .active_exp = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .exp_off = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .num_active = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .sorted_pair = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+    }),
+    .kernels = .init(.{ .metal = &.{fusion_gen.nax_int8_moe_group_small_m_desc_e256_metal_fn} }),
+    .dims = validateGroupSmallMDims,
+};
+
+pub const GROUP_SMALL_M_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_moe_group_small_m_desc_e256_metal_fn,
+    .msl_source = fusion_gen.nax_int8_moe_group_small_m_desc_e256_metal_msl,
+    .math_mode = fusion_gen.nax_int8_moe_group_small_m_desc_e256_metal_math_mode,
+};
+
+/// Encodes `nax_int8_moe_group_small_m_desc_e256` with a caller-prewarmed PSO.
+pub fn encodeMoeGroupSmallMDescWithPso(
+    enc: *qs.Encoder,
+    pso: qs.Pipeline,
+    spec: GroupSmallMSpec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    const facts: op_contract.Facts(GroupSmallMArg) = .init(.{
+        .inds = spec.inds.facts(),
+        .active_exp = spec.active_exp.facts(),
+        .exp_off = spec.exp_off.facts(),
+        .num_active = spec.num_active.facts(),
+        .sorted_pair = spec.sorted_pair.facts(),
+    });
+    const v = try op_contract.validate(&GROUP_SMALL_M_CONTRACT, .metal, &facts, {});
+    if (pso.kernel_id != op_contract.kernelId(GROUP_SMALL_M_BUNDLE.fn_name_z)) return error.UnvalidatedDispatch;
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < TG_THREADS) {
+        return error.OccupancyFloorFailed;
+    }
+
+    const root = graphs.graph_nax_int8_moe_group_small_m_desc_e256.single;
+    const p: graphs.MoeGroupSmallMParams = .{ .total_pairs = v.dims.total_pairs };
+    const grid = [3]u32{ 1, 1, 1 };
+    const tg = [3]u32{ TG_THREADS, 1, 1 };
+
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(spec.inds, comptime bufSlot(root, "inds"));
+    try enc.setTensor(spec.active_exp, comptime bufSlot(root, "active_exp"));
+    try enc.setTensor(spec.exp_off, comptime bufSlot(root, "exp_off"));
+    try enc.setTensor(spec.num_active, comptime bufSlot(root, "num_active"));
+    try enc.setTensor(spec.sorted_pair, comptime bufSlot(root, "sorted_pair"));
+    try enc.setValue(graphs.MoeGroupSmallMParams, &p, comptime paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+
+    return .{
+        .graph_name = graphNameFromBundle(GROUP_SMALL_M_BUNDLE),
+        .grid = grid,
+        .tg = tg,
+        .metrics = .{
+            .max_total_threads_per_threadgroup = pso.max_tg_threads,
+            .thread_execution_width = pso.simd_width,
+            .static_tg_memory_bytes = graphs.ROUTE_SMALL_M_SMEM_BYTES,
+        },
+    };
+}
+
+/// Encodes `nax_int8_moe_group_small_m_desc_e256` on `enc`.
+/// Ordering contract: caller MUST issue `enc.memoryBarrierBuffers()` before this call if `inds`
+/// was written earlier in the same compute encoder, and after before consuming grouped outputs.
+pub fn encodeMoeGroupSmallMDesc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: GroupSmallMSpec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const pso = try cache.getOrCompileBundle(dev, GROUP_SMALL_M_BUNDLE);
+    return encodeMoeGroupSmallMDescWithPso(enc, pso, spec);
+}
+
 // ── 5. `hint4l_moe_group_small_m_hybrid` (`L164`: E=256, T_HOT=4, 1..8192 pairs) ──
 
 pub const GroupSmallMHybridSpec = struct {
@@ -765,6 +899,14 @@ test "moe_route_gate: comptime ABI slots and single-owner dimensions" {
     try std.testing.expectEqual(fusion.contract.AddrSpace.constant, rsg_abi.buffers[0].addr_space);
     try std.testing.expectEqual(fusion.contract.AddrSpace.device_global, rsg_abi.buffers[1].addr_space);
     try std.testing.expectEqual(fusion.contract.AddrSpace.constant, rsg_abi.buffers[2].addr_space);
+
+    const gsm_root = graphs.graph_nax_int8_moe_group_small_m_desc_e256.single;
+    try std.testing.expectEqual(@as(u32, 0), comptime bufSlot(gsm_root, "inds"));
+    try std.testing.expectEqual(@as(u32, 1), comptime bufSlot(gsm_root, "active_exp"));
+    try std.testing.expectEqual(@as(u32, 2), comptime bufSlot(gsm_root, "exp_off"));
+    try std.testing.expectEqual(@as(u32, 3), comptime bufSlot(gsm_root, "num_active"));
+    try std.testing.expectEqual(@as(u32, 4), comptime bufSlot(gsm_root, "sorted_pair"));
+    try std.testing.expectEqual(@as(u32, 5), comptime paramsSlot(gsm_root));
 
     const hyb_root = graphs.graph_nax_int8_moe_group_small_m_hybrid_e256_th4.single;
     try std.testing.expectEqual(@as(u32, 0), comptime bufSlot(hyb_root, "inds"));

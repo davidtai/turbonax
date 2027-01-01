@@ -27,7 +27,8 @@ flowchart LR
 
 The core reads no buffer directly. In `makeSumTopkGraph` the `store` slot holds node `nax_int8_bf16_vec8_store_with_shared_gate` (`Bf16Vec8Store`) whose `prologue` is node `nax_int8_shared_sigmoid_gate_add_hook` (`SharedSigmoidGateAddHook`). The generated store type is `QsChain<SharedSigmoidGateAddHook, ..., Bf16Vec8Store>`, which the core unwraps into a prologue part and a leaf store.
 
-- `ContigTopk8Bf16Loader` (node `nax_int8_contig_topk8_bf16_loader`): reads `y_pairs[tok*8 + k, col8]` for `k = 0..7`.
+- `ContigTopk8Bf16Loader` (node `nax_int8_contig_topk8_bf16_loader`, `TG = 256`, verbatim plugin `src/w8a8/hint8_moe_fused.metal` `FUSED_MOE_MODE == 43` `SUM_TOPK_VEC8 == 1`): reads `y_pairs[tok*8 + k, col8]` for `k = 0..7` at `grid = (1, M, 1)`, `tg = (32, 8, 1)`.
+- `ContigTopk8Bf16Tg32Loader` (node `nax_int8_contig_topk8_bf16_tg32_loader`, **our addition**, not in plugin): delegates 0-ULP identically to `ContigTopk8Bf16Loader` with `kTgThreads = 32` (`graph_nax_int8_moe_sum_topk_shared_v4_tg32_bf16`, `encodeSumTopkSharedTg32`), launching `grid = (8, M, 1)`, `tg = (32, 1, 1)` so `M = 4..16` fills 32..128 TGs instead of 4..16 TGs while keeping the existing `TG = 256` graphs' AIR byte-identical.
 - `InvPairTopk8Bf16Loader` (node `nax_int8_inv_pair_topk8_bf16_loader`): reads `r = inv_pair[tok*8 + k]` and then `y_pairs[r, col8]` for `k = 0..7`.
 - `SharedSigmoidGateAddHook`: preloads `sigmoid(gate[tok])` and `shared[tok, col8..col8+7]`, then `apply8` writes `fma(shared, sigmoid(gate), acc)`.
 - `Bf16Vec8Store` (node `nax_int8_bf16_vec8_store_with_shared_gate`): stores 8 BF16 values at `out[tok, col8]`.
