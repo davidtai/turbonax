@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Fail-closed Quicksilver CBC runtime dispatch for PLE Layer-2 kernels (`turbonax_hc`):
-//!   - `encodePleGateNormJoined`    (`ple_gate_norm_joined_bf16`, L103, M in 1..64)
+//!   - `encodePleGateNormJoined`    (`ple_gate_norm_joined_bf16`, L103, M in 1..1024)
 //!   - `encodePleDilatedConvAdd`    (`ple_dilated_conv_add[_noprev]_bf16`, L110 / L296, S in 1..64)
 //!   - `encodePleGateNormConvAddV2` (`ple_gate_norm_conv_add_v2[_write]_bf16`, L753 / L311, S in 9..32768)
 //!
@@ -742,8 +742,8 @@ fn mkFactsOff(shape: []const usize, dtype: op_contract.DType, buf_id: usize, byt
     return f;
 }
 
-test "hc ple host: gate_norm_joined accepts M in 1..64 and refuses boundaries, eps, misalignment, aliasing" {
-    for ([_]usize{ JOINED_MIN_M, 4, JOINED_MAX_M }) |m| {
+test "hc ple host: gate_norm_joined accepts M in 1..1024 and refuses boundaries, eps, misalignment, aliasing" {
+    for ([_]usize{ JOINED_MIN_M, 4, 65, 128, 256, 512, JOINED_MAX_M }) |m| {
         const facts: op_contract.Facts(PleGateNormJoinedArg) = .init(.{
             .j_out = mkFactsOff(&.{ 1, m, JOINED_COLS }, .bfloat16, 1, 0),
             .stream_in = mkFactsOff(&.{ 1, m, SUPPORTED_K }, .bfloat16, 2, 0),

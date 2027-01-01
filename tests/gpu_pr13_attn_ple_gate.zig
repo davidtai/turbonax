@@ -777,9 +777,11 @@ fn verifyPleFamily(
                     items[n_items] = .{ .m = sh.n_dim, .count = sh.count, .sh = sh };
                     n_items += 1;
                 }
-                // Compare contract max boundary (M=64) even though served rows stop at M=12.
-                items[n_items] = .{ .m = ple.JOINED_MAX_M, .count = 0, .sh = null };
-                n_items += 1;
+                // Compare above-64 group step rows and the contract max boundary (M=1024) against verbatim v1.
+                for ([_]u32{ 65, 128, 256, 512, ple.JOINED_MAX_M }) |extra_m| {
+                    items[n_items] = .{ .m = extra_m, .count = 0, .sh = null };
+                    n_items += 1;
+                }
 
                 for (items[0..n_items], 0..) |item, si| {
                     const m: u32 = item.m;
