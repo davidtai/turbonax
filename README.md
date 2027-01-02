@@ -13,8 +13,8 @@ Qwen4-35B-A3B on these Macs.
 ## Requirements
 
 - Zig 0.17.1.
-- A Mac with an M5-class GPU (GPU generation 17) and macOS 26.2 or later. The kernels use the GPU's matrix units, which
-  MLX calls NAX, and older versions of macOS do not offer them. We test on macOS 27.2.
+- A Mac with an M5-class GPU (GPU generation 17) and macOS 27.0 or later (tested on 27.2). The kernels use the GPU's
+  matrix units, which MLX calls NAX.
 - [`qpk`](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickpack/README.md#install) 0.7.5 or later.
   It installs TurboNAX and the Quicksilver packages that TurboNAX uses. Since version 4, `zig fetch` alone is not enough.
 - Only if you precompile the kernels: macOS 27.2 or later and the exact Metal compiler that Quicksilver names. In the
