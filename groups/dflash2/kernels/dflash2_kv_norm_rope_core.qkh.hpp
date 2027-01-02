@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Composable Apple Metal 4.0 DFlash2 Context KV Norm+RoPE Core (`L24`).
 //
-// Exact 0-ULP port of `msv_q4dflash2_kv_norm_rope` (`L24`, 8,977 calls):
+// Exact 0-ULP MLX 0.33.0 (`rms_single_row<bfloat, 4>` + `rope_impl<bfloat>`) DFlash2 context KV
+// Norm+RoPE core (`L24`, qwen4 #388):
 //   `HKV=2, D=128, TRAD=0`, TG `(32, 1, 1)`, minimal Metal attributes, 5 buffers, 8 B params.
-// Kept dedicated (rather than shared `HeadNormRopeCore`) because its ultra-thin `grid=(1, 1..3, 4)`
+// Kept dedicated (rather than shared `HeadNormRopeMlxCore`) because its ultra-thin `grid=(1, 1..3, 4)`
 // (4-12 simdgroups, 6,745 calls) regressed ~0.95 us/call (~6 ms total) on M5 Ultra from the
 // generic core's 6th buffer, 32 B params, full attributes, and runtime `pos_is_array` branch.
 // Zero static SMEM, zero stack allocas.
@@ -189,14 +190,14 @@ struct Dflash2KvNormRopeCore {
         using namespace metal;
         const device bfloat* k_norm = reinterpret_cast<const device bfloat*>(b.qs__op_k_norm);
         float ss = 0.0f;
-        for (int i = lane; i < D; i += 32) {
+        for (int i = 4 * lane; i < 4 * lane + 4; ++i) {
             const float v = float(in_row[i]);
             ss += v * v;
         }
         ss = simd_sum(ss);
         const float eps = as_type<float>(p.qs__op_eps_bits);
-        const float log_theta = as_type<float>(p.qs__op_log_theta_bits);
-        const float inv = rsqrt(ss / float(D) + eps);
+        const float log2_theta = as_type<float>(p.qs__op_log2_theta_bits);
+        const float inv = precise::rsqrt(ss / float(D) + eps);
         int pos = 0;
         if constexpr (IsPool) {
             pos = pool_pos;
@@ -205,14 +206,14 @@ struct Dflash2KvNormRopeCore {
         }
 
         for (int i = lane; i < HALF; i += 32) {
-            const float a = float(in_row[i]) * inv * float(k_norm[i]);
-            const float bv = float(in_row[i + HALF]) * inv * float(k_norm[i + HALF]);
-            const float freq = exp(-log_theta * (2.0f * float(i) / float(D)));
+            const float a = float(k_norm[i] * bfloat(float(in_row[i]) * inv));
+            const float bv = float(k_norm[i + HALF] * bfloat(float(in_row[i + HALF]) * inv));
+            const float freq = exp2(-(float(i) / float(HALF)) * log2_theta);
             const float ang = float(pos) * freq;
-            const float ca = cos(ang);
-            const float sa = sin(ang);
+            const float ca = fast::cos(ang);
+            const float sa = fast::sin(ang);
             dst[i] = bfloat(a * ca - bv * sa);
-            dst[i + HALF] = bfloat(bv * ca + a * sa);
+            dst[i + HALF] = bfloat(a * sa + bv * ca);
         }
     }
 #endif
