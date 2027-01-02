@@ -14,6 +14,9 @@ pub const DispatchError = common.DispatchError;
 pub const DispatchResult = common.DispatchResult;
 pub const Route = enum(u8) { metal };
 
+/// Single-owner contract row ceiling for `encodeOq4eDecodeStep` (`1..16` rows).
+pub const MAX_ROWS: u32 = 16;
+
 pub const Oq4eDecodeStepParams = graphs.Oq4eDecodeStepParams;
 
 pub const Oq4eDecodeStepSpec = struct {
@@ -86,7 +89,7 @@ fn validateDims(facts: *const op_contract.Facts(Arg), _: void) op_contract.Error
     const out_f = facts.get(.out) orelse return error.InvalidShape;
 
     const s = try op_contract.checkedPosDimU32(qkv_f.shape[0]);
-    if (s == 0 or s > 16) return error.InvalidShape;
+    if (s == 0 or s > MAX_ROWS) return error.InvalidShape;
     if (qkv_f.shape[1] != graphs.SUPPORTED_CONV_DIM) return error.InvalidShape;
     const v_dim: u32 = graphs.SUPPORTED_HV * graphs.SUPPORTED_DV;
     if (z_f.shape[0] != s or z_f.shape[1] != v_dim) return error.InvalidShape;
@@ -294,4 +297,60 @@ pub fn encodeOq4eDecodeStep(
         v,
         spec,
     );
+}
+
+test "oq4e_decode_step: MAX_ROWS contract boundary accepts 1..16 and refuses 17" {
+    const mk = struct {
+        fn f(dims: []const i32, dtype: qs.DType, buf_id: u64) op_contract.ArgFacts {
+            var shape: [8]i32 = @splat(0);
+            var strides: [8]i64 = @splat(0);
+            var stride: i64 = 1;
+            var i: usize = dims.len;
+            while (i > 0) {
+                i -= 1;
+                shape[i] = dims[i];
+                strides[i] = stride;
+                stride *= dims[i];
+            }
+            return .{
+                .ndim = @intCast(dims.len),
+                .shape = shape,
+                .strides = strides,
+                .dtype = dtype,
+                .buf_id = buf_id,
+                .byte_offset = 0,
+                .buf_len_bytes = @as(usize, @intCast(stride)) * dtype.byteSize(),
+            };
+        }
+        fn factsFor(s: i32) op_contract.Facts(Arg) {
+            const v_dim: i32 = @intCast(graphs.SUPPORTED_HV * graphs.SUPPORTED_DV);
+            const hv: i32 = @intCast(graphs.SUPPORTED_HV);
+            const dv: i32 = @intCast(graphs.SUPPORTED_DV);
+            const dk: i32 = @intCast(graphs.SUPPORTED_DK);
+            const cd: i32 = @intCast(graphs.SUPPORTED_CONV_DIM);
+            return .init(.{
+                .qkv = f(&.{ s, cd }, .bfloat16, 1),
+                .z_in = f(&.{ s, v_dim }, .bfloat16, 2),
+                .b_in = f(&.{ s, hv }, .bfloat16, 3),
+                .a_in = f(&.{ s, hv }, .bfloat16, 4),
+                .conv_state = f(&.{ 3, cd }, .bfloat16, 5),
+                .conv_w = f(&.{ cd, 4 }, .bfloat16, 6),
+                .a_log = f(&.{hv}, .bfloat16, 7),
+                .dt_bias = f(&.{hv}, .bfloat16, 8),
+                .state_in = f(&.{ hv, dv, dk }, .float32, 9),
+                .norm_w = f(&.{dv}, .bfloat16, 10),
+                .conv_out = f(&.{ 3, cd }, .bfloat16, 11),
+                .state_out = f(&.{ hv, dv, dk }, .float32, 12),
+                .out = f(&.{ s, v_dim }, .bfloat16, 13),
+            });
+        }
+    };
+
+    try std.testing.expectEqual(@as(u32, 16), MAX_ROWS);
+    const ok = mk.factsFor(@intCast(MAX_ROWS));
+    const v = try op_contract.validate(&CONTRACT, .metal, &ok, {});
+    try std.testing.expectEqual(MAX_ROWS, v.dims.s);
+
+    const too_many = mk.factsFor(@intCast(MAX_ROWS + 1));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&CONTRACT, .metal, &too_many, {}));
 }

@@ -26,6 +26,9 @@ pub const DispatchError = qs.Error || op_contract.Error || error{
 
 pub const Route = enum(u8) { metal };
 
+/// Single-owner contract row ceiling for `encodeRowExactBf16Gemv` (`1..16` rows).
+pub const MAX_ROWS: u32 = 16;
+
 pub const Spec = struct {
     x_in: qs.Tensor, // [M, K] bf16 (M in 1..16, K % 128 == 0)
     w_nk: qs.Tensor, // [N, K] bf16
@@ -79,7 +82,7 @@ fn validateDims(facts: *const op_contract.Facts(Arg), _: void) op_contract.Error
     const m = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
     const n = try op_contract.checkedPosDimU32(wf.shape[0]);
-    if (m > 16 or k < 128 or (k % 128) != 0 or k > (1 << 27)) return error.InvalidShape;
+    if (m > MAX_ROWS or k < 128 or (k % 128) != 0 or k > (1 << 27)) return error.InvalidShape;
     if (wf.shape[1] != k) return error.InvalidShape;
     if (yf.shape[0] != m or yf.shape[1] != n) return error.InvalidShape;
 

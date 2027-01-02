@@ -30,6 +30,16 @@ pub const DispatchError = qs.Error || op_contract.Error || error{
 
 pub const Route = enum(u8) { metal };
 
+/// Single-owner contract row ceiling for row-exact affine QMV (`1..16` rows).
+pub const MAX_ROWS: u32 = 16;
+/// Max rows accepted by single-matrix row-exact Q8-G64 / Q6-G64 (`encodeQ8G64` / `encodeQ6G64`).
+pub const SINGLE_MAX_ROWS: u32 = MAX_ROWS;
+/// Max rows accepted by 4-matrix Group4 row-exact Q8-G64 (`encodeGroup4Q8G64`).
+pub const GROUP4_MAX_ROWS: u32 = MAX_ROWS;
+/// Max rows with `(k_dim, n0..n3)` function-constant specialization in Group4 Q8-G64
+/// (`M = 1` only; `M = 2..16` Group4 pipelines stay runtime-param).
+pub const GROUP4_FC_MAX_ROWS: u32 = 1;
+
 pub const SingleSpec = struct {
     x_in: qs.Tensor,
     w_q: qs.Tensor,
@@ -132,7 +142,7 @@ fn validateSingle(comptime bits: u32) fn (*const op_contract.Facts(SingleArg), v
             const m = try op_contract.checkedPosDimU32(xf.shape[0]);
             const k = try op_contract.checkedPosDimU32(xf.shape[1]);
             const n = try op_contract.checkedPosDimU32(wf.shape[0]);
-            if (m > 16 or k < 256 or (k % 256) != 0 or k > (1 << 27)) return error.InvalidShape;
+            if (m > SINGLE_MAX_ROWS or k < 256 or (k % 256) != 0 or k > (1 << 27)) return error.InvalidShape;
             const w_cols: u32 = (k * bits) / 32;
             if (wf.shape[1] != w_cols) return error.InvalidShape;
             if (sf.shape[0] != n or sf.shape[1] != k / 64) return error.InvalidShape;
@@ -284,7 +294,7 @@ pub fn kernelRowsForM(family: RowFamily, m_rows: u32) u32 {
 pub const Q8G64_KERNEL_ROWS = blk: {
     var kernels: []const u32 = &.{};
     var served: []const u32 = &.{};
-    for (1..17) |m| {
+    for (1 .. SINGLE_MAX_ROWS + 1) |m| {
         const r = kernelRowsForM(.{ .q8_single = Q8_SINGLE_MANY_ROWS_MIN_N }, m);
         if (std.mem.indexOfScalar(u32, kernels, r) != null) continue;
         kernels = kernels ++ &[_]u32{r};
@@ -332,7 +342,7 @@ pub fn prewarmQ8G64Fc(
     k_dim: u32,
 ) DispatchError!qs.Pipeline {
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
-    if (m_rows == 0 or m_rows > 16 or n_dim == 0 or k_dim == 0 or (k_dim % 256) != 0 or k_dim > (1 << 27)) {
+    if (m_rows == 0 or m_rows > SINGLE_MAX_ROWS or n_dim == 0 or k_dim == 0 or (k_dim % 256) != 0 or k_dim > (1 << 27)) {
         return error.UnsupportedShape;
     }
     const bundle: qs.KernelBundle = switch (kernelRowsForM(.{ .q8_single = n_dim }, m_rows)) {
@@ -651,7 +661,7 @@ fn validateGroup4(facts: *const op_contract.Facts(Group4Arg), _: void) op_contra
     const xf = facts.get(.x_in) orelse return error.InvalidShape;
     const m = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
-    if (m > 16 or k < 256 or (k % 256) != 0 or k > (1 << 27)) return error.InvalidShape;
+    if (m > GROUP4_MAX_ROWS or k < 256 or (k % 256) != 0 or k > (1 << 27)) return error.InvalidShape;
     if ((xf.byte_offset % 16) != 0) return error.InvalidShape;
     const w_cols: u32 = k / 4;
     const g_cols: u32 = k / 64;
@@ -1175,4 +1185,61 @@ test "row_exact_qmv: single-owner M=1 Q8-G64 RPS selector pins served vs unserve
     // Unmeasured Group4 shapes stay on r1_rps2.
     try std.testing.expectEqual(@as(u32, 2), q8Group4M1Rps(2048, 512, 256, 64, 32));
     try std.testing.expectEqual(@as(u32, 2), q8Group4M1Rps(4096, 8192, 4096, 32, 32));
+}
+
+test "row_exact_qmv: exported MAX_ROWS / SINGLE_MAX_ROWS / GROUP4_MAX_ROWS / GROUP4_FC_MAX_ROWS match op_contract" {
+    try std.testing.expectEqual(@as(u32, 16), MAX_ROWS);
+    try std.testing.expectEqual(MAX_ROWS, SINGLE_MAX_ROWS);
+    try std.testing.expectEqual(MAX_ROWS, GROUP4_MAX_ROWS);
+    try std.testing.expectEqual(@as(u32, 1), GROUP4_FC_MAX_ROWS);
+
+    const K: i32 = 256;
+    const N: i32 = 16;
+    const max_i: i32 = @intCast(MAX_ROWS);
+    const over_i: i32 = @intCast(MAX_ROWS + 1);
+
+    // Single Q8-G64 accepts MAX_ROWS and refuses MAX_ROWS + 1.
+    const s_ok: op_contract.Facts(SingleArg) = .init(.{
+        .x_in = makeFakeFacts(&.{ max_i, K }, .bfloat16, 1, 16),
+        .w_q = makeFakeFacts(&.{ N, K / 4 }, .uint32, 2, 8),
+        .scales = makeFakeFacts(&.{ N, K / 64 }, .bfloat16, 3, 2),
+        .biases = makeFakeFacts(&.{ N, K / 64 }, .bfloat16, 4, 2),
+        .y_out = makeFakeFacts(&.{ max_i, N }, .bfloat16, 5, 8),
+    });
+    _ = try op_contract.validate(&SINGLE_Q8_CONTRACT, .metal, &s_ok, {});
+
+    var s_over = s_ok;
+    s_over.set(.x_in, makeFakeFacts(&.{ over_i, K }, .bfloat16, 1, 16));
+    s_over.set(.y_out, makeFakeFacts(&.{ over_i, N }, .bfloat16, 5, 8));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SINGLE_Q8_CONTRACT, .metal, &s_over, {}));
+
+    // Group4 Q8-G64 accepts GROUP4_MAX_ROWS and refuses GROUP4_MAX_ROWS + 1.
+    const g_ok: op_contract.Facts(Group4Arg) = .init(.{
+        .x_in = makeFakeFacts(&.{ max_i, K }, .bfloat16, 1, 16),
+        .w0 = makeFakeFacts(&.{ 8, K / 4 }, .uint32, 2, 8),
+        .s0 = makeFakeFacts(&.{ 8, K / 64 }, .bfloat16, 3, 2),
+        .b0 = makeFakeFacts(&.{ 8, K / 64 }, .bfloat16, 4, 2),
+        .w1 = makeFakeFacts(&.{ 8, K / 4 }, .uint32, 5, 8),
+        .s1 = makeFakeFacts(&.{ 8, K / 64 }, .bfloat16, 6, 2),
+        .b1 = makeFakeFacts(&.{ 8, K / 64 }, .bfloat16, 7, 2),
+        .w2 = makeFakeFacts(&.{ 8, K / 4 }, .uint32, 8, 8),
+        .s2 = makeFakeFacts(&.{ 8, K / 64 }, .bfloat16, 9, 2),
+        .b2 = makeFakeFacts(&.{ 8, K / 64 }, .bfloat16, 10, 2),
+        .w3 = makeFakeFacts(&.{ 8, K / 4 }, .uint32, 11, 8),
+        .s3 = makeFakeFacts(&.{ 8, K / 64 }, .bfloat16, 12, 2),
+        .b3 = makeFakeFacts(&.{ 8, K / 64 }, .bfloat16, 13, 2),
+        .y0 = makeFakeFacts(&.{ max_i, 8 }, .bfloat16, 14, 8),
+        .y1 = makeFakeFacts(&.{ max_i, 8 }, .bfloat16, 15, 8),
+        .y2 = makeFakeFacts(&.{ max_i, 8 }, .bfloat16, 16, 8),
+        .y3 = makeFakeFacts(&.{ max_i, 8 }, .bfloat16, 17, 8),
+    });
+    _ = try op_contract.validate(&GROUP4_Q8_CONTRACT, .metal, &g_ok, {});
+
+    var g_over = g_ok;
+    g_over.set(.x_in, makeFakeFacts(&.{ over_i, K }, .bfloat16, 1, 16));
+    g_over.set(.y0, makeFakeFacts(&.{ over_i, 8 }, .bfloat16, 14, 8));
+    g_over.set(.y1, makeFakeFacts(&.{ over_i, 8 }, .bfloat16, 15, 8));
+    g_over.set(.y2, makeFakeFacts(&.{ over_i, 8 }, .bfloat16, 16, 8));
+    g_over.set(.y3, makeFakeFacts(&.{ over_i, 8 }, .bfloat16, 17, 8));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&GROUP4_Q8_CONTRACT, .metal, &g_over, {}));
 }
