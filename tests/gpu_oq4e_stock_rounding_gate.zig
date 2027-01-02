@@ -20,6 +20,7 @@
 //!   8. HC prefill norm (`HcAffineQ8G64PrefillNormCore`, `no_write` & `write`, `.norm_add = 1.0`):
 //!      CPU stock-`inv` rounding rule 0-ULP + GPU stock-`inv`-fed production MSL 0-ULP +
 //!      unmodified production GPU own-`inv` diff counts per row count and 0-ULP row-invariance.
+//!      HC decode norm (`HcL1UnifiedCore`, rows 1..16) 0-ULP vs stock's fused norm.
 //!   9. GDN output gate (`GdnNormGateUnifiedCore` BF16, contiguous & strided `z`, rows 1..512).
 
 const std = @import("std");
@@ -1612,6 +1613,72 @@ test "gpu-oq4e-stock-rounding: HC prefill norm (Step E, rows 1..512, stock inv 0
             }
         }
     }
+}
+
+/// The kernel of the short steps computes `inv` in the order of stock's fused kernel. The test above feeds the same
+/// `inv` to the prefill kernel, so both are held to one reference across the border at 16 rows.
+test "gpu-oq4e-stock-rounding: HC decode norm (Step E, rows 1..16) has the bits of stock's fused norm" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+    var arena = try ctx.createArena(32 * 1024 * 1024);
+    defer arena.deinit();
+
+    const h_in = try arena.allocTensor(&.{ fx.ROWS, fx.K }, .bfloat16);
+    const norm_w = try arena.allocTensor(&.{fx.K}, .bfloat16);
+    const prev_out = try arena.allocTensor(&.{ fx.ROWS, fx.H }, .bfloat16);
+    const prev_inj = try arena.allocTensor(&.{ fx.ROWS, fx.HC }, .bfloat16);
+    fx.hc.hIn(h_in.hostSlice(u16).?[0 .. fx.ROWS * fx.K]);
+    fx.hc.normWDelta(norm_w.hostSlice(u16).?[0..fx.K]);
+    fx.hc.prevOut(prev_out.hostSlice(u16).?[0 .. fx.ROWS * fx.H]);
+    fx.hc.prevInj(prev_inj.hostSlice(u16).?[0 .. fx.ROWS * fx.HC]);
+
+    const max_m = hc.graphs.AFFINE_Q8G64_MAX_M;
+    const down_w = try arena.allocTensor(&.{ 256, 2048 }, .uint32);
+    const down_s = try arena.allocTensor(&.{ 256, 128 }, .bfloat16);
+    const down_b = try arena.allocTensor(&.{ 256, 128 }, .bfloat16);
+    @memset(down_w.hostSlice(u32).?, 0);
+    @memset(down_s.hostSlice(u16).?, 0);
+    @memset(down_b.hostSlice(u16).?, 0);
+    const down_part = try arena.allocTensor(&.{ max_m, fx.HC, hc.graphs.AFFINE_Q8G64_PARTS_COLS }, .float32);
+    const xn = try arena.allocTensor(&.{ max_m, fx.K }, .bfloat16);
+    const h_next = try arena.allocTensor(&.{ max_m, fx.K }, .bfloat16);
+
+    for (fx.ROW_COUNTS, 0..) |m, row_idx| {
+        if (m > max_m) break;
+        for ([_]bool{ false, true }) |write| {
+            @memset(xn.hostSlice(u16).?, 0);
+            @memset(h_next.hostSlice(u16).?, 0);
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            _ = try hc.encodeHcL1Unified(ctx.dev, &ctx.pipelines, &enc, .{
+                .quant = .q8g64,
+                .h_in = firstRows(h_in, m),
+                .norm_w = norm_w,
+                .norm_add = 1.0,
+                .down_w = down_w,
+                .down_s = down_s,
+                .down_b = down_b,
+                .prev_out = if (write) firstRows(prev_out, m) else null,
+                .prev_inj = if (write) firstRows(prev_inj, m) else null,
+                .h_next = if (write) firstRows(h_next, m) else null,
+                .n4_out = firstRows(xn, m),
+                .down_part = firstRows(down_part, m),
+                .eps = fx.EPS,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const got = xn.hostSlice(u16).?[0 .. m * fx.K];
+            if (write) {
+                try expectSha256("hc.decode_norm.w.h_next", m, h_next.hostSlice(u16).?[0 .. m * fx.K], fx.hc.hNextSha256(row_idx));
+                try expectSha256("hc.decode_norm.w", m, got, fx.hc.fusedWSha256(row_idx));
+            } else {
+                try expectSha256("hc.decode_norm.nw", m, got, fx.hc.fusedNwSha256(row_idx));
+            }
+        }
+    }
+    std.debug.print("[stock-rounding] PASS HcL1Unified norm 0-ULP across M=1..16\n", .{});
 }
 
 // ── 7. Step F: GDN output gate BF16 ──────────────────────────────────────────
