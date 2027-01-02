@@ -979,6 +979,7 @@ test "gpu-fn-const-parity: live Metal 0-ULP parity, fail-closed refusal, and zer
         const base_spec: qsa.PrepIdxQSpec = .{
             .qk = qk,
             .q_norm = q_norm,
+            .norm_add = 0.0,
             .pos = pos,
             .out = out_base,
             .rope_dims = 64,

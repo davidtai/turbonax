@@ -402,6 +402,7 @@ pub fn runQsaRow(
                         const res = try qsa.prep.encodePrepIdxQ(s.c.dev, &s.c.pipelines, enc, .{
                             .qk = s.ins[0],
                             .q_norm = s.ins[1],
+                            .norm_add = 0.0,
                             .pos = s.ins[2],
                             .out = s.o2,
                             .rope_dims = 64,
@@ -1652,7 +1653,7 @@ fn runQsaDomainCoverageVsV1(
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
         try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs1, .{ n_q * 128, 1, 1 }, .{ 128, 1, 1 }, null);
-        _ = try qsa.prep.encodePrepIdxQ(ctx.dev, &ctx.pipelines, &enc, .{ .qk = qk, .q_norm = q_norm, .pos = pos, .out = o2.view, .rope_theta = theta, .eps = eps, .offset = 0 });
+        _ = try qsa.prep.encodePrepIdxQ(ctx.dev, &ctx.pipelines, &enc, .{ .qk = qk, .q_norm = q_norm, .norm_add = 0.0, .pos = pos, .out = o2.view, .rope_theta = theta, .eps = eps, .offset = 0 });
         enc.end();
         _ = try cb.commitAndWait();
         try expectBytesEqual(o1.view, o2.view);
@@ -2180,7 +2181,7 @@ fn runQsaKernelMutantTests(
             &.{.{ .output_idx = 0, .min_kills = 1 }},
             &.{ qk, q_norm, pos },
             &.{out_v2.view},
-            .{ .n_q = n_q, .rope_dims = 64, .rope_theta = theta, .eps = eps, .use_offset = 1, .offset = 0, .qk_s1 = 640, .qk_s2 = 1, .pos_s0 = 1 },
+            .{ .n_q = n_q, .rope_dims = 64, .rope_theta = theta, .eps = eps, .use_offset = 1, .offset = 0, .qk_s1 = 640, .qk_s2 = 1, .pos_s0 = 1, .norm_add = 0.0 },
             .{ n_q, 1, 1 },
             .{ 128, 1, 1 },
         );

@@ -2907,6 +2907,33 @@ pub fn build(b: *std.Build) void {
     run_oq4e_gdn_attn_lm_gate.has_side_effects = true;
     gpu_oq4e_gdn_attn_lm_gate_step.dependOn(&run_oq4e_gdn_attn_lm_gate.step);
 
+    // qwen4#146: oQ4e Stock-Rounding Bit-Exact GPU Parity Gate (PLE, Q/K, Index Q/K, HC, GDN, Sigtab)
+    const oq4e_stock_rounding_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_oq4e_stock_rounding_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "turbonax_hc", .module = hc_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+            .{ .name = "turbonax_gdn", .module = gdn_mod },
+            .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
+        },
+    });
+    const oq4e_stock_rounding_parity_test = addStrictTest(b, .{
+        .name = "turbonax-oq4e-stock-rounding-parity",
+        .root_module = oq4e_stock_rounding_mod,
+        .filters = &.{"gpu-oq4e-stock-rounding:"},
+    });
+    const gpu_oq4e_stock_rounding_compile_step = b.step("gpu-oq4e-stock-rounding-compile", "Compile oQ4e stock-rounding GPU parity binary (qwen4#146)");
+    gpu_oq4e_stock_rounding_compile_step.dependOn(&b.addInstallArtifact(oq4e_stock_rounding_parity_test, .{}).step);
+
+    const gpu_oq4e_stock_rounding_parity_step = b.step("gpu-oq4e-stock-rounding-parity", "Run oQ4e stock-rounding 0-ULP GPU parity vs stock MLX 0.33.0 (rows 1..512)");
+    const run_oq4e_stock_rounding_parity = b.addRunArtifact(oq4e_stock_rounding_parity_test);
+    run_oq4e_stock_rounding_parity.has_side_effects = true;
+    gpu_oq4e_stock_rounding_parity_step.dependOn(&run_oq4e_stock_rounding_parity.step);
+
     // Unified GDN NormGate + Split-4 Step/Tree-Verify 0-ULP Parity & Row-Invariance Gate (qwen4#208 Slice 3a)
     const gdn_unified_parity_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_gdn_unified_parity_gate.zig"),
@@ -3614,6 +3641,7 @@ pub fn build(b: *std.Build) void {
         qsa_decode_batched_mod,
         qsa_decode_tree_mod,
         oq4e_gdn_attn_lm_mod,
+        oq4e_stock_rounding_mod,
         oq4e_verify_parity_mod,
         pkg_d_gate_mod,
         f5a_gate_mod,

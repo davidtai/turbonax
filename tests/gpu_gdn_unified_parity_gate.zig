@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! GPU 0-ULP Parity & Rule-1 Row-Invariance Gate for Epic `quicksilver-ai/qwen4#208` Slice 3a:
 //!   1. `GdnNormGateUnifiedCore`:
-//!      - `GdnOutBf16Store` (standalone + strided `z_off=8192, z_stride=12288` + FC) vs `GdnBf16NormGateCore`
+//!      - `GdnOutBf16Store`: strided `z_off=8192, z_stride=12288` with FC vs standalone
 //!      - `GdnOutFwht256RotStore` (joined + standalone + FC) vs `GdnNormGateRotCore`
 //!      - `GdnOutFwht256QuantI8Store` (RPS1 + RPS4 + FC) vs `GdnNormGateQuantCore`
 //!   2. `GdnStepSplit4Core` (`DV_SPLIT = 4`, 128 TGs, TG = 256, 0 stack allocas, `TL in 1..8`):
@@ -203,7 +203,7 @@ test "gpu-gdn-unified-parity: norm_gate_unified 0-ULP vs bf16, rot, and quant (R
     fillBf16Rand(norm_w.hostSlice(u16).?, 101, 0.8);
 
     // 1A. Mode 0 (GdnOutBf16Store): standalone AND strided joined qkvz (z_off=8192, z_stride=12288)
-    //     vs legacy encodeBf16GdnNormGate at M in {1, 7, 64}.
+    //     at M in {1, 7, 64}. `gpu-qwen4-staging-ports-parity` compares the values with stock MLX.
     for ([_]usize{ 1, 7, 64 }) |m| {
         const m_i: i32 = @intCast(m);
         const y_in = try arena.allocTensor(&.{ m_i, @intCast(HV), @intCast(DV) }, .bfloat16);
@@ -247,7 +247,6 @@ test "gpu-gdn-unified-parity: norm_gate_unified 0-ULP vs bf16, rot, and quant (R
             .{ .name = "ng_unified_bf16.strided_qkvz_fc_vs_standalone", .v1 = uni_strided_fc, .v2 = uni_std },
         };
         try harness.verifyAllOutputsExact(&pairs, "norm_gate_unified_bf16");
-        try n4.expectTensorKeyFmt("gdn_ng_bf16_m{d}", .{m}, uni_std.view);
     }
 
     // 1B. Mode 1 (GdnOutFwht256RotStore) vs N4 legacy golden (M=1, 4, 8; joined & standalone; RT == FC).
@@ -1884,7 +1883,7 @@ test "gpu-gdn-unified-parity: canceling-sum 0-ULP order proof across NormGate an
     const norm_w = try arena.allocTensor(&.{@intCast(DV)}, .bfloat16);
     fillBf16Canceling(norm_w.hostSlice(u16).?, 9001, 4.0, 0.05);
 
-    // 9A. NormGate (BF16 strided, Rot, Quant RPS1 M=17, Quant RPS4 M=64) with canceling inputs.
+    // 9A. NormGate (Rot,Quant RPS1 M=17, Quant RPS4 M=64) with canceling inputs.
     for ([_]usize{ 1, 8, 17, 64 }) |m| {
         const m_i: i32 = @intCast(m);
         const y_in = try arena.allocTensor(&.{ m_i, @intCast(HV), @intCast(DV) }, .bfloat16);
@@ -1898,19 +1897,10 @@ test "gpu-gdn-unified-parity: canceling-sum 0-ULP order proof across NormGate an
         }
 
         if (m <= 8) {
-            const uni_bf = try harness.allocGuardedTensor(&arena, &.{ m_i, @intCast(HV), @intCast(DV) }, .bfloat16, true);
             const uni_rot = try harness.allocGuardedTensor(&arena, &.{ m_i, @intCast(ROW_DIM) }, .bfloat16, true);
 
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            _ = try gdn.encodeNormGateUnifiedBf16Fc(ctx.dev, &ctx.pipelines, &enc, .{
-                .y_in = y_in,
-                .z_buf = qkvz,
-                .norm_w = norm_w,
-                .y_out = uni_bf.view,
-                .z_off = gdn.graphs.SUPPORTED_Z_OFF,
-                .eps = 1e-6,
-            });
             _ = try gdn.encodeNormGateUnifiedRotFc(ctx.dev, &ctx.pipelines, &enc, .{
                 .y_in = y_in,
                 .z_buf = qkvz,
@@ -1922,9 +1912,7 @@ test "gpu-gdn-unified-parity: canceling-sum 0-ULP order proof across NormGate an
             enc.end();
             _ = try cb.commitAndWait();
 
-            try harness.assertGuardTailUntouched(uni_bf);
             try harness.assertGuardTailUntouched(uni_rot);
-            try n4.expectTensorKeyFmt("gdn_cancel_ng_bf16_m{d}", .{m}, uni_bf.view);
             try n4.expectTensorKeyFmt("gdn_cancel_ng_rot_m{d}", .{m}, uni_rot.view);
         } else {
             const y_4d = try y_in.reshape(&.{ 1, m_i, @intCast(HV), @intCast(DV) });

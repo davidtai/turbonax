@@ -212,6 +212,8 @@ pub const ScoreDecodeExtraSpec = struct {
     kraw: qs.Tensor,
     /// `[128]` bf16 indexer K RMSNorm weight.
     knorm: qs.Tensor,
+    /// The norm scale is `norm_add + knorm` in F32 (see `prep.PrepIdxQSpec.norm_add`).
+    norm_add: f32,
     /// `[n_extra * n_q * ratio]` (1D/2D/3D) i32 gather indices into `[tail; kraw]`.
     gids: qs.Tensor,
     /// `[n_extra * n_q]` (1D/2D) i32 visibility flags (`0` => `-INF`).
@@ -241,6 +243,7 @@ pub const ScoreDecodeExtraConfig = struct {
     abs_blk0: i32 = 0,
     rope_theta: f32 = 1000000.0,
     eps: f32 = 1e-6,
+    norm_add: f32 = 0.0,
 };
 
 pub const ScoreDecodeExtraDims = struct {
@@ -261,6 +264,7 @@ fn validateScoreDecodeExtraDims(
     facts: *const op_contract.Facts(ScoreDecodeExtraArg),
     cfg: ScoreDecodeExtraConfig,
 ) op_contract.Error!op_contract.Need(ScoreDecodeExtraArg, ScoreDecodeExtraDims) {
+    if (!prep.normAddOk(cfg.norm_add)) return error.InvalidShape;
     if (cfg.nb_hist < 1 or cfg.nb_hist > MAX_NB_HIST) return error.InvalidShape;
     if (cfg.n_extra < MIN_N_EXTRA or cfg.n_extra > MAX_N_EXTRA) return error.InvalidShape;
     if (cfg.ratio != SUPPORTED_RATIO) return error.InvalidShape;
@@ -396,6 +400,7 @@ pub fn encodeScoreDecodeExtraWithPso(
         .abs_blk0 = spec.abs_blk0,
         .rope_theta = spec.rope_theta,
         .eps = spec.eps,
+        .norm_add = spec.norm_add,
     });
     if (pso.kernel_id != op_contract.kernelId(SCORE_DECODE_EXTRA_BUNDLE.fn_name_z)) return error.UnvalidatedDispatch;
     if (pso.simd_width != prep.SIMD_WIDTH or pso.max_tg_threads < TG_THREADS) return error.OccupancyFloorFailed;
@@ -410,6 +415,7 @@ pub fn encodeScoreDecodeExtraWithPso(
         .abs_blk0 = v.dims.abs_blk0,
         .rope_theta_bits = v.dims.rope_theta_bits,
         .eps_bits = v.dims.eps_bits,
+        .norm_add = spec.norm_add,
     };
     const grid: [3]u32 = .{ prep.ceilDiv(v.dims.nb_hist, 16) + v.dims.n_extra, 1, 1 };
     const tg: [3]u32 = .{ TG_THREADS, 1, 1 };

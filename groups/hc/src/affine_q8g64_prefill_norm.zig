@@ -29,8 +29,10 @@ pub const SIGTAB_ELEMS: u32 = graphs.SIGTAB_ELEMS; // 65536
 pub const HcAffineQ8G64PrefillNormSpec = struct {
     /// Residual streams `[1, M, 8192]`, `[M, 8192]`, `[M, 4, 2048]`, or `[1, M, 4, 2048]`, BF16.
     h_in: qs.Tensor,
-    /// Per-stream RMSNorm weights `[8192]` or `[4, 2048]`, BF16 (already carrying `+1`).
+    /// Per-stream RMSNorm weights `[8192]` or `[4, 2048]`, BF16.
     norm_w: qs.Tensor,
+    /// The norm scale is `norm_add + norm_w` in F32: 1 for a weight as stored (stock's rounding), 0 for one that holds `1 + w`.
+    norm_add: f32,
     /// Optional packed affine 8-bit inject weights `[4, 2048]`, U32 (all 5 inject tensors or none).
     inject_w: ?qs.Tensor = null,
     /// Optional affine G64 inject scales `[4, 128]`, BF16.
@@ -55,6 +57,7 @@ pub const HcAffineQ8G64PrefillNormSpec = struct {
 
 pub const HcAffineQ8G64PrefillNormExtra = struct {
     eps: f32 = @bitCast(graphs.SUPPORTED_EPS_BITS),
+    norm_add: f32 = 1.0,
 };
 
 pub const HcAffineQ8G64PrefillNormArg = enum(u8) {
@@ -123,6 +126,7 @@ fn validateNormDims(
     extra: HcAffineQ8G64PrefillNormExtra,
 ) op_contract.Error!op_contract.Need(HcAffineQ8G64PrefillNormArg, HcAffineQ8G64PrefillNormDims) {
     if (!std.math.isFinite(extra.eps) or extra.eps <= 0.0) return error.InvalidShape;
+    if (extra.norm_add != 0.0 and extra.norm_add != 1.0) return error.InvalidShape;
 
     const hf = facts.get(.h_in) orelse return error.InvalidShape;
     const nwf = facts.get(.norm_w) orelse return error.InvalidShape;
@@ -263,7 +267,7 @@ fn dispatchVariant(
     if (metrics.thread_execution_width != SIMD_WIDTH) return error.OccupancyFloorFailed;
     if (metrics.max_total_threads_per_threadgroup < TG_THREADS) return error.OccupancyFloorFailed;
 
-    const p: graphs.HcAffineQ8G64PrefillNormParams = .{ .eps = spec.eps };
+    const p: graphs.HcAffineQ8G64PrefillNormParams = .{ .eps = spec.eps, .norm_add = spec.norm_add };
     const grid: [3]u32 = .{ dims.m_rows, 1, 1 };
     const tg: [3]u32 = .{ TG_THREADS, 1, 1 };
 
@@ -318,7 +322,7 @@ pub fn encodeHcAffineQ8G64PrefillNorm(
         .h_next = if (spec.h_next) |t| t.facts() else null,
         .inj = if (spec.inj) |t| t.facts() else null,
     });
-    const v = try op_contract.validate(&HC_AFFINE_Q8G64_PREFILL_NORM_CONTRACT, .metal, &facts, .{ .eps = spec.eps });
+    const v = try op_contract.validate(&HC_AFFINE_Q8G64_PREFILL_NORM_CONTRACT, .metal, &facts, .{ .eps = spec.eps, .norm_add = spec.norm_add });
     const d = v.dims;
     const variant: u8 = (@as(u8, @intFromBool(d.with_write)) * 2) + @as(u8, @intFromBool(d.with_inj));
     return switch (variant) {
@@ -359,7 +363,7 @@ pub fn encodeHcAffineQ8G64PrefillNormWriteInjBundle(
         .h_next = if (spec.h_next) |t| t.facts() else null,
         .inj = if (spec.inj) |t| t.facts() else null,
     });
-    const v = try op_contract.validate(&HC_AFFINE_Q8G64_PREFILL_NORM_CONTRACT, .metal, &facts, .{ .eps = spec.eps });
+    const v = try op_contract.validate(&HC_AFFINE_Q8G64_PREFILL_NORM_CONTRACT, .metal, &facts, .{ .eps = spec.eps, .norm_add = spec.norm_add });
     if (!v.dims.with_write or !v.dims.with_inj) return error.InvalidShape;
     return dispatchVariant(graphs.graph_hc_affine_q8g64_prefill_norm_write_inj.single, bundle, dev, cache, enc, v.ticket(), spec, v.dims);
 }
@@ -415,4 +419,10 @@ test "hc affine q8g64 prefill norm: fail-closed contract validation" {
 
     // Non-positive eps refused.
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_AFFINE_Q8G64_PREFILL_NORM_CONTRACT, .metal, &base, .{ .eps = 0.0 }));
+
+    // Only the two weight conventions are accepted.
+    _ = try op_contract.validate(&HC_AFFINE_Q8G64_PREFILL_NORM_CONTRACT, .metal, &base, .{ .norm_add = 0.0 });
+    for ([_]f32{ 0.5, 2.0, std.math.nan(f32) }) |bad_add| {
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_AFFINE_Q8G64_PREFILL_NORM_CONTRACT, .metal, &base, .{ .norm_add = bad_add }));
+    }
 }

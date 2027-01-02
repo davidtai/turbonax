@@ -13,6 +13,8 @@
 #ifndef TURBONAX_QSA_SCORE_DECODE_CORE_QKH_HPP
 #define TURBONAX_QSA_SCORE_DECODE_CORE_QKH_HPP
 
+#include "common/stock_rounding.qkh.hpp"
+
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 #include <metal_stdlib>
 #endif
@@ -295,10 +297,11 @@ struct QsaScoreDecodeCore {
             const float rope_theta = as_type<float>(p.qs__op_rope_theta_bits);
             const float eps = as_type<float>(p.qs__op_eps_bits);
             const size_t h_stride = size_t(head_rows) * 128u;
-            const float kn0 = float(knorm_buf[lane]);
-            const float kn1 = float(knorm_buf[lane + 32u]);
-            const float kn2 = float(knorm_buf[lane + 64u]);
-            const float kn3 = float(knorm_buf[lane + 96u]);
+            const bfloat kn0 = knorm_buf[lane];
+            const bfloat kn1 = knorm_buf[lane + 32u];
+            const bfloat kn2 = knorm_buf[lane + 64u];
+            const bfloat kn3 = knorm_buf[lane + 96u];
+            const float norm_add = p.qs__op_norm_add;
             bool rope_ready = false;
             float cs_cached = 1.0f;
             float sn_cached = 0.0f;
@@ -355,10 +358,10 @@ struct QsaScoreDecodeCore {
                 const float lane_ss = (quad == 0u) ? g0 : ((quad == 1u) ? g1 : ((quad == 2u) ? g2 : ((quad == 3u) ? g3 : 0.0f)));
                 const float ss = simd_sum(lane_ss);
                 const float inv_rms = rsqrt(ss / 128.0f + eps);
-                v0 = float(bfloat((v0 * inv_rms) * kn0));
-                v1 = float(bfloat((v1 * inv_rms) * kn1));
-                v2 = float(bfloat((v2 * inv_rms) * kn2));
-                v3 = float(bfloat((v3 * inv_rms) * kn3));
+                v0 = float(::qs_hooks::QsStockRounding::norm(v0, inv_rms, kn0, norm_add));
+                v1 = float(::qs_hooks::QsStockRounding::norm(v1, inv_rms, kn1, norm_add));
+                v2 = float(::qs_hooks::QsStockRounding::norm(v2, inv_rms, kn2, norm_add));
+                v3 = float(::qs_hooks::QsStockRounding::norm(v3, inv_rms, kn3, norm_add));
 
                 if (rope_dims == 64u) {
                     if (!rope_ready) {

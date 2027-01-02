@@ -120,7 +120,6 @@ pub const SmallSMergeSpec = verify_tree_sdpa.SmallSMergeSpec;
 
 pub const encodeOq4ePrepQk = oq4e_attn_decode.encodeOq4ePrepQk;
 pub const Oq4ePrepQkSpec = oq4e_attn_decode.PrepQkSpec;
-pub const OQ4E_PREP_QK_MAX_ROWS = oq4e_attn_decode.MAX_ROWS;
 
 pub const encodeAttnPrefillQkvPrepBf16 = legacy_qsa.encodeAttnPrefillQkvPrepBf16;
 pub const AttnPrefillQkvPrepBf16Spec = legacy_qsa.AttnPrefillQkvPrepBf16Spec;

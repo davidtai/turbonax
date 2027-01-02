@@ -111,8 +111,10 @@ fn pleEpilogueStockBf16(acc: f32, gv_bits: u16, stm_bits: u16) u16 {
 fn gdnNormGateStockBf16(yv: f32, inv_rms: f32, nw_bits: u16, z_bits: u16) u16 {
     const y_scaled = f32ToBf16BitsMetalFtz(metalFtzF32(yv) * metalFtzF32(inv_rms));
     const y_norm = f32ToBf16BitsMetalFtz(metalFtzF32(harness.bf16BitsToF32(nw_bits)) * metalFtzF32(harness.bf16BitsToF32(y_scaled)));
-    const sig_bits = mlxSigmoidBf16Bits(z_bits);
-    return f32ToBf16BitsMetalFtz(metalFtzF32(harness.bf16BitsToF32(y_norm)) * metalFtzF32(harness.bf16BitsToF32(sig_bits)));
+    const z = metalFtzF32(harness.bf16BitsToF32(z_bits));
+    const s = metalFtzF32(1.0 / (1.0 + @exp(@abs(z))));
+    const sig = if (z < 0.0) s else 1.0 - s;
+    return f32ToBf16BitsMetalFtz(metalFtzF32(harness.bf16BitsToF32(y_norm)) * sig);
 }
 
 fn fwht256F64(buf: *[256]f64) void {
@@ -462,6 +464,7 @@ const STOCK_MLX_REF_CONTRACT: qs.op_contract.OpContract(V1AnchorArg, V1AnchorRou
         "rmsbfloat16",
         "mlx_stock_sigmoid_bf16",
         "mlx_stock_mul_bf16",
+        "mlx_stock_gated_norm_bf16",
         "mlx_stock_add_bf16",
         "mlx_stock_ple_conv1d_bf16",
     } }),
@@ -501,6 +504,16 @@ const StockMlxRefMsl: []const u8 = catalog.metal_units.COMPILED_JIT_PREAMBLE_MSL
     \\    constant uint& n [[buffer(3)]],
     \\    uint gid [[thread_position_in_grid]]) {
     \\    if (gid < n) out[gid] = Multiply()(a[gid], b[gid]);
+    \\}
+    \\
+    \\// `Qwen4ExpRMSNormGated`: the BF16 norm times the sigmoid of `z.astype(float32)`, cast back to BF16.
+    \\[[kernel]] void mlx_stock_gated_norm_bf16(
+    \\    const device bfloat16_t* y_norm [[buffer(0)]],
+    \\    const device bfloat16_t* z [[buffer(1)]],
+    \\    device bfloat16_t* out [[buffer(2)]],
+    \\    constant uint& n [[buffer(3)]],
+    \\    uint gid [[thread_position_in_grid]]) {
+    \\    if (gid < n) out[gid] = bfloat16_t(Multiply()(float(y_norm[gid]), Sigmoid()(float(z[gid]))));
     \\}
     \\
     \\[[kernel]] void mlx_stock_add_bf16(
@@ -827,19 +840,14 @@ test "gpu-qwen4-staging-ports-parity: gdn encodeBf16GdnNormGate Stock MLX F1/F8 
         .msl_source = catalog.metal_units.get(.kg_ops_rms_norm_mlx).source,
         .math_mode = .mlx_stock,
     });
-    const pso_mlx_sig = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = "mlx_stock_sigmoid_bf16",
-        .msl_source = StockMlxRefMsl,
-        .math_mode = .mlx_stock,
-    });
-    const pso_mlx_mul = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = "mlx_stock_mul_bf16",
+    const pso_mlx_gate = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "mlx_stock_gated_norm_bf16",
         .msl_source = StockMlxRefMsl,
         .math_mode = .mlx_stock,
     });
 
     // (a) Live GPU A/B: 0-ULP bit-exact vs real vendored Stock MLX 0.33.0
-    //     (`rmsbfloat16(y, nw, eps)` -> `Sigmoid(z)` -> `Multiply(y_norm, sig)`) across
+    //     (`rmsbfloat16(y, nw, eps)` -> `bf16(y_norm * Sigmoid(f32(z)))`) across
     //     D=128 (1-pass float4 + vec<bfloat,4> fast path, incl. Qwen4 HV=32 M=1/8/32) and
     //     D in {64, 193, 256} (2-level simd_sum fallback matching Stock MLX `rms_single_row`).
     const cases = [_]struct { m: u32, hv: u32, d: u32 }{
@@ -851,6 +859,7 @@ test "gpu-qwen4-staging-ports-parity: gdn encodeBf16GdnNormGate Stock MLX F1/F8 
         .{ .m = 1, .hv = 32, .d = 128 }, // Qwen4 decode
         .{ .m = 8, .hv = 32, .d = 128 }, // Qwen4 verify
         .{ .m = 32, .hv = 32, .d = 128 }, // Qwen4 prefill
+        .{ .m = 64, .hv = 32, .d = 128 },
     };
     for (cases) |tc| {
         var arena = try ctx.createArena(16 * 1024 * 1024);
@@ -864,7 +873,6 @@ test "gpu-qwen4-staging-ports-parity: gdn encodeBf16GdnNormGate Stock MLX F1/F8 
 
         const out_g = try harness.allocGuardedTensor(&arena, &.{ @intCast(tc.m), @intCast(tc.hv), @intCast(tc.d) }, .bfloat16, true);
         const mlx_ynorm = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(tc.hv), @intCast(tc.d) }, .bfloat16);
-        const mlx_sig = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(tc.hv), @intCast(tc.d) }, .bfloat16);
         const mlx_out = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(tc.hv), @intCast(tc.d) }, .bfloat16);
 
         const mlx_ticket = try stockMlxRefTicket(y);
@@ -879,7 +887,7 @@ test "gpu-qwen4-staging-ports-parity: gdn encodeBf16GdnNormGate Stock MLX F1/F8 
 
         var cb_enc = try ctx.beginCommandBuffer(false);
         var enc = try cb_enc.beginCompute();
-        // Stock MLX 0.33.0 arm: rmsbfloat16 -> Sigmoid -> Multiply
+        // Stock MLX 0.33.0 arm: rmsbfloat16 -> Sigmoid and Multiply in F32
         try enc.bindPipeline(mlx_ticket, pso_mlx_rms);
         try enc.setTensorReadOnly(y, 0);
         try enc.setTensorReadOnly(nw, 1);
@@ -889,15 +897,9 @@ test "gpu-qwen4-staging-ports-parity: gdn encodeBf16GdnNormGate Stock MLX F1/F8 
         try enc.setValue(u32, &w_stride, 5);
         try enc.launchThreadgroups(mlx_ticket, .{ n_rows, 1, 1 }, .{ rms_tg_size, 1, 1 });
 
-        try enc.bindPipeline(mlx_ticket, pso_mlx_sig);
-        try enc.setTensorReadOnly(z, 0);
-        try enc.setTensor(mlx_sig, 1);
-        try enc.setValue(u32, &n_elems, 2);
-        try enc.launchThreads(mlx_ticket, .{ n_elems, 1, 1 }, .{ @min(n_elems, 256), 1, 1 });
-
-        try enc.bindPipeline(mlx_ticket, pso_mlx_mul);
+        try enc.bindPipeline(mlx_ticket, pso_mlx_gate);
         try enc.setTensorReadOnly(mlx_ynorm, 0);
-        try enc.setTensorReadOnly(mlx_sig, 1);
+        try enc.setTensorReadOnly(z, 1);
         try enc.setTensor(mlx_out, 2);
         try enc.setValue(u32, &n_elems, 3);
         try enc.launchThreads(mlx_ticket, .{ n_elems, 1, 1 }, .{ @min(n_elems, 256), 1, 1 });
@@ -913,8 +915,7 @@ test "gpu-qwen4-staging-ports-parity: gdn encodeBf16GdnNormGate Stock MLX F1/F8 
 
     // (b) Live GPU A/B on ALL 65,536 BF16 z_in patterns on D=128 fast path (2x repeatability):
     //     y_in = 1.0, norm_w = 1.0, eps = 1e-6 -> y_scaled_bf = bfloat(1.0 * rsqrt(1 + 1e-6)) = 0x3F80
-    //     (exact 1.0) and y_norm_bf == 1.0 identically, so y_out == sig_bf directly with zero
-    //     y_norm * sig rounding masking any diff. Verifies run1 == run2 == Stock MLX 0.33.0 `.mlx_stock`
+    //     (exact 1.0) and y_norm_bf == 1.0 identically, so y_out == bf16(sigmoid(f32(z))) directly. Verifies run1 == run2 == Stock MLX 0.33.0 `.mlx_stock`
     //     across all 65,536 patterns including GPU DAZ/FTZ on `0xC2AF..0xC2B1` and O3/O5 edge cases.
     {
         var arena = try ctx.createArena(8 * 1024 * 1024);
@@ -927,7 +928,7 @@ test "gpu-qwen4-staging-ports-parity: gdn encodeBf16GdnNormGate Stock MLX F1/F8 
         const nw = try arena.allocTensor(&.{d}, .bfloat16);
         const out_g = try harness.allocGuardedTensor(&arena, &.{ 1, hv, d }, .bfloat16, true);
         const out_g2 = try harness.allocGuardedTensor(&arena, &.{ 1, hv, d }, .bfloat16, false);
-        const mlx_sig_all = try arena.allocTensor(&.{ 1, hv, d }, .bfloat16);
+        const mlx_all = try arena.allocTensor(&.{ 1, hv, d }, .bfloat16);
         @memset(y.hostSlice(u16).?, 0x3F80); // 1.0 -> y_norm_bf = 1.0 (0x3F80) exact at eps=1e-6
         @memset(nw.hostSlice(u16).?, 0x3F80);
         for (z.hostSlice(u16).?, 0..) |*slot, raw| slot.* = @intCast(raw);
@@ -935,10 +936,11 @@ test "gpu-qwen4-staging-ports-parity: gdn encodeBf16GdnNormGate Stock MLX F1/F8 
         const mlx_ticket = try stockMlxRefTicket(z);
         var cb_enc = try ctx.beginCommandBuffer(false);
         var enc = try cb_enc.beginCompute();
-        try enc.bindPipeline(mlx_ticket, pso_mlx_sig);
-        try enc.setTensorReadOnly(z, 0);
-        try enc.setTensor(mlx_sig_all, 1);
-        try enc.setValue(u32, &n_all, 2);
+        try enc.bindPipeline(mlx_ticket, pso_mlx_gate);
+        try enc.setTensorReadOnly(y, 0);
+        try enc.setTensorReadOnly(z, 1);
+        try enc.setTensor(mlx_all, 2);
+        try enc.setValue(u32, &n_all, 3);
         try enc.launchThreads(mlx_ticket, .{ n_all, 1, 1 }, .{ 256, 1, 1 });
 
         _ = try gdn.encodeNormGateUnifiedBf16(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y, .z_buf = z, .norm_w = nw, .y_out = out_g.view, .z_off = 0, .eps = 1e-6 });
@@ -951,23 +953,20 @@ test "gpu-qwen4-staging-ports-parity: gdn encodeBf16GdnNormGate Stock MLX F1/F8 
         const got = out_g.view.hostSlice(u16).?;
         const got2 = out_g2.view.hostSlice(u16).?;
         try std.testing.expectEqualSlices(u16, got, got2);
-        const mlx_got = mlx_sig_all.hostSlice(u16).?;
+        const mlx_got = mlx_all.hostSlice(u16).?;
         for (0..65536) |raw| {
             const bits: u16 = @intCast(raw);
             if ((bits & 0x7FFF) > 0x7F80) {
                 try std.testing.expect(std.math.isNan(harness.bf16BitsToF32(got[raw])));
                 try std.testing.expect(std.math.isNan(harness.bf16BitsToF32(mlx_got[raw])));
             } else {
-                // Exact 0-ULP bit match against live Stock MLX 0.33.0 GPU Sigmoid<bfloat16_t>
                 try std.testing.expectEqual(mlx_got[raw], got[raw]);
-                // Cross-check against host FTZ model
-                try std.testing.expectEqual(mlxSigmoidBf16Bits(bits), got[raw]);
             }
         }
         // Spot-check F8 landmarks, GPU DAZ/FTZ subnormal tail (0xC2AF..0xC2B1 -> 0x0000 on BOTH), and O5 saturation
-        try std.testing.expectEqual(@as(u16, 0x3F00), got[0x3C01]); // MLX = 0x3F00 vs naive F32 = 0x3F01
-        try std.testing.expectEqual(@as(u16, 0x3DDA), got[0xC008]); // -2.125
-        try std.testing.expectEqual(@as(u16, 0x3EC3), got[0xBEFC]); // -0.4921875
+        try std.testing.expectEqual(@as(u16, 0x3F01), got[0x3C01]); // `Sigmoid<bfloat>` gives 0x3F00
+        try std.testing.expectEqual(@as(u16, 0x3DDB), got[0xC008]); // -2.125; `Sigmoid<bfloat>` gives 0x3DDA
+        try std.testing.expectEqual(@as(u16, 0x3EC2), got[0xBEFC]); // -0.4921875; `Sigmoid<bfloat>` gives 0x3EC3
         try std.testing.expectEqual(@as(u16, 0x0000), mlx_got[0xC2AF]); // -87.5: GPU FTZ on Stock MLX 0.33.0
         try std.testing.expectEqual(@as(u16, 0x0000), got[0xC2AF]);
         try std.testing.expectEqual(@as(u16, 0x0000), mlx_got[0xC2B0]); // -88.0: GPU FTZ on Stock MLX 0.33.0
@@ -1937,7 +1936,7 @@ test "gpu-qwen4-staging-ports-parity: 12 compiled GPU mutants killed (7 core-mat
         if (diffs == 0) return error.MutantSurvived;
     }
 
-    // 4) gdn_norm_gate_unified_bf16: kill 3 mutants (sigmoid sign flip, F1 drop y_scaled_bf round, F8 naive F32 sigmoid)
+    // 4) gdn_norm_gate_unified_bf16: kill 3 mutants (sigmoid sign flip, F1 drop y_scaled_bf round, `Sigmoid<bfloat>`)
     {
         const y = try arena.allocTensor(&.{ 2, 4, 128 }, .bfloat16);
         const z = try arena.allocTensor(&.{ 2, 4, 128 }, .bfloat16);
@@ -1947,7 +1946,7 @@ test "gpu-qwen4-staging-ports-parity: 12 compiled GPU mutants killed (7 core-mat
         for (z.hostSlice(u16).?, 0..) |*slot, i| {
             slot.* = switch (i & 3) {
                 0 => 0x3F80, // F1 trap
-                1 => 0x3C01, // F8 landmark (MLX=0x3F00 vs F32=0x3F01)
+                1 => 0x3C01, // F8 landmark (`Sigmoid<bfloat>` 0x3F00, F32 0x3F01)
                 2 => 0xC008, // F8 landmark (-2.125)
                 else => 0xBEFC, // F8 landmark (-0.4921875)
             };
@@ -1961,9 +1960,9 @@ test "gpu-qwen4-staging-ports-parity: 12 compiled GPU mutants killed (7 core-mat
         _ = try cb_enc.commitAndWait();
 
         const gdn_mutants = [_]struct { needle: []const u8, repl: []const u8 }{
-            .{ .needle = "(g < 0.0f) ? sy : bfloat(1.0f - float(sy))", .repl = "(g >= 0.0f) ? sy : bfloat(1.0f - float(sy))" },
+            .{ .needle = "return (x < 0.0f) ? y : (1.0f - y);", .repl = "return (x >= 0.0f) ? y : (1.0f - y);" },
             .{ .needle = "const bfloat y_scaled_bf = bfloat(yv * inv_rms);\n        const bfloat y_norm_bf = bfloat(float(nw_bf) * float(y_scaled_bf));", .repl = "const bfloat y_norm_bf = bfloat((yv * inv_rms) * float(nw_bf));" },
-            .{ .needle = "const bfloat sig_bf = sigmoid_bf16_exact(zv_bf);", .repl = "const bfloat sig_bf = bfloat(1.0f / (1.0f + metal::precise::exp(-float(zv_bf))));" },
+            .{ .needle = "::qs_hooks::QsStockRounding::sigmoid_f32(float(zv_bf))", .repl = "float(::qs_hooks::QsStockRounding::sigmoid_steps(zv_bf))" },
         };
         for (gdn_mutants) |mut| {
             const mut_msl = try runMutatedPatch(allocator, fusion_gen.gdn_norm_gate_unified_bf16_metal_msl, mut.needle, mut.repl);
@@ -2207,8 +2206,8 @@ test "gpu-qwen4-staging-ports-parity: 12 compiled GPU mutants killed (7 core-mat
         const mut_msl = try runMutatedPatch(
             allocator,
             fusion_gen.gdn_norm_gate_unified_bf16_metal_msl,
-            "return bfloat(float(y_norm_bf) * float(sig_bf));",
-            "return as_type<bfloat>(ushort(as_type<uint>(float(y_norm_bf) * float(sig_bf)) >> 16u));",
+            "return bfloat(float(y_norm_bf) * ::qs_hooks::QsStockRounding::sigmoid_f32(float(zv_bf)));",
+            "return as_type<bfloat>(ushort(as_type<uint>(float(y_norm_bf) * ::qs_hooks::QsStockRounding::sigmoid_f32(float(zv_bf))) >> 16u));",
         );
         defer allocator.free(mut_msl);
         const pso_m = try harness.compileRuntimeMsl(&ctx, mut_msl, fusion_gen.gdn_norm_gate_unified_bf16_metal_fn, fusion_gen.gdn_norm_gate_unified_bf16_metal_math_mode);

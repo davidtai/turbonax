@@ -4,8 +4,8 @@
 //
 // Fused prefill (any M >= 1) Launch 1 for 4-stream BF16 Hyper-Connections (`HC=4, H=2048, K=8192`):
 //   1. Optional deferred residual write (`h_next = bf16(h_in + bf16(prev_out * prev_inj))`)
-//   2. Per-stream RMSNorm (`xn = bf16(bf16(v * precise::rsqrt(ss/H + eps)) * norm_w)`) matching
-//      grouped BF16 RMSNorm bit-for-bit across all 4 streams
+//   2. Per-stream RMSNorm (`xn = bf16(v * precise::rsqrt(ss/H + eps) * (norm_add + norm_w))`) with
+//      stock's one rounding (`common/stock_rounding.qkh.hpp`)
 //   3. Optional inline affine Q8-G64 branch-inject projection (`inj_raw = xn @ dequant(inject)^T`)
 //      with fused `2 * sigtab[inj_raw]` epilogue — eliminating both the load-time BF16 inject copy
 //      and a separate `2 * sigmoid` kernel launch.
@@ -20,6 +20,8 @@
 
 #ifndef QS_HC_AFFINE_Q8G64_PREFILL_NORM_CORE_QKH_HPP
 #define QS_HC_AFFINE_Q8G64_PREFILL_NORM_CORE_QKH_HPP
+
+#include "common/stock_rounding.qkh.hpp"
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 #include <metal_stdlib>
@@ -317,10 +319,11 @@ struct HcAffineQ8G64PrefillNormCore {
 
             const float inv = partial[NSG];
             const metal::vec<bfloat, 4> w4 = Loader::loadNormW4(b, h, tid);
-            const bfloat n0 = bfloat(float(bfloat(x0 * inv)) * float(w4.x));
-            const bfloat n1 = bfloat(float(bfloat(x1 * inv)) * float(w4.y));
-            const bfloat n2 = bfloat(float(bfloat(x2 * inv)) * float(w4.z));
-            const bfloat n3 = bfloat(float(bfloat(x3 * inv)) * float(w4.w));
+            const float add = params.qs__op_norm_add;
+            const bfloat n0 = ::qs_hooks::QsStockRounding::norm(x0, inv, w4.x, add);
+            const bfloat n1 = ::qs_hooks::QsStockRounding::norm(x1, inv, w4.y, add);
+            const bfloat n2 = ::qs_hooks::QsStockRounding::norm(x2, inv, w4.z, add);
+            const bfloat n3 = ::qs_hooks::QsStockRounding::norm(x3, inv, w4.w, add);
             Store::storeNormed4(b, token, h, tid, metal::vec<bfloat, 4>(n0, n1, n2, n3));
 
             Loader::accumInject4(b, h, tid, float(n0), float(n1), float(n2), float(n3), ij0, ij1, ij2, ij3);

@@ -73,6 +73,8 @@ pub const PLE_JOINED_COLS: u32 = (SUPPORTED_HC + 1) * SUPPORTED_HIDDEN; // 10240
 pub const PLE_GATE_NORM_SMEM_BYTES: u32 = 128; // 4 * NSG * sizeof(float)
 pub const PLE_CONV_ADD_SMEM_BYTES: u32 = 0;
 pub const PLE_V2_SMEM_BYTES: u32 = 128;
+pub const PLE_STOCK_TG_THREADS: u32 = SUPPORTED_HIDDEN / 4; // 512
+pub const PLE_STOCK_SMEM_BYTES: u32 = 34 * 4 + 18 * 2; // 172 (red[34] + dots[18])
 pub const HC_MIX_SMEM_BYTES: u32 = 64;
 pub const PLE_JOINED_MIN_M: u32 = 1;
 pub const PLE_JOINED_MAX_M: u32 = 1024;
@@ -1266,7 +1268,7 @@ fn makeHcAffineQ8G64PrefillNormGraph(
                     .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
                     .width_ratio = RATIO_1_1,
                     .output_transform = .none,
-                    .operands = &.{scalarF32("eps")},
+                    .operands = &.{ scalarF32("eps"), scalarF32("norm_add") },
                     .needs_context = c.ContextMask.empty,
                     .load_schedule = .default,
                     .block_m = 1,
@@ -1387,6 +1389,110 @@ pub const graph_hc_affine_q8g64_prefill_norm_inj = makeHcAffineQ8G64PrefillNormG
 pub const graph_hc_affine_q8g64_prefill_norm_write_noinj = makeHcAffineQ8G64PrefillNormGraph(true, false);
 pub const graph_hc_affine_q8g64_prefill_norm_write_inj = makeHcAffineQ8G64PrefillNormGraph(true, true);
 pub const graph_hc_affine_q8g64_prefill_upmix = makeHcAffineQ8G64PrefillUpMixGraph();
+
+// =============================================================================
+// 11. PLE gate and norms with stock's rounding (`PleGateNormStockCore`, any M >= 1)
+// =============================================================================
+
+pub const PleGateNormStockParams = params.HostParamsType(graph_ple_gate_norm_stock_split_bf16.single);
+
+const SMEM_PLE_STOCK = [_]c.SmemArrayDecl{
+    .{ .name = "red", .elem_type = .f32, .count = 34 },
+    .{ .name = "dots", .elem_type = .bf16, .count = 18 },
+};
+
+fn makePleGateNormStockSplitGraph() tree.Graph {
+    const id = "ple_gate_norm_stock_split_bf16";
+    const hdr = "hc/ple_gate_norm_stock_core.qkh.hpp";
+    const loader_node = comptime tree.KernelNode.init(
+        id ++ "_loader",
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_PLE,
+            .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{
+                roBuf("key", VT_BF16),
+                roBuf("value", VT_BF16),
+                roBuf("stream_in", VT_BF16),
+                roBuf("norm_key", VT_BF16),
+                roBuf("norm_query", VT_BF16),
+                roBuf("norm_conv", VT_BF16),
+            },
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_HIDDEN,
+            .cpp_symbol = "PleGateNormStockSplitLoader",
+            .cpp_header = hdr,
+        },
+        refStub(id ++ "_loader"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+    const store_node = comptime tree.KernelNode.init(
+        id ++ "_store",
+        .{
+            .role = .hook_epilogue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_PLE,
+            .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{ woBuf("gv", VT_BF16), woBuf("gvn", VT_BF16) },
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_HIDDEN,
+            .cpp_symbol = "PleGateNormStockStore",
+            .cpp_header = hdr,
+        },
+        refStub(id ++ "_store"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+    return .{
+        .single = .{
+            .map = tree.MapCore.initTypedSmem(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_PLE,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{ scalarF32("eps"), scalarF32("norm_add") },
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = SUPPORTED_HIDDEN,
+                    .cpp_symbol = "PleGateNormStockCore",
+                    .cpp_header = hdr,
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                &SMEM_PLE_STOCK,
+                .minimal_tidx,
+                refStub("ple_gate_norm_stock_core"),
+                METAL_ONLY_BACKEND,
+                .{ .in = &loader_node, .store = &store_node },
+                makeMapSlots(&TILES_PLE, VT_BF16, VT_BF16),
+            ),
+        },
+    };
+}
+
+pub const graph_ple_gate_norm_stock_split_bf16 = makePleGateNormStockSplitGraph();
 
 pub const ple_ext_graphs = @import("ple_ext_graphs.zig");
 pub const unified_graphs = @import("unified_graphs.zig");
@@ -1990,6 +2096,7 @@ const SERVED_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_hc_affine_q8g64_prefill_norm_write_noinj },
     .{ .graph = graph_hc_affine_q8g64_prefill_norm_write_inj },
     .{ .graph = graph_hc_affine_q8g64_prefill_upmix },
+    .{ .graph = graph_ple_gate_norm_stock_split_bf16 },
     .{ .graph = graph_hc_smallm_norm_quant_bf16 },
     .{ .graph = graph_hc_smallm_norm_quant_inj_bf16 },
     .{ .graph = graph_hc_smallm_norm_quant_write_bf16 },
@@ -2039,6 +2146,7 @@ comptime {
         .{ .g = graph_hc_affine_q8g64_prefill_norm_write_noinj, .sz = @sizeOf(HcAffineQ8G64PrefillNormParams) },
         .{ .g = graph_hc_affine_q8g64_prefill_norm_write_inj, .sz = @sizeOf(HcAffineQ8G64PrefillNormParams) },
         .{ .g = graph_hc_affine_q8g64_prefill_upmix, .sz = @sizeOf(HcAffineQ8G64PrefillUpMixParams) },
+        .{ .g = graph_ple_gate_norm_stock_split_bf16, .sz = @sizeOf(PleGateNormStockParams) },
         .{ .g = graph_hc_smallm_norm_quant_bf16, .sz = @sizeOf(HcSmallMNormQuantParams) },
         .{ .g = graph_hc_smallm_norm_quant_inj_bf16, .sz = @sizeOf(HcSmallMNormQuantParams) },
         .{ .g = graph_hc_smallm_norm_quant_write_bf16, .sz = @sizeOf(HcSmallMNormQuantParams) },

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Fail-closed OpContract dispatcher for oQ4e full-attention decode Q/K prep (`groups/qsa`):
+//! Fail-closed OpContract dispatcher for oQ4e full-attention Q/K prep (`groups/qsa`), any row count:
 //!   - `encodeOq4ePrepQk` (Q/K F32-scale RMSNorm + MRoPE + KV append + BF16 gate sigmoid)
 
 const std = @import("std");
@@ -27,8 +27,6 @@ pub const KH: u32 = 2;
 pub const GQA: u32 = HQ / KH; // 8
 pub const HEAD_DIM: u32 = 256;
 pub const ROTARY_DIM: u32 = 64;
-/// Single-owner contract row ceiling for `encodeOq4ePrepQk` (`1..16` rows).
-pub const MAX_ROWS: u32 = 16;
 
 pub const PrepQkSpec = struct {
     q_proj: qs.Tensor, // [R, HQ * 2 * D] bf16
@@ -90,7 +88,6 @@ fn validatePrep(facts: *const op_contract.Facts(PrepArg), pos: PrepPositions) op
     const gf = facts.get(.gate_sig) orelse return error.InvalidShape;
 
     const rows = try op_contract.checkedPosDimU32(qf.shape[0]);
-    if (rows > MAX_ROWS) return error.InvalidShape;
     if (qf.shape[1] != HQ * 2 * HEAD_DIM) return error.InvalidShape;
     if (kf.shape[0] != rows or kf.shape[1] != KH * HEAD_DIM) return error.InvalidShape;
     if (vf.shape[0] != rows or vf.shape[1] != KH * HEAD_DIM) return error.InvalidShape;
@@ -218,15 +215,16 @@ fn launchPrepQk(enc: *qs.Encoder, spec: PrepQkSpec, v: anytype, pso: qs.Pipeline
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
-test "oq4e_attn_decode: prep QK SMEM, ABI slots, and MAX_ROWS contract boundary" {
+test "oq4e_attn_decode: prep QK SMEM, ABI slots, and the KV cache as the only row limit" {
     try std.testing.expectEqual(@as(u32, 656), og.PREP_QK_SMEM_BYTES);
-    try std.testing.expectEqual(@as(u32, 16), MAX_ROWS);
     const root = og.graph_qsa_oq4e_prep_qk_bf16.single;
     try std.testing.expectEqual(@as(u32, 0), comptime bufSlot(root, "q_proj"));
     try std.testing.expectEqual(@as(u32, 9), comptime bufSlot(root, "gate_sig"));
     try std.testing.expectEqual(@as(u32, 10), comptime paramsSlot(root));
 
     const mk = struct {
+        const KV_ROWS: i32 = 64;
+
         fn f(dims: []const i32, dtype: qs.DType, buf_id: usize) op_contract.ArgFacts {
             var shape: [8]i32 = @splat(0);
             var strides: [8]i64 = @splat(0);
@@ -256,17 +254,19 @@ test "oq4e_attn_decode: prep QK SMEM, ABI slots, and MAX_ROWS contract boundary"
                 .k_scale = f(&.{@intCast(HEAD_DIM)}, .float32, 5),
                 .inv_freq = f(&.{@intCast(ROTARY_DIM / 2)}, .float32, 6),
                 .queries = f(&.{ 1, @intCast(HQ), r, @intCast(HEAD_DIM) }, .bfloat16, 7),
-                .kv_k_cache = f(&.{ 1, @intCast(KH), 64, @intCast(HEAD_DIM) }, .bfloat16, 8),
-                .kv_v_cache = f(&.{ 1, @intCast(KH), 64, @intCast(HEAD_DIM) }, .bfloat16, 9),
+                .kv_k_cache = f(&.{ 1, @intCast(KH), KV_ROWS, @intCast(HEAD_DIM) }, .bfloat16, 8),
+                .kv_v_cache = f(&.{ 1, @intCast(KH), KV_ROWS, @intCast(HEAD_DIM) }, .bfloat16, 9),
                 .gate_sig = f(&.{ r, @intCast(HQ * HEAD_DIM) }, .bfloat16, 10),
             });
         }
     };
 
-    const ok = mk.factsFor(@intCast(MAX_ROWS));
-    const v = try op_contract.validate(&PREP_CONTRACT, .metal, &ok, .{ .rope = 0, .write = 0 });
-    try std.testing.expectEqual(MAX_ROWS, v.dims.rows);
+    for ([_]i32{ 1, 16, 17, mk.KV_ROWS }) |rows| {
+        const facts = mk.factsFor(rows);
+        const v = try op_contract.validate(&PREP_CONTRACT, .metal, &facts, .{ .rope = 0, .write = 0 });
+        try std.testing.expectEqual(@as(u32, @intCast(rows)), v.dims.rows);
+    }
 
-    const too_many = mk.factsFor(@intCast(MAX_ROWS + 1));
+    const too_many = mk.factsFor(mk.KV_ROWS + 1);
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&PREP_CONTRACT, .metal, &too_many, .{ .rope = 0, .write = 0 }));
 }
