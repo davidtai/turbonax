@@ -215,10 +215,58 @@ fn launchPrepQk(enc: *qs.Encoder, spec: PrepQkSpec, v: anytype, pso: qs.Pipeline
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
-test "oq4e_attn_decode: prep QK SMEM and ABI slots" {
+test "oq4e_attn_decode: prep QK SMEM, ABI slots, and the KV cache as the only row limit" {
     try std.testing.expectEqual(@as(u32, 656), og.PREP_QK_SMEM_BYTES);
     const root = og.graph_qsa_oq4e_prep_qk_bf16.single;
     try std.testing.expectEqual(@as(u32, 0), comptime bufSlot(root, "q_proj"));
     try std.testing.expectEqual(@as(u32, 9), comptime bufSlot(root, "gate_sig"));
     try std.testing.expectEqual(@as(u32, 10), comptime paramsSlot(root));
+
+    const mk = struct {
+        const KV_ROWS: i32 = 64;
+
+        fn f(dims: []const i32, dtype: qs.DType, buf_id: usize) op_contract.ArgFacts {
+            var shape: [8]i32 = @splat(0);
+            var strides: [8]i64 = @splat(0);
+            var stride: i64 = 1;
+            var i: usize = dims.len;
+            while (i > 0) {
+                i -= 1;
+                shape[i] = dims[i];
+                strides[i] = stride;
+                stride *= dims[i];
+            }
+            return .{
+                .ndim = @intCast(dims.len),
+                .shape = shape,
+                .strides = strides,
+                .dtype = dtype,
+                .buffer_id = buf_id,
+                .byte_offset = 0,
+            };
+        }
+        fn factsFor(r: i32) op_contract.Facts(PrepArg) {
+            return .init(.{
+                .q_proj = f(&.{ r, @intCast(HQ * 2 * HEAD_DIM) }, .bfloat16, 1),
+                .k_proj = f(&.{ r, @intCast(KH * HEAD_DIM) }, .bfloat16, 2),
+                .v_proj = f(&.{ r, @intCast(KH * HEAD_DIM) }, .bfloat16, 3),
+                .q_scale = f(&.{@intCast(HEAD_DIM)}, .float32, 4),
+                .k_scale = f(&.{@intCast(HEAD_DIM)}, .float32, 5),
+                .inv_freq = f(&.{@intCast(ROTARY_DIM / 2)}, .float32, 6),
+                .queries = f(&.{ 1, @intCast(HQ), r, @intCast(HEAD_DIM) }, .bfloat16, 7),
+                .kv_k_cache = f(&.{ 1, @intCast(KH), KV_ROWS, @intCast(HEAD_DIM) }, .bfloat16, 8),
+                .kv_v_cache = f(&.{ 1, @intCast(KH), KV_ROWS, @intCast(HEAD_DIM) }, .bfloat16, 9),
+                .gate_sig = f(&.{ r, @intCast(HQ * HEAD_DIM) }, .bfloat16, 10),
+            });
+        }
+    };
+
+    for ([_]i32{ 1, 16, 17, mk.KV_ROWS }) |rows| {
+        const facts = mk.factsFor(rows);
+        const v = try op_contract.validate(&PREP_CONTRACT, .metal, &facts, .{ .rope = 0, .write = 0 });
+        try std.testing.expectEqual(@as(u32, @intCast(rows)), v.dims.rows);
+    }
+
+    const too_many = mk.factsFor(mk.KV_ROWS + 1);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&PREP_CONTRACT, .metal, &too_many, .{ .rope = 0, .write = 0 }));
 }

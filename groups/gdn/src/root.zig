@@ -52,6 +52,7 @@ pub const encodeWyStateOutV6Dv8 = wy_state_out.encodeWyStateOutV6Dv8;
 pub const WyStateOutSpec = wy_state_out.WyStateOutSpec;
 pub const encodeOq4eDecodeStep = oq4e_decode_step.encodeOq4eDecodeStep;
 pub const Oq4eDecodeStepSpec = oq4e_decode_step.Oq4eDecodeStepSpec;
+pub const OQ4E_DECODE_STEP_MAX_ROWS = oq4e_decode_step.MAX_ROWS;
 pub const OutEpilogue = gdn_unified.OutEpilogue;
 pub const DecodeDispatchRoute = gdn_unified.DecodeDispatchRoute;
 pub const DecodeRoutePolicy = gdn_unified.DecodeRoutePolicy;

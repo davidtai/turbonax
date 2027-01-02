@@ -25,12 +25,16 @@ pub const encodeQ4RowInvFc = q4_row_inv.encodeFc;
 pub const sigtab_gates = @import("sigtab_gates_dispatch.zig");
 pub const row_exact_qmv_graphs = @import("row_exact_qmv_graphs.zig");
 pub const row_exact_qmv = @import("row_exact_qmv_dispatch.zig");
+pub const ROW_EXACT_QMV_MAX_ROWS = row_exact_qmv.MAX_ROWS;
+pub const ROW_EXACT_QMV_SINGLE_MAX_ROWS = row_exact_qmv.SINGLE_MAX_ROWS;
+pub const ROW_EXACT_QMV_GROUP4_MAX_ROWS = row_exact_qmv.GROUP4_MAX_ROWS;
 pub const prewarmQ8G64Fc = row_exact_qmv.prewarmQ8G64Fc;
 pub const encodeQ8G64Fc = row_exact_qmv.encodeQ8G64Fc;
 pub const prewarmGroup4Q8G64M1Fc = row_exact_qmv.prewarmGroup4Q8G64M1Fc;
 pub const encodeGroup4Q8G64Fc = row_exact_qmv.encodeGroup4Q8G64Fc;
 pub const row_exact_bf16_gemv_graphs = @import("row_exact_bf16_gemv_graphs.zig");
 pub const row_exact_bf16_gemv = @import("row_exact_bf16_gemv_dispatch.zig");
+pub const ROW_EXACT_BF16_GEMV_MAX_ROWS = row_exact_bf16_gemv.MAX_ROWS;
 pub const encodeRowExactBf16Gemv = row_exact_bf16_gemv.encodeRowExactBf16Gemv;
 
 pub const AffineFormat = graphs.AffineFormat;
