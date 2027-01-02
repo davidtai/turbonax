@@ -40,6 +40,16 @@ pub const TOPK: u32 = g.TOPK;
 pub const VERIFY_MIN_M: u32 = g.VERIFY_MIN_M;
 /// Max rows accepted by single-owner `encodeMoeUnifiedVerify` (`2..16`, native single-launch).
 pub const VERIFY_DISPATCH_MAX_M: u32 = g.VERIFY_DISPATCH_MAX_M;
+/// Max rows accepted by Form-1 oQ4e inline fused-router S1 (`M = 1` only; `M = 2..16` runs verbatim
+/// `nax_bf16.moe_decode`, which has no inline router prologue and refuses `r_logits != null`).
+pub const FUSED_ROUTER_MAX_M_OQ4E: u32 = 1;
+/// Max rows accepted by Form-2 HINT inline fused-router S1 (`1..16`, native single-launch).
+pub const FUSED_ROUTER_MAX_M_FORM2: u32 = VERIFY_DISPATCH_MAX_M;
+
+/// Single-owner contract ceiling on `m_rows` for inline fused-router Stage 1 by `Pack`.
+pub fn fusedRouterMaxM(pack: Pack) u32 {
+    return if (pack == .oq4e) FUSED_ROUTER_MAX_M_OQ4E else FUSED_ROUTER_MAX_M_FORM2;
+}
 pub const MAX_EXPERTS: u32 = g.MAX_EXPERTS;
 pub const FUSED_MID_S2_MAX_DIM: u32 = g.FUSED_MID_S2_MAX_DIM;
 /// Max rows accepted by S2-fused `MidFwht256` (`M = 1..4`): proven faster in valid M5 Ultra gates
@@ -1599,9 +1609,10 @@ fn validateMoeUnifiedS1RouterDims(
     if (require_act_out and af_opt == null) return error.InvalidShape;
 
     const m_rows = try op_contract.checkedPosDimU32(xf.shape[0]);
+    if (m_rows == 0 or m_rows > fusedRouterMaxM(cfg.pack)) return error.InvalidShape;
     switch (cfg.mode) {
         .decode_m1 => if (m_rows != 1) return error.InvalidShape,
-        .form2_m1_16 => if (m_rows == 0 or m_rows > VERIFY_DISPATCH_MAX_M) return error.InvalidShape,
+        .form2_m1_16 => if (m_rows > VERIFY_DISPATCH_MAX_M) return error.InvalidShape,
     }
     if (try op_contract.checkedPosDimU32(xf.shape[1]) != cfg.k_dim) return error.InvalidShape;
     if (try op_contract.checkedPosDimU32(rlf.shape[0]) != m_rows or
@@ -4546,4 +4557,73 @@ test "nax_int8/moe_unified: fail-closed Form-2 & decode contracts" {
             }));
         }
     }
+}
+
+test "moe_unified: exported fused-router M ceilings pin oQ4e to M==1 and Form-2 to VERIFY_DISPATCH_MAX_M" {
+    try std.testing.expectEqual(@as(u32, 1), FUSED_ROUTER_MAX_M_OQ4E);
+    try std.testing.expectEqual(VERIFY_DISPATCH_MAX_M, FUSED_ROUTER_MAX_M_FORM2);
+    for (std.enums.values(Pack)) |pk| {
+        const want: u32 = if (pk == .oq4e) 1 else VERIFY_DISPATCH_MAX_M;
+        try std.testing.expectEqual(want, fusedRouterMaxM(pk));
+    }
+
+    const mk = struct {
+        fn f(dims: []const i32, dtype: qs.DType, buf_id: usize) op_contract.ArgFacts {
+            var shape: [8]i32 = @splat(0);
+            var strides: [8]i64 = @splat(0);
+            var stride: i64 = 1;
+            var i: usize = dims.len;
+            while (i > 0) {
+                i -= 1;
+                shape[i] = dims[i];
+                strides[i] = stride;
+                stride *= dims[i];
+            }
+            return .{
+                .ndim = @intCast(dims.len),
+                .shape = shape,
+                .strides = strides,
+                .dtype = dtype,
+                .buffer_id = buf_id,
+                .byte_offset = 0,
+            };
+        }
+    }.f;
+
+    // Form-1 oQ4e fused-router S1 refuses M=2 even if caller requests `.form2_m1_16`.
+    const f_oq_m2: op_contract.Facts(MoeUnifiedS1RouterArg) = .init(.{
+        .x_in = mk(&.{ 2, 2048 }, .bfloat16, 1),
+        .r_logits = mk(&.{ 2, 32 }, .bfloat16, 2),
+        .inds = mk(&.{ 2, 8 }, .uint32, 3),
+        .scores = mk(&.{ 2, 8 }, .bfloat16, 4),
+        .w_q = mk(&.{ 32, 1024, 256 }, .uint32, 5),
+        .w_ms = null,
+        .w_s = null,
+        .w_scales = mk(&.{ 32, 1024, 32 }, .bfloat16, 6),
+        .w_biases = mk(&.{ 32, 1024, 32 }, .bfloat16, 7),
+        .w_sgu = null,
+        .ms_sgu = null,
+        .ws_sgu = null,
+        .sg_w_q = mk(&.{ 512, 512 }, .uint32, 8),
+        .sg_w_scales = mk(&.{ 512, 16 }, .bfloat16, 9),
+        .sg_w_biases = mk(&.{ 512, 16 }, .bfloat16, 10),
+        .su_w_q = mk(&.{ 512, 512 }, .uint32, 11),
+        .su_w_scales = mk(&.{ 512, 16 }, .bfloat16, 12),
+        .su_w_biases = mk(&.{ 512, 16 }, .bfloat16, 13),
+        .g_w_q = mk(&.{ 1, 512 }, .uint32, 14),
+        .g_w_scales = mk(&.{ 1, 32 }, .bfloat16, 15),
+        .g_w_biases = mk(&.{ 1, 32 }, .bfloat16, 16),
+        .g_w_bf16 = null,
+        .gate_out = mk(&.{1}, .bfloat16, 17),
+        .sw_scratch_f32 = null,
+        .act_out = mk(&.{2 * 4608}, .bfloat16, 18),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&MOE_UNIFIED_S1_ROUTER_CONTRACT, .metal, &f_oq_m2, .{
+        .pack = .oq4e,
+        .mode = .form2_m1_16,
+        .k_dim = 2048,
+        .inter = 512,
+        .ns = 512,
+        .e_dim = 32,
+    }));
 }
