@@ -4617,7 +4617,7 @@ test "moe_unified: exported fused-router M ceilings pin oQ4e to M==1 and Form-2 
         .g_w_bf16 = null,
         .gate_out = mk(&.{1}, .bfloat16, 17),
         .sw_scratch_f32 = null,
-        .act_out = mk(&.{ 2 * 4608 }, .bfloat16, 18),
+        .act_out = mk(&.{2 * 4608}, .bfloat16, 18),
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&MOE_UNIFIED_S1_ROUTER_CONTRACT, .metal, &f_oq_m2, .{
         .pack = .oq4e,

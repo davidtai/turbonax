@@ -291,7 +291,7 @@ pub fn kernelRowsForM(family: RowFamily, m_rows: u32) u32 {
 pub const Q8G64_KERNEL_ROWS = blk: {
     var kernels: []const u32 = &.{};
     var served: []const u32 = &.{};
-    for (1 .. SINGLE_MAX_ROWS + 1) |m| {
+    for (1..SINGLE_MAX_ROWS + 1) |m| {
         const r = kernelRowsForM(.{ .q8_single = Q8_SINGLE_MANY_ROWS_MIN_N }, m);
         if (std.mem.indexOfScalar(u32, kernels, r) != null) continue;
         kernels = kernels ++ &[_]u32{r};
