@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Stateless ragged multi-request hooks for shared `qs_cores::MapCore` and
-// `qs_cores::HeadNormRopeCore` (`groups/dflash2/`).
+// `qs_cores::HeadNormRopeMlxCore` (`groups/dflash2/`).
 //
 // Kept in a dedicated header so existing solo DFlash2 graphs (`dflash2_map_hooks.qkh.hpp`,
 // `dflash2_qkv_norm_rope_bf16`) stay 0-byte unchanged in both flattened MSL and compiled AIR.
@@ -44,8 +44,8 @@ struct Dflash2DynConvV2S0RaggedLoader {
     }
 };
 
-// Packed ragged QKV split store on shared `qs_cores::HeadNormRopeCore`.
-// Identical to `qs_hooks::QkvSplitStore` except `kPosMode = 1` so `HeadNormRopeCore` reads
+// Packed ragged QKV split store on shared `qs_cores::HeadNormRopeMlxCore`.
+// Identical to `qs_hooks::QkvSplitStore` except `kPosMode = 1` so `HeadNormRopeMlxCore` reads
 // per-row `pos_arr[t]` directly with zero runtime branch (0-ULP vs solo `QkvSplitStore`).
 struct Dflash2QkvSplitPosArrayStore {
     enum { kKvOnly = 0, kTradZeroOnly = 1, kPosMode = 1, kStaticHeadDim = 128, kStaticHq = 16, kStaticHkv = 2 };

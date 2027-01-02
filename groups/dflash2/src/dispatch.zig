@@ -484,8 +484,8 @@ pub fn encodeKvNormRopeWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: KvNormR
     try checkPso(pso, kv_norm_rope_bundle, 32);
     const facts: op_contract.Facts(KvNormRopeArg) = .init(.{ .kv = kv.facts(), .k_norm = k_norm.facts(), .pos_arr = pos_arr.facts(), .k_out = k_out.facts(), .v_out = v_out.facts() });
     const v = try op_contract.validate(&KV_NORM_ROPE_CONTRACT, .metal, &facts, {});
-    const log_theta: f32 = @floatCast(@log(@as(f64, spec.rope_theta)));
-    const p: KvNormRopeParams = .{ .eps_bits = @bitCast(spec.eps), .log_theta_bits = @bitCast(log_theta) };
+    const log2_theta: f32 = std.math.log2(spec.rope_theta);
+    const p: KvNormRopeParams = .{ .eps_bits = @bitCast(spec.eps), .log2_theta_bits = @bitCast(log2_theta) };
     const root = graphs.graph_dflash2_kv_norm_rope_bf16.single;
     try enc.bindPipeline(v.ticket(), pso);
     try enc.setTensorReadOnly(kv, comptime bufSlot(root, "kv"));
@@ -559,10 +559,10 @@ pub fn encodeKvNormRopeRingWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: KvN
         .v_ring = v_ring.facts(),
     });
     const v = try op_contract.validate(&KV_NORM_ROPE_RING_CONTRACT, .metal, &facts, {});
-    const log_theta: f32 = @floatCast(@log(@as(f64, spec.rope_theta)));
+    const log2_theta: f32 = std.math.log2(spec.rope_theta);
     const p: KvNormRopeRingParams = .{
         .eps_bits = @bitCast(spec.eps),
-        .log_theta_bits = @bitCast(log_theta),
+        .log2_theta_bits = @bitCast(log2_theta),
         .write_start = spec.write_start,
         .ring_cap = spec.ring_cap,
     };
@@ -611,7 +611,7 @@ pub fn encodeQkvNormRopeWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: QkvNor
     try checkPso(pso, qkv_norm_rope_bundle, 32);
     const facts: op_contract.Facts(QkvNormRopeArg) = .init(.{ .qkv = qkv.facts(), .q_norm = q_norm.facts(), .k_norm = k_norm.facts(), .pos_arr = pos_arr.facts(), .q_out = q_out.facts(), .k_out = k_out.facts(), .v_out = v_out.facts() });
     const v = try op_contract.validate(&QKV_NORM_ROPE_CONTRACT, .metal, &facts, {});
-    const log_theta: f32 = @floatCast(@log(@as(f64, spec.rope_theta)));
+    const log2_theta: f32 = std.math.log2(spec.rope_theta);
     const p: QkvNormRopeParams = .{
         .hq = graphs.SUPPORTED_HQ,
         .hkv = graphs.SUPPORTED_HKV,
@@ -620,7 +620,7 @@ pub fn encodeQkvNormRopeWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: QkvNor
         .pos_is_array = 0,
         .trad = 0,
         .eps = spec.eps,
-        .log_theta = log_theta,
+        .log2_theta = log2_theta,
     };
     const root = graphs.graph_dflash2_qkv_norm_rope_bf16.single;
     try enc.bindPipeline(v.ticket(), pso);

@@ -423,7 +423,7 @@ pub const graph_dflash2_kv_norm_rope_bf16 = makeSimpleMapGraph(
     "Dflash2KvNormRopeCore",
     &.{ roBuf("kv", VT_BF16), roBuf("k_norm", VT_BF16), roBuf("pos_arr", VT_I32) },
     &.{ woBuf("k_out", VT_BF16), woBuf("v_out", VT_BF16) },
-    &.{ scalarU32("eps_bits"), scalarU32("log_theta_bits") },
+    &.{ scalarU32("eps_bits"), scalarU32("log2_theta_bits") },
     0,
     SUPPORTED_HEAD_DIM,
     2 * SUPPORTED_HKV * SUPPORTED_HEAD_DIM,
@@ -439,7 +439,7 @@ pub const graph_dflash2_kv_norm_rope_ring_bf16 = makeSimpleMapGraph(
     "Dflash2KvNormRopeCore",
     &.{ roBuf("kv", VT_BF16), roBuf("k_norm", VT_BF16), roBuf("pos_arr", VT_I32) },
     &.{ woBuf("k_ring", VT_BF16), woBuf("v_ring", VT_BF16), scalarU32("write_start"), scalarU32("ring_cap") },
-    &.{ scalarU32("eps_bits"), scalarU32("log_theta_bits") },
+    &.{ scalarU32("eps_bits"), scalarU32("log2_theta_bits") },
     0,
     SUPPORTED_HEAD_DIM,
     2 * SUPPORTED_HKV * SUPPORTED_HEAD_DIM,
@@ -455,7 +455,7 @@ pub const graph_dflash2_kv_norm_rope_ring_pool_bf16 = makeSimpleMapGraph(
     "Dflash2KvNormRopeCore",
     &.{ roBuf("kv", VT_BF16), roBuf("k_norm", VT_BF16), roBuf("row_meta", VT_U32) },
     &.{ woBuf("k_ring", VT_BF16), woBuf("v_ring", VT_BF16), scalarU32("m_rows"), scalarU32("ring_cap") },
-    &.{ scalarU32("eps_bits"), scalarU32("log_theta_bits") },
+    &.{ scalarU32("eps_bits"), scalarU32("log2_theta_bits") },
     0,
     SUPPORTED_HEAD_DIM,
     2 * SUPPORTED_HKV * SUPPORTED_HEAD_DIM,
@@ -463,9 +463,9 @@ pub const graph_dflash2_kv_norm_rope_ring_pool_bf16 = makeSimpleMapGraph(
     VT_BF16,
 );
 
-// ── 3. QKV Norm+RoPE (L65) on shared qs_cores::HeadNormRopeCore AS-IS ──
+// ── 3. QKV Norm+RoPE (L65) on shared qs_cores::HeadNormRopeMlxCore AS-IS ──
 pub const graph_dflash2_qkv_norm_rope_bf16 = cloneSharedMapWithId(
-    fusion.graphs.graph_drf05_qkv_norm_rope.single.map,
+    fusion.graphs.graph_drf05_qkv_norm_rope_mlx.single.map,
     "dflash2_qkv_norm_rope_bf16",
 );
 
@@ -477,9 +477,9 @@ const node_qkv_split_pos_array_store: tree.KernelNode = blk: {
     break :blk n;
 };
 
-// Packed ragged QKV Norm+RoPE on shared `qs_cores::HeadNormRopeCore` (`kPosMode = 1`, reads `pos_arr[t]`).
+// Packed ragged QKV Norm+RoPE on shared `qs_cores::HeadNormRopeMlxCore` (`kPosMode = 1`, reads `pos_arr[t]`).
 pub const graph_dflash2_qkv_norm_rope_ragged_bf16: tree.Graph = blk: {
-    var m = fusion.graphs.graph_drf05_qkv_norm_rope.single.map;
+    var m = fusion.graphs.graph_drf05_qkv_norm_rope_mlx.single.map;
     m.id = "dflash2_qkv_norm_rope_ragged_bf16";
     m.slots.store = &node_qkv_split_pos_array_store;
     break :blk .{ .single = .{ .map = m } };
@@ -727,8 +727,9 @@ comptime {
     if (!@import("std").mem.eql(u8, graph_dflash2_swiglu_bf16.single.contract().cpp_symbol, "MapCore")) {
         @compileError("dflash2_swiglu_bf16 must use shared MapCore");
     }
-    if (!@import("std").mem.eql(u8, graph_dflash2_qkv_norm_rope_bf16.single.contract().cpp_symbol, "HeadNormRopeCore")) {
-        @compileError("dflash2_qkv_norm_rope_bf16 must use shared HeadNormRopeCore");
+    for ([_]tree.Graph{ graph_dflash2_qkv_norm_rope_bf16, graph_dflash2_qkv_norm_rope_ragged_bf16 }) |g| {
+        fusion.graphs.requireHeadNormRopeMlxContract(g.single.contract()) catch
+            @compileError("dflash2 QKV norm+RoPE graphs must use shared HeadNormRopeMlxCore (log2_theta)");
     }
     if (!@import("std").mem.eql(u8, graph_dflash2_attn_merge_bf16.single.contract().cpp_symbol, "MapCore")) {
         @compileError("dflash2_attn_merge_bf16 must use shared MapCore");

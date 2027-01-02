@@ -30,9 +30,9 @@ jobs:
       ZIG_VERSION: 0.17.1
       # sha256 of zig-x86_64-linux-0.17.1.tar.xz, as https://ziglang.org/download/index.json publishes it
       ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
-      QPK_VERSION: 0.7.5
-      # sha256 of qpk-0.7.5-linux-x86_64.tar.gz, as the release qpk-v0.7.5 of quicksilver-ai/quicksilver publishes it
-      QPK_SHA256: 5a3c672bf46e448f4291a28dd357bd03b4703164b2526ff8af8ef5ea20e337e6
+      QPK_VERSION: 0.7.7
+      # sha256 of qpk-0.7.7-linux-x86_64.tar.gz, as the release qpk-v0.7.7 of quicksilver-ai/quicksilver publishes it
+      QPK_SHA256: 1aa78135eaebf65607f32e673f4930da3c8d90374eb07e306ac038ddba2b29b0
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
