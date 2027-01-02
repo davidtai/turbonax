@@ -27,7 +27,7 @@ Qwen4-35B-A3B on these Macs.
 
    ```sh
    qpk init my-engine
-   qpk add --no-install --kind lib 'github:davidtai/turbonax@^4.0.0'
+   qpk add --no-install --kind lib 'github:davidtai/turbonax@^4.1.0'
    qpk lock
    qpk install
    ```
