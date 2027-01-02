@@ -10,7 +10,8 @@
 //!      `pos` starts `65`, odd `18431`, and near `2^20` crossing `1048576`, rows 1..512).
 //!   5. Index Q (`QsaPrepIdxQCore`, offsets `0` and `2048`): CPU stock-`inv` rounding
 //!      rule 0-ULP + GPU stock-`inv`-fed production MSL 0-ULP + unmodified production
-//!      GPU own-`inv` diff counts per row count and 0-ULP row-invariance.
+//!      GPU own-`inv` diff counts per row count and 0-ULP row-invariance. Without rotation the
+//!      unmodified kernel has stock's bits in all rows.
 //!   6. Index K pool (`QsaPoolKPrepWithTailCore`, norm-only and rotated at `pos_base` `0`
 //!      and `2048`, tail-concat and 512-block pool): CPU stock-`inv` rounding rule 0-ULP +
 //!      GPU stock-`inv`-fed production MSL 0-ULP + own-`inv` diff counts and row-invariance.
@@ -761,6 +762,72 @@ test "gpu-oq4e-stock-rounding: Index Q norm + RoPE (Step D, rows 1..512, offset 
         }
     }
     try expectRotation(rot_failed);
+}
+
+const IdxQNormArg = enum { qk, q_norm, pos, out };
+
+fn idxQNormElems(_: *const qs.op_contract.Facts(IdxQNormArg), m: u32) qs.op_contract.Error!std.EnumArray(IdxQNormArg, u64) {
+    return .init(.{
+        .qk = @as(u64, m) * fx.IDX_C,
+        .q_norm = fx.IDX_HD,
+        .pos = 1,
+        .out = @as(u64, m) * fx.IDX_NH * fx.IDX_HD,
+    });
+}
+
+const IdxQNormLaunch = harness.RefLauncher(IdxQNormArg, u32, &.{qsa.prep.PREP_IDX_Q_BUNDLE.fn_name_z}, .init(.{
+    .qk = .{ .slot = qsa.prep.bufSlot(IDXQ_ROOT, "qk"), .ro = true, .rank = 3, .dtype = .bfloat16, .metal_type = "bfloat" },
+    .q_norm = .{ .slot = qsa.prep.bufSlot(IDXQ_ROOT, "q_norm"), .ro = true, .rank = 1, .dtype = .bfloat16, .metal_type = "bfloat" },
+    .pos = .{ .slot = qsa.prep.bufSlot(IDXQ_ROOT, "pos"), .ro = true, .rank = 1, .dtype = .int32, .metal_type = "int" },
+    .out = .{ .slot = qsa.prep.bufSlot(IDXQ_ROOT, "out"), .ro = false, .rank = 4, .dtype = .bfloat16, .metal_type = "bfloat" },
+}), idxQNormElems);
+
+// The dispatcher takes only `rope_dims` 64, so this test launches the unchanged kernel itself.
+test "gpu-oq4e-stock-rounding: Index Q norm without rotation has stock's bits in all rows (Step D, rows 1..512)" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+    var arena = try ctx.createArena(16 * 1024 * 1024);
+    defer arena.deinit();
+
+    const qk = try arena.allocTensor(&.{ 1, fx.ROWS, fx.IDX_C }, .bfloat16);
+    const q_norm = try arena.allocTensor(&.{fx.IDX_HD}, .bfloat16);
+    const pos = try arena.allocTensor(&.{1}, .int32);
+    fx.indexer.qk(qk.hostSlice(u16).?[0 .. fx.ROWS * fx.IDX_C]);
+    fx.indexer.idxQNormDelta(q_norm.hostSlice(u16).?[0..fx.IDX_HD]);
+    pos.hostSlice(i32).?[0] = 0;
+
+    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, qsa.prep.PREP_IDX_Q_BUNDLE);
+    for (fx.ROW_COUNTS, 0..) |m, row_idx| {
+        const m_u: u32 = @intCast(m);
+        const m_i: i32 = @intCast(m);
+        const out = try arena.allocTensor(&.{ 1, fx.IDX_NH, m_i, fx.IDX_HD }, .bfloat16);
+        @memset(out.hostSlice(u16).?, 0);
+        const tensors = IdxQNormLaunch.Tensors.init(.{ .qk = firstAxis1(qk, m), .q_norm = q_norm, .pos = pos, .out = out });
+        const ticket = try IdxQNormLaunch.ticketForTensors(tensors, m_u);
+        const p: qsa.graphs.PrepIdxQParams = .{
+            .n_q = m_u,
+            .rope_dims = 0,
+            .rope_theta = fx.ROPE_THETA,
+            .eps = fx.EPS,
+            .use_offset = 1,
+            .offset = 0,
+            .qk_s1 = fx.IDX_C,
+            .qk_s2 = 1,
+            .pos_s0 = 1,
+            .norm_add = 1.0,
+        };
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try enc.bindPipeline(ticket, pso);
+        try IdxQNormLaunch.bindTensors(&enc, tensors);
+        try enc.setValue(qsa.graphs.PrepIdxQParams, &p, IDXQ_PARAMS_SLOT);
+        try enc.launchThreadgroups(ticket, .{ m_u, 1, 1 }, .{ 128, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+        try expectSha256("idx_q.norm", m, out.hostSlice(u16).?[0 .. fx.IDX_NH * m * fx.IDX_HD], fx.indexer.iqNormedSha256(row_idx));
+    }
+    std.debug.print("[stock-rounding] PASS QsaPrepIdxQ norm-only (rope=0) 0-ULP in all rows across M=1..512\n", .{});
 }
 
 test "gpu-oq4e-stock-rounding: Index K pool norm + RoPE (Step D, rows 1..512, offset 0 & 2048)" {
