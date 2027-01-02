@@ -80,6 +80,25 @@ struct QsaRmsNormRope64Hook {
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void norm4(
+        QS_CONST_REF(Bindings) b,
+        uint lane,
+        float eps,
+        thread float& v0,
+        thread float& v1,
+        thread float& v2,
+        thread float& v3
+    ) {
+        const device bfloat* qnorm = reinterpret_cast<const device bfloat*>(b.qs__op_q_norm);
+        const float ss = metal::simd_sum(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
+        const float inv_rms = metal::precise::rsqrt(ss * (1.0f / 128.0f) + eps);
+        v0 = float(bfloat((v0 * inv_rms) * float(qnorm[lane])));
+        v1 = float(bfloat((v1 * inv_rms) * float(qnorm[lane + 32u])));
+        v2 = float(bfloat((v2 * inv_rms) * float(qnorm[lane + 64u])));
+        v3 = float(bfloat((v3 * inv_rms) * float(qnorm[lane + 96u])));
+    }
+
+    template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void transform4(
         QS_CONST_REF(Bindings) b,
         uint r,
@@ -95,13 +114,7 @@ struct QsaRmsNormRope64Hook {
         thread float& v2,
         thread float& v3
     ) {
-        const device bfloat* qnorm = reinterpret_cast<const device bfloat*>(b.qs__op_q_norm);
-        const float ss = metal::simd_sum(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
-        const float inv_rms = metal::precise::rsqrt(ss * (1.0f / 128.0f) + eps);
-        v0 = float(bfloat((v0 * inv_rms) * float(qnorm[lane])));
-        v1 = float(bfloat((v1 * inv_rms) * float(qnorm[lane + 32u])));
-        v2 = float(bfloat((v2 * inv_rms) * float(qnorm[lane + 64u])));
-        v3 = float(bfloat((v3 * inv_rms) * float(qnorm[lane + 96u])));
+        norm4(b, lane, eps, v0, v1, v2, v3);
 
         if (rope_dims == 64u) {
             const device int* pos_buf = reinterpret_cast<const device int*>(b.qs__op_pos);
@@ -158,13 +171,7 @@ struct QsaRmsNormRope64AnglesHook {
         thread float& v2,
         thread float& v3
     ) {
-        const device bfloat* qnorm = reinterpret_cast<const device bfloat*>(b.qs__op_q_norm);
-        const float ss = metal::simd_sum(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
-        const float inv_rms = metal::precise::rsqrt(ss * (1.0f / 128.0f) + p.qs__op_eps);
-        v0 = float(bfloat((v0 * inv_rms) * float(qnorm[lane])));
-        v1 = float(bfloat((v1 * inv_rms) * float(qnorm[lane + 32u])));
-        v2 = float(bfloat((v2 * inv_rms) * float(qnorm[lane + 64u])));
-        v3 = float(bfloat((v3 * inv_rms) * float(qnorm[lane + 96u])));
+        QsaRmsNormRope64Hook::norm4(b, lane, p.qs__op_eps, v0, v1, v2, v3);
 
         const device float* arow = b.qs__op_angles + (size_t)r * 64ul;
         const float cs = arow[lane];
