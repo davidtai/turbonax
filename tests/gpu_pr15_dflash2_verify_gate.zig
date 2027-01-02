@@ -39,10 +39,66 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const qmlx = @import("quickmlx");
+const catalog = @import("quickgroup_catalog");
 const nax_int8 = @import("turbonax_nax_int8");
 const dflash2 = @import("turbonax_dflash2");
 const sign_lut = @import("v1_sign_lut");
 const harness = @import("gpu_gate_harness.zig");
+
+const MlxNormRopeRef = struct {
+    rms: qs.Pipeline,
+    rope: qs.Pipeline,
+    rope_fc: qs.FnConstants,
+
+    fn init(ctx: *qs.Context) !MlxNormRopeRef {
+        var fc: qs.FnConstants = .none;
+        try fc.putBool(1, true); // forward
+        try fc.putBool(2, false); // traditional
+        try fc.putBool(3, false); // hs_transpose
+        return .{
+            .rms = try harness.compileRuntimeMsl(ctx, catalog.metal_units.get(.kg_ops_rms_norm_mlx).source, "rmsbfloat16", .mlx_stock),
+            .rope = try harness.compileRuntimeMslFc(ctx, catalog.metal_units.get(.kg_ops_rope_mlx).source, "rope_bfloat16", .mlx_stock, &fc),
+            .rope_fc = fc,
+        };
+    }
+
+    fn encode(self: *const MlxNormRopeRef, enc: *qs.Encoder, raw: qs.Tensor, weight: qs.Tensor, normed: qs.Tensor, rotated: qs.Tensor, heads: u32, rows: u32, offset: i32, eps_val: f32, log2_theta: f32) !void {
+        const ticket = qs.op_contract.mintTestTicket();
+        const d_val: u32 = 128;
+        const w_stride: u32 = 1;
+        try enc.bindPipeline(ticket, self.rms);
+        try enc.setTensorReadOnly(raw, 0);
+        try enc.setTensorReadOnly(weight, 1);
+        try enc.setTensor(normed, 2);
+        try enc.setValue(f32, &eps_val, 3);
+        try enc.setValue(u32, &d_val, 4);
+        try enc.setValue(u32, &w_stride, 5);
+        try enc.launchThreadgroups(ticket, .{ heads * rows, 1, 1 }, .{ 32, 1, 1 });
+        enc.memoryBarrierBuffers();
+
+        const strides = [3]i64{ @as(i64, rows) * 128, 128, 1 };
+        const scale: f32 = 1.0;
+        const off_stride: i64 = 0;
+        const n_heads: i32 = @intCast(heads);
+        try enc.bindSpecializedPipeline(ticket, self.rope, &self.rope_fc);
+        try enc.setTensorReadOnly(normed, 0);
+        try enc.setTensor(rotated, 1);
+        try enc.setValue(i32, &offset, 2);
+        try enc.setValue(f32, &scale, 3);
+        try enc.setValue([3]i64, &strides, 4);
+        try enc.setValue([3]i64, &strides, 5);
+        try enc.setValue(i64, &off_stride, 6);
+        try enc.setValue(i32, &n_heads, 7);
+        try enc.setValue(f32, &log2_theta, 10);
+        try enc.launchThreads(ticket, .{ 64, rows, (heads + 3) / 4 }, .{ 32, 8, 1 });
+    }
+};
+
+fn splitPackedHeads(dst: []u16, packed_rows: []const u16, rows: usize, total: usize, first: usize, heads: usize) void {
+    for (0..heads) |h| for (0..rows) |t| {
+        @memcpy(dst[(h * rows + t) * 128 ..][0..128], packed_rows[(t * total + first + h) * 128 ..][0..128]);
+    };
+}
 
 const v1_hint8_decode_src = @embedFile("ref/v1/w8a8/hint8_decode.metal");
 const v1_mpp_src = @embedFile("v1_mpp_metal");
@@ -620,9 +676,11 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
         const src = try std.fmt.allocPrint(allocator, "{s}\n{s}\n{s}\n{s}\n", .{ v1_df_qk_norm_rope_hdr, v1_df_qk_norm_rope_mid, pos_part, v1_df_qk_norm_rope_tail });
         defer allocator.free(src);
 
+        const mlx_ref = try MlxNormRopeRef.init(ctx);
         const pso_v2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.kv_norm_rope_bundle);
         const eps: f32 = 1e-6;
         const theta: f32 = 10_000_000.0;
+        const log2_theta: f32 = std.math.log2(theta);
         const KvCase = struct { b: u32, calls: u64, tag: []const u8 };
         const kv_cases = [_]KvCase{
             .{ .b = 1, .calls = 3300, .tag = "L24_kv_b1" },
@@ -681,9 +739,15 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
             const spec: dflash2.KvNormRopeSpec = .{ .b_len = b_len, .eps = eps, .rope_theta = theta };
             try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ 32, b_len, 4 }, .{ 32, 1, 1 });
+            var k_raw = try allocInput(ctx, &.{ 2, @intCast(b_len), 128 }, .bfloat16);
+            defer k_raw.deinit();
+            var k_normed = try allocInput(ctx, &.{ 2, @intCast(b_len), 128 }, .bfloat16);
+            defer k_normed.deinit();
+            splitPackedHeads(k_raw.slice(u16), kv.slice(u16), @as(usize, b_len), 4, 0, 2);
             {
                 var cb = try ctx.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
+                try mlx_ref.encode(&enc, k_raw.t, kn.t, k_normed.t, ko_v1.t, 2, b_len, 317, eps, log2_theta);
                 try dflash2.encodeKvNormRopeWithPso(&enc, pso_v2, spec, kv.t, kn.t, pos_arr.t, ko_v2.t, vo_v2.t);
                 enc.end();
                 _ = try cb.commitAndWait();
@@ -747,9 +811,11 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
         const src = try std.fmt.allocPrint(allocator, "{s}\n{s}\n", .{ v1_df_k_norm_rope_pos, v1_df_k_norm_rope_body });
         defer allocator.free(src);
 
+        const mlx_ref = try MlxNormRopeRef.init(ctx);
         const pso_v2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.qkv_norm_rope_bundle);
         const eps: f32 = 1e-6;
         const theta: f32 = 10_000_000.0;
+        const log2_theta: f32 = std.math.log2(theta);
         var qn = try allocInput(ctx, &.{128}, .bfloat16);
         defer qn.deinit();
         var kn = try allocInput(ctx, &.{128}, .bfloat16);
@@ -802,9 +868,21 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
             const spec: dflash2.QkvNormRopeSpec = .{ .q_len = q_len, .eps = eps, .rope_theta = theta };
             try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ 32, q_len, 20 }, .{ 32, 1, 1 });
+            var q_raw = try allocInput(ctx, &.{ 16, @intCast(q_len), 128 }, .bfloat16);
+            defer q_raw.deinit();
+            var q_normed = try allocInput(ctx, &.{ 16, @intCast(q_len), 128 }, .bfloat16);
+            defer q_normed.deinit();
+            var k_raw = try allocInput(ctx, &.{ 2, @intCast(q_len), 128 }, .bfloat16);
+            defer k_raw.deinit();
+            var k_normed = try allocInput(ctx, &.{ 2, @intCast(q_len), 128 }, .bfloat16);
+            defer k_normed.deinit();
+            splitPackedHeads(q_raw.slice(u16), qkv.slice(u16), @as(usize, q_len), 20, 0, 16);
+            splitPackedHeads(k_raw.slice(u16), qkv.slice(u16), @as(usize, q_len), 20, 16, 2);
             {
                 var cb = try ctx.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
+                try mlx_ref.encode(&enc, q_raw.t, qn.t, q_normed.t, qo_v1.t, 16, q_len, 512, eps, log2_theta);
+                try mlx_ref.encode(&enc, k_raw.t, kn.t, k_normed.t, ko_v1.t, 2, q_len, 512, eps, log2_theta);
                 try dflash2.encodeQkvNormRopeWithPso(&enc, pso_v2, spec, qkv.t, qn.t, kn.t, pos_arr.t, qo_v2.t, ko_v2.t, vo_v2.t);
                 enc.end();
                 _ = try cb.commitAndWait();

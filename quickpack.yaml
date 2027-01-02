@@ -28,12 +28,12 @@ libs:
     source: github
     repo: quicksilver-ai/quicksilver
     subdir: packages/quickgroup-common
-    version: "^0.1.0"
+    rev: be15e79893da3beabf05372e94f5894bdf8e8bcd
   quickgroup-fusion:
     source: github
     repo: quicksilver-ai/quicksilver
     subdir: packages/quickgroup-fusion
-    version: "^0.1.0"
+    rev: 28f3d1fe6df7444d33b51531b96aa34e15ce9285
   quickgroup-ops-host:
     source: github
     repo: quicksilver-ai/quicksilver

@@ -6,7 +6,7 @@ sections:
     os: macos
     arch: arm64
     build_mode: no-build
-    resolution: "e676d9e43cac35aba6598ab10f50bfff481efe27ce8ead88f5072ee27e0e9fcc"
+    resolution: "9fbabd7bb9b0418771154ed020bef4c3730c31b459ab69e43ee5442cce484986"
     packages:
       fsopen:
         kind: libs
@@ -80,6 +80,9 @@ sections:
           - from: quickgroup-common
             want: ^0.1.0
             tag: op_contract-v0.1.1
+          - from: quickgroup-common__qpk_44411b9dbe22e98972e12264
+            want: ^0.1.0
+            tag: op_contract-v0.1.1
           - from: quickgroup-elem
             want: ^0.1.0
             tag: op_contract-v0.1.1
@@ -87,6 +90,9 @@ sections:
             want: ^0.1.0
             tag: op_contract-v0.1.1
           - from: quickgroup-fusion
+            want: ^0.1.0
+            tag: op_contract-v0.1.1
+          - from: quickgroup-fusion__qpk_8cf6614644993527b36ea2b9
             want: ^0.1.0
             tag: op_contract-v0.1.1
           - from: quickgroup-llm
@@ -123,6 +129,9 @@ sections:
         prepared_sha256: sha256-tree-v2:9d300a29094bbff1c9299a22001458dafcdc44b2bc7dd67cb6dd9284d0d701a4
         edges:
           - from: quickgroup-common
+            want: ^0.1.1
+            tag: qs_nonfinite-v0.1.1
+          - from: quickgroup-common__qpk_44411b9dbe22e98972e12264
             want: ^0.1.1
             tag: qs_nonfinite-v0.1.1
           - from: quicksilver-core
@@ -222,6 +231,9 @@ sections:
           - from: quickgroup-common
             want: ^0.1.0
             tag: qsyaml-v0.1.1
+          - from: quickgroup-common__qpk_44411b9dbe22e98972e12264
+            want: ^0.1.0
+            tag: qsyaml-v0.1.1
       quickdevice:
         kind: libs
         source: github
@@ -238,6 +250,9 @@ sections:
         prepared_sha256: sha256-tree-v2:fea153261348a3ddba808710697b1eb62758c70aec232a90dcc569a0c89c816a
         edges:
           - from: quickgroup-common
+            want: ^0.1.5
+            tag: quickdevice-v0.1.5
+          - from: quickgroup-common__qpk_44411b9dbe22e98972e12264
             want: ^0.1.5
             tag: quickdevice-v0.1.5
           - from: quickmlx
@@ -265,6 +280,9 @@ sections:
             want: ^0.1.0
             tag: quickformats-v0.1.2
           - from: quickgroup-fusion
+            want: ^0.1.0
+            tag: quickformats-v0.1.2
+          - from: quickgroup-fusion__qpk_8cf6614644993527b36ea2b9
             want: ^0.1.0
             tag: quickformats-v0.1.2
           - from: quickgroup-rdna-drafter
@@ -313,12 +331,28 @@ sections:
         resolved: git+https://github.com/quicksilver-ai/quicksilver.git
         subdir: packages/quickgroup-common
         base_identity_sha256: qpk-base-inputs-v1:6670359f0db49eca09be7463e7c2f0ac553bac0fc422b01ddf35f743d78a33a1
+        commit: be15e79893da3beabf05372e94f5894bdf8e8bcd
+        install_path: .quickpack/libs/quickgroup-common
+        source_sha256: sha256-tree-v2:16444bbc7042c5f320d0e00809252423e1a845c17c6a09f252372ef9dd62bd78
+        prepared_sha256: sha256-tree-v2:16444bbc7042c5f320d0e00809252423e1a845c17c6a09f252372ef9dd62bd78
+        edges:
+          - from: quickgroup-fusion
+            want: rev:be15e79893da3beabf05372e94f5894bdf8e8bcd
+          - from: root:turbonax
+            want: rev:be15e79893da3beabf05372e94f5894bdf8e8bcd
+            request_sha256: 2cc59b9a23f18799c541dd5b91f1549261f398e771318eacdc96f7af3a4c9137
+      quickgroup-common__qpk_44411b9dbe22e98972e12264:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-common
+        base_identity_sha256: qpk-base-inputs-v1:6670359f0db49eca09be7463e7c2f0ac553bac0fc422b01ddf35f743d78a33a1
         commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
         tag: quickgroup-common-v0.1.0
         archive_name: quickgroup-common-0.1.0-source.tar.gz
         archive_kind: source
         archive_sha256: 44d731175b3af84cebb07803022681194f2c9bb6a400c1f6712ebddeca2668b0
-        install_path: .quickpack/libs/quickgroup-common
+        install_path: .quickpack/libs/quickgroup-common__qpk_44411b9dbe22e98972e12264
         source_sha256: sha256-tree-v2:ff6709e42a595704ceda9b88b76f915d9c6671c6dd46287faaf7ad94c677133c
         prepared_sha256: sha256-tree-v2:ff6709e42a595704ceda9b88b76f915d9c6671c6dd46287faaf7ad94c677133c
         edges:
@@ -331,7 +365,7 @@ sections:
           - from: quickgroup-formats
             want: ^0.1.0
             tag: quickgroup-common-v0.1.0
-          - from: quickgroup-fusion
+          - from: quickgroup-fusion__qpk_8cf6614644993527b36ea2b9
             want: ^0.1.0
             tag: quickgroup-common-v0.1.0
           - from: quickgroup-llm
@@ -361,10 +395,6 @@ sections:
           - from: quickgroup-rdna-sampling
             want: ^0.1.0
             tag: quickgroup-common-v0.1.0
-          - from: root:turbonax
-            want: ^0.1.0
-            tag: quickgroup-common-v0.1.0
-            request_sha256: 6e39f7104b56ef1de7451ac2ceb6e531c2a1f40b7b5b6f1a76b47bf865694811
       quickgroup-elem:
         kind: libs
         source: github
@@ -416,12 +446,26 @@ sections:
         resolved: git+https://github.com/quicksilver-ai/quicksilver.git
         subdir: packages/quickgroup-fusion
         base_identity_sha256: qpk-base-inputs-v1:c799db6e6006b0c42f76ba06ff606f39d1cdac0d8a4bfb26d3989608230a5426
+        commit: 28f3d1fe6df7444d33b51531b96aa34e15ce9285
+        install_path: .quickpack/libs/quickgroup-fusion
+        source_sha256: sha256-tree-v2:92dd6616d0b1152c339535171ea21c216c0e996086e6c3bcff4fc8566d51163f
+        prepared_sha256: sha256-tree-v2:92dd6616d0b1152c339535171ea21c216c0e996086e6c3bcff4fc8566d51163f
+        edges:
+          - from: root:turbonax
+            want: rev:28f3d1fe6df7444d33b51531b96aa34e15ce9285
+            request_sha256: a52a6581c1f2a235d5ee1f0b44245242b5cf868342cbd7d431a2203f32282fdf
+      quickgroup-fusion__qpk_8cf6614644993527b36ea2b9:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-fusion
+        base_identity_sha256: qpk-base-inputs-v1:c799db6e6006b0c42f76ba06ff606f39d1cdac0d8a4bfb26d3989608230a5426
         commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
         tag: quickgroup-fusion-v0.1.0
         archive_name: quickgroup-fusion-0.1.0-source.tar.gz
         archive_kind: source
         archive_sha256: 3a3e4bc958ee3e7b8d9bc819f5202c057522cf611a7fd8a539fcb6c92666b46e
-        install_path: .quickpack/libs/quickgroup-fusion
+        install_path: .quickpack/libs/quickgroup-fusion__qpk_8cf6614644993527b36ea2b9
         source_sha256: sha256-tree-v2:b9ec94040d9e9914ecd96e8983d01103e35c3abe6a5a77103ae497dd73f64ffb
         prepared_sha256: sha256-tree-v2:b9ec94040d9e9914ecd96e8983d01103e35c3abe6a5a77103ae497dd73f64ffb
         edges:
@@ -449,10 +493,6 @@ sections:
           - from: quickgroup-rdna-moe
             want: ^0.1.0
             tag: quickgroup-fusion-v0.1.0
-          - from: root:turbonax
-            want: ^0.1.0
-            tag: quickgroup-fusion-v0.1.0
-            request_sha256: fc25990f402b4f726d404e956cc97e9b8a1ba11a7a3c949e6586b6b5e6d9db54
       quickgroup-gather:
         kind: libs
         source: github
@@ -753,6 +793,9 @@ sections:
             want: ^0.1.0
             tag: quicksilver-core-v0.1.1
           - from: quickgroup-fusion
+            want: ^0.1.0
+            tag: quicksilver-core-v0.1.1
+          - from: quickgroup-fusion__qpk_8cf6614644993527b36ea2b9
             want: ^0.1.0
             tag: quicksilver-core-v0.1.1
           - from: quickgroup-ops-host
