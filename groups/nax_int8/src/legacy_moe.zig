@@ -14,6 +14,9 @@ const fusion_gen = @import("turbonax_fusion_generated");
 const lg = @import("legacy_moe_graphs.zig");
 const graphs = @import("graphs.zig");
 const dispatch = @import("dispatch.zig");
+const hint4l_moe_hybrid = @import("hint4l_moe_hybrid.zig");
+
+pub const HintPromptFormat = hint4l_moe_hybrid.HintPromptFormat;
 
 const op_contract = qs.op_contract;
 
@@ -1050,6 +1053,479 @@ pub fn encodeHint4v2MoeRegdirectS2(
     return encodeHint4v2MoeRegdirectS2WithPso(dev, pso, enc, spec);
 }
 
+// ── 8. Format-Parameterized HINT v2 RegDirect S1 & S2 (`hint5v2`/`6v2`/`3v2`/`2v2`) ─
+
+/// Per-format opt-in switches for HINT RegDirect S1/S2.
+/// Every new `b256-plane` format defaults to `false` until its server cell clears turning it on.
+pub const RegdirectSwitches = struct {
+    hint4l: bool = hint4l_moe_hybrid.hintFormatFacts(.hint4l).served_expert_regdirect,
+    hint4v2_s16d16: bool = hint4l_moe_hybrid.hintFormatFacts(.hint4v2_s16d16).served_expert_regdirect,
+    hint5v2_s16d16: bool = hint4l_moe_hybrid.hintFormatFacts(.hint5v2_s16d16).served_expert_regdirect,
+    hint6v2_s16d16: bool = hint4l_moe_hybrid.hintFormatFacts(.hint6v2_s16d16).served_expert_regdirect,
+    hint3v2_s16d16: bool = hint4l_moe_hybrid.hintFormatFacts(.hint3v2_s16d16).served_expert_regdirect,
+    hint2v2_g8m5: bool = hint4l_moe_hybrid.hintFormatFacts(.hint2v2_g8m5).served_expert_regdirect,
+
+    pub fn isEnabled(self: RegdirectSwitches, fmt: HintPromptFormat) bool {
+        return switch (fmt) {
+            .hint4l => self.hint4l,
+            .hint4v2_s16d16 => self.hint4v2_s16d16,
+            .hint5v2_s16d16 => self.hint5v2_s16d16,
+            .hint6v2_s16d16 => self.hint6v2_s16d16,
+            .hint3v2_s16d16 => self.hint3v2_s16d16,
+            .hint2v2_g8m5 => self.hint2v2_g8m5,
+        };
+    }
+
+    pub fn only(fmt: HintPromptFormat) RegdirectSwitches {
+        var s: RegdirectSwitches = .{
+            .hint4l = false,
+            .hint4v2_s16d16 = false,
+            .hint5v2_s16d16 = false,
+            .hint6v2_s16d16 = false,
+            .hint3v2_s16d16 = false,
+            .hint2v2_g8m5 = false,
+        };
+        switch (fmt) {
+            .hint4l => s.hint4l = true,
+            .hint4v2_s16d16 => s.hint4v2_s16d16 = true,
+            .hint5v2_s16d16 => s.hint5v2_s16d16 = true,
+            .hint6v2_s16d16 => s.hint6v2_s16d16 = true,
+            .hint3v2_s16d16 => s.hint3v2_s16d16 = true,
+            .hint2v2_g8m5 => s.hint2v2_g8m5 = true,
+        }
+        return s;
+    }
+};
+
+pub const REGDIR_HINT4L_S1_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint4l_moe_regdirect_s1_swiglu_bf16_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint4l_moe_regdirect_s1_swiglu_bf16_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint4l_moe_regdirect_s1_swiglu_bf16_metal_math_mode,
+};
+
+pub const REGDIR_HINT4L_S2_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint4l_moe_regdirect_s2_sorted_bf16_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint4l_moe_regdirect_s2_sorted_bf16_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint4l_moe_regdirect_s2_sorted_bf16_metal_math_mode,
+};
+
+pub const REGDIR_HINT5V2_S1_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint5v2_s16d16_moe_regdirect_s1_swiglu_bf16_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint5v2_s16d16_moe_regdirect_s1_swiglu_bf16_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint5v2_s16d16_moe_regdirect_s1_swiglu_bf16_metal_math_mode,
+};
+
+pub const REGDIR_HINT5V2_S2_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint5v2_s16d16_moe_regdirect_s2_sorted_bf16_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint5v2_s16d16_moe_regdirect_s2_sorted_bf16_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint5v2_s16d16_moe_regdirect_s2_sorted_bf16_metal_math_mode,
+};
+
+pub const REGDIR_HINT6V2_S1_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint6v2_s16d16_moe_regdirect_s1_swiglu_bf16_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint6v2_s16d16_moe_regdirect_s1_swiglu_bf16_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint6v2_s16d16_moe_regdirect_s1_swiglu_bf16_metal_math_mode,
+};
+
+pub const REGDIR_HINT6V2_S2_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint6v2_s16d16_moe_regdirect_s2_sorted_bf16_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint6v2_s16d16_moe_regdirect_s2_sorted_bf16_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint6v2_s16d16_moe_regdirect_s2_sorted_bf16_metal_math_mode,
+};
+
+pub const REGDIR_HINT3V2_S1_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint3v2_s16d16_moe_regdirect_s1_swiglu_bf16_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint3v2_s16d16_moe_regdirect_s1_swiglu_bf16_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint3v2_s16d16_moe_regdirect_s1_swiglu_bf16_metal_math_mode,
+};
+
+pub const REGDIR_HINT3V2_S2_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint3v2_s16d16_moe_regdirect_s2_sorted_bf16_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint3v2_s16d16_moe_regdirect_s2_sorted_bf16_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint3v2_s16d16_moe_regdirect_s2_sorted_bf16_metal_math_mode,
+};
+
+pub const REGDIR_HINT2V2_S1_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint2v2_g8m5_moe_regdirect_s1_swiglu_bf16_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint2v2_g8m5_moe_regdirect_s1_swiglu_bf16_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint2v2_g8m5_moe_regdirect_s1_swiglu_bf16_metal_math_mode,
+};
+
+pub const REGDIR_HINT2V2_S2_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint2v2_g8m5_moe_regdirect_s2_sorted_bf16_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint2v2_g8m5_moe_regdirect_s2_sorted_bf16_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint2v2_g8m5_moe_regdirect_s2_sorted_bf16_metal_math_mode,
+};
+
+/// Both RegDirect PSO bundles (`S1`, `S2`) for `fmt` (load-time prewarm & build-time AOT capture).
+pub fn regdirectBundles(fmt: HintPromptFormat) [2]qs.KernelBundle {
+    return switch (fmt) {
+        .hint4l => .{ REGDIR_HINT4L_S1_BUNDLE, REGDIR_HINT4L_S2_BUNDLE },
+        .hint4v2_s16d16 => .{ REGDIR_HINT4V2_S1_BUNDLE, REGDIR_HINT4V2_S2_BUNDLE },
+        .hint5v2_s16d16 => .{ REGDIR_HINT5V2_S1_BUNDLE, REGDIR_HINT5V2_S2_BUNDLE },
+        .hint6v2_s16d16 => .{ REGDIR_HINT6V2_S1_BUNDLE, REGDIR_HINT6V2_S2_BUNDLE },
+        .hint3v2_s16d16 => .{ REGDIR_HINT3V2_S1_BUNDLE, REGDIR_HINT3V2_S2_BUNDLE },
+        .hint2v2_g8m5 => .{ REGDIR_HINT2V2_S1_BUNDLE, REGDIR_HINT2V2_S2_BUNDLE },
+    };
+}
+
+/// All 12 RegDirect PSO bundles across all 6 HINT formats (`rt_jit == 0` build-time AOT table).
+pub fn allRegdirectBundles() [12]qs.KernelBundle {
+    return .{
+        REGDIR_HINT4L_S1_BUNDLE,  REGDIR_HINT4L_S2_BUNDLE,
+        REGDIR_HINT4V2_S1_BUNDLE, REGDIR_HINT4V2_S2_BUNDLE,
+        REGDIR_HINT5V2_S1_BUNDLE, REGDIR_HINT5V2_S2_BUNDLE,
+        REGDIR_HINT6V2_S1_BUNDLE, REGDIR_HINT6V2_S2_BUNDLE,
+        REGDIR_HINT3V2_S1_BUNDLE, REGDIR_HINT3V2_S2_BUNDLE,
+        REGDIR_HINT2V2_S1_BUNDLE, REGDIR_HINT2V2_S2_BUNDLE,
+    };
+}
+
+/// Prewarm RegDirect S1 & S2 PSOs for `fmt` at model load (`rt_jit == 0`), enforcing occupancy floors.
+pub fn prewarmRegdirect(dev: qs.Device, cache: *qs.PipelineCache, fmt: HintPromptFormat) dispatch.DispatchError!void {
+    if (dev.vt.kind != .metal or !dev.info.supportsNax()) return error.UnsupportedOperation;
+    for (regdirectBundles(fmt)) |b| {
+        const pso = try cache.getOrCompileBundle(dev, b);
+        if (pso.simd_width != dispatch.SIMD_WIDTH or pso.max_tg_threads < 128) return error.OccupancyFloorFailed;
+    }
+}
+
+pub const HintV2MoeRegdirectS1Spec = struct {
+    format: HintPromptFormat,
+    switches: RegdirectSwitches = .{},
+    xq: qs.Tensor, // [M, 2048] i8
+    w_q: qs.Tensor, // [E, 1024, format.weightBytesPerRow(2048)] u8
+    w_m: qs.Tensor, // [E, 1024, format.msLastDim(2048)] (u8 for v2, u64 for hint4l)
+    xs: qs.Tensor, // [8, M] f32
+    ws: qs.Tensor, // [E, 1024, 8] f32
+    tiles: qs.Tensor, // [>=max_tiles, 4] u32
+    tile_meta: qs.Tensor, // [>=4] u32
+    rmap: qs.Tensor, // [P] u32
+    act_sw: qs.Tensor, // [P, 512] bf16
+    max_tiles: u32,
+};
+
+pub const HintV2MoeRegdirectS2Spec = struct {
+    format: HintPromptFormat,
+    switches: RegdirectSwitches = .{},
+    act_q: qs.Tensor, // [P, 512] i8
+    w_dn_q: qs.Tensor, // [E, 2048, format.weightBytesPerRow(512)] u8
+    w_dn_m: qs.Tensor, // [E, 2048, format.msLastDim(512)] (u8 for v2, u64 for hint4l)
+    act_s: qs.Tensor, // [2, P] f32
+    ws_dn: qs.Tensor, // [E, 2048, 2] f32
+    tiles: qs.Tensor, // [>=max_tiles, 4] u32
+    tile_meta: qs.Tensor, // [>=4] u32
+    sorted_pair: qs.Tensor, // [P] u32
+    scores: qs.Tensor, // [P] bf16
+    y2_sorted: qs.Tensor, // [P, 2048] bf16
+    max_tiles: u32,
+};
+
+fn makeRegdirS1Contract(comptime fmt: HintPromptFormat, comptime fn_name: [:0]const u8) op_contract.OpContract(RegdirS1Arg, dispatch.Route, u32, RegdirS1Dims) {
+    const f_meta = comptime fmt.facts();
+    return .{
+        .args = .init(.{
+            .xq = roContig(2, .int8),
+            .w_q = roContig(3, .uint8),
+            .w_m = roContig(3, f_meta.ms_dtype),
+            .xs = roContig(2, .float32),
+            .ws = roContig(3, .float32),
+            .tiles = roAtLeast(2, .uint32),
+            .tile_meta = roAtLeast(1, .uint32),
+            .rmap = roContig(1, .uint32),
+            .act_sw = woContig(2, .bfloat16),
+        }),
+        .kernels = .init(.{ .metal = &.{fn_name} }),
+        .dims = struct {
+            fn validate(
+                facts: *const op_contract.Facts(RegdirS1Arg),
+                max_tiles: u32,
+            ) op_contract.Error!op_contract.Need(RegdirS1Arg, RegdirS1Dims) {
+                if (max_tiles == 0) return error.InvalidShape;
+                const xqf = facts.get(.xq) orelse return error.InvalidShape;
+                const wqf = facts.get(.w_q) orelse return error.InvalidShape;
+                const wmf = facts.get(.w_m) orelse return error.InvalidShape;
+                const xsf = facts.get(.xs) orelse return error.InvalidShape;
+                const wsf = facts.get(.ws) orelse return error.InvalidShape;
+                const tf = facts.get(.tiles) orelse return error.InvalidShape;
+                const tmf = facts.get(.tile_meta) orelse return error.InvalidShape;
+                const rf = facts.get(.rmap) orelse return error.InvalidShape;
+                const af = facts.get(.act_sw) orelse return error.InvalidShape;
+
+                const k_dim = graphs.SUPPORTED_K_OUT;
+                const inter = graphs.SUPPORTED_INTER;
+                const kg = k_dim / 256;
+                const w_last = comptime fmt.weightBytesPerRow(k_dim);
+                const m_last = comptime fmt.msLastDim(k_dim);
+                const m = try op_contract.checkedPosDimU32(xqf.shape[0]);
+                const n_exp = try op_contract.checkedPosDimU32(wqf.shape[0]);
+                const pairs = try op_contract.checkedPosDimU32(rf.shape[0]);
+                if (xqf.shape[1] != k_dim or xsf.shape[0] != kg or xsf.shape[1] != m) return error.InvalidShape;
+                if (wqf.shape[1] != 2 * inter or wqf.shape[2] != w_last) return error.InvalidShape;
+                if (wmf.shape[0] != n_exp or wmf.shape[1] != 2 * inter or wmf.shape[2] != m_last) return error.InvalidShape;
+                if (wsf.shape[0] != n_exp or wsf.shape[1] != 2 * inter or wsf.shape[2] != kg) return error.InvalidShape;
+                if (tf.shape[0] < max_tiles or tf.shape[1] != 4 or tmf.shape[0] < 2) return error.InvalidShape;
+                if (af.shape[0] != pairs or af.shape[1] != inter) return error.InvalidShape;
+                if (!op_contract.isByteOffsetAligned(xqf, 4) or !op_contract.isByteOffsetAligned(wqf, f_meta.w_align_bytes) or
+                    !op_contract.isByteOffsetAligned(wmf, f_meta.ms_align_bytes) or !op_contract.isByteOffsetAligned(xsf, 4) or
+                    !op_contract.isByteOffsetAligned(wsf, 4) or !op_contract.isByteOffsetAligned(tf, 16) or
+                    !op_contract.isByteOffsetAligned(tmf, 4) or !op_contract.isByteOffsetAligned(rf, 4) or
+                    !op_contract.isByteOffsetAligned(af, 8)) return error.InvalidShape;
+                return .{
+                    .dims = .{ .xs_rows = m },
+                    .elems = .init(.{
+                        .xq = @as(u64, m) * k_dim,
+                        .w_q = @as(u64, n_exp) * (2 * inter) * w_last,
+                        .w_m = @as(u64, n_exp) * (2 * inter) * m_last,
+                        .xs = @as(u64, kg) * m,
+                        .ws = @as(u64, n_exp) * (2 * inter) * kg,
+                        .tiles = @as(u64, max_tiles) * 4,
+                        .tile_meta = 2,
+                        .rmap = pairs,
+                        .act_sw = @as(u64, pairs) * inter,
+                    }),
+                };
+            }
+        }.validate,
+    };
+}
+
+fn makeRegdirS2Contract(comptime fmt: HintPromptFormat, comptime fn_name: [:0]const u8) op_contract.OpContract(RegdirS2Arg, dispatch.Route, u32, RegdirS2Dims) {
+    const f_meta = comptime fmt.facts();
+    return .{
+        .args = .init(.{
+            .act_q = roContig(2, .int8),
+            .w_dn_q = roContig(3, .uint8),
+            .w_dn_m = roContig(3, f_meta.ms_dtype),
+            .act_s = roContig(2, .float32),
+            .ws_dn = roContig(3, .float32),
+            .tiles = roAtLeast(2, .uint32),
+            .tile_meta = roAtLeast(1, .uint32),
+            .sorted_pair = roContig(1, .uint32),
+            .scores = roContig(1, .bfloat16),
+            .y2_sorted = woContig(2, .bfloat16),
+        }),
+        .kernels = .init(.{ .metal = &.{fn_name} }),
+        .dims = struct {
+            fn validate(
+                facts: *const op_contract.Facts(RegdirS2Arg),
+                max_tiles: u32,
+            ) op_contract.Error!op_contract.Need(RegdirS2Arg, RegdirS2Dims) {
+                if (max_tiles == 0) return error.InvalidShape;
+                const aqf = facts.get(.act_q) orelse return error.InvalidShape;
+                const wqf = facts.get(.w_dn_q) orelse return error.InvalidShape;
+                const wmf = facts.get(.w_dn_m) orelse return error.InvalidShape;
+                const asf = facts.get(.act_s) orelse return error.InvalidShape;
+                const wsf = facts.get(.ws_dn) orelse return error.InvalidShape;
+                const tf = facts.get(.tiles) orelse return error.InvalidShape;
+                const tmf = facts.get(.tile_meta) orelse return error.InvalidShape;
+                const spf = facts.get(.sorted_pair) orelse return error.InvalidShape;
+                const scf = facts.get(.scores) orelse return error.InvalidShape;
+                const yf = facts.get(.y2_sorted) orelse return error.InvalidShape;
+
+                const k_in = graphs.SUPPORTED_INTER;
+                const n_out = graphs.SUPPORTED_K_OUT;
+                const kg = k_in / 256;
+                const w_last = comptime fmt.weightBytesPerRow(k_in);
+                const m_last = comptime fmt.msLastDim(k_in);
+                const pairs = try op_contract.checkedPosDimU32(aqf.shape[0]);
+                if (@as(u64, pairs) * k_in > std.math.maxInt(u32)) return error.InvalidShape;
+                const n_exp = try op_contract.checkedPosDimU32(wqf.shape[0]);
+                if (aqf.shape[1] != k_in or asf.shape[0] != kg or asf.shape[1] != pairs) return error.InvalidShape;
+                if (wqf.shape[1] != n_out or wqf.shape[2] != w_last) return error.InvalidShape;
+                if (wmf.shape[0] != n_exp or wmf.shape[1] != n_out or wmf.shape[2] != m_last) return error.InvalidShape;
+                if (wsf.shape[0] != n_exp or wsf.shape[1] != n_out or wsf.shape[2] != kg) return error.InvalidShape;
+                if (tf.shape[0] < max_tiles or tf.shape[1] != 4 or tmf.shape[0] < 2) return error.InvalidShape;
+                if (spf.shape[0] != pairs or scf.shape[0] != pairs) return error.InvalidShape;
+                if (yf.shape[0] != pairs or yf.shape[1] != n_out) return error.InvalidShape;
+                if (!op_contract.isByteOffsetAligned(aqf, 4) or !op_contract.isByteOffsetAligned(wqf, f_meta.w_align_bytes) or
+                    !op_contract.isByteOffsetAligned(wmf, f_meta.ms_align_bytes) or !op_contract.isByteOffsetAligned(asf, 4) or
+                    !op_contract.isByteOffsetAligned(wsf, 4) or !op_contract.isByteOffsetAligned(tf, 16) or
+                    !op_contract.isByteOffsetAligned(tmf, 4) or !op_contract.isByteOffsetAligned(spf, 4) or
+                    !op_contract.isByteOffsetAligned(scf, 2) or !op_contract.isByteOffsetAligned(yf, 8)) return error.InvalidShape;
+                return .{
+                    .dims = .{ .as_stride = pairs },
+                    .elems = .init(.{
+                        .act_q = @as(u64, pairs) * k_in,
+                        .w_dn_q = @as(u64, n_exp) * n_out * w_last,
+                        .w_dn_m = @as(u64, n_exp) * n_out * m_last,
+                        .act_s = @as(u64, kg) * pairs,
+                        .ws_dn = @as(u64, n_exp) * n_out * kg,
+                        .tiles = @as(u64, max_tiles) * 4,
+                        .tile_meta = 2,
+                        .sorted_pair = pairs,
+                        .scores = pairs,
+                        .y2_sorted = @as(u64, pairs) * n_out,
+                    }),
+                };
+            }
+        }.validate,
+    };
+}
+
+pub const REGDIR_HINT5V2_S1_CONTRACT = makeRegdirS1Contract(.hint5v2_s16d16, fusion_gen.nax_int8_hint5v2_s16d16_moe_regdirect_s1_swiglu_bf16_metal_fn);
+pub const REGDIR_HINT5V2_S2_CONTRACT = makeRegdirS2Contract(.hint5v2_s16d16, fusion_gen.nax_int8_hint5v2_s16d16_moe_regdirect_s2_sorted_bf16_metal_fn);
+pub const REGDIR_HINT6V2_S1_CONTRACT = makeRegdirS1Contract(.hint6v2_s16d16, fusion_gen.nax_int8_hint6v2_s16d16_moe_regdirect_s1_swiglu_bf16_metal_fn);
+pub const REGDIR_HINT6V2_S2_CONTRACT = makeRegdirS2Contract(.hint6v2_s16d16, fusion_gen.nax_int8_hint6v2_s16d16_moe_regdirect_s2_sorted_bf16_metal_fn);
+pub const REGDIR_HINT3V2_S1_CONTRACT = makeRegdirS1Contract(.hint3v2_s16d16, fusion_gen.nax_int8_hint3v2_s16d16_moe_regdirect_s1_swiglu_bf16_metal_fn);
+pub const REGDIR_HINT3V2_S2_CONTRACT = makeRegdirS2Contract(.hint3v2_s16d16, fusion_gen.nax_int8_hint3v2_s16d16_moe_regdirect_s2_sorted_bf16_metal_fn);
+pub const REGDIR_HINT2V2_S1_CONTRACT = makeRegdirS1Contract(.hint2v2_g8m5, fusion_gen.nax_int8_hint2v2_g8m5_moe_regdirect_s1_swiglu_bf16_metal_fn);
+pub const REGDIR_HINT2V2_S2_CONTRACT = makeRegdirS2Contract(.hint2v2_g8m5, fusion_gen.nax_int8_hint2v2_g8m5_moe_regdirect_s2_sorted_bf16_metal_fn);
+
+fn encodeRegdirS1Typed(
+    comptime contract: *const op_contract.OpContract(RegdirS1Arg, dispatch.Route, u32, RegdirS1Dims),
+    comptime root: fusion.tree.Root,
+    comptime ParamsT: type,
+    comptime graph_name: []const u8,
+    pso: qs.Pipeline,
+    enc: *qs.Encoder,
+    spec: HintV2MoeRegdirectS1Spec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    const facts: op_contract.Facts(RegdirS1Arg) = .init(.{
+        .xq = spec.xq.facts(),
+        .w_q = spec.w_q.facts(),
+        .w_m = spec.w_m.facts(),
+        .xs = spec.xs.facts(),
+        .ws = spec.ws.facts(),
+        .tiles = spec.tiles.facts(),
+        .tile_meta = spec.tile_meta.facts(),
+        .rmap = spec.rmap.facts(),
+        .act_sw = spec.act_sw.facts(),
+    });
+    const v = try op_contract.validate(contract, .metal, &facts, spec.max_tiles);
+    if (pso.simd_width != dispatch.SIMD_WIDTH or pso.max_tg_threads < 128) return error.OccupancyFloorFailed;
+
+    const p: ParamsT = .{ .xs_rows = v.dims.xs_rows };
+    const grid = [3]u32{ spec.max_tiles, graphs.SUPPORTED_INTER / 32, 1 };
+    const tg = [3]u32{ 128, 1, 1 };
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(spec.xq, comptime bufSlot(root, "xq"));
+    try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
+    try enc.setTensorReadOnly(spec.w_m, comptime bufSlot(root, "w_m"));
+    try enc.setTensorReadOnly(spec.xs, comptime bufSlot(root, "xs"));
+    try enc.setTensorReadOnly(spec.ws, comptime bufSlot(root, "ws"));
+    try enc.setTensorReadOnly(spec.tiles, comptime bufSlot(root, "tiles"));
+    try enc.setTensorReadOnly(spec.tile_meta, comptime bufSlot(root, "tile_meta"));
+    try enc.setTensorReadOnly(spec.rmap, comptime bufSlot(root, "rmap"));
+    try enc.setTensor(spec.act_sw, comptime bufSlot(root, "act_sw"));
+    try enc.setValue(ParamsT, &p, comptime paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+    return .{
+        .graph_name = graph_name,
+        .grid = grid,
+        .tg = tg,
+        .metrics = .{ .max_total_threads_per_threadgroup = pso.max_tg_threads, .thread_execution_width = pso.simd_width, .static_tg_memory_bytes = 0 },
+    };
+}
+
+fn encodeRegdirS2Typed(
+    comptime contract: *const op_contract.OpContract(RegdirS2Arg, dispatch.Route, u32, RegdirS2Dims),
+    comptime root: fusion.tree.Root,
+    comptime ParamsT: type,
+    comptime graph_name: []const u8,
+    pso: qs.Pipeline,
+    enc: *qs.Encoder,
+    spec: HintV2MoeRegdirectS2Spec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    const facts: op_contract.Facts(RegdirS2Arg) = .init(.{
+        .act_q = spec.act_q.facts(),
+        .w_dn_q = spec.w_dn_q.facts(),
+        .w_dn_m = spec.w_dn_m.facts(),
+        .act_s = spec.act_s.facts(),
+        .ws_dn = spec.ws_dn.facts(),
+        .tiles = spec.tiles.facts(),
+        .tile_meta = spec.tile_meta.facts(),
+        .sorted_pair = spec.sorted_pair.facts(),
+        .scores = spec.scores.facts(),
+        .y2_sorted = spec.y2_sorted.facts(),
+    });
+    const v = try op_contract.validate(contract, .metal, &facts, spec.max_tiles);
+    if (pso.simd_width != dispatch.SIMD_WIDTH or pso.max_tg_threads < 128) return error.OccupancyFloorFailed;
+
+    const p: ParamsT = .{ .as_stride = v.dims.as_stride };
+    const grid = [3]u32{ spec.max_tiles, graphs.SUPPORTED_K_OUT / 64, 1 };
+    const tg = [3]u32{ 128, 1, 1 };
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(spec.act_q, comptime bufSlot(root, "act_q"));
+    try enc.setTensorReadOnly(spec.w_dn_q, comptime bufSlot(root, "w_dn_q"));
+    try enc.setTensorReadOnly(spec.w_dn_m, comptime bufSlot(root, "w_dn_m"));
+    try enc.setTensorReadOnly(spec.act_s, comptime bufSlot(root, "act_s"));
+    try enc.setTensorReadOnly(spec.ws_dn, comptime bufSlot(root, "ws_dn"));
+    try enc.setTensorReadOnly(spec.tiles, comptime bufSlot(root, "tiles"));
+    try enc.setTensorReadOnly(spec.tile_meta, comptime bufSlot(root, "tile_meta"));
+    try enc.setTensorReadOnly(spec.sorted_pair, comptime bufSlot(root, "sorted_pair"));
+    try enc.setTensorReadOnly(spec.scores, comptime bufSlot(root, "scores"));
+    try enc.setTensor(spec.y2_sorted, comptime bufSlot(root, "y2_sorted"));
+    try enc.setValue(ParamsT, &p, comptime paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+    return .{
+        .graph_name = graph_name,
+        .grid = grid,
+        .tg = tg,
+        .metrics = .{ .max_total_threads_per_threadgroup = pso.max_tg_threads, .thread_execution_width = pso.simd_width, .static_tg_memory_bytes = 0 },
+    };
+}
+
+pub fn encodeHintV2MoeRegdirectS1WithPso(
+    dev: qs.Device,
+    pso: qs.Pipeline,
+    enc: *qs.Encoder,
+    spec: HintV2MoeRegdirectS1Spec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    if (dev.vt.kind != .metal or !dev.info.supportsNax()) return error.UnsupportedOperation;
+    if (!spec.switches.isEnabled(spec.format)) return error.UnsupportedOperation;
+    return switch (spec.format) {
+        .hint4l => encodeRegdirS1Typed(&REGDIR_S1_CONTRACT, lg.graph_nax_int8_hint4l_moe_regdirect_s1_swiglu_bf16.single, lg.Hint4lMoeRegdirectS1Params, "nax_int8_hint4l_moe_regdirect_s1_swiglu_bf16", pso, enc, spec),
+        .hint4v2_s16d16 => encodeRegdirS1Typed(&REGDIR_HINT4V2_S1_CONTRACT, lg.graph_nax_int8_hint4v2_s16d16_moe_regdirect_s1_swiglu_bf16.single, lg.Hint4v2MoeRegdirectS1Params, "nax_int8_hint4v2_s16d16_moe_regdirect_s1_swiglu_bf16", pso, enc, spec),
+        .hint5v2_s16d16 => encodeRegdirS1Typed(&REGDIR_HINT5V2_S1_CONTRACT, lg.graph_nax_int8_hint5v2_s16d16_moe_regdirect_s1_swiglu_bf16.single, lg.Hint5v2MoeRegdirectS1Params, "nax_int8_hint5v2_s16d16_moe_regdirect_s1_swiglu_bf16", pso, enc, spec),
+        .hint6v2_s16d16 => encodeRegdirS1Typed(&REGDIR_HINT6V2_S1_CONTRACT, lg.graph_nax_int8_hint6v2_s16d16_moe_regdirect_s1_swiglu_bf16.single, lg.Hint6v2MoeRegdirectS1Params, "nax_int8_hint6v2_s16d16_moe_regdirect_s1_swiglu_bf16", pso, enc, spec),
+        .hint3v2_s16d16 => encodeRegdirS1Typed(&REGDIR_HINT3V2_S1_CONTRACT, lg.graph_nax_int8_hint3v2_s16d16_moe_regdirect_s1_swiglu_bf16.single, lg.Hint3v2MoeRegdirectS1Params, "nax_int8_hint3v2_s16d16_moe_regdirect_s1_swiglu_bf16", pso, enc, spec),
+        .hint2v2_g8m5 => encodeRegdirS1Typed(&REGDIR_HINT2V2_S1_CONTRACT, lg.graph_nax_int8_hint2v2_g8m5_moe_regdirect_s1_swiglu_bf16.single, lg.Hint2v2MoeRegdirectS1Params, "nax_int8_hint2v2_g8m5_moe_regdirect_s1_swiglu_bf16", pso, enc, spec),
+    };
+}
+
+pub fn encodeHintV2MoeRegdirectS1(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: HintV2MoeRegdirectS1Spec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    if (dev.vt.kind != .metal or !dev.info.supportsNax()) return error.UnsupportedOperation;
+    if (!spec.switches.isEnabled(spec.format)) return error.UnsupportedOperation;
+    const pso = try cache.getOrCompileBundle(dev, regdirectBundles(spec.format)[0]);
+    return encodeHintV2MoeRegdirectS1WithPso(dev, pso, enc, spec);
+}
+
+pub fn encodeHintV2MoeRegdirectS2WithPso(
+    dev: qs.Device,
+    pso: qs.Pipeline,
+    enc: *qs.Encoder,
+    spec: HintV2MoeRegdirectS2Spec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    if (dev.vt.kind != .metal or !dev.info.supportsNax()) return error.UnsupportedOperation;
+    if (!spec.switches.isEnabled(spec.format)) return error.UnsupportedOperation;
+    return switch (spec.format) {
+        .hint4l => encodeRegdirS2Typed(&REGDIR_S2_CONTRACT, lg.graph_nax_int8_hint4l_moe_regdirect_s2_sorted_bf16.single, lg.Hint4lMoeRegdirectS2Params, "nax_int8_hint4l_moe_regdirect_s2_sorted_bf16", pso, enc, spec),
+        .hint4v2_s16d16 => encodeRegdirS2Typed(&REGDIR_HINT4V2_S2_CONTRACT, lg.graph_nax_int8_hint4v2_s16d16_moe_regdirect_s2_sorted_bf16.single, lg.Hint4v2MoeRegdirectS2Params, "nax_int8_hint4v2_s16d16_moe_regdirect_s2_sorted_bf16", pso, enc, spec),
+        .hint5v2_s16d16 => encodeRegdirS2Typed(&REGDIR_HINT5V2_S2_CONTRACT, lg.graph_nax_int8_hint5v2_s16d16_moe_regdirect_s2_sorted_bf16.single, lg.Hint5v2MoeRegdirectS2Params, "nax_int8_hint5v2_s16d16_moe_regdirect_s2_sorted_bf16", pso, enc, spec),
+        .hint6v2_s16d16 => encodeRegdirS2Typed(&REGDIR_HINT6V2_S2_CONTRACT, lg.graph_nax_int8_hint6v2_s16d16_moe_regdirect_s2_sorted_bf16.single, lg.Hint6v2MoeRegdirectS2Params, "nax_int8_hint6v2_s16d16_moe_regdirect_s2_sorted_bf16", pso, enc, spec),
+        .hint3v2_s16d16 => encodeRegdirS2Typed(&REGDIR_HINT3V2_S2_CONTRACT, lg.graph_nax_int8_hint3v2_s16d16_moe_regdirect_s2_sorted_bf16.single, lg.Hint3v2MoeRegdirectS2Params, "nax_int8_hint3v2_s16d16_moe_regdirect_s2_sorted_bf16", pso, enc, spec),
+        .hint2v2_g8m5 => encodeRegdirS2Typed(&REGDIR_HINT2V2_S2_CONTRACT, lg.graph_nax_int8_hint2v2_g8m5_moe_regdirect_s2_sorted_bf16.single, lg.Hint2v2MoeRegdirectS2Params, "nax_int8_hint2v2_g8m5_moe_regdirect_s2_sorted_bf16", pso, enc, spec),
+    };
+}
+
+pub fn encodeHintV2MoeRegdirectS2(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: HintV2MoeRegdirectS2Spec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    if (dev.vt.kind != .metal or !dev.info.supportsNax()) return error.UnsupportedOperation;
+    if (!spec.switches.isEnabled(spec.format)) return error.UnsupportedOperation;
+    const pso = try cache.getOrCompileBundle(dev, regdirectBundles(spec.format)[1]);
+    return encodeHintV2MoeRegdirectS2WithPso(dev, pso, enc, spec);
+}
+
 // ── Host Contract Unit Tests ────────────────────────────────────────────────
 
 fn fakeFacts(shape: []const usize, dtype: op_contract.DType, buf_id: usize) op_contract.ArgFacts {
@@ -1371,6 +1847,74 @@ test "legacy_moe: contract validators enforce byte_offset alignment per slot" {
         try checkAlign(&REGDIR_HINT4V2_S2_CONTRACT, f, 8, .sorted_pair, 4);
         try checkAlign(&REGDIR_HINT4V2_S2_CONTRACT, f, 8, .scores, 2);
         try checkAlign(&REGDIR_HINT4V2_S2_CONTRACT, f, 8, .y2_sorted, 8);
+    }
+    // 9. HINT5v2 / HINT6v2 / HINT3v2 / HINT2v2 RegDirect S1 & S2 contracts, alignments, and default-off switches
+    {
+        const defaults: RegdirectSwitches = .{};
+        try std.testing.expect(defaults.isEnabled(.hint4l));
+        try std.testing.expect(defaults.isEnabled(.hint4v2_s16d16));
+        try std.testing.expect(!defaults.isEnabled(.hint5v2_s16d16));
+        try std.testing.expect(!defaults.isEnabled(.hint6v2_s16d16));
+        try std.testing.expect(!defaults.isEnabled(.hint3v2_s16d16));
+        try std.testing.expect(!defaults.isEnabled(.hint2v2_g8m5));
+
+        const cases = [_]struct {
+            fmt: HintPromptFormat,
+            s1: *const op_contract.OpContract(RegdirS1Arg, dispatch.Route, u32, RegdirS1Dims),
+            s2: *const op_contract.OpContract(RegdirS2Arg, dispatch.Route, u32, RegdirS2Dims),
+        }{
+            .{ .fmt = .hint5v2_s16d16, .s1 = &REGDIR_HINT5V2_S1_CONTRACT, .s2 = &REGDIR_HINT5V2_S2_CONTRACT },
+            .{ .fmt = .hint6v2_s16d16, .s1 = &REGDIR_HINT6V2_S1_CONTRACT, .s2 = &REGDIR_HINT6V2_S2_CONTRACT },
+            .{ .fmt = .hint3v2_s16d16, .s1 = &REGDIR_HINT3V2_S1_CONTRACT, .s2 = &REGDIR_HINT3V2_S2_CONTRACT },
+            .{ .fmt = .hint2v2_g8m5, .s1 = &REGDIR_HINT2V2_S1_CONTRACT, .s2 = &REGDIR_HINT2V2_S2_CONTRACT },
+        };
+        inline for (cases) |tc| {
+            const fm = tc.fmt.facts();
+            try std.testing.expect(!fm.served_expert_regdirect);
+            const only_sw = RegdirectSwitches.only(tc.fmt);
+            try std.testing.expect(only_sw.isEnabled(tc.fmt));
+            for (std.enums.values(HintPromptFormat)) |other| {
+                if (other != tc.fmt) try std.testing.expect(!only_sw.isEnabled(other));
+            }
+            const f1 = op_contract.Facts(RegdirS1Arg).init(.{
+                .xq = fakeFacts(&.{ 28, 2048 }, .int8, 1),
+                .w_q = fakeFacts(&.{ 4, 1024, tc.fmt.weightBytesPerRow(2048) }, .uint8, 2),
+                .w_m = fakeFacts(&.{ 4, 1024, tc.fmt.msLastDim(2048) }, .uint8, 3),
+                .xs = fakeFacts(&.{ 8, 28 }, .float32, 4),
+                .ws = fakeFacts(&.{ 4, 1024, 8 }, .float32, 5),
+                .tiles = fakeFacts(&.{ 8, 4 }, .uint32, 6),
+                .tile_meta = fakeFacts(&.{4}, .uint32, 7),
+                .rmap = fakeFacts(&.{224}, .uint32, 8),
+                .act_sw = fakeFacts(&.{ 224, 512 }, .bfloat16, 9),
+            });
+            _ = try op_contract.validate(tc.s1, .metal, &f1, 8);
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(tc.s1, .metal, &f1, 0));
+            try checkAlign(tc.s1, f1, 8, .w_q, fm.w_align_bytes);
+            try checkAlign(tc.s1, f1, 8, .w_m, fm.ms_align_bytes);
+            var bad_w1 = f1;
+            bad_w1.set(.w_q, fakeFacts(&.{ 4, 1024, tc.fmt.weightBytesPerRow(2048) - 16 }, .uint8, 2));
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(tc.s1, .metal, &bad_w1, 8));
+
+            const f2 = op_contract.Facts(RegdirS2Arg).init(.{
+                .act_q = fakeFacts(&.{ 224, 512 }, .int8, 1),
+                .w_dn_q = fakeFacts(&.{ 4, 2048, tc.fmt.weightBytesPerRow(512) }, .uint8, 2),
+                .w_dn_m = fakeFacts(&.{ 4, 2048, tc.fmt.msLastDim(512) }, .uint8, 3),
+                .act_s = fakeFacts(&.{ 2, 224 }, .float32, 4),
+                .ws_dn = fakeFacts(&.{ 4, 2048, 2 }, .float32, 5),
+                .tiles = fakeFacts(&.{ 8, 4 }, .uint32, 6),
+                .tile_meta = fakeFacts(&.{4}, .uint32, 7),
+                .sorted_pair = fakeFacts(&.{224}, .uint32, 8),
+                .scores = fakeFacts(&.{224}, .bfloat16, 9),
+                .y2_sorted = fakeFacts(&.{ 224, 2048 }, .bfloat16, 10),
+            });
+            _ = try op_contract.validate(tc.s2, .metal, &f2, 8);
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(tc.s2, .metal, &f2, 0));
+            try checkAlign(tc.s2, f2, 8, .w_dn_q, fm.w_align_bytes);
+            try checkAlign(tc.s2, f2, 8, .w_dn_m, fm.ms_align_bytes);
+            var bad_m2 = f2;
+            bad_m2.set(.w_dn_m, fakeFacts(&.{ 4, 2048, tc.fmt.msLastDim(512) - 4 }, .uint8, 3));
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(tc.s2, .metal, &bad_m2, 8));
+        }
     }
 }
 

@@ -230,6 +230,16 @@ pub const encodeHint4v2MoeRegdirectS2WithPso = legacy_moe.encodeHint4v2MoeRegdir
 pub const Hint4v2MoeRegdirectS2Spec = legacy_moe.Hint4v2MoeRegdirectS2Spec;
 pub const regdirectHint4v2Bundles = legacy_moe.regdirectHint4v2Bundles;
 pub const prewarmRegdirectHint4v2 = legacy_moe.prewarmRegdirectHint4v2;
+pub const RegdirectSwitches = legacy_moe.RegdirectSwitches;
+pub const regdirectBundles = legacy_moe.regdirectBundles;
+pub const allRegdirectBundles = legacy_moe.allRegdirectBundles;
+pub const prewarmRegdirect = legacy_moe.prewarmRegdirect;
+pub const HintV2MoeRegdirectS1Spec = legacy_moe.HintV2MoeRegdirectS1Spec;
+pub const HintV2MoeRegdirectS2Spec = legacy_moe.HintV2MoeRegdirectS2Spec;
+pub const encodeHintV2MoeRegdirectS1 = legacy_moe.encodeHintV2MoeRegdirectS1;
+pub const encodeHintV2MoeRegdirectS1WithPso = legacy_moe.encodeHintV2MoeRegdirectS1WithPso;
+pub const encodeHintV2MoeRegdirectS2 = legacy_moe.encodeHintV2MoeRegdirectS2;
+pub const encodeHintV2MoeRegdirectS2WithPso = legacy_moe.encodeHintV2MoeRegdirectS2WithPso;
 pub const MoeUnifiedPack = moe_unified.Pack;
 pub const MoeUnifiedS1Spec = moe_unified.MoeUnifiedS1Spec;
 pub const MoeUnifiedS1RouterSpec = moe_unified.MoeUnifiedS1RouterSpec;
@@ -362,6 +372,7 @@ test "nax_int8: HINTv2 s16d16 exact spec hex literals, safe math mode, format fa
         if (tc.fmt == .hint4v2_s16d16) {
             for (regdirectHint4v2Bundles()) |b| try checkBundle(b, tc.hook_tag, tc.param_spec, tc.kscale, tc.kshift);
         }
+        for (regdirectBundles(tc.fmt)) |b| try checkBundle(b, tc.hook_tag, tc.param_spec, tc.kscale, tc.kshift);
 
         var unified_count: usize = 0;
         for (moeUnifiedAllServedBundles()) |b| {
@@ -479,6 +490,13 @@ test "nax_int8: HINTv2 s16d16 exact spec hex literals, safe math mode, format fa
     try std.testing.expectEqual(HintPromptFormat.hint5v2_s16d16, moe_unified.packHintFormat(.hint5v2_s16d16).?);
     try std.testing.expectEqual(HintPromptFormat.hint6v2_s16d16, moe_unified.packHintFormat(.hint6v2_s16d16).?);
     try std.testing.expectEqual(HintPromptFormat.hint3v2_s16d16, moe_unified.packHintFormat(.hint3v2_s16d16).?);
+    try std.testing.expect(hintFormatFacts(.hint4l).served_expert_regdirect);
+    try std.testing.expect(hintFormatFacts(.hint4v2_s16d16).served_expert_regdirect);
+    try std.testing.expect(!hintFormatFacts(.hint5v2_s16d16).served_expert_regdirect);
+    try std.testing.expect(!hintFormatFacts(.hint6v2_s16d16).served_expert_regdirect);
+    try std.testing.expect(!hintFormatFacts(.hint3v2_s16d16).served_expert_regdirect);
+    try std.testing.expect(!hintFormatFacts(.hint2v2_g8m5).served_expert_regdirect);
+    try std.testing.expectEqual(@as(usize, 12), allRegdirectBundles().len);
 
     // Single-owner picker agrees with EVERY encoder's domain and variant selector at EVERY border
     // (HINT2v2, HINT3v2, HINT5v2, and HINT6v2 currently share HINT4v2's borders as starting values, not measured yet).
