@@ -23,11 +23,12 @@ Qwen4-35B-A3B on these Macs.
 
 ## Using it
 
-1. In the folder of your engine, run these three commands. If you have a `quickpack.yaml`, leave out the first one.
+1. In the folder of your engine, run these commands. If you have a `quickpack.yaml`, leave out the first one.
 
    ```sh
    qpk init my-engine
    qpk add --no-install --kind lib 'github:davidtai/turbonax@^4.0.0'
+   qpk lock
    qpk install
    ```
 
