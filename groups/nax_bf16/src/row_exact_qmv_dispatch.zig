@@ -36,9 +36,6 @@ pub const MAX_ROWS: u32 = 16;
 pub const SINGLE_MAX_ROWS: u32 = MAX_ROWS;
 /// Max rows accepted by 4-matrix Group4 row-exact Q8-G64 (`encodeGroup4Q8G64`).
 pub const GROUP4_MAX_ROWS: u32 = MAX_ROWS;
-/// Max rows with `(k_dim, n0..n3)` function-constant specialization in Group4 Q8-G64
-/// (`M = 1` only; `M = 2..16` Group4 pipelines stay runtime-param).
-pub const GROUP4_FC_MAX_ROWS: u32 = 1;
 
 pub const SingleSpec = struct {
     x_in: qs.Tensor,
@@ -1187,11 +1184,10 @@ test "row_exact_qmv: single-owner M=1 Q8-G64 RPS selector pins served vs unserve
     try std.testing.expectEqual(@as(u32, 2), q8Group4M1Rps(4096, 8192, 4096, 32, 32));
 }
 
-test "row_exact_qmv: exported MAX_ROWS / SINGLE_MAX_ROWS / GROUP4_MAX_ROWS / GROUP4_FC_MAX_ROWS match op_contract" {
+test "row_exact_qmv: exported MAX_ROWS / SINGLE_MAX_ROWS / GROUP4_MAX_ROWS match op_contract" {
     try std.testing.expectEqual(@as(u32, 16), MAX_ROWS);
     try std.testing.expectEqual(MAX_ROWS, SINGLE_MAX_ROWS);
     try std.testing.expectEqual(MAX_ROWS, GROUP4_MAX_ROWS);
-    try std.testing.expectEqual(@as(u32, 1), GROUP4_FC_MAX_ROWS);
 
     const K: i32 = 256;
     const N: i32 = 16;

@@ -28,7 +28,6 @@ pub const row_exact_qmv = @import("row_exact_qmv_dispatch.zig");
 pub const ROW_EXACT_QMV_MAX_ROWS = row_exact_qmv.MAX_ROWS;
 pub const ROW_EXACT_QMV_SINGLE_MAX_ROWS = row_exact_qmv.SINGLE_MAX_ROWS;
 pub const ROW_EXACT_QMV_GROUP4_MAX_ROWS = row_exact_qmv.GROUP4_MAX_ROWS;
-pub const ROW_EXACT_QMV_GROUP4_FC_MAX_ROWS = row_exact_qmv.GROUP4_FC_MAX_ROWS;
 pub const prewarmQ8G64Fc = row_exact_qmv.prewarmQ8G64Fc;
 pub const encodeQ8G64Fc = row_exact_qmv.encodeQ8G64Fc;
 pub const prewarmGroup4Q8G64M1Fc = row_exact_qmv.prewarmGroup4Q8G64M1Fc;

@@ -3251,7 +3251,7 @@ fn encodeOq4eForm1Verify(
 ) DispatchError!DispatchResult {
     if (spec.shared_format != null) return error.InvalidDType;
     if (spec.ms_sgu != null or spec.ms_sdn != null) return error.InvalidShape;
-    if (spec.r_logits != null and spec.m_rows > FUSED_ROUTER_MAX_M_OQ4E) return error.InvalidShape;
+    if (spec.r_logits != null) return error.InvalidShape;
     if (spec.m_rows < VERIFY_MIN_M or spec.m_rows > VERIFY_DISPATCH_MAX_M) return error.InvalidShape;
     if (spec.e_dim == 0 or spec.e_dim > MAX_EXPERTS) return error.InvalidShape;
     if (spec.k_dim < 512 or (spec.k_dim % 512) != 0) return error.InvalidShape;
