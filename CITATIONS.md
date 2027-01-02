@@ -1,6 +1,6 @@
 # Citations
 
-Generated automatically by `quickpack` (`qpk`) for **turbonax@4.0.0**.
+Generated automatically by `quickpack` (`qpk`) for **turbonax@4.1.0**.
 
 ## Summary
 
@@ -9,18 +9,18 @@ Generated automatically by `quickpack` (`qpk`) for **turbonax@4.0.0**.
 | `fsopen` | `0.1.2` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
 | `mlx_stock_metal` | `0.1.0` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
 | `op_contract` | `0.1.1` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
-| `qs_nonfinite` | `0.1.1` | `libs` | direct | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
-| `qsenv` | `0.1.2` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
+| `qs_nonfinite` | `0.1.2` | `libs` | direct | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
+| `qsenv` | `0.1.3` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
 | `qsgate` | `0.1.0` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
 | `qslifecycle` | `0.1.0` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
-| `qsyaml` | `0.1.1` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
-| `quickdevice` | `0.1.5` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
-| `quickformats` | `0.1.2` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
+| `qsyaml` | `0.1.2` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
+| `quickdevice` | `0.1.7` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
+| `quickformats` | `0.1.3` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
 | `quickgroup-catalog` | `0.1.0` | `libs` | direct | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
-| `quickgroup-common` | `0.1.0` | `libs` | direct | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
+| `quickgroup-common` | `0.1.1` | `libs` | direct | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
 | `quickgroup-elem` | `0.1.0` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
 | `quickgroup-formats` | `0.1.0` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
-| `quickgroup-fusion` | `0.1.0` | `libs` | direct | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
+| `quickgroup-fusion` | `0.1.1` | `libs` | direct | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
 | `quickgroup-gather` | `0.1.0` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
 | `quickgroup-llm` | `0.1.0` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
 | `quickgroup-nax` | `0.1.0` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
@@ -28,15 +28,15 @@ Generated automatically by `quickpack` (`qpk`) for **turbonax@4.0.0**.
 | `quickgroup-nax-int8` | `0.1.0` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
 | `quickgroup-ops` | `0.1.0` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
 | `quickgroup-ops-host` | `0.1.0` | `libs` | direct | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
-| `quickgroup-rdna-attn` | `0.1.0` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
-| `quickgroup-rdna-drafter` | `0.1.0` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
-| `quickgroup-rdna-matmul` | `0.1.0` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
-| `quickgroup-rdna-moe` | `0.1.0` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
-| `quickgroup-rdna-recurrent` | `0.1.0` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
-| `quickgroup-rdna-sampling` | `0.1.0` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
+| `quickgroup-rdna-attn` | `0.1.1` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
+| `quickgroup-rdna-drafter` | `0.1.1` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
+| `quickgroup-rdna-matmul` | `0.1.1` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
+| `quickgroup-rdna-moe` | `0.1.1` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
+| `quickgroup-rdna-recurrent` | `0.1.1` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
+| `quickgroup-rdna-sampling` | `0.1.1` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
 | `quickmlx` | `0.1.1` | `libs` | direct | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
 | `quickplan` | `0.1.0` | `libs` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
-| `quicksilver-core` | `0.1.1` | `libs` | direct | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
+| `quicksilver-core` | `0.1.2` | `libs` | direct | `git+https://github.com/quicksilver-ai/quicksilver.git` | `fallback` |
 
 ---
 
@@ -103,40 +103,40 @@ Generated automatically by `quickpack` (`qpk`) for **turbonax@4.0.0**.
 ## qs_nonfinite
 
 - Kind: `libs` (direct)
-- Version: `0.1.1`
+- Version: `0.1.2`
 - Source: `git+https://github.com/quicksilver-ai/quicksilver.git`
 - Subdir: `packages/qs_nonfinite`
-- Commit: `7be7c1afbf6871b6f4745b1185d895bde2d50bbc`
-- Content SHA-256: `sha256-tree-v2:9d300a29094bbff1c9299a22001458dafcdc44b2bc7dd67cb6dd9284d0d701a4`
+- Commit: `e9a26e7e3cc1d200e80b234080f7e6fbf500e390`
+- Content SHA-256: `sha256-tree-v2:82793f23e8a8753c1789cec97c07a938a044f2834695db3c29372a9f861cf31f`
 
 ### Reference (auto-generated)
 
 ```bibtex
 @software{qs_nonfinite,
   title = {qs_nonfinite},
-  version = {0.1.1},
+  version = {0.1.2},
   url = {git+https://github.com/quicksilver-ai/quicksilver.git},
-  note = {Kind: libs; Commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc; SHA-256: 9d300a29094bbff1}
+  note = {Kind: libs; Commit: e9a26e7e3cc1d200e80b234080f7e6fbf500e390; SHA-256: 82793f23e8a8753c}
 }
 ```
 
 ## qsenv
 
 - Kind: `libs` (transitive)
-- Version: `0.1.2`
+- Version: `0.1.3`
 - Source: `git+https://github.com/quicksilver-ai/quicksilver.git`
 - Subdir: `packages/qsenv`
-- Commit: `7be7c1afbf6871b6f4745b1185d895bde2d50bbc`
-- Content SHA-256: `sha256-tree-v2:fa97adcc6c2f4ba4ad503baba8836f648d925fe9c4801b685dba7afdfcfdca99`
+- Commit: `e9a26e7e3cc1d200e80b234080f7e6fbf500e390`
+- Content SHA-256: `sha256-tree-v2:7a7d2c7e33d1d8705d3819609b7316939536bea864304bd5dd93de0c8271ae91`
 
 ### Reference (auto-generated)
 
 ```bibtex
 @software{qsenv,
   title = {qsenv},
-  version = {0.1.2},
+  version = {0.1.3},
   url = {git+https://github.com/quicksilver-ai/quicksilver.git},
-  note = {Kind: libs; Commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc; SHA-256: fa97adcc6c2f4ba4}
+  note = {Kind: libs; Commit: e9a26e7e3cc1d200e80b234080f7e6fbf500e390; SHA-256: 7a7d2c7e33d1d870}
 }
 ```
 
@@ -183,60 +183,60 @@ Generated automatically by `quickpack` (`qpk`) for **turbonax@4.0.0**.
 ## qsyaml
 
 - Kind: `libs` (transitive)
-- Version: `0.1.1`
+- Version: `0.1.2`
 - Source: `git+https://github.com/quicksilver-ai/quicksilver.git`
 - Subdir: `packages/qsyaml`
-- Commit: `7be7c1afbf6871b6f4745b1185d895bde2d50bbc`
-- Content SHA-256: `sha256-tree-v2:bf6428051531905e58329aecf553770c817dafc5ef42ace1737aab503cd0998a`
+- Commit: `e9a26e7e3cc1d200e80b234080f7e6fbf500e390`
+- Content SHA-256: `sha256-tree-v2:f38ca0f8a299b4aa20cd282362d5d7a86c7e09fcd74f483d63db2da16746a76d`
 
 ### Reference (auto-generated)
 
 ```bibtex
 @software{qsyaml,
   title = {qsyaml},
-  version = {0.1.1},
+  version = {0.1.2},
   url = {git+https://github.com/quicksilver-ai/quicksilver.git},
-  note = {Kind: libs; Commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc; SHA-256: bf6428051531905e}
+  note = {Kind: libs; Commit: e9a26e7e3cc1d200e80b234080f7e6fbf500e390; SHA-256: f38ca0f8a299b4aa}
 }
 ```
 
 ## quickdevice
 
 - Kind: `libs` (transitive)
-- Version: `0.1.5`
+- Version: `0.1.7`
 - Source: `git+https://github.com/quicksilver-ai/quicksilver.git`
 - Subdir: `packages/quickdevice`
-- Commit: `7be7c1afbf6871b6f4745b1185d895bde2d50bbc`
-- Content SHA-256: `sha256-tree-v2:fea153261348a3ddba808710697b1eb62758c70aec232a90dcc569a0c89c816a`
+- Commit: `e9a26e7e3cc1d200e80b234080f7e6fbf500e390`
+- Content SHA-256: `sha256-tree-v2:f278884b2e2b364432554218504477d7ce410cfa2616bc98d7ed78684c03f717`
 
 ### Reference (auto-generated)
 
 ```bibtex
 @software{quickdevice,
   title = {quickdevice},
-  version = {0.1.5},
+  version = {0.1.7},
   url = {git+https://github.com/quicksilver-ai/quicksilver.git},
-  note = {Kind: libs; Commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc; SHA-256: fea153261348a3dd}
+  note = {Kind: libs; Commit: e9a26e7e3cc1d200e80b234080f7e6fbf500e390; SHA-256: f278884b2e2b3644}
 }
 ```
 
 ## quickformats
 
 - Kind: `libs` (transitive)
-- Version: `0.1.2`
+- Version: `0.1.3`
 - Source: `git+https://github.com/quicksilver-ai/quicksilver.git`
 - Subdir: `packages/quickformats`
-- Commit: `da912d6b696e4730a148e35ec9e32a9508ae0d60`
-- Content SHA-256: `sha256-tree-v2:6d4e1b9889d939f3ba05c74aecb3ed0a53d691e8b24de654f72da70e6c60d53e`
+- Commit: `e9a26e7e3cc1d200e80b234080f7e6fbf500e390`
+- Content SHA-256: `sha256-tree-v2:3082b5ea95ba980e1462026ee9683ee94373c11f78056b84d9c2c1a9a2768c76`
 
 ### Reference (auto-generated)
 
 ```bibtex
 @software{quickformats,
   title = {quickformats},
-  version = {0.1.2},
+  version = {0.1.3},
   url = {git+https://github.com/quicksilver-ai/quicksilver.git},
-  note = {Kind: libs; Commit: da912d6b696e4730a148e35ec9e32a9508ae0d60; SHA-256: 6d4e1b9889d939f3}
+  note = {Kind: libs; Commit: e9a26e7e3cc1d200e80b234080f7e6fbf500e390; SHA-256: 3082b5ea95ba980e}
 }
 ```
 
@@ -263,20 +263,20 @@ Generated automatically by `quickpack` (`qpk`) for **turbonax@4.0.0**.
 ## quickgroup-common
 
 - Kind: `libs` (direct)
-- Version: `0.1.0`
+- Version: `0.1.1`
 - Source: `git+https://github.com/quicksilver-ai/quicksilver.git`
 - Subdir: `packages/quickgroup-common`
-- Commit: `7be7c1afbf6871b6f4745b1185d895bde2d50bbc`
-- Content SHA-256: `sha256-tree-v2:ff6709e42a595704ceda9b88b76f915d9c6671c6dd46287faaf7ad94c677133c`
+- Commit: `e9a26e7e3cc1d200e80b234080f7e6fbf500e390`
+- Content SHA-256: `sha256-tree-v2:7cc620686936c4029dd7ff2ca1156127ba79f8a334248bcecbf04be9527ce144`
 
 ### Reference (auto-generated)
 
 ```bibtex
 @software{quickgroup-common,
   title = {quickgroup-common},
-  version = {0.1.0},
+  version = {0.1.1},
   url = {git+https://github.com/quicksilver-ai/quicksilver.git},
-  note = {Kind: libs; Commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc; SHA-256: ff6709e42a595704}
+  note = {Kind: libs; Commit: e9a26e7e3cc1d200e80b234080f7e6fbf500e390; SHA-256: 7cc620686936c402}
 }
 ```
 
@@ -323,20 +323,20 @@ Generated automatically by `quickpack` (`qpk`) for **turbonax@4.0.0**.
 ## quickgroup-fusion
 
 - Kind: `libs` (direct)
-- Version: `0.1.0`
+- Version: `0.1.1`
 - Source: `git+https://github.com/quicksilver-ai/quicksilver.git`
 - Subdir: `packages/quickgroup-fusion`
-- Commit: `7be7c1afbf6871b6f4745b1185d895bde2d50bbc`
-- Content SHA-256: `sha256-tree-v2:b9ec94040d9e9914ecd96e8983d01103e35c3abe6a5a77103ae497dd73f64ffb`
+- Commit: `e9a26e7e3cc1d200e80b234080f7e6fbf500e390`
+- Content SHA-256: `sha256-tree-v2:8a8ee17c5b1fa35019bfdaf5b234d3adce8ca104e3faaa35326fcc92b814f0cc`
 
 ### Reference (auto-generated)
 
 ```bibtex
 @software{quickgroup-fusion,
   title = {quickgroup-fusion},
-  version = {0.1.0},
+  version = {0.1.1},
   url = {git+https://github.com/quicksilver-ai/quicksilver.git},
-  note = {Kind: libs; Commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc; SHA-256: b9ec94040d9e9914}
+  note = {Kind: libs; Commit: e9a26e7e3cc1d200e80b234080f7e6fbf500e390; SHA-256: 8a8ee17c5b1fa350}
 }
 ```
 
@@ -483,120 +483,120 @@ Generated automatically by `quickpack` (`qpk`) for **turbonax@4.0.0**.
 ## quickgroup-rdna-attn
 
 - Kind: `libs` (transitive)
-- Version: `0.1.0`
+- Version: `0.1.1`
 - Source: `git+https://github.com/quicksilver-ai/quicksilver.git`
 - Subdir: `packages/quickgroup-rdna-attn`
-- Commit: `7be7c1afbf6871b6f4745b1185d895bde2d50bbc`
-- Content SHA-256: `sha256-tree-v2:1057d980192c0e27e4b3bbbca4e1eae0f4f40e5dd70436c9830c9c03927c58e3`
+- Commit: `e9a26e7e3cc1d200e80b234080f7e6fbf500e390`
+- Content SHA-256: `sha256-tree-v2:d8ece8131eb61881a49050d5c68692b8443e9c442f769b34800a738c7596b77b`
 
 ### Reference (auto-generated)
 
 ```bibtex
 @software{quickgroup-rdna-attn,
   title = {quickgroup-rdna-attn},
-  version = {0.1.0},
+  version = {0.1.1},
   url = {git+https://github.com/quicksilver-ai/quicksilver.git},
-  note = {Kind: libs; Commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc; SHA-256: 1057d980192c0e27}
+  note = {Kind: libs; Commit: e9a26e7e3cc1d200e80b234080f7e6fbf500e390; SHA-256: d8ece8131eb61881}
 }
 ```
 
 ## quickgroup-rdna-drafter
 
 - Kind: `libs` (transitive)
-- Version: `0.1.0`
+- Version: `0.1.1`
 - Source: `git+https://github.com/quicksilver-ai/quicksilver.git`
 - Subdir: `packages/quickgroup-rdna-drafter`
-- Commit: `7be7c1afbf6871b6f4745b1185d895bde2d50bbc`
-- Content SHA-256: `sha256-tree-v2:7ad6696918267a2086db3d089de44f69bb9bf55a816e19789a33f90a5f5ac178`
+- Commit: `e9a26e7e3cc1d200e80b234080f7e6fbf500e390`
+- Content SHA-256: `sha256-tree-v2:de58105c85e96d7ce5027b9b512ad3614fbd0c10ce446df760dd9c35b441ded5`
 
 ### Reference (auto-generated)
 
 ```bibtex
 @software{quickgroup-rdna-drafter,
   title = {quickgroup-rdna-drafter},
-  version = {0.1.0},
+  version = {0.1.1},
   url = {git+https://github.com/quicksilver-ai/quicksilver.git},
-  note = {Kind: libs; Commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc; SHA-256: 7ad6696918267a20}
+  note = {Kind: libs; Commit: e9a26e7e3cc1d200e80b234080f7e6fbf500e390; SHA-256: de58105c85e96d7c}
 }
 ```
 
 ## quickgroup-rdna-matmul
 
 - Kind: `libs` (transitive)
-- Version: `0.1.0`
+- Version: `0.1.1`
 - Source: `git+https://github.com/quicksilver-ai/quicksilver.git`
 - Subdir: `packages/quickgroup-rdna-matmul`
-- Commit: `7be7c1afbf6871b6f4745b1185d895bde2d50bbc`
-- Content SHA-256: `sha256-tree-v2:baeb1421c92d4d5c20d7da12733aa97cf73db5080b06e51963e89f7f24840fd2`
+- Commit: `e9a26e7e3cc1d200e80b234080f7e6fbf500e390`
+- Content SHA-256: `sha256-tree-v2:35d98b06c02098d52d787d38f0ad0ef6005af838b9de7b698f8c9e0cf2c2dc4f`
 
 ### Reference (auto-generated)
 
 ```bibtex
 @software{quickgroup-rdna-matmul,
   title = {quickgroup-rdna-matmul},
-  version = {0.1.0},
+  version = {0.1.1},
   url = {git+https://github.com/quicksilver-ai/quicksilver.git},
-  note = {Kind: libs; Commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc; SHA-256: baeb1421c92d4d5c}
+  note = {Kind: libs; Commit: e9a26e7e3cc1d200e80b234080f7e6fbf500e390; SHA-256: 35d98b06c02098d5}
 }
 ```
 
 ## quickgroup-rdna-moe
 
 - Kind: `libs` (transitive)
-- Version: `0.1.0`
+- Version: `0.1.1`
 - Source: `git+https://github.com/quicksilver-ai/quicksilver.git`
 - Subdir: `packages/quickgroup-rdna-moe`
-- Commit: `7be7c1afbf6871b6f4745b1185d895bde2d50bbc`
-- Content SHA-256: `sha256-tree-v2:46cd15c783eac169d87516506cabfd70a52c6bd406385d7278c7604ef015f5ff`
+- Commit: `e9a26e7e3cc1d200e80b234080f7e6fbf500e390`
+- Content SHA-256: `sha256-tree-v2:b02febef62ded6936d766ad8033395628b4568cf4018157bf50ea8a8b80f7bba`
 
 ### Reference (auto-generated)
 
 ```bibtex
 @software{quickgroup-rdna-moe,
   title = {quickgroup-rdna-moe},
-  version = {0.1.0},
+  version = {0.1.1},
   url = {git+https://github.com/quicksilver-ai/quicksilver.git},
-  note = {Kind: libs; Commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc; SHA-256: 46cd15c783eac169}
+  note = {Kind: libs; Commit: e9a26e7e3cc1d200e80b234080f7e6fbf500e390; SHA-256: b02febef62ded693}
 }
 ```
 
 ## quickgroup-rdna-recurrent
 
 - Kind: `libs` (transitive)
-- Version: `0.1.0`
+- Version: `0.1.1`
 - Source: `git+https://github.com/quicksilver-ai/quicksilver.git`
 - Subdir: `packages/quickgroup-rdna-recurrent`
-- Commit: `7be7c1afbf6871b6f4745b1185d895bde2d50bbc`
-- Content SHA-256: `sha256-tree-v2:965d6ba692f08e5c0105f78195b7d526a37a18fbac5a45a775e4fef685bea97d`
+- Commit: `e9a26e7e3cc1d200e80b234080f7e6fbf500e390`
+- Content SHA-256: `sha256-tree-v2:e2ac7d1ae3cb3db691637b37bc849ea41ce9460b93579a223e00c2812307b3a7`
 
 ### Reference (auto-generated)
 
 ```bibtex
 @software{quickgroup-rdna-recurrent,
   title = {quickgroup-rdna-recurrent},
-  version = {0.1.0},
+  version = {0.1.1},
   url = {git+https://github.com/quicksilver-ai/quicksilver.git},
-  note = {Kind: libs; Commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc; SHA-256: 965d6ba692f08e5c}
+  note = {Kind: libs; Commit: e9a26e7e3cc1d200e80b234080f7e6fbf500e390; SHA-256: e2ac7d1ae3cb3db6}
 }
 ```
 
 ## quickgroup-rdna-sampling
 
 - Kind: `libs` (transitive)
-- Version: `0.1.0`
+- Version: `0.1.1`
 - Source: `git+https://github.com/quicksilver-ai/quicksilver.git`
 - Subdir: `packages/quickgroup-rdna-sampling`
-- Commit: `7be7c1afbf6871b6f4745b1185d895bde2d50bbc`
-- Content SHA-256: `sha256-tree-v2:e03f2e8c45dbfdb07892e365cf5d4178a674c262a49948d94657f0038c8c1899`
+- Commit: `e9a26e7e3cc1d200e80b234080f7e6fbf500e390`
+- Content SHA-256: `sha256-tree-v2:7f84dbdb129e22bf281170e3dc164a8c6b5d5cc01e9e307490f276445a4a862a`
 
 ### Reference (auto-generated)
 
 ```bibtex
 @software{quickgroup-rdna-sampling,
   title = {quickgroup-rdna-sampling},
-  version = {0.1.0},
+  version = {0.1.1},
   url = {git+https://github.com/quicksilver-ai/quicksilver.git},
-  note = {Kind: libs; Commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc; SHA-256: e03f2e8c45dbfdb0}
+  note = {Kind: libs; Commit: e9a26e7e3cc1d200e80b234080f7e6fbf500e390; SHA-256: 7f84dbdb129e22bf}
 }
 ```
 
@@ -643,19 +643,19 @@ Generated automatically by `quickpack` (`qpk`) for **turbonax@4.0.0**.
 ## quicksilver-core
 
 - Kind: `libs` (direct)
-- Version: `0.1.1`
+- Version: `0.1.2`
 - Source: `git+https://github.com/quicksilver-ai/quicksilver.git`
 - Subdir: `packages/quicksilver-core`
-- Commit: `da912d6b696e4730a148e35ec9e32a9508ae0d60`
-- Content SHA-256: `sha256-tree-v2:d4dc2e92b18c0c0117b656b0efc12b221f853b3b3518f0efc6dba5d499199800`
+- Commit: `e9a26e7e3cc1d200e80b234080f7e6fbf500e390`
+- Content SHA-256: `sha256-tree-v2:637e9762204dfa3a876dbaa7560b869bcbf43b0c1430839caf0c1f36d2a5df33`
 
 ### Reference (auto-generated)
 
 ```bibtex
 @software{quicksilver-core,
   title = {quicksilver-core},
-  version = {0.1.1},
+  version = {0.1.2},
   url = {git+https://github.com/quicksilver-ai/quicksilver.git},
-  note = {Kind: libs; Commit: da912d6b696e4730a148e35ec9e32a9508ae0d60; SHA-256: d4dc2e92b18c0c01}
+  note = {Kind: libs; Commit: e9a26e7e3cc1d200e80b234080f7e6fbf500e390; SHA-256: 637e9762204dfa3a}
 }
 ```

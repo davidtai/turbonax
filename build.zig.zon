@@ -1,6 +1,6 @@
 .{
     .name = .turbonax,
-    .version = "4.0.0",
+    .version = "4.1.0",
     // the high 32 bits are crc32("turbonax"), as `zig build` checks; the low 32 the package's random id
     .fingerprint = 0x554495ffc4557fd5,
     .minimum_zig_version = "0.17.1",

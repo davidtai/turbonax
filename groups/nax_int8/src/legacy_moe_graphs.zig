@@ -836,6 +836,183 @@ pub const graph_nax_int8_hint4v2_s16d16_moe_regdirect_s2_sorted_bf16: tree.Graph
     },
 };
 
+// ── 8. HINT5v2 / HINT6v2 / HINT3v2 / HINT2v2 `b256-plane` RegDirect S1 & S2 ─
+
+fn makeHintV2RegdirectS1Loader(
+    comptime node_name: []const u8,
+    comptime cpp_symbol: []const u8,
+) tree.KernelNode {
+    return tree.KernelNode.init(
+        node_name,
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES,
+            .type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{
+                bufRo("xq", VT_I8),
+                bufRo("w_q", VT_U8),
+                bufRo("w_m", VT_U8),
+                bufRo("xs", VT_F32),
+                bufRo("ws", VT_F32),
+                bufRo("tiles", VT_U32),
+                bufRo("tile_meta", VT_U32),
+                bufRo("rmap", VT_U32),
+            },
+            .needs_context = COL_CTX,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = 256,
+            .cpp_symbol = cpp_symbol,
+            .cpp_header = "nax_int8/hint4l_moe_regdirect_s1_core.qkh.hpp",
+        },
+        makeRef(node_name),
+        METAL_ONLY,
+        null,
+        null,
+    );
+}
+
+fn makeHintV2RegdirectS1Graph(
+    comptime graph_id: []const u8,
+    comptime loader: *const tree.KernelNode,
+) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                graph_id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES,
+                    .type_pairs = &.{.{ .in = VT_I8, .out = VT_BF16 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{
+                        .{ .name = "xs_rows", .spec = .scalar_u32, .required = true },
+                    },
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = 256,
+                    .cpp_symbol = "Hint4lMoeRegdirectS1Core",
+                    .cpp_header = "nax_int8/hint4l_moe_regdirect_s1_core.qkh.hpp",
+                },
+                ROOT_CONSTRAINTS,
+                0,
+                makeRef("hint4l_moe_regdirect_s1_core"),
+                METAL_ONLY,
+                .{ .in = loader, .store = &node_hint4l_regdirect_s1_store },
+                MAP_SLOTS,
+            ),
+        },
+    };
+}
+
+fn makeHintV2RegdirectS2Loader(
+    comptime node_name: []const u8,
+    comptime cpp_symbol: []const u8,
+) tree.KernelNode {
+    return tree.KernelNode.init(
+        node_name,
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES,
+            .type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{
+                bufRo("act_q", VT_I8),
+                bufRo("w_dn_q", VT_U8),
+                bufRo("w_dn_m", VT_U8),
+                bufRo("act_s", VT_F32),
+                bufRo("ws_dn", VT_F32),
+                bufRo("tiles", VT_U32),
+                bufRo("tile_meta", VT_U32),
+                bufRo("sorted_pair", VT_U32),
+                bufRo("scores", VT_BF16),
+            },
+            .needs_context = COL_CTX,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = 256,
+            .cpp_symbol = cpp_symbol,
+            .cpp_header = "nax_int8/hint4l_moe_regdirect_s2_core.qkh.hpp",
+        },
+        makeRef(node_name),
+        METAL_ONLY,
+        null,
+        null,
+    );
+}
+
+fn makeHintV2RegdirectS2Graph(
+    comptime graph_id: []const u8,
+    comptime loader: *const tree.KernelNode,
+) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                graph_id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES,
+                    .type_pairs = &.{.{ .in = VT_I8, .out = VT_BF16 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{
+                        .{ .name = "as_stride", .spec = .scalar_u32, .required = true },
+                    },
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = 256,
+                    .cpp_symbol = "Hint4lMoeRegdirectS2Core",
+                    .cpp_header = "nax_int8/hint4l_moe_regdirect_s2_core.qkh.hpp",
+                },
+                ROOT_CONSTRAINTS,
+                0,
+                makeRef("hint4l_moe_regdirect_s2_core"),
+                METAL_ONLY,
+                .{ .in = loader, .store = &node_hint4l_regdirect_s2_store },
+                MAP_SLOTS,
+            ),
+        },
+    };
+}
+
+pub const node_hint5v2_s16d16_regdirect_s1_loader = makeHintV2RegdirectS1Loader("hint5v2_s16d16_moe_regdirect_s1_loader", "Hint5v2S16D16MoeRegdirectS1Loader");
+pub const node_hint5v2_s16d16_regdirect_s2_loader = makeHintV2RegdirectS2Loader("hint5v2_s16d16_moe_regdirect_s2_loader", "Hint5v2S16D16MoeRegdirectS2Loader");
+pub const graph_nax_int8_hint5v2_s16d16_moe_regdirect_s1_swiglu_bf16 = makeHintV2RegdirectS1Graph("nax_int8_hint5v2_s16d16_moe_regdirect_s1_swiglu_bf16", &node_hint5v2_s16d16_regdirect_s1_loader);
+pub const graph_nax_int8_hint5v2_s16d16_moe_regdirect_s2_sorted_bf16 = makeHintV2RegdirectS2Graph("nax_int8_hint5v2_s16d16_moe_regdirect_s2_sorted_bf16", &node_hint5v2_s16d16_regdirect_s2_loader);
+
+pub const node_hint6v2_s16d16_regdirect_s1_loader = makeHintV2RegdirectS1Loader("hint6v2_s16d16_moe_regdirect_s1_loader", "Hint6v2S16D16MoeRegdirectS1Loader");
+pub const node_hint6v2_s16d16_regdirect_s2_loader = makeHintV2RegdirectS2Loader("hint6v2_s16d16_moe_regdirect_s2_loader", "Hint6v2S16D16MoeRegdirectS2Loader");
+pub const graph_nax_int8_hint6v2_s16d16_moe_regdirect_s1_swiglu_bf16 = makeHintV2RegdirectS1Graph("nax_int8_hint6v2_s16d16_moe_regdirect_s1_swiglu_bf16", &node_hint6v2_s16d16_regdirect_s1_loader);
+pub const graph_nax_int8_hint6v2_s16d16_moe_regdirect_s2_sorted_bf16 = makeHintV2RegdirectS2Graph("nax_int8_hint6v2_s16d16_moe_regdirect_s2_sorted_bf16", &node_hint6v2_s16d16_regdirect_s2_loader);
+
+pub const node_hint3v2_s16d16_regdirect_s1_loader = makeHintV2RegdirectS1Loader("hint3v2_s16d16_moe_regdirect_s1_loader", "Hint3v2S16D16MoeRegdirectS1Loader");
+pub const node_hint3v2_s16d16_regdirect_s2_loader = makeHintV2RegdirectS2Loader("hint3v2_s16d16_moe_regdirect_s2_loader", "Hint3v2S16D16MoeRegdirectS2Loader");
+pub const graph_nax_int8_hint3v2_s16d16_moe_regdirect_s1_swiglu_bf16 = makeHintV2RegdirectS1Graph("nax_int8_hint3v2_s16d16_moe_regdirect_s1_swiglu_bf16", &node_hint3v2_s16d16_regdirect_s1_loader);
+pub const graph_nax_int8_hint3v2_s16d16_moe_regdirect_s2_sorted_bf16 = makeHintV2RegdirectS2Graph("nax_int8_hint3v2_s16d16_moe_regdirect_s2_sorted_bf16", &node_hint3v2_s16d16_regdirect_s2_loader);
+
+pub const node_hint2v2_g8m5_regdirect_s1_loader = makeHintV2RegdirectS1Loader("hint2v2_g8m5_moe_regdirect_s1_loader", "Hint2v2G8M5MoeRegdirectS1Loader");
+pub const node_hint2v2_g8m5_regdirect_s2_loader = makeHintV2RegdirectS2Loader("hint2v2_g8m5_moe_regdirect_s2_loader", "Hint2v2G8M5MoeRegdirectS2Loader");
+pub const graph_nax_int8_hint2v2_g8m5_moe_regdirect_s1_swiglu_bf16 = makeHintV2RegdirectS1Graph("nax_int8_hint2v2_g8m5_moe_regdirect_s1_swiglu_bf16", &node_hint2v2_g8m5_regdirect_s1_loader);
+pub const graph_nax_int8_hint2v2_g8m5_moe_regdirect_s2_sorted_bf16 = makeHintV2RegdirectS2Graph("nax_int8_hint2v2_g8m5_moe_regdirect_s2_sorted_bf16", &node_hint2v2_g8m5_regdirect_s2_loader);
+
 pub const GraphEntry = struct {
     graph: tree.Graph,
     served_base_name: ?[]const u8 = null,
@@ -851,6 +1028,14 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_nax_int8_hint4l_moe_regdirect_s2_sorted_bf16, .served_base_name = "hint4l_moe_regdirect_s2_sorted" },
     .{ .graph = graph_nax_int8_hint4v2_s16d16_moe_regdirect_s1_swiglu_bf16, .served_base_name = null, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_nax_int8_hint4v2_s16d16_moe_regdirect_s2_sorted_bf16, .served_base_name = null, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_hint5v2_s16d16_moe_regdirect_s1_swiglu_bf16, .served_base_name = null, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_hint5v2_s16d16_moe_regdirect_s2_sorted_bf16, .served_base_name = null, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_hint6v2_s16d16_moe_regdirect_s1_swiglu_bf16, .served_base_name = null, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_hint6v2_s16d16_moe_regdirect_s2_sorted_bf16, .served_base_name = null, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_hint3v2_s16d16_moe_regdirect_s1_swiglu_bf16, .served_base_name = null, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_hint3v2_s16d16_moe_regdirect_s2_sorted_bf16, .served_base_name = null, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_hint2v2_g8m5_moe_regdirect_s1_swiglu_bf16, .served_base_name = null, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_hint2v2_g8m5_moe_regdirect_s2_sorted_bf16, .served_base_name = null, .unserved_math_mode = "mlx_safe" },
 };
 
 pub const MoeAddSharedGateParams = params.HostParamsType(graph_nax_int8_moe_add_shared_gate_bf16.single);
@@ -861,6 +1046,14 @@ pub const Hint4lMoeRegdirectS1Params = params.HostParamsType(graph_nax_int8_hint
 pub const Hint4lMoeRegdirectS2Params = params.HostParamsType(graph_nax_int8_hint4l_moe_regdirect_s2_sorted_bf16.single);
 pub const Hint4v2MoeRegdirectS1Params = params.HostParamsType(graph_nax_int8_hint4v2_s16d16_moe_regdirect_s1_swiglu_bf16.single);
 pub const Hint4v2MoeRegdirectS2Params = params.HostParamsType(graph_nax_int8_hint4v2_s16d16_moe_regdirect_s2_sorted_bf16.single);
+pub const Hint5v2MoeRegdirectS1Params = params.HostParamsType(graph_nax_int8_hint5v2_s16d16_moe_regdirect_s1_swiglu_bf16.single);
+pub const Hint5v2MoeRegdirectS2Params = params.HostParamsType(graph_nax_int8_hint5v2_s16d16_moe_regdirect_s2_sorted_bf16.single);
+pub const Hint6v2MoeRegdirectS1Params = params.HostParamsType(graph_nax_int8_hint6v2_s16d16_moe_regdirect_s1_swiglu_bf16.single);
+pub const Hint6v2MoeRegdirectS2Params = params.HostParamsType(graph_nax_int8_hint6v2_s16d16_moe_regdirect_s2_sorted_bf16.single);
+pub const Hint3v2MoeRegdirectS1Params = params.HostParamsType(graph_nax_int8_hint3v2_s16d16_moe_regdirect_s1_swiglu_bf16.single);
+pub const Hint3v2MoeRegdirectS2Params = params.HostParamsType(graph_nax_int8_hint3v2_s16d16_moe_regdirect_s2_sorted_bf16.single);
+pub const Hint2v2MoeRegdirectS1Params = params.HostParamsType(graph_nax_int8_hint2v2_g8m5_moe_regdirect_s1_swiglu_bf16.single);
+pub const Hint2v2MoeRegdirectS2Params = params.HostParamsType(graph_nax_int8_hint2v2_g8m5_moe_regdirect_s2_sorted_bf16.single);
 
 comptime {
     @setEvalBranchQuota(200_000);
@@ -873,6 +1066,14 @@ comptime {
         .{ .g = graph_nax_int8_hint4l_moe_regdirect_s2_sorted_bf16, .sz = @sizeOf(Hint4lMoeRegdirectS2Params) },
         .{ .g = graph_nax_int8_hint4v2_s16d16_moe_regdirect_s1_swiglu_bf16, .sz = @sizeOf(Hint4v2MoeRegdirectS1Params) },
         .{ .g = graph_nax_int8_hint4v2_s16d16_moe_regdirect_s2_sorted_bf16, .sz = @sizeOf(Hint4v2MoeRegdirectS2Params) },
+        .{ .g = graph_nax_int8_hint5v2_s16d16_moe_regdirect_s1_swiglu_bf16, .sz = @sizeOf(Hint5v2MoeRegdirectS1Params) },
+        .{ .g = graph_nax_int8_hint5v2_s16d16_moe_regdirect_s2_sorted_bf16, .sz = @sizeOf(Hint5v2MoeRegdirectS2Params) },
+        .{ .g = graph_nax_int8_hint6v2_s16d16_moe_regdirect_s1_swiglu_bf16, .sz = @sizeOf(Hint6v2MoeRegdirectS1Params) },
+        .{ .g = graph_nax_int8_hint6v2_s16d16_moe_regdirect_s2_sorted_bf16, .sz = @sizeOf(Hint6v2MoeRegdirectS2Params) },
+        .{ .g = graph_nax_int8_hint3v2_s16d16_moe_regdirect_s1_swiglu_bf16, .sz = @sizeOf(Hint3v2MoeRegdirectS1Params) },
+        .{ .g = graph_nax_int8_hint3v2_s16d16_moe_regdirect_s2_sorted_bf16, .sz = @sizeOf(Hint3v2MoeRegdirectS2Params) },
+        .{ .g = graph_nax_int8_hint2v2_g8m5_moe_regdirect_s1_swiglu_bf16, .sz = @sizeOf(Hint2v2MoeRegdirectS1Params) },
+        .{ .g = graph_nax_int8_hint2v2_g8m5_moe_regdirect_s2_sorted_bf16, .sz = @sizeOf(Hint2v2MoeRegdirectS2Params) },
     };
     for (checks) |ck| {
         const abi = params.deriveRootAbiLayout(ck.g.single, .metal);

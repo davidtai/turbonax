@@ -34,7 +34,7 @@ The loader and store have per-element `apply` fallbacks (`ctx.qs__op_kv[row_idx 
 | `k_out` | bfloat16 | `[2, b_len, 128]` | Row-contiguous, must not alias inputs or `v_out`. |
 | `v_out` | bfloat16 | `[2, b_len, 128]` | Row-contiguous, must not alias inputs or `k_out`. |
 
-`Params` is `KvNormRopeParams` with `eps_bits` and `log_theta_bits` (u32 bitcasts of `f32`, 8 bytes). The dispatcher computes `log_theta = @floatCast(@log(f64(rope_theta)))` and checks `eps` finite and `>= 0`, `rope_theta` finite and `> 0`, and `b_len > 0`.
+`Params` is `KvNormRopeParams` with `eps_bits` and `log2_theta_bits` (u32 bitcasts of `f32`, 8 bytes). The dispatcher computes `log2_theta = std.math.log2(rope_theta)` and checks `eps` finite and `>= 0`, `rope_theta` finite and `> 0`, and `b_len > 0`.
 
 ## Parts that can be swapped
 
@@ -58,14 +58,14 @@ Slot contracts are in `makeSimpleMapGraph` in `groups/dflash2/src/graphs.zig`: r
 
 - Math mode: `mlx_safe` for the served row.
 - V heads (`gh >= HKV`): `dst[i] = in_row[i]` for `i = lane, lane + 32, ... < 128`, a plain copy.
-- K heads: `ss = simd_sum` of `float(in_row[i])^2` over `i < 128`; `inv = rsqrt(ss / 128.0f + eps)`.
-- For `i = lane` (`0..63` in steps of 32): `a = float(in_row[i]) * inv * float(k_norm[i])`, `bv = float(in_row[i + 64]) * inv * float(k_norm[i + 64])`, `freq = exp(-log_theta * (2.0f * float(i) / 128.0f))`, `ang = float(pos) * freq`, `ca = cos(ang)`, `sa = sin(ang)`; writes `dst[i] = bfloat(a * ca - bv * sa)` and `dst[i + 64] = bfloat(bv * ca + a * sa)`.
-- `pos = pos_arr[0] + t`. The math functions are the plain Metal `exp`, `cos`, `sin`, `rsqrt`.
-- The file header states exact 0-ULP equivalence with `msv_q4dflash2_kv_norm_rope`.
+- K heads (exact 0-ULP match to MLX 0.33.0 `rms_single_row<bfloat, 4>` + `rope_impl<bfloat>`, qwen4 #388): `ss = simd_sum` of `float(in_row[4 * lane + k])^2` over `k = 0..3`; `inv = precise::rsqrt(ss / 128.0f + eps)`.
+- For `i = lane` (`0..63` in steps of 32): `a = float(k_norm[i] * bfloat(float(in_row[i]) * inv))`, `bv = float(k_norm[i + 64] * bfloat(float(in_row[i + 64]) * inv))`, `freq = exp2(-(float(i) / 64.0f) * log2_theta)`, `ang = float(pos) * freq`, `ca = fast::cos(ang)`, `sa = fast::sin(ang)`; writes `dst[i] = bfloat(a * ca - bv * sa)` and `dst[i + 64] = bfloat(a * sa + bv * ca)`.
+- `pos = pos_arr[0] + t` (or `meta.w` for the pooled ring store).
 
 ## Tests
 
-- `gpu-pr15-dflash2-verify-parity: 0-ULP + oracles + 21 sentinel GPU mutants across all 4 families` and `gpu-pr15-dflash2-verify-abba: 0-ULP + 1-process M5 Ultra speed gate across 477 served (row, shape) entries` in `tests/gpu_pr15_dflash2_verify_gate.zig`.
+- `gpu-df2-rope-reference-parity` in `tests/gpu_df2_rope_reference.zig`: 0-ULP parity against MLX 0.33.0 `rmsbfloat16` + `rope_bfloat16` across contiguous, ring, pooled ring, solo QKV, and ragged QKV bundles plus hard values and per-step GPU mutants.
+- `gpu-pr15-dflash2-verify-parity` in `tests/gpu_pr15_dflash2_verify_gate.zig`.
 - No host unit test found in `groups/dflash2/src/dispatch.zig` for `validateKvNormRope` (the test there covers `validateDynConv` and the other validators).
 - `gpu-dflash2-kgdag-parity: ...` and `gpu-dflash2-kgdag-abba: ...` in the same file.
 

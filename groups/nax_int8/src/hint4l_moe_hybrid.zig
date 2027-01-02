@@ -122,6 +122,9 @@ pub const HintFormatFacts = struct {
     /// True once 2D trunk decode/verify (`NaxInt8GemvCore`, Q2 LM-head, Unified `SharedDecoder`,
     /// row-major `[N, K/16]` `m_scales`) kernels are served for this width.
     served_trunk_decode: bool,
+    /// True once batched-decode RegDirect S1/S2 (`24..128` rows) is cleared by server cell for this width.
+    /// Off by default for HINT5v2/HINT6v2/HINT3v2/HINT2v2 until server cells pass.
+    served_expert_regdirect: bool,
 };
 
 /// Single-owner HINT prompt expert weight format shared across Hybrid (`M = 17..511`),
@@ -159,6 +162,7 @@ pub const HintPromptFormat = enum(u8) {
                 .served_expert_decode = true,
                 .served_expert_prompt = true,
                 .served_trunk_decode = false,
+                .served_expert_regdirect = true,
             },
             .hint4v2_s16d16 => .{
                 .bits = 4,
@@ -177,6 +181,7 @@ pub const HintPromptFormat = enum(u8) {
                 .served_expert_decode = true,
                 .served_expert_prompt = true,
                 .served_trunk_decode = true,
+                .served_expert_regdirect = true,
             },
             .hint5v2_s16d16 => .{
                 .bits = 5,
@@ -196,6 +201,7 @@ pub const HintPromptFormat = enum(u8) {
                 // Starting prompt borders copy HINT4v2 (not measured yet); short crossover gate locks per-width borders.
                 .served_expert_prompt = true,
                 .served_trunk_decode = true,
+                .served_expert_regdirect = false,
             },
             .hint6v2_s16d16 => .{
                 .bits = 6,
@@ -215,6 +221,7 @@ pub const HintPromptFormat = enum(u8) {
                 // Starting prompt borders copy HINT4v2 (not measured yet); short crossover gate locks per-width borders.
                 .served_expert_prompt = true,
                 .served_trunk_decode = true,
+                .served_expert_regdirect = false,
             },
             .hint3v2_s16d16 => .{
                 .bits = 3,
@@ -234,6 +241,7 @@ pub const HintPromptFormat = enum(u8) {
                 // Starting prompt borders copy HINT4v2 (not measured yet); short crossover gate locks per-width borders.
                 .served_expert_prompt = true,
                 .served_trunk_decode = false,
+                .served_expert_regdirect = false,
             },
             .hint2v2_g8m5 => .{
                 .bits = 2,
@@ -253,6 +261,7 @@ pub const HintPromptFormat = enum(u8) {
                 // Starting prompt borders copy HINT4v2 (borders not measured yet); short crossover gate locks per-width borders.
                 .served_expert_prompt = true,
                 .served_trunk_decode = false,
+                .served_expert_regdirect = false,
             },
         };
     }
