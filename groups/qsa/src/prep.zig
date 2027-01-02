@@ -301,6 +301,191 @@ pub fn encodePrepIdxQFc(
     return encodePrepIdxQImpl(true, dev, cache, enc, spec);
 }
 
+// ── 1b. `QsaPrepIdxQCore` Angle-Table Variant (`qsa_prep_idx_q_angles_bf16`) ─
+
+pub const PrepIdxQAnglesSpec = struct {
+    /// `[1, n_q, C]` BF16 (`C >= 512`, `qk_s2 == 1`, `qk_s1 >= C`).
+    qk: qs.Tensor,
+    /// `[128]` BF16, row-contiguous.
+    q_norm: qs.Tensor,
+    /// `[n_q, 64]` or `[1, n_q, 64]` F32 `[cos(32), sin(32)]` RoPE angles, 4-byte aligned.
+    angles: qs.Tensor,
+    /// `[1, 4, n_q, 128]` BF16, row-contiguous, non-aliasing.
+    out: qs.Tensor,
+    eps: f32 = 1e-6,
+};
+
+pub const PrepIdxQAnglesArg = enum(u8) { qk, q_norm, angles, out };
+pub const PrepIdxQAnglesDims = struct {
+    n_q: u32,
+    qk_s1: u32,
+    qk_s2: u32,
+};
+
+fn validatePrepIdxQAnglesDims(
+    facts: *const op_contract.Facts(PrepIdxQAnglesArg),
+    _: void,
+) op_contract.Error!op_contract.Need(PrepIdxQAnglesArg, PrepIdxQAnglesDims) {
+    const qkf = facts.get(.qk) orelse return error.InvalidShape;
+    const qnf = facts.get(.q_norm) orelse return error.InvalidShape;
+    const af = facts.get(.angles) orelse return error.InvalidShape;
+    const of = facts.get(.out) orelse return error.InvalidShape;
+
+    if (qkf.shape[0] != 1) return error.InvalidShape;
+    const n_q = try op_contract.checkedPosDimU32(qkf.shape[1]);
+    const c_dim = try op_contract.checkedPosDimU32(qkf.shape[2]);
+    if (c_dim < IDX_HEADS * IDX_DIM) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(qnf.shape[0]) != IDX_DIM) return error.InvalidShape;
+
+    if (af.ndim == 2) {
+        if (try op_contract.checkedPosDimU32(af.shape[0]) != n_q or
+            try op_contract.checkedPosDimU32(af.shape[1]) != 64) return error.InvalidShape;
+    } else if (af.ndim == 3) {
+        if (af.shape[0] != 1 or
+            try op_contract.checkedPosDimU32(af.shape[1]) != n_q or
+            try op_contract.checkedPosDimU32(af.shape[2]) != 64) return error.InvalidShape;
+    } else {
+        return error.InvalidShape;
+    }
+    if (!op_contract.isByteOffsetAligned(af, 4)) return error.InvalidShape;
+
+    if (of.shape[0] != 1 or
+        try op_contract.checkedPosDimU32(of.shape[1]) != IDX_HEADS or
+        try op_contract.checkedPosDimU32(of.shape[2]) != n_q or
+        try op_contract.checkedPosDimU32(of.shape[3]) != IDX_DIM)
+    {
+        return error.InvalidShape;
+    }
+
+    const qk_s1 = try checkedStrideU32(qkf.strides[1]);
+    const qk_s2 = try checkedStrideU32(qkf.strides[2]);
+    if (qk_s2 != 1 or qk_s1 < c_dim) return error.InvalidShape;
+
+    return .{
+        .dims = .{ .n_q = n_q, .qk_s1 = qk_s1, .qk_s2 = qk_s2 },
+        .elems = .init(.{
+            .qk = try op_contract.checkedMulU64(n_q, c_dim),
+            .q_norm = IDX_DIM,
+            .angles = try op_contract.checkedMulU64(n_q, 64),
+            .out = try op_contract.checkedMulU64(try op_contract.checkedMulU64(IDX_HEADS, n_q), IDX_DIM),
+        }),
+    };
+}
+
+pub const PREP_IDX_Q_ANGLES_CONTRACT: op_contract.OpContract(PrepIdxQAnglesArg, Route, void, PrepIdxQAnglesDims) = .{
+    .args = .init(.{
+        .qk = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+        .q_norm = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .angles = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.range(2, 3), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .out = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+    }),
+    .kernels = .init(.{ .metal = &.{fusion_gen.qsa_prep_idx_q_angles_bf16_metal_fn} }),
+    .dims = validatePrepIdxQAnglesDims,
+};
+
+pub const PREP_IDX_Q_ANGLES_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.qsa_prep_idx_q_angles_bf16_metal_fn,
+    .msl_source = fusion_gen.qsa_prep_idx_q_angles_bf16_metal_msl,
+    .math_mode = fusion_gen.qsa_prep_idx_q_angles_bf16_metal_math_mode,
+};
+
+pub fn buildPrepIdxQAnglesFnConstants(qk_s1: u32, qk_s2: u32) qs.Error!qs.FnConstants {
+    const root = graphs.graph_qsa_prep_idx_q_angles_bf16.single;
+    comptime {
+        if (fusion.params.fnConstSlot(root, "qk_s1") != 0 or
+            fusion.params.fnConstSlot(root, "qk_s2") != 1)
+        {
+            @compileError("QsaPrepIdxQAngles fn_const_params slot mismatch");
+        }
+    }
+    var fc: qs.FnConstants = .{};
+    try fusion.params.putFnConst(root, "qk_s1", &fc, qk_s1);
+    try fusion.params.putFnConst(root, "qk_s2", &fc, qk_s2);
+    return fc;
+}
+
+pub fn prewarmPrepIdxQAnglesFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    qk_s1: u32,
+    qk_s2: u32,
+) DispatchError!qs.Pipeline {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    if (qk_s1 < IDX_HEADS * IDX_DIM or qk_s2 != 1) return error.InvalidShape;
+    const fc = try buildPrepIdxQAnglesFnConstants(qk_s1, qk_s2);
+    const pso = try cache.getOrCompileBundleFc(dev, PREP_IDX_Q_ANGLES_BUNDLE, &fc);
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < 128) return error.OccupancyFloorFailed;
+    return pso;
+}
+
+fn encodePrepIdxQAnglesImpl(
+    comptime require_fc: bool,
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: PrepIdxQAnglesSpec,
+) DispatchError!DispatchResult {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    if (!std.math.isFinite(spec.eps) or spec.eps < 0.0) return error.InvalidShape;
+    const facts: op_contract.Facts(PrepIdxQAnglesArg) = .init(.{
+        .qk = spec.qk.facts(),
+        .q_norm = spec.q_norm.facts(),
+        .angles = spec.angles.facts(),
+        .out = spec.out.facts(),
+    });
+    const v = try op_contract.validate(&PREP_IDX_Q_ANGLES_CONTRACT, .metal, &facts, {});
+
+    const root = graphs.graph_qsa_prep_idx_q_angles_bf16.single;
+    const p: graphs.PrepIdxQAnglesParams = .{
+        .n_q = v.dims.n_q,
+        .eps = spec.eps,
+        .qk_s1 = v.dims.qk_s1,
+        .qk_s2 = v.dims.qk_s2,
+    };
+    const grid = [3]u32{ v.dims.n_q, 1, 1 };
+    const tg = [3]u32{ 128, 1, 1 };
+
+    const pso = if (comptime require_fc) fc_blk: {
+        const fc = try buildPrepIdxQAnglesFnConstants(v.dims.qk_s1, v.dims.qk_s2);
+        break :fc_blk try fusion.params.requireAndBindSpecialized(root, dev, cache, enc, v.ticket(), PREP_IDX_Q_ANGLES_BUNDLE, &fc, &p);
+    } else rt_blk: {
+        const pso_rt = try cache.getOrCompileBundle(dev, PREP_IDX_Q_ANGLES_BUNDLE);
+        try enc.bindPipeline(v.ticket(), pso_rt);
+        try enc.setValue(graphs.PrepIdxQAnglesParams, &p, comptime paramsSlot(root));
+        break :rt_blk pso_rt;
+    };
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < 128) return error.OccupancyFloorFailed;
+    try enc.setTensorReadOnly(spec.qk, comptime bufSlot(root, "qk"));
+    try enc.setTensorReadOnly(spec.q_norm, comptime bufSlot(root, "q_norm"));
+    try enc.setTensorReadOnly(spec.angles, comptime bufSlot(root, "angles"));
+    try enc.setTensor(spec.out, comptime bufSlot(root, "out"));
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+    return .{
+        .graph_name = graphNameFromBundle(PREP_IDX_Q_ANGLES_BUNDLE),
+        .grid = grid,
+        .tg = tg,
+        .metrics = .{ .max_total_threads_per_threadgroup = pso.max_tg_threads, .thread_execution_width = pso.simd_width, .static_tg_memory_bytes = 0 },
+    };
+}
+
+pub fn encodePrepIdxQAngles(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: PrepIdxQAnglesSpec,
+) DispatchError!DispatchResult {
+    return encodePrepIdxQAnglesImpl(false, dev, cache, enc, spec);
+}
+
+pub fn encodePrepIdxQAnglesFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: PrepIdxQAnglesSpec,
+) DispatchError!DispatchResult {
+    return encodePrepIdxQAnglesImpl(true, dev, cache, enc, spec);
+}
+
 // ── 2. `QsaKvStatsPartCore` (L254) & `QsaKvStatsMergeCore` (L253) ────────────
 
 pub const KvStatsPartSpec = struct {
@@ -874,4 +1059,41 @@ test "qsa/prep: comptime ABI slots and fail-closed contracts" {
         .part = makeFakeFacts(&.{ 2, 2, 2, 256 }, .float32, 3), // planKvStatsSplits(65) == 1
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&KVSTATS_PART_CONTRACT, .metal, &f_part_bad_sp, {}));
+
+    // PrepIdxQAngles ABI slots & contract positive/negative checks.
+    const r_idx_ang = graphs.graph_qsa_prep_idx_q_angles_bf16.single;
+    try std.testing.expectEqual(@as(u32, 0), comptime bufSlot(r_idx_ang, "qk"));
+    try std.testing.expectEqual(@as(u32, 1), comptime bufSlot(r_idx_ang, "q_norm"));
+    try std.testing.expectEqual(@as(u32, 2), comptime bufSlot(r_idx_ang, "angles"));
+    try std.testing.expectEqual(@as(u32, 3), comptime bufSlot(r_idx_ang, "out"));
+    try std.testing.expectEqual(@as(u32, 4), comptime paramsSlot(r_idx_ang));
+
+    const f_idx_ang: op_contract.Facts(PrepIdxQAnglesArg) = .init(.{
+        .qk = makeFakeFacts(&.{ 1, 64, 640 }, .bfloat16, 1),
+        .q_norm = makeFakeFacts(&.{128}, .bfloat16, 2),
+        .angles = makeFakeFacts(&.{ 64, 64 }, .float32, 3),
+        .out = makeFakeFacts(&.{ 1, 4, 64, 128 }, .bfloat16, 4),
+    });
+    const via = try op_contract.validate(&PREP_IDX_Q_ANGLES_CONTRACT, .metal, &f_idx_ang, {});
+    try std.testing.expectEqual(@as(u32, 64), via.dims.n_q);
+    try std.testing.expectEqual(@as(u32, 640), via.dims.qk_s1);
+
+    var f_idx_ang_3d = f_idx_ang;
+    f_idx_ang_3d.set(.angles, makeFakeFacts(&.{ 1, 64, 64 }, .float32, 3));
+    _ = try op_contract.validate(&PREP_IDX_Q_ANGLES_CONTRACT, .metal, &f_idx_ang_3d, {});
+
+    var bad_ang_rows = f_idx_ang;
+    bad_ang_rows.set(.angles, makeFakeFacts(&.{ 63, 64 }, .float32, 3));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&PREP_IDX_Q_ANGLES_CONTRACT, .metal, &bad_ang_rows, {}));
+    var bad_ang_align = f_idx_ang;
+    var af = bad_ang_align.get(.angles).?;
+    af.byte_offset = 2;
+    bad_ang_align.set(.angles, af);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&PREP_IDX_Q_ANGLES_CONTRACT, .metal, &bad_ang_align, {}));
+    var bad_ang_dt = f_idx_ang;
+    bad_ang_dt.set(.angles, makeFakeFacts(&.{ 64, 64 }, .bfloat16, 3));
+    try std.testing.expectError(error.InvalidDType, op_contract.validate(&PREP_IDX_Q_ANGLES_CONTRACT, .metal, &bad_ang_dt, {}));
+    var alias_out = f_idx_ang;
+    alias_out.set(.out, makeFakeFacts(&.{ 1, 4, 64, 128 }, .bfloat16, 1));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&PREP_IDX_Q_ANGLES_CONTRACT, .metal, &alias_out, {}));
 }

@@ -2746,6 +2746,30 @@ pub fn build(b: *std.Build) void {
     run_qsa_unified_parity.has_side_effects = true;
     gpu_qsa_unified_parity_step.dependOn(&run_qsa_unified_parity.step);
 
+    // QSA prompt angle-table (mRoPE 11/11/10) 0-ULP parity & rt_jit == 0 gate (qwen4 #504 PR C)
+    const qsa_angles_parity_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_qsa_angles_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_catalog", .module = catalog_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+        },
+    });
+    const qsa_angles_parity_test = addStrictTest(b, .{
+        .name = "turbonax-qsa-angles-parity",
+        .root_module = qsa_angles_parity_mod,
+        .filters = &.{"gpu-qsa-angles-parity:"},
+    });
+    const gpu_qsa_angles_compile_step = b.step("gpu-qsa-angles-compile", "Compile QSA prompt angle-table (mRoPE 11/11/10) parity gate without touching GPU");
+    gpu_qsa_angles_compile_step.dependOn(&b.addInstallArtifact(qsa_angles_parity_test, .{}).step);
+
+    const gpu_qsa_angles_parity_step = b.step("gpu-qsa-angles-parity", "Run QSA prompt angle-table (mRoPE 11/11/10) 0-ULP text/image parity & rt_jit == 0 gate");
+    const run_qsa_angles_parity = b.addRunArtifact(qsa_angles_parity_test);
+    run_qsa_angles_parity.has_side_effects = true;
+    gpu_qsa_angles_parity_step.dependOn(&run_qsa_angles_parity.step);
+
     // Served HINT verify kernels (GDN step, QSA merge gate, attention prep) against the frozen v1 texts
     const hint_verify_v1_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_hint_verify_v1_gate.zig"),

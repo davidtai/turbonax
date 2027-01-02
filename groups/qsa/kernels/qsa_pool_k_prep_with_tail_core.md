@@ -5,9 +5,10 @@ Single-dispatch fused key-pooling, RMSNorm, partial RoPE, and in-place rolling-t
 ## Overview
 
 - **Core**: `QsaPoolKPrepWithTailCore`
-- **Hooks**: `QsaPoolKPrepWithTailLoader` (`device_k_commit = false`), `QsaPoolKPrepWithTailDynLoader` (`device_k_commit = true`), `QsaPoolKPrepWithTailRequestsLoader` (`device_k_commit = true`, `request_table = true`), `QsaPoolKPrepWithTailStore`
+- **Hooks**: `QsaPoolKPrepWithTailLoader` (`device_k_commit = false`), `QsaPoolKPrepWithTailAnglesLoader` (`uses_angle_table = true`, reads per-block `[>= max(n_blocks, 1), 64]` F32 `angles` for `rope_dims in {0, 64}`), `QsaPoolKPrepWithTailDynLoader` (`device_k_commit = true`), `QsaPoolKPrepWithTailRequestsLoader` (`device_k_commit = true`, `request_table = true`), `QsaPoolKPrepWithTailStore`
 - **Graphs** (`groups/qsa/src/unified_graphs.zig`):
   - `qsa_pool_k_prep_with_tail_bf16`
+  - `qsa_pool_k_prep_with_tail_angles_bf16` (per-block precomputed `[cos(32), sin(32)]` angle table for 3D mRoPE; `encodePoolKPrepWithTailAngles`)
   - `qsa_pool_k_prep_with_tail_dyn_bf16` (device-driven `k_commit = n_path[0]`; `n_path[0] <= 0` returns immediately with zero writes; clamps written pool blocks against `pool_cap - nb_cached`)
   - `qsa_pool_k_prep_with_tail_requests_bf16` (many requests, see [below](#many-requests))
 - **Dispatch**: `encodePoolKPrepWithTail` (`POOL_K_PREP_WITH_TAIL_CONTRACT`) and `encodePoolKPrepWithTailDyn` (`POOL_K_PREP_WITH_TAIL_DYN_CONTRACT`) in `groups/qsa/src/qsa_unified.zig`, `encodeCommitRequests` (`COMMIT_REQUESTS_CONTRACT`) in `groups/qsa/src/many_requests.zig`

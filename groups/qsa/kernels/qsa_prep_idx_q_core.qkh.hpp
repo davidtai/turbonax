@@ -119,6 +119,61 @@ struct QsaRmsNormRope64Hook {
             v1 = r1;
         }
     }
+
+    template <typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void transform4_params(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p,
+        uint r,
+        uint lane,
+        thread float& v0,
+        thread float& v1,
+        thread float& v2,
+        thread float& v3
+    ) {
+        transform4(
+            b, r, lane, p.qs__op_rope_dims, p.qs__op_rope_theta, p.qs__op_eps,
+            p.qs__op_use_offset, p.qs__op_offset, p.qs__op_pos_s0, v0, v1, v2, v3);
+    }
+#endif
+};
+
+/// `.in.epilogue` hook performing exact per-head RMSNorm (`QNORM_T = bfloat16`, bf16 round)
+/// and partial RoPE(64) from a precomputed `[n_q, 64]` f32 `[cos(32), sin(32)]` angle table.
+struct QsaRmsNormRope64AnglesHook {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) {
+        return v * qs_bf16_to_f32(ctx.qs__op_q_norm[(size_t)ctx.col_idx & 127u]);
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void transform4_params(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p,
+        uint r,
+        uint lane,
+        thread float& v0,
+        thread float& v1,
+        thread float& v2,
+        thread float& v3
+    ) {
+        const device bfloat* qnorm = reinterpret_cast<const device bfloat*>(b.qs__op_q_norm);
+        const float ss = metal::simd_sum(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
+        const float inv_rms = metal::precise::rsqrt(ss * (1.0f / 128.0f) + p.qs__op_eps);
+        v0 = float(bfloat((v0 * inv_rms) * float(qnorm[lane])));
+        v1 = float(bfloat((v1 * inv_rms) * float(qnorm[lane + 32u])));
+        v2 = float(bfloat((v2 * inv_rms) * float(qnorm[lane + 64u])));
+        v3 = float(bfloat((v3 * inv_rms) * float(qnorm[lane + 96u])));
+
+        const device float* arow = b.qs__op_angles + (size_t)r * 64ul;
+        const float cs = arow[lane];
+        const float sn = arow[32u + lane];
+        const float r0 = v0 * cs - v1 * sn;
+        const float r1 = v0 * sn + v1 * cs;
+        v0 = r0;
+        v1 = r1;
+    }
 #endif
 };
 
@@ -194,9 +249,7 @@ struct QsaPrepIdxQCore {
 
         float v0, v1, v2, v3;
         Loader::load4(b, r, h, lane, p.qs__op_qk_s1, p.qs__op_qk_s2, v0, v1, v2, v3);
-        NormRope::transform4(
-            b, r, lane, p.qs__op_rope_dims, p.qs__op_rope_theta, p.qs__op_eps,
-            p.qs__op_use_offset, p.qs__op_offset, p.qs__op_pos_s0, v0, v1, v2, v3);
+        NormRope::transform4_params(b, p, r, lane, v0, v1, v2, v3);
         Store::store4(b, r, h, n_q, lane, v0, v1, v2, v3);
 #else
         (void)b;

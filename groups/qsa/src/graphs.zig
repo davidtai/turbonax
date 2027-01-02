@@ -332,6 +332,95 @@ pub const graph_qsa_prep_idx_q_bf16: tree.Graph = .{
     },
 };
 
+pub const node_qsa_rms_norm_rope64_angles_hook: tree.KernelNode = tree.KernelNode.init(
+    "qsa_rms_norm_rope64_angles_hook",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufRo("q_norm", VT_BF16),
+            bufRo("angles", VT_F32),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = IDX_DIM,
+        .cpp_symbol = "QsaRmsNormRope64AnglesHook",
+        .cpp_header = "qsa/qsa_prep_idx_q_core.qkh.hpp",
+    },
+    makeRef("qsa_rms_norm_rope64_angles_hook"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_qsa_idx_q_slice_angles_loader: tree.KernelNode = tree.KernelNode.init(
+    "qsa_idx_q_slice_angles_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{bufRo("qk", VT_BF16)},
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = IDX_DIM,
+        .cpp_symbol = "QsaIdxQSliceLoader",
+        .cpp_header = "qsa/qsa_prep_idx_q_core.qkh.hpp",
+    },
+    makeRef("qsa_idx_q_slice_angles_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    &node_qsa_rms_norm_rope64_angles_hook,
+);
+
+pub const graph_qsa_prep_idx_q_angles_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qsa_prep_idx_q_angles_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_QSA,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "n_q", .spec = .scalar_u32, .required = true },
+                    .{ .name = "eps", .spec = .scalar_f32, .required = true },
+                    .{ .name = "qk_s1", .spec = .scalar_u32, .required = true },
+                    .{ .name = "qk_s2", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = IDX_DIM,
+                .cpp_symbol = "QsaPrepIdxQCore",
+                .cpp_header = "qsa/qsa_prep_idx_q_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            0,
+            makeRef("qsa_prep_idx_q_angles_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_qsa_idx_q_slice_angles_loader, .store = &node_qsa_idx_q_transpose_store },
+            MAP_SLOTS_QSA,
+        ).withFnConstParams(&.{ "qk_s1", "qk_s2" }),
+    },
+};
+
 // ── 2. QsaKvStatsPartCore (L254), QsaKvStatsMergeCore (L253), QsaKvPrep256Core (L257, L761) ──
 
 pub const node_qsa_kv_strided_bf16_loader: tree.KernelNode = tree.KernelNode.init(
@@ -2018,6 +2107,128 @@ pub const graph_qsa_attn_prefill_qkv_prep_kv_bf16 = makeAttnPrefillQkvPrepGraph(
     &node_qsa_attn_qkv_prep_kv_bf16_store,
 );
 
+pub const node_qsa_attn_rms_norm_rope64_angles_hook: tree.KernelNode = tree.KernelNode.init(
+    "qsa_attn_rms_norm_rope64_angles_hook",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufRo("q_norm", VT_BF16),
+            bufRo("k_norm", VT_BF16),
+            bufRo("angles", VT_F32),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "AttnRmsNormRope64AnglesHook",
+        .cpp_header = "qsa/qsa_attn_prefill_qkv_prep_core.qkh.hpp",
+    },
+    makeRef("qsa_attn_rms_norm_rope64_angles_hook"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_qsa_attn_qkv_strided_angles_loader: tree.KernelNode = tree.KernelNode.init(
+    "qsa_attn_qkv_strided_angles_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufRo("q_proj", VT_BF16),
+            bufRo("k_proj", VT_BF16),
+            bufRo("v_proj", VT_BF16),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "AttnQkvStridedLoader",
+        .cpp_header = "qsa/qsa_attn_prefill_qkv_prep_core.qkh.hpp",
+    },
+    makeRef("qsa_attn_qkv_strided_angles_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    &node_qsa_attn_rms_norm_rope64_angles_hook,
+);
+
+fn makeAttnPrefillQkvPrepAnglesGraph(
+    comptime id: []const u8,
+    comptime ref_tag: []const u8,
+    comptime store: *const tree.KernelNode,
+) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_QSA,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{
+                        .{ .name = "seq_len", .spec = .scalar_u32, .required = true },
+                        .{ .name = "eps", .spec = .scalar_f32, .required = true },
+                        .{ .name = "hq", .spec = .scalar_u32, .required = true },
+                        .{ .name = "hk", .spec = .scalar_u32, .required = true },
+                        .{ .name = "q_s1", .spec = .scalar_u32, .required = true },
+                        .{ .name = "q_s2", .spec = .scalar_u32, .required = true },
+                        .{ .name = "k_s1", .spec = .scalar_u32, .required = true },
+                        .{ .name = "k_s2", .spec = .scalar_u32, .required = true },
+                        .{ .name = "k_col_off", .spec = .scalar_u32, .required = true },
+                        .{ .name = "v_s1", .spec = .scalar_u32, .required = true },
+                        .{ .name = "v_s2", .spec = .scalar_u32, .required = true },
+                        .{ .name = "v_col_off", .spec = .scalar_u32, .required = true },
+                        .{ .name = "kv_cap", .spec = .scalar_u32, .required = true },
+                        .{ .name = "kv_write_off", .spec = .scalar_u32, .required = true },
+                    },
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = HEAD_DIM,
+                    .cpp_symbol = "QsaAttnPrefillQkvPrepQuantCore",
+                    .cpp_header = "qsa/qsa_attn_prefill_qkv_prep_core.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                512,
+                makeRef(ref_tag),
+                METAL_ONLY_BACKEND,
+                .{ .in = &node_qsa_attn_qkv_strided_angles_loader, .store = store },
+                MAP_SLOTS_QSA,
+            ),
+        },
+    };
+}
+
+pub const graph_qsa_attn_prefill_qkv_prep_quant_angles_bf16 = makeAttnPrefillQkvPrepAnglesGraph(
+    "qsa_attn_prefill_qkv_prep_quant_angles_bf16",
+    "qsa_attn_prefill_qkv_prep_quant_angles_core",
+    &node_qsa_attn_qkv_prep_store,
+);
+
+pub const graph_qsa_attn_prefill_qkv_prep_kv_angles_bf16 = makeAttnPrefillQkvPrepAnglesGraph(
+    "qsa_attn_prefill_qkv_prep_kv_angles_bf16",
+    "qsa_attn_prefill_qkv_prep_kv_angles_core",
+    &node_qsa_attn_qkv_prep_kv_bf16_store,
+);
+
 // ── 11. QsaQkNormRope256Core (L123 S=1, L243 S=8, L242 S=32) ────────────────
 
 pub const node_qsa_qk_norm_rope_256_loader: tree.KernelNode = tree.KernelNode.init(
@@ -2595,6 +2806,7 @@ pub const graph_qsa_tree_dec_solo_multiq_w8_bf16 = makeTreeSoloGraph("qsa_tree_d
 
 const SERVED_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qsa_prep_idx_q_bf16 },
+    .{ .graph = graph_qsa_prep_idx_q_angles_bf16, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_qsa_kvstats_part_bf16 },
     .{ .graph = graph_qsa_kvstats_merge_f32 },
     .{ .graph = graph_qsa_kvprep_256_blk_bf16 },
@@ -2617,6 +2829,8 @@ const SERVED_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qsa_attn_gate_mul_quant_prefill_bf16 },
     .{ .graph = graph_qsa_attn_prefill_qkv_prep_quant_bf16 },
     .{ .graph = graph_qsa_attn_prefill_qkv_prep_kv_bf16, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_attn_prefill_qkv_prep_quant_angles_bf16, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_attn_prefill_qkv_prep_kv_angles_bf16, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_qsa_qk_norm_rope_256_bf16 },
     .{ .graph = graph_qsa_score_decode_bf16, .served_base_name = "tnx_qsa_score_decode" },
     .{ .graph = graph_qsa_score_decode_extra_bf16, .served_base_name = "tnx_qsa_score_decode_extra" },
@@ -2674,6 +2888,7 @@ pub const GRAPHS = SERVED_GRAPHS ++ OQ4E_ATTN_GRAPHS ++ LEGACY_QSA_GRAPHS ++ UNI
 // ── Single-source ABI-derived host Params types ─────────────────────────────
 
 pub const PrepIdxQParams = params.HostParamsType(graph_qsa_prep_idx_q_bf16.single);
+pub const PrepIdxQAnglesParams = params.HostParamsType(graph_qsa_prep_idx_q_angles_bf16.single);
 pub const KvStatsPartParams = params.HostParamsType(graph_qsa_kvstats_part_bf16.single);
 pub const KvStatsMergeParams = params.HostParamsType(graph_qsa_kvstats_merge_f32.single);
 pub const KvPrep256Params = params.HostParamsType(graph_qsa_kvprep_256_blk_bf16.single);
@@ -2689,6 +2904,8 @@ pub const DecodeMergeParams = params.HostParamsType(graph_qsa_decode_merge_ns65_
 pub const AttnGateMulQuantPrefillParams = params.HostParamsType(graph_qsa_attn_gate_mul_quant_prefill_bf16.single);
 pub const AttnPrefillQkvPrepQuantParams = params.HostParamsType(graph_qsa_attn_prefill_qkv_prep_quant_bf16.single);
 pub const AttnPrefillQkvPrepKvBf16Params = params.HostParamsType(graph_qsa_attn_prefill_qkv_prep_kv_bf16.single);
+pub const AttnPrefillQkvPrepQuantAnglesParams = params.HostParamsType(graph_qsa_attn_prefill_qkv_prep_quant_angles_bf16.single);
+pub const AttnPrefillQkvPrepKvBf16AnglesParams = params.HostParamsType(graph_qsa_attn_prefill_qkv_prep_kv_angles_bf16.single);
 pub const QkNormRope256Params = params.HostParamsType(graph_qsa_qk_norm_rope_256_bf16.single);
 pub const ScoreDecodeParams = params.HostParamsType(graph_qsa_score_decode_bf16.single);
 pub const ScoreDecodeExtraParams = params.HostParamsType(graph_qsa_score_decode_extra_bf16.single);
@@ -2703,6 +2920,7 @@ pub const TreeDecSoloMultiqParams = params.HostParamsType(graph_qsa_tree_dec_sol
 comptime {
     const checks = [_]struct { g: tree.Graph, sz: usize }{
         .{ .g = graph_qsa_prep_idx_q_bf16, .sz = @sizeOf(PrepIdxQParams) },
+        .{ .g = graph_qsa_prep_idx_q_angles_bf16, .sz = @sizeOf(PrepIdxQAnglesParams) },
         .{ .g = graph_qsa_kvstats_part_bf16, .sz = @sizeOf(KvStatsPartParams) },
         .{ .g = graph_qsa_kvstats_merge_f32, .sz = @sizeOf(KvStatsMergeParams) },
         .{ .g = graph_qsa_kvprep_256_blk_bf16, .sz = @sizeOf(KvPrep256Params) },
@@ -2725,6 +2943,8 @@ comptime {
         .{ .g = graph_qsa_attn_gate_mul_quant_prefill_bf16, .sz = @sizeOf(AttnGateMulQuantPrefillParams) },
         .{ .g = graph_qsa_attn_prefill_qkv_prep_quant_bf16, .sz = @sizeOf(AttnPrefillQkvPrepQuantParams) },
         .{ .g = graph_qsa_attn_prefill_qkv_prep_kv_bf16, .sz = @sizeOf(AttnPrefillQkvPrepKvBf16Params) },
+        .{ .g = graph_qsa_attn_prefill_qkv_prep_quant_angles_bf16, .sz = @sizeOf(AttnPrefillQkvPrepQuantAnglesParams) },
+        .{ .g = graph_qsa_attn_prefill_qkv_prep_kv_angles_bf16, .sz = @sizeOf(AttnPrefillQkvPrepKvBf16AnglesParams) },
         .{ .g = graph_qsa_qk_norm_rope_256_bf16, .sz = @sizeOf(QkNormRope256Params) },
         .{ .g = graph_qsa_score_decode_bf16, .sz = @sizeOf(ScoreDecodeParams) },
         .{ .g = graph_qsa_score_decode_extra_bf16, .sz = @sizeOf(ScoreDecodeExtraParams) },

@@ -138,6 +138,76 @@ struct AttnRmsNormRope64Hook {
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    struct EarlyTrig {
+        int offset;
+        uint rd;
+        float rope_theta;
+    };
+
+    struct TrigCtx {
+        int offset;
+        float inv_half_dim;
+        float log2_theta;
+    };
+
+    template <typename Params>
+    static QS_DEVICE QS_FORCEINLINE EarlyTrig read_early_trig(QS_PARAM_REF(Params) p) {
+        return { p.qs__op_offset, p.qs__op_rope_dims, p.qs__op_rope_theta };
+    }
+
+    static QS_DEVICE QS_FORCEINLINE TrigCtx finish_trig(EarlyTrig e) {
+        const uint half_rd = e.rd >> 1;
+        return {
+            e.offset,
+            (e.rd > 0u) ? (1.0f / float(half_rd)) : 0.0f,
+            (e.rd > 0u) ? metal::precise::log2(e.rope_theta) : 0.0f,
+        };
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void load_trig_q(
+        QS_CONST_REF(Bindings) b,
+        TrigCtx tc,
+        uint t,
+        uint tid,
+        threadgroup float* cs_s,
+        threadgroup float* sn_s
+    ) {
+        (void)b;
+        if (tid < 32u) {
+            const float pos = float(tc.offset + int(t));
+            const float inv_freq = metal::precise::exp2(-float(tid) * tc.inv_half_dim * tc.log2_theta);
+            const float ang = pos * inv_freq;
+            cs_s[tid] = metal::precise::cos(ang);
+            sn_s[tid] = metal::precise::sin(ang);
+        }
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void load_trig_kv(
+        QS_CONST_REF(Bindings) b,
+        TrigCtx tc,
+        uint t0,
+        uint S,
+        uint tid,
+        threadgroup float* cs_s,
+        threadgroup float* sn_s
+    ) {
+        (void)b;
+        if (tid < 64u) {
+            const uint tok_local = tid >> 5;
+            const uint d = tid & 31u;
+            const uint tok_abs = t0 + tok_local;
+            if (tok_abs < S) {
+                const float pos = float(tc.offset + int(tok_abs));
+                const float inv_freq = metal::precise::exp2(-float(d) * tc.inv_half_dim * tc.log2_theta);
+                const float ang = pos * inv_freq;
+                cs_s[tok_local * 32u + d] = metal::precise::cos(ang);
+                sn_s[tok_local * 32u + d] = metal::precise::sin(ang);
+            }
+        }
+    }
+
     static QS_DEVICE QS_FORCEINLINE float4 shuffle_xor_f4(float4 v, ushort mask) {
         return float4(
             metal::simd_shuffle_xor(v.x, mask),
@@ -373,6 +443,116 @@ struct AttnRmsNormRope64Hook {
 #endif
 };
 
+struct AttnRmsNormRope64AnglesHook {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) {
+        return AttnRmsNormRope64Hook::apply(v, ctx);
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    struct EarlyTrig {};
+    struct TrigCtx {};
+
+    template <typename Params>
+    static QS_DEVICE QS_FORCEINLINE EarlyTrig read_early_trig(QS_PARAM_REF(Params) p) {
+        (void)p;
+        return {};
+    }
+
+    static QS_DEVICE QS_FORCEINLINE TrigCtx finish_trig(EarlyTrig e) {
+        (void)e;
+        return {};
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void load_trig_q(
+        QS_CONST_REF(Bindings) b,
+        TrigCtx tc,
+        uint t,
+        uint tid,
+        threadgroup float* cs_s,
+        threadgroup float* sn_s
+    ) {
+        (void)tc;
+        if (tid < 32u) {
+            const device float* arow = b.qs__op_angles + (size_t)t * 64ul;
+            cs_s[tid] = arow[tid];
+            sn_s[tid] = arow[32u + tid];
+        }
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void load_trig_kv(
+        QS_CONST_REF(Bindings) b,
+        TrigCtx tc,
+        uint t0,
+        uint S,
+        uint tid,
+        threadgroup float* cs_s,
+        threadgroup float* sn_s
+    ) {
+        (void)tc;
+        if (tid < 64u) {
+            const uint tok_local = tid >> 5;
+            const uint d = tid & 31u;
+            const uint tok_abs = t0 + tok_local;
+            if (tok_abs < S) {
+                const device float* arow = b.qs__op_angles + (size_t)tok_abs * 64ul;
+                cs_s[tok_local * 32u + d] = arow[d];
+                sn_s[tok_local * 32u + d] = arow[32u + d];
+            }
+        }
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void norm_rope_quant_q(
+        QS_CONST_REF(Bindings) b,
+        float4 xlo,
+        float4 xhi,
+        float acc,
+        float eps,
+        uint lane,
+        uint base,
+        const threadgroup float* cs_row,
+        const threadgroup float* sn_row,
+        thread uint2& out_q8,
+        thread float& out_qsc
+    ) {
+        AttnRmsNormRope64Hook::norm_rope_quant_q(b, xlo, xhi, acc, eps, lane, base, cs_row, sn_row, out_q8, out_qsc);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uint4 norm_rope_q_bf16(
+        QS_CONST_REF(Bindings) b,
+        float4 xlo,
+        float4 xhi,
+        float acc,
+        float eps,
+        uint lane,
+        uint base,
+        const threadgroup float* cs_row,
+        const threadgroup float* sn_row
+    ) {
+        return AttnRmsNormRope64Hook::norm_rope_q_bf16(b, xlo, xhi, acc, eps, lane, base, cs_row, sn_row);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uint4 norm_rope_k(
+        QS_CONST_REF(Bindings) b,
+        float4 xlo,
+        float4 xhi,
+        float acc,
+        float eps,
+        uint lane,
+        uint base,
+        const threadgroup float* cs_row,
+        const threadgroup float* sn_row
+    ) {
+        return AttnRmsNormRope64Hook::norm_rope_k(b, xlo, xhi, acc, eps, lane, base, cs_row, sn_row);
+    }
+#endif
+};
+
 struct AttnQkvPrepStore {
     QS_STATIC_CONSTEXPR bool quantize_q = true;
 
@@ -519,9 +699,7 @@ struct QsaAttnPrefillQkvPrepQuantCore {
         typedef typename Binding::store_t Store;
 
         const uint S = p.qs__op_seq_len;
-        const int offset = p.qs__op_offset;
-        const uint RD = p.qs__op_rope_dims;
-        const float rope_theta = p.qs__op_rope_theta;
+        const typename Hook::EarlyTrig early_trig = Hook::read_early_trig(p);
         const float eps = p.qs__op_eps;
         const uint HQ = p.qs__op_hq;
         const uint HK = p.qs__op_hk;
@@ -539,9 +717,7 @@ struct QsaAttnPrefillQkvPrepQuantCore {
         threadgroup float* cs_s = reinterpret_cast<threadgroup float*>(smem);
         threadgroup float* sn_s = cs_s + 64u;
 
-        const uint half_rd = RD >> 1;
-        const float inv_half_dim = (RD > 0u) ? (1.0f / float(half_rd)) : 0.0f;
-        const float log2_theta = (RD > 0u) ? metal::precise::log2(rope_theta) : 0.0f;
+        const typename Hook::TrigCtx trig_ctx = Hook::finish_trig(early_trig);
 
         if (tg_id < q_tg_count) {
             const uint t = tg_id / n_hg;
@@ -549,13 +725,7 @@ struct QsaAttnPrefillQkvPrepQuantCore {
             const uint head = head_group * 8u + sg;
             const uint local_row = head * S + t;
 
-            if (tid < 32u) {
-                const float pos = float(offset + int(t));
-                const float inv_freq = metal::precise::exp2(-float(tid) * inv_half_dim * log2_theta);
-                const float ang = pos * inv_freq;
-                cs_s[tid] = metal::precise::cos(ang);
-                sn_s[tid] = metal::precise::sin(ang);
-            }
+            Hook::load_trig_q(b, trig_ctx, t, tid, cs_s, sn_s);
             threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
             float4 xlo, xhi;
@@ -573,18 +743,7 @@ struct QsaAttnPrefillQkvPrepQuantCore {
             const uint kv_tg = tg_id - q_tg_count;
             const uint t0 = kv_tg * 2u;
 
-            if (tid < 64u) {
-                const uint tok_local = tid >> 5;
-                const uint d = tid & 31u;
-                const uint tok_abs = t0 + tok_local;
-                if (tok_abs < S) {
-                    const float pos = float(offset + int(tok_abs));
-                    const float inv_freq = metal::precise::exp2(-float(d) * inv_half_dim * log2_theta);
-                    const float ang = pos * inv_freq;
-                    cs_s[tok_local * 32u + d] = metal::precise::cos(ang);
-                    sn_s[tok_local * 32u + d] = metal::precise::sin(ang);
-                }
-            }
+            Hook::load_trig_kv(b, trig_ctx, t0, S, tid, cs_s, sn_s);
             threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
             if (sg < 4u) {
