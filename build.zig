@@ -3399,6 +3399,30 @@ pub fn build(b: *std.Build) void {
     run_regdirect_hint4v2_paired.has_side_effects = true;
     gpu_regdirect_hint4v2_gate_step.dependOn(&run_regdirect_hint4v2_paired.step);
 
+    // HINT5v2 / HINT6v2 / HINT3v2 / HINT2v2 (`b256-plane`) Register-Direct MoE Stage-1 & Stage-2 GPU Parity Gate
+    const regdirect_hintv2_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_regdirect_hintv2_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_quant", .module = quant_mod },
+        },
+    });
+    const regdirect_hintv2_parity_test = addStrictTest(b, .{
+        .name = "turbonax-regdirect-hintv2-parity",
+        .root_module = regdirect_hintv2_gate_mod,
+        .filters = &.{"gpu-regdirect-hintv2:"},
+    });
+    const gpu_regdirect_hintv2_compile_step = b.step("gpu-regdirect-hintv2-compile", "Compile HINT5/6/3/2v2 RegDirect S1/S2 GPU parity gate without running");
+    gpu_regdirect_hintv2_compile_step.dependOn(&b.addInstallArtifact(regdirect_hintv2_parity_test, .{}).step);
+
+    const gpu_regdirect_hintv2_parity_step = b.step("gpu-regdirect-hintv2-parity", "Run HINT5/6/3/2v2 RegDirect S1/S2 GPU parity, switch, rt_jit==0, M=24..128 & unified cross-check gate");
+    const run_regdirect_hintv2_parity = b.addRunArtifact(regdirect_hintv2_parity_test);
+    run_regdirect_hintv2_parity.has_side_effects = true;
+    gpu_regdirect_hintv2_parity_step.dependOn(&run_regdirect_hintv2_parity.step);
+
     // Row-order 4..16 row Grouped HINT4v2 MoE Route GPU Parity + PairedGate
     const grouped_hint4v2_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_grouped_hint4v2_gate.zig"),

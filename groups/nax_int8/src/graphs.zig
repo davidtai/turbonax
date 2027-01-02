@@ -6188,6 +6188,22 @@ comptime {
             @sizeOf(legacy_moe_graphs.Hint4v2MoeRegdirectS1Params)
         else if (std.mem.eql(u8, rid, "nax_int8_hint4v2_s16d16_moe_regdirect_s2_sorted_bf16"))
             @sizeOf(legacy_moe_graphs.Hint4v2MoeRegdirectS2Params)
+        else if (std.mem.eql(u8, rid, "nax_int8_hint5v2_s16d16_moe_regdirect_s1_swiglu_bf16"))
+            @sizeOf(legacy_moe_graphs.Hint5v2MoeRegdirectS1Params)
+        else if (std.mem.eql(u8, rid, "nax_int8_hint5v2_s16d16_moe_regdirect_s2_sorted_bf16"))
+            @sizeOf(legacy_moe_graphs.Hint5v2MoeRegdirectS2Params)
+        else if (std.mem.eql(u8, rid, "nax_int8_hint6v2_s16d16_moe_regdirect_s1_swiglu_bf16"))
+            @sizeOf(legacy_moe_graphs.Hint6v2MoeRegdirectS1Params)
+        else if (std.mem.eql(u8, rid, "nax_int8_hint6v2_s16d16_moe_regdirect_s2_sorted_bf16"))
+            @sizeOf(legacy_moe_graphs.Hint6v2MoeRegdirectS2Params)
+        else if (std.mem.eql(u8, rid, "nax_int8_hint3v2_s16d16_moe_regdirect_s1_swiglu_bf16"))
+            @sizeOf(legacy_moe_graphs.Hint3v2MoeRegdirectS1Params)
+        else if (std.mem.eql(u8, rid, "nax_int8_hint3v2_s16d16_moe_regdirect_s2_sorted_bf16"))
+            @sizeOf(legacy_moe_graphs.Hint3v2MoeRegdirectS2Params)
+        else if (std.mem.eql(u8, rid, "nax_int8_hint2v2_g8m5_moe_regdirect_s1_swiglu_bf16"))
+            @sizeOf(legacy_moe_graphs.Hint2v2MoeRegdirectS1Params)
+        else if (std.mem.eql(u8, rid, "nax_int8_hint2v2_g8m5_moe_regdirect_s2_sorted_bf16"))
+            @sizeOf(legacy_moe_graphs.Hint2v2MoeRegdirectS2Params)
         else switch (root) {
             .gemv => @sizeOf(GemvParams),
             .map => @sizeOf(SumTopkParams),

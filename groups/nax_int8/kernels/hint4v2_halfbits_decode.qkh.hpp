@@ -1037,6 +1037,244 @@ struct HalfBitsPlaneDecode<2u> {
 #endif
 };
 
+/// Width-parameterized `b256-plane` register-direct INT8 decoder (`Bits` in `{2, 3, 5, 6}`)
+/// for `Hint4lMoeRegdirectS1Core` and `Hint4lMoeRegdirectS2Core`.
+/// Reuses `HintV2Params<Bits>` and `HalfBitsPlaneDecode<Bits>` bit-plane layouts verbatim,
+/// producing 4+4 packed signed `int8_t` bytes (`b_lo` for `sub_lo[fn..fn+3]`, `b_hi` for
+/// `sub_hi[fn..fn+3]`) 0-ULP bit-exact to `HalfBitsPlaneDecode<Bits>::unpack16_i8`.
+template <qs_u32 Bits>
+struct HintV2RegdirPlane;
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+struct HintV2RegdirPlaneCommon {
+    static QS_DEVICE QS_FORCEINLINE uint4 pack_pair2_half(
+        const device uchar* plane_half_ptr, bool b3, bool b0
+    ) {
+        const uint hi2_shift = (b0 ? 16u : 0u) | (b3 ? 8u : 0u);
+        const uint4 a = *reinterpret_cast<const device uint4*>(plane_half_ptr);
+        const uint4 c = *reinterpret_cast<const device uint4*>(plane_half_ptr + 16ul);
+        return uint4(
+            ((a.x >> hi2_shift) & 0xFFu) | (((a.y >> hi2_shift) & 0xFFu) << 16u),
+            ((a.z >> hi2_shift) & 0xFFu) | (((a.w >> hi2_shift) & 0xFFu) << 16u),
+            ((c.x >> hi2_shift) & 0xFFu) | (((c.y >> hi2_shift) & 0xFFu) << 16u),
+            ((c.z >> hi2_shift) & 0xFFu) | (((c.w >> hi2_shift) & 0xFFu) << 16u)
+        );
+    }
+
+    static QS_DEVICE QS_FORCEINLINE uint sel_pair_g16m8(uint4 m, int h, int s) {
+        const uint w = (h == 0) ? ((s < 2) ? m.x : m.y) : ((s < 2) ? m.z : m.w);
+        return (w >> (16u * uint(s & 1))) & 0xFFFFu;
+    }
+
+    template <typename ParamsT>
+    static QS_DEVICE QS_FORCEINLINE void finish_halfbits_pair(
+        uint4 hv, uint sel_pair, thread uint& b_lo, thread uint& b_hi
+    ) {
+        float s_lo, d_lo, s_hi, d_hi;
+        ParamsT::decode_sd(sel_pair & 0xFFu, s_lo, d_lo);
+        ParamsT::decode_sd(sel_pair >> 8u, s_hi, d_hi);
+        const metal::float4 w_lo = metal::rint(
+            metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(hv))), s_lo, d_lo));
+        const metal::float4 w_hi = metal::rint(
+            metal::fma(metal::float4(as_type<metal::half4>(metal::ushort4(hv >> 16u))), s_hi, d_hi));
+        b_lo = as_type<uint>(metal::char4(w_lo));
+        b_hi = as_type<uint>(metal::char4(w_hi));
+    }
+};
+#endif
+
+template <>
+struct HintV2RegdirPlane<5u> {
+    typedef HintV2Params<5u> Params;
+    QS_STATIC_CONSTEXPR qs_u32 kBlockBytes = Params::kBlockBytes; // 160
+    QS_STATIC_CONSTEXPR qs_u32 kMsBlockBytes = 16u;
+    QS_STATIC_CONSTEXPR bool kUsesLoTranspose4 = true;
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    struct MsBlock { uint4 m; };
+
+    static QS_DEVICE QS_FORCEINLINE MsBlock load_ms_block(const device uchar* ms_row, int g) {
+        return { *reinterpret_cast<const device uint4*>(ms_row + size_t(g) * 16ul) };
+    }
+
+    static QS_DEVICE QS_FORCEINLINE uint sel_pair(MsBlock mb, int h, int s, bool /*b3*/) {
+        return HintV2RegdirPlaneCommon::sel_pair_g16m8(mb.m, h, s);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE uint4 load_lo_u4(const device uchar* blk, int h, uint fn_idx) {
+        return reinterpret_cast<const device uint4*>(blk + size_t(h) * 64ul)[fn_idx];
+    }
+
+    static QS_DEVICE QS_FORCEINLINE uint4 load_lo_half(const device uchar* /*blk*/, int /*h*/, bool /*b3*/, bool /*b0*/) {
+        return uint4(0u);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE uint4 load_hi_half(const device uchar* blk, int h, bool /*b3*/, bool /*b0*/) {
+        return *reinterpret_cast<const device uint4*>(blk + 128ul + size_t(h) * 16ul);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void decode_slice(
+        uint lo_s, uint hi_s, uint sp, short fn, thread uint& b_lo, thread uint& b_hi
+    ) {
+        const uint4 t = (uint4(lo_s) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu;
+        const uint s_sh = hi_s >> uint(fn);
+        const uint4 sg = (uint4(s_sh) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+        const uint4 hv = (t * Params::kStep + Params::kOffPair) | sg;
+        HintV2RegdirPlaneCommon::finish_halfbits_pair<Params>(hv, sp, b_lo, b_hi);
+    }
+#endif
+};
+
+template <>
+struct HintV2RegdirPlane<6u> {
+    typedef HintV2Params<6u> Params;
+    QS_STATIC_CONSTEXPR qs_u32 kBlockBytes = Params::kBlockBytes; // 192
+    QS_STATIC_CONSTEXPR qs_u32 kMsBlockBytes = 16u;
+    QS_STATIC_CONSTEXPR bool kUsesLoTranspose4 = true;
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    struct MsBlock { uint4 m; };
+
+    static QS_DEVICE QS_FORCEINLINE MsBlock load_ms_block(const device uchar* ms_row, int g) {
+        return { *reinterpret_cast<const device uint4*>(ms_row + size_t(g) * 16ul) };
+    }
+
+    static QS_DEVICE QS_FORCEINLINE uint sel_pair(MsBlock mb, int h, int s, bool /*b3*/) {
+        return HintV2RegdirPlaneCommon::sel_pair_g16m8(mb.m, h, s);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE uint4 load_lo_u4(const device uchar* blk, int h, uint fn_idx) {
+        return reinterpret_cast<const device uint4*>(blk + size_t(h) * 64ul)[fn_idx];
+    }
+
+    static QS_DEVICE QS_FORCEINLINE uint4 load_lo_half(const device uchar* /*blk*/, int /*h*/, bool /*b3*/, bool /*b0*/) {
+        return uint4(0u);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE uint4 load_hi_half(const device uchar* blk, int h, bool b3, bool b0) {
+        return HintV2RegdirPlaneCommon::pack_pair2_half(blk + 128ul + size_t(h) * 32ul, b3, b0);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void decode_slice(
+        uint lo_s, uint hi_s, uint sp, short /*fn*/, thread uint& b_lo, thread uint& b_hi
+    ) {
+        const uint4 lo = (uint4(lo_s) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu;
+        const uint4 hi = uint4(hi_s) >> uint4(0u, 2u, 4u, 6u);
+        const uint4 t = lo | ((hi & 0x00010001u) << 4u);
+        const uint4 sg = (hi & 0x00020002u) << 14u;
+        const uint4 hv = (t * Params::kStep + Params::kOffPair) | sg;
+        HintV2RegdirPlaneCommon::finish_halfbits_pair<Params>(hv, sp, b_lo, b_hi);
+    }
+#endif
+};
+
+template <>
+struct HintV2RegdirPlane<3u> {
+    typedef HintV2Params<3u> Params;
+    QS_STATIC_CONSTEXPR qs_u32 kBlockBytes = Params::kBlockBytes; // 96
+    QS_STATIC_CONSTEXPR qs_u32 kMsBlockBytes = 16u;
+    QS_STATIC_CONSTEXPR bool kUsesLoTranspose4 = false;
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    struct MsBlock { uint4 m; };
+
+    static QS_DEVICE QS_FORCEINLINE MsBlock load_ms_block(const device uchar* ms_row, int g) {
+        return { *reinterpret_cast<const device uint4*>(ms_row + size_t(g) * 16ul) };
+    }
+
+    static QS_DEVICE QS_FORCEINLINE uint sel_pair(MsBlock mb, int h, int s, bool /*b3*/) {
+        return HintV2RegdirPlaneCommon::sel_pair_g16m8(mb.m, h, s);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE uint4 load_lo_u4(const device uchar* /*blk*/, int /*h*/, uint /*fn_idx*/) {
+        return uint4(0u);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE uint4 load_lo_half(const device uchar* blk, int h, bool b3, bool b0) {
+        return HintV2RegdirPlaneCommon::pack_pair2_half(blk + size_t(h) * 32ul, b3, b0);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE uint4 load_hi_half(const device uchar* blk, int h, bool /*b3*/, bool /*b0*/) {
+        return *reinterpret_cast<const device uint4*>(blk + 64ul + size_t(h) * 16ul);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void decode_slice(
+        uint lo_s, uint hi_s, uint sp, short fn, thread uint& b_lo, thread uint& b_hi
+    ) {
+        const uint4 t = (uint4(lo_s) >> uint4(0u, 2u, 4u, 6u)) & 0x00030003u;
+        const uint s_sh = hi_s >> uint(fn);
+        const uint4 sg = (uint4(s_sh) << uint4(15u, 14u, 13u, 12u)) & 0x80008000u;
+        const uint4 hv = (t * Params::kStep + Params::kOffPair) | sg;
+        HintV2RegdirPlaneCommon::finish_halfbits_pair<Params>(hv, sp, b_lo, b_hi);
+    }
+#endif
+};
+
+template <>
+struct HintV2RegdirPlane<2u> {
+    typedef HintV2Params<2u> Params;
+    QS_STATIC_CONSTEXPR qs_u32 kBlockBytes = Params::kBlockBytes;     // 64
+    QS_STATIC_CONSTEXPR qs_u32 kMsBlockBytes = Params::kMsBlockBytes; // 20 (4B-aligned)
+    QS_STATIC_CONSTEXPR bool kUsesLoTranspose4 = false;
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    struct MsBlock { uint lo0, lo1, lo2, lo3, hi; };
+
+    static QS_DEVICE QS_FORCEINLINE MsBlock load_ms_block(const device uchar* ms_row, int g) {
+        const device uint* p = reinterpret_cast<const device uint*>(ms_row + size_t(g) * 20ul);
+        return { p[0], p[1], p[2], p[3], p[4] };
+    }
+
+    static QS_DEVICE QS_FORCEINLINE uint sel_pair(MsBlock mb, int h, int s, bool b3) {
+        const uint lo_w = (h == 0) ? ((s < 2) ? mb.lo0 : mb.lo1) : ((s < 2) ? mb.lo2 : mb.lo3);
+        const uint lo16 = (lo_w >> (16u * uint(s & 1))) & 0xFFFFu;
+        const uint lo_b0 = lo16 & 0xFFu;
+        const uint lo_b1 = lo16 >> 8u;
+        const uint hi4 = (mb.hi >> uint((h * 8 + s * 2) * 2)) & 0xFu;
+        const uint s_lo = (b3 ? (lo_b0 >> 4u) : (lo_b0 & 0xFu)) | ((b3 ? ((hi4 >> 1u) & 1u) : (hi4 & 1u)) << 4u);
+        const uint s_hi = (b3 ? (lo_b1 >> 4u) : (lo_b1 & 0xFu)) | ((b3 ? ((hi4 >> 3u) & 1u) : ((hi4 >> 2u) & 1u)) << 4u);
+        return s_lo | (s_hi << 8u);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE uint4 load_lo_u4(const device uchar* /*blk*/, int /*h*/, uint /*fn_idx*/) {
+        return uint4(0u);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE uint4 load_lo_half(const device uchar* blk, int h, bool b3, bool b0) {
+        return HintV2RegdirPlaneCommon::pack_pair2_half(blk + size_t(h) * 32ul, b3, b0);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE uint4 load_hi_half(const device uchar* /*blk*/, int /*h*/, bool /*b3*/, bool /*b0*/) {
+        return uint4(0u);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void decode_slice(
+        uint lo_s, uint /*hi_s*/, uint sp, short /*fn*/, thread uint& b_lo, thread uint& b_hi
+    ) {
+        constexpr metal::float4 kH4 = metal::float4(
+            0x1.800000p-14f, 0x1.400000p-12f, -0x1.800000p-14f, -0x1.400000p-12f
+        );
+        float s_lo, d_lo, s_hi, d_hi;
+        Params::decode_sd(sp & 0xFFu, s_lo, d_lo);
+        Params::decode_sd(sp >> 8u, s_hi, d_hi);
+        const metal::float4 t_lo = metal::rint(metal::fma(kH4, s_lo, d_lo));
+        const metal::float4 t_hi = metal::rint(metal::fma(kH4, s_hi, d_hi));
+        const uint v_lo = lo_s & 0xFFu;
+        const uint v_hi = lo_s >> 16u;
+        const metal::float4 w_lo = metal::float4(
+            HalfBitsPlaneDecode<2u>::pick4(t_lo, v_lo),
+            HalfBitsPlaneDecode<2u>::pick4(t_lo, v_lo >> 2u),
+            HalfBitsPlaneDecode<2u>::pick4(t_lo, v_lo >> 4u),
+            HalfBitsPlaneDecode<2u>::pick4(t_lo, v_lo >> 6u)
+        );
+        const metal::float4 w_hi = metal::float4(
+            HalfBitsPlaneDecode<2u>::pick4(t_hi, v_hi),
+            HalfBitsPlaneDecode<2u>::pick4(t_hi, v_hi >> 2u),
+            HalfBitsPlaneDecode<2u>::pick4(t_hi, v_hi >> 4u),
+            HalfBitsPlaneDecode<2u>::pick4(t_hi, v_hi >> 6u)
+        );
+        b_lo = as_type<uint>(metal::char4(w_lo));
+        b_hi = as_type<uint>(metal::char4(w_hi));
+    }
+#endif
+};
+
 } // namespace qs_hooks
 
 #endif // TNX_HINT4V2_HALFBITS_DECODE_QKH_HPP
