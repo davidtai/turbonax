@@ -2,7 +2,7 @@
 //! Fail-closed Quicksilver Metal 4.0 OpContract dispatchers for pooled / packed-ragged
 //! multi-request DFlash2 draft forward & selector kernels (`groups/dflash2/`):
 //!   1. `encodeQkvNormRopeRaggedWithPso`: `dflash2_qkv_norm_rope_ragged_bf16` on shared
-//!      `HeadNormRopeCore` (`Dflash2QkvSplitPosArrayStore`, `kPosMode = 1` reading `pos_arr[t]`).
+//!      `HeadNormRopeMlxCore` (`Dflash2QkvSplitPosArrayStore`, `kPosMode = 1` reading `pos_arr[t]`).
 //!   2. `encodeDynConvRaggedWithPso`: `dflash2_dyn_conv_v2_s0_ragged_bf16` on shared `MapCore`
 //!      (stage 1 is served via fused `Dflash2DynConvRmsNorm` in `qwen4`).
 //!   3. `encodeAttnPartPoolWithPso`: `Dflash2AttnPartCore` split-K (`splits >= 2`) reading pooled
@@ -292,7 +292,7 @@ fn writeRaggedPositions(pos_arr: Tensor, total_rows: u32, requests: []const req_
     }
 }
 
-/// Encodes packed-ragged multi-request QKV RMSNorm + RoPE on shared `HeadNormRopeCore`
+/// Encodes packed-ragged multi-request QKV RMSNorm + RoPE on shared `HeadNormRopeMlxCore`
 /// (`dflash2_qkv_norm_rope_ragged_bf16`, `Dflash2QkvSplitPosArrayStore` with `kPosMode = 1`).
 /// Writes `pos_arr[req.row0 + t] = req.pos + t` from validated `spec.requests` before bind.
 pub fn encodeQkvNormRopeRaggedWithPso(
@@ -320,7 +320,7 @@ pub fn encodeQkvNormRopeRaggedWithPso(
     });
     const v = try op_contract.validate(&QKV_NORM_ROPE_RAGGED_CONTRACT, .metal, &facts, {});
     try writeRaggedPositions(pos_arr, spec.total_rows, spec.requests);
-    const log_theta: f32 = @floatCast(@log(@as(f64, spec.rope_theta)));
+    const log2_theta: f32 = std.math.log2(spec.rope_theta);
     const p: dispatch.QkvNormRopeParams = .{
         .hq = graphs.SUPPORTED_HQ,
         .hkv = graphs.SUPPORTED_HKV,
@@ -329,7 +329,7 @@ pub fn encodeQkvNormRopeRaggedWithPso(
         .pos_is_array = 1,
         .trad = 0,
         .eps = spec.eps,
-        .log_theta = log_theta,
+        .log2_theta = log2_theta,
     };
     const root = graphs.graph_dflash2_qkv_norm_rope_ragged_bf16.single;
     try enc.bindPipeline(v.ticket(), pso);
@@ -866,12 +866,12 @@ pub fn encodeKvNormRopeRingPoolWithPso(
     });
     const v = try op_contract.validate(&KV_NORM_ROPE_RING_POOL_CONTRACT, .metal, &facts, {});
     try writeRingPoolRowMeta(row_meta, spec.rows);
-    const log_theta: f32 = @floatCast(@log(@as(f64, spec.rope_theta)));
+    const log2_theta: f32 = std.math.log2(spec.rope_theta);
     const p: KvNormRopeRingPoolParams = .{
         .m_rows = @intCast(spec.rows.len),
         .ring_cap = spec.ring_cap,
         .eps_bits = @bitCast(spec.eps),
-        .log_theta_bits = @bitCast(log_theta),
+        .log2_theta_bits = @bitCast(log2_theta),
     };
     const root = graphs.graph_dflash2_kv_norm_rope_ring_pool_bf16.single;
     try enc.bindPipeline(v.ticket(), pso);
