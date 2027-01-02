@@ -1615,8 +1615,8 @@ test "gpu-oq4e-stock-rounding: HC prefill norm (Step E, rows 1..512, stock inv 0
     }
 }
 
-/// The kernel of the short steps computes `inv` in the order of stock's fused kernel. The test above feeds the same
-/// `inv` to the prefill kernel, so both are held to one reference across the border at 16 rows.
+// The kernel of the short steps computes `inv` in the order of stock's fused kernel. The test above feeds the same
+// `inv` to the prefill kernel, so both are held to one reference across the border at 16 rows.
 test "gpu-oq4e-stock-rounding: HC decode norm (Step E, rows 1..16) has the bits of stock's fused norm" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
