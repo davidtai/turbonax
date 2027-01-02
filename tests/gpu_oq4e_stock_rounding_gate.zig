@@ -327,7 +327,7 @@ test "gpu-oq4e-stock-rounding: PLE gate and 3 norms (Step B, rows 1..512)" {
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
-    if (ctx.dev.vt.kind != .metal) return;
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
 
     var arena = try ctx.createArena(64 * 1024 * 1024);
     defer arena.deinit();
@@ -401,7 +401,7 @@ test "gpu-oq4e-stock-rounding: PLE gate and 3 norms (Step B, rows 1..512)" {
 test "gpu-oq4e-stock-rounding: Q and K norm + RoPE (Step C, rows 1..512, pos 65 / 18431 / 2^20)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    if (ctx.dev.vt.kind != .metal) return;
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
 
     var arena = try ctx.createArena(64 * 1024 * 1024);
     defer arena.deinit();
@@ -578,7 +578,7 @@ test "gpu-oq4e-stock-rounding: Index Q norm + RoPE (Step D, rows 1..512, offset 
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
-    if (ctx.dev.vt.kind != .metal) return;
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
 
     var arena = try ctx.createArena(64 * 1024 * 1024);
     defer arena.deinit();
@@ -766,7 +766,7 @@ test "gpu-oq4e-stock-rounding: Index K pool norm + RoPE (Step D, rows 1..512, of
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
-    if (ctx.dev.vt.kind != .metal) return;
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
 
     var arena = try ctx.createArena(64 * 1024 * 1024);
     defer arena.deinit();
@@ -1153,7 +1153,7 @@ test "gpu-oq4e-stock-rounding: Index K score-decode extra (Step D, 128 blks, rop
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
-    if (ctx.dev.vt.kind != .metal) return;
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
 
     var arena = try ctx.createArena(32 * 1024 * 1024);
     defer arena.deinit();
@@ -1412,7 +1412,7 @@ test "gpu-oq4e-stock-rounding: HC prefill norm (Step E, rows 1..512, stock inv 0
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
-    if (ctx.dev.vt.kind != .metal) return;
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
 
     var arena = try ctx.createArena(128 * 1024 * 1024);
     defer arena.deinit();
@@ -1619,7 +1619,7 @@ test "gpu-oq4e-stock-rounding: HC prefill norm (Step E, rows 1..512, stock inv 0
 test "gpu-oq4e-stock-rounding: GDN output gate BF16 (Step F, rows 1..512)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    if (ctx.dev.vt.kind != .metal) return;
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
 
     var arena = try ctx.createArena(96 * 1024 * 1024);
     defer arena.deinit();
