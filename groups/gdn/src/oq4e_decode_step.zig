@@ -301,7 +301,7 @@ pub fn encodeOq4eDecodeStep(
 
 test "oq4e_decode_step: MAX_ROWS contract boundary accepts 1..16 and refuses 17" {
     const mk = struct {
-        fn f(dims: []const i32, dtype: qs.DType, buf_id: u64) op_contract.ArgFacts {
+        fn f(dims: []const i32, dtype: qs.DType, buf_id: usize) op_contract.ArgFacts {
             var shape: [8]i32 = @splat(0);
             var strides: [8]i64 = @splat(0);
             var stride: i64 = 1;
@@ -317,9 +317,8 @@ test "oq4e_decode_step: MAX_ROWS contract boundary accepts 1..16 and refuses 17"
                 .shape = shape,
                 .strides = strides,
                 .dtype = dtype,
-                .buf_id = buf_id,
+                .buffer_id = buf_id,
                 .byte_offset = 0,
-                .buf_len_bytes = @as(usize, @intCast(stride)) * dtype.byteSize(),
             };
         }
         fn factsFor(s: i32) op_contract.Facts(Arg) {

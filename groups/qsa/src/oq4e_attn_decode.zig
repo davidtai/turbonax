@@ -227,7 +227,7 @@ test "oq4e_attn_decode: prep QK SMEM, ABI slots, and MAX_ROWS contract boundary"
     try std.testing.expectEqual(@as(u32, 10), comptime paramsSlot(root));
 
     const mk = struct {
-        fn f(dims: []const i32, dtype: qs.DType, buf_id: u64) op_contract.ArgFacts {
+        fn f(dims: []const i32, dtype: qs.DType, buf_id: usize) op_contract.ArgFacts {
             var shape: [8]i32 = @splat(0);
             var strides: [8]i64 = @splat(0);
             var stride: i64 = 1;
@@ -243,9 +243,8 @@ test "oq4e_attn_decode: prep QK SMEM, ABI slots, and MAX_ROWS contract boundary"
                 .shape = shape,
                 .strides = strides,
                 .dtype = dtype,
-                .buf_id = buf_id,
+                .buffer_id = buf_id,
                 .byte_offset = 0,
-                .buf_len_bytes = @as(usize, @intCast(stride)) * dtype.byteSize(),
             };
         }
         fn factsFor(r: i32) op_contract.Facts(PrepArg) {
