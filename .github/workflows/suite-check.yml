@@ -30,6 +30,9 @@ jobs:
       ZIG_VERSION: 0.17.1
       # sha256 of zig-x86_64-linux-0.17.1.tar.xz, as https://ziglang.org/download/index.json publishes it
       ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+      QPK_VERSION: 0.7.5
+      # sha256 of qpk-0.7.5-linux-x86_64.tar.gz, as the release qpk-v0.7.5 of quicksilver-ai/quicksilver publishes it
+      QPK_SHA256: 5a3c672bf46e448f4291a28dd357bd03b4703164b2526ff8af8ef5ea20e337e6
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -44,6 +47,18 @@ jobs:
           tar xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/zig-x86_64-linux-$ZIG_VERSION" >> "$GITHUB_PATH"
       - run: test "$(zig version)" = "$ZIG_VERSION"
+      - name: Quicksilver packages of the lock, with qpk ${{ env.QPK_VERSION }}
+        env:
+          GH_TOKEN: ${{ github.token }} # only for the rate limit of GitHub
+        run: |
+          set -euo pipefail
+          curl -fSL --retry 3 -o "$RUNNER_TEMP/qpk.tar.gz" "https://github.com/quicksilver-ai/quicksilver/releases/download/qpk-v$QPK_VERSION/qpk-$QPK_VERSION-linux-x86_64.tar.gz"
+          echo "$QPK_SHA256  $RUNNER_TEMP/qpk.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/qpk"
+          tar xf "$RUNNER_TEMP/qpk.tar.gz" -C "$RUNNER_TEMP/qpk"
+          qpk="$(find "$RUNNER_TEMP/qpk" -name qpk -type f)"
+          # The lock has one section, metal/macos/arm64. On Linux, qpk takes it only if the device is named.
+          "$qpk" install --frozen --no-build --endpoint metal --device apple-m5-max
       - name: Changed Zig files are formatted
         if: matrix.part == 'tests' && github.event_name == 'pull_request'
         env:

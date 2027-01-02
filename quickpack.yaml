@@ -1,7 +1,7 @@
 package:
   name: turbonax
-  version: 3.0.0
-  kind: kernel
+  version: 4.0.0
+  kind: lib
   license: Apache-2.0 AND MIT
   language: zig
   description: "Fast Metal GPU kernels for running language models on Apple M5 chips. A Zig library."
@@ -12,9 +12,41 @@ endpoints:
 scripts:
   test: zig build test
 
+# The Quicksilver packages that build.zig takes. build.zig.zon has the same list.
 libs:
-  quicksilver:
+  quicksilver-core:
     source: github
     repo: quicksilver-ai/quicksilver
-    rev: 419ec0636cc1bb13451fd7f7282abcb4f4252117
-    source_only: true
+    subdir: packages/quicksilver-core
+    version: "^0.1.0"
+  quickgroup-catalog:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-catalog
+    version: "^0.1.0"
+  quickgroup-common:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-common
+    version: "^0.1.0"
+  quickgroup-fusion:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-fusion
+    version: "^0.1.0"
+  quickgroup-ops-host:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-ops-host
+    version: "^0.1.0"
+  # Only the GPU tests use it.
+  quickmlx:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickmlx
+    version: "^0.1.0"
+  qs_nonfinite:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/qs_nonfinite
+    version: "^0.1.0"
