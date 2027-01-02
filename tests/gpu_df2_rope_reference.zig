@@ -37,13 +37,14 @@ fn stampHardRows(slice: []u16, rows: usize, heads: usize) void {
         const r2 = slice[2 * row_stride + h * D ..][0..D];
         for (0..D) |i| {
             r1[i] = qs.f32ToBf16(if ((i & 1) == 0) 1.0e-4 else -1.0e3);
-            const mag: f32 = switch (i & 3) {
-                0 => 1024.0,
-                1 => 0.25,
-                2 => 0.125,
-                else => 0.0625,
-            };
-            r2[i] = qs.f32ToBf16(if ((i & 4) == 0) mag else -mag);
+            r2[i] = if (i < 16)
+                0x44c2 // 1552.0
+            else if (i < 32)
+                0x44dd // 1768.0
+            else if (i < D - 1)
+                0x3eb5 // 0.353515625 (swallowed per-lane by big^2 in strided order)
+            else
+                0x3954; // probe crossing a BF16 half-ULP boundary between contiguous and strided inv
         }
     }
 }
@@ -353,7 +354,7 @@ fn countQkvSolo(ctx: *qs.Context, arena: *qs.Arena, stock: *const Stock, pso: qs
     var q_count: Count = .{};
     var k_count: Count = .{};
     var v_count: Count = .{};
-    for ([_]u32{ 1, 2, 3, 4, 8 }) |rows| for (positions) |pos| {
+    for ([_]u32{ 1, 2, 3, 4, 8, 256 }) |rows| for (positions) |pos| {
         try arena.reset();
         const heads = HQ + 2 * HKV;
         const qkv = try arena.allocTensor(&.{ @intCast(rows), heads * D }, .bfloat16);

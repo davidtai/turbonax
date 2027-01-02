@@ -909,8 +909,8 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                         .patch = .{
                             .name = "qkv_rope_pos_shift",
                             .site_class = .indexing,
-                            .needle = "pos_i = b.qs__op_pos_arr[bi] + (qs_i32)t;",
-                            .replacement = "pos_i = b.qs__op_pos_arr[bi] + (qs_i32)t + 7;",
+                            .needle = "        const float pos = (float)pos_i;\n        const float log2_theta = p.qs__op_log2_theta;",
+                            .replacement = "        const float pos = (float)(pos_i + 7);\n        const float log2_theta = p.qs__op_log2_theta;",
                         },
                         .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }, .{ .output_idx = 1, .min_kills = 1 }},
                         .unchanged_outputs = &.{2},
