@@ -66,6 +66,8 @@ The core reads its parts through `qs_qsa_prep_idx_q_unwrap_in` (`qsa_prep_idx_q_
 - `runQsaRow` (the `.qsa_prep_idx_q` branch), `runQsaSyntheticAndOracleTests` and mutant M1 (`QsaPrepIdxQCore`, rsqrt divisor) in `runQsaKernelMutantTests`, all in `tests/qsa_served_gate.zig`. They run from the tests `gpu-parity: served-dispatch PR1 per-row bit-exact (distinct sentinels + guard) + derived f64 oracle` and `gpu-abba: served-dispatch PR1 per-row bit-exact + count-weighted A/B/B/A` in `tests/gpu_served_dispatch_gate.zig`.
 - Zero-overhead proof `qsa_prep_idx_q_bf16` (proof 8, `tools/turbonax_air_check.zig:680`): the AIR of the generated kernel must equal that of a direct kernel calling `QsaPrepIdxQCore` with `QsaIdxQSliceLoader` and `QsaRmsNormRope64Hook`, and a `+ 1.0f` mutant must differ. It runs as part of `zig build v2-test` and `zig build test` (`run_air_check` in `build.zig`).
 
+- `qsa_prep_idx_q_angles_bf16` swaps `QsaRmsNormRope64Hook` for `QsaRmsNormRope64AnglesHook`, reading `[n_q, 64]` F32 `[cos(32), sin(32)]` from `angles` instead of `pos`/`offset`/`rope_theta` (`encodePrepIdxQAngles`, `encodePrepIdxQAnglesFc`, `prewarmPrepIdxQAnglesFc` in `groups/qsa/src/prep.zig`; FC params `qk_s1`, `qk_s2`).
+
 ## Limits
 
 - The dispatch refuses `rope_dims != 64`, `use_offset == false`, `qk_s2 != 1`, `qk_s1 < C`, `C < 512`, `n_q == 0`, and shapes that do not match `[1, n_q, C]` / `[1, 4, n_q, 128]`. `out` must not overlap any input (the contract's alias check refuses it).

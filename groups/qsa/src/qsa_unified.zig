@@ -1781,6 +1781,200 @@ pub fn encodePoolKPrepWithTail(
     return encodePoolKPrepWithTailWithPso(enc, pso, spec);
 }
 
+// ── 4a-angles. Precomputed Per-Block Angle Table (`qsa_pool_k_prep_with_tail_angles_bf16`) ──
+
+pub const POOL_K_TAIL_ANGLES_BUNDLE = bundleFor("qsa_pool_k_prep_with_tail_angles_bf16");
+const POOL_K_TAIL_ANGLES_ROOT = ug.graph_qsa_pool_k_prep_with_tail_angles_bf16.single;
+
+pub const PoolKPrepWithTailAnglesSpec = struct {
+    /// Persistent in-place unpooled raw tail `[tail_cap, 128]` bf16 (`tail_cap >= ratio`).
+    raw_tail: Tensor,
+    /// Newly committed raw indexer keys `[k_commit, 128]` (or `[1, k_commit, 128]`) bf16.
+    k_raw: Tensor,
+    /// `[128]` bf16 indexer K RMSNorm weight.
+    norm_w: Tensor,
+    /// Per-block `[>= max(n_blocks, 1), 64]` (or `[1, >= max(n_blocks, 1), 64]`) f32 `[cos(32), sin(32)]`
+    /// RoPE angles of the first row of each newly completed block (`4B` aligned).
+    angles: Tensor,
+    /// Persistent pooled keys `[pool_cap, 128]` bf16 (`pool_cap >= nb_cached + n_blocks`).
+    k_pool: Tensor,
+    t_len: u32,
+    k_commit: u32,
+    ratio: u32 = 4,
+    nb_cached: u32,
+    rope_dims: u32 = 64,
+    eps: f32 = 1e-6,
+};
+
+pub const PoolKPrepWithTailAnglesArg = enum(u8) { raw_tail, k_raw, norm_w, angles, k_pool };
+pub const PoolKPrepWithTailAnglesMeta = struct {
+    t_len: u32,
+    k_commit: u32,
+    ratio: u32,
+    nb_cached: u32,
+    rope_dims: u32,
+    eps: f32,
+};
+pub const PoolKPrepWithTailAnglesDims = struct {
+    t_len: u32,
+    k_commit: u32,
+    n_blocks: u32,
+    rem: u32,
+    ratio: u32,
+    rope_dims: u32,
+    nb_cached: u32,
+    eps_bits: u32,
+};
+
+fn validatePoolKPrepWithTailAnglesDims(
+    facts: *const op_contract.Facts(PoolKPrepWithTailAnglesArg),
+    meta: PoolKPrepWithTailAnglesMeta,
+) op_contract.Error!op_contract.Need(PoolKPrepWithTailAnglesArg, PoolKPrepWithTailAnglesDims) {
+    if (meta.ratio == 0 or meta.ratio > 64) return error.InvalidShape;
+    if (meta.t_len >= meta.ratio) return error.InvalidShape;
+    if (meta.k_commit == 0) return error.InvalidShape;
+    if (meta.rope_dims != 0 and meta.rope_dims != ROPE_DIM) return error.InvalidShape;
+    if (!std.math.isFinite(meta.eps) or meta.eps < 0.0) return error.InvalidShape;
+
+    const total_len = std.math.add(u32, meta.t_len, meta.k_commit) catch return error.InvalidShape;
+    const n_blocks = total_len / meta.ratio;
+    const rem = total_len - n_blocks * meta.ratio;
+    const end_blocks = std.math.add(u32, meta.nb_cached, n_blocks) catch return error.InvalidShape;
+    const min_angle_rows: u32 = @max(n_blocks, 1);
+
+    const tf = facts.get(.raw_tail) orelse return error.InvalidShape;
+    const kf = facts.get(.k_raw) orelse return error.InvalidShape;
+    const wf = facts.get(.norm_w) orelse return error.InvalidShape;
+    const af = facts.get(.angles) orelse return error.InvalidShape;
+    const pf = facts.get(.k_pool) orelse return error.InvalidShape;
+
+    if (try op_contract.checkedPosDimU32(tf.shape[0]) < meta.ratio or
+        try op_contract.checkedPosDimU32(tf.shape[1]) != IDX_DIM) return error.InvalidShape;
+    const kd = try extract2dOr3d(kf);
+    if (kd.rows < meta.k_commit or kd.cols != IDX_DIM) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(wf.shape[0]) != IDX_DIM) return error.InvalidShape;
+    const ad = try extract2dOr3d(af);
+    if (ad.rows < min_angle_rows or ad.cols != ROPE_DIM) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(af, 4)) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(pf.shape[0]) < @max(end_blocks, 1) or
+        try op_contract.checkedPosDimU32(pf.shape[1]) != IDX_DIM) return error.InvalidShape;
+
+    return .{
+        .dims = .{
+            .t_len = meta.t_len,
+            .k_commit = meta.k_commit,
+            .n_blocks = n_blocks,
+            .rem = rem,
+            .ratio = meta.ratio,
+            .rope_dims = meta.rope_dims,
+            .nb_cached = meta.nb_cached,
+            .eps_bits = @bitCast(meta.eps),
+        },
+        .elems = .init(.{
+            .raw_tail = try op_contract.checkedMulU64(meta.ratio, IDX_DIM),
+            .k_raw = try op_contract.checkedMulU64(meta.k_commit, IDX_DIM),
+            .norm_w = IDX_DIM,
+            .angles = try op_contract.checkedMulU64(min_angle_rows, ROPE_DIM),
+            .k_pool = try op_contract.checkedMulU64(@max(end_blocks, 1), IDX_DIM),
+        }),
+    };
+}
+
+pub const POOL_K_PREP_WITH_TAIL_ANGLES_CONTRACT: op_contract.OpContract(
+    PoolKPrepWithTailAnglesArg,
+    Route,
+    PoolKPrepWithTailAnglesMeta,
+    PoolKPrepWithTailAnglesDims,
+) = .{
+    .args = .init(.{
+        .raw_tail = argSpec(.buffer_rw, true, op_contract.Rank.exact(2), DT_BF16, .at_least),
+        .k_raw = argSpec(.buffer_ro, true, op_contract.Rank.range(2, 3), DT_BF16, .at_least),
+        .norm_w = argSpec(.buffer_ro, true, op_contract.Rank.exact(1), DT_BF16, .exact),
+        .angles = argSpec(.buffer_ro, true, op_contract.Rank.range(2, 3), DT_F32, .at_least),
+        .k_pool = argSpec(.buffer_rw, true, op_contract.Rank.exact(2), DT_BF16, .at_least),
+    }),
+    .kernels = .init(.{ .metal = &.{POOL_K_TAIL_ANGLES_BUNDLE.fn_name_z} }),
+    .dims = validatePoolKPrepWithTailAnglesDims,
+};
+
+pub fn prewarmPoolKPrepWithTailAngles(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    ratio: u32,
+    rope_dims: u32,
+) DispatchError!qs.Pipeline {
+    if (ratio == 0 or ratio > 64) return error.InvalidShape;
+    if (rope_dims != 0 and rope_dims != ROPE_DIM) return error.InvalidShape;
+    const fc = try makePoolKPrepFnConstants(ratio, rope_dims);
+    return fc_pipeline.compileStaticFc(dev, cache, POOL_K_TAIL_ANGLES_BUNDLE, &fc);
+}
+
+pub fn encodePoolKPrepWithTailAnglesWithPso(
+    enc: *qs.Encoder,
+    pso: qs.Pipeline,
+    spec: PoolKPrepWithTailAnglesSpec,
+) DispatchError!DispatchResult {
+    const facts: op_contract.Facts(PoolKPrepWithTailAnglesArg) = .init(.{
+        .raw_tail = spec.raw_tail.facts(),
+        .k_raw = spec.k_raw.facts(),
+        .norm_w = spec.norm_w.facts(),
+        .angles = spec.angles.facts(),
+        .k_pool = spec.k_pool.facts(),
+    });
+    const v = try op_contract.validate(&POOL_K_PREP_WITH_TAIL_ANGLES_CONTRACT, .metal, &facts, .{
+        .t_len = spec.t_len,
+        .k_commit = spec.k_commit,
+        .ratio = spec.ratio,
+        .nb_cached = spec.nb_cached,
+        .rope_dims = spec.rope_dims,
+        .eps = spec.eps,
+    });
+    const d = v.dims;
+    const expected_fc = try makePoolKPrepFnConstants(d.ratio, d.rope_dims);
+    try fc_pipeline.bindChecked(enc, v.ticket(), POOL_K_TAIL_ANGLES_BUNDLE, pso, &expected_fc, POOL_K_TAIL_TG_THREADS);
+
+    const p: ug.PoolKPrepWithTailAnglesParams = .{
+        .t_len = d.t_len,
+        .k_commit = d.k_commit,
+        .n_blocks = d.n_blocks,
+        .rem = d.rem,
+        .nb_cached = d.nb_cached,
+        .eps_bits = d.eps_bits,
+    };
+    const gx: u32 = if (d.n_blocks == 0) 1 else d.n_blocks;
+    const grid = [3]u32{ gx, 1, 1 };
+    const tg = [3]u32{ POOL_K_TAIL_TG_THREADS, 1, 1 };
+
+    try enc.setTensor(spec.raw_tail, comptime prep.bufSlot(POOL_K_TAIL_ANGLES_ROOT, "raw_tail"));
+    try enc.setTensorReadOnly(spec.k_raw, comptime prep.bufSlot(POOL_K_TAIL_ANGLES_ROOT, "k_raw"));
+    try enc.setTensorReadOnly(spec.norm_w, comptime prep.bufSlot(POOL_K_TAIL_ANGLES_ROOT, "norm_w"));
+    try enc.setTensorReadOnly(spec.angles, comptime prep.bufSlot(POOL_K_TAIL_ANGLES_ROOT, "angles"));
+    try enc.setTensor(spec.k_pool, comptime prep.bufSlot(POOL_K_TAIL_ANGLES_ROOT, "k_pool"));
+    try enc.setValue(ug.PoolKPrepWithTailAnglesParams, &p, comptime prep.paramsSlot(POOL_K_TAIL_ANGLES_ROOT));
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+    return .{
+        .graph_name = prep.graphNameFromBundle(POOL_K_TAIL_ANGLES_BUNDLE),
+        .grid = grid,
+        .tg = tg,
+        .metrics = .{
+            .max_total_threads_per_threadgroup = pso.max_tg_threads,
+            .thread_execution_width = pso.simd_width,
+            .static_tg_memory_bytes = 0,
+        },
+    };
+}
+
+pub fn encodePoolKPrepWithTailAngles(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: PoolKPrepWithTailAnglesSpec,
+) DispatchError!DispatchResult {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const pso = try prewarmPoolKPrepWithTailAngles(dev, cache, spec.ratio, spec.rope_dims);
+    return encodePoolKPrepWithTailAnglesWithPso(enc, pso, spec);
+}
+
 // ── 4b. Device-driven `k_commit` (`qsa_pool_k_prep_with_tail_dyn_bf16`) ──────
 
 pub const POOL_K_TAIL_DYN_BUNDLE = bundleFor("qsa_pool_k_prep_with_tail_dyn_bf16");
@@ -2225,8 +2419,8 @@ pub fn encodeAttnPrepJoinedDirectKv(
 // Host Unit & Negative-Contract Tests (zero GPU required)
 // =============================================================================
 
-test "qsa_unified: 14 served graphs registry, 2 dropped FC modes, and MergeGate M=1..16 + dropped-form refusals" {
-    try std.testing.expectEqual(@as(usize, 16), ug.GRAPHS.len);
+test "qsa_unified: 17 served graphs registry, 2 dropped FC modes, and MergeGate M=1..16 + dropped-form refusals" {
+    try std.testing.expectEqual(@as(usize, 17), ug.GRAPHS.len);
     try std.testing.expectEqual(@as(usize, 2), @typeInfo(OutEpilogueKind).@"enum".field_names.len);
     try std.testing.expectEqual(@as(usize, 3), @typeInfo(GateMode).@"enum".field_names.len);
     try std.testing.expectEqual(@as(usize, 1), @typeInfo(PartialSlotLayout).@"enum".field_names.len);
@@ -2731,6 +2925,77 @@ test "qsa_unified: QsaPoolKPrepWithTailCore and QsaAttnPrepJoinedDirectKvCore fa
         .pos_base = 0,
         .eps = 1e-6,
         .rope_theta = 10_000_000.0,
+    }));
+
+    // Angle-table `POOL_K_PREP_WITH_TAIL_ANGLES_CONTRACT` positive + negative coverage.
+    const pka_ok: op_contract.Facts(PoolKPrepWithTailAnglesArg) = .init(.{
+        .raw_tail = prep.makeFakeFacts(&.{ 4, IDX_DIM }, .bfloat16, 1),
+        .k_raw = prep.makeFakeFacts(&.{ 5, IDX_DIM }, .bfloat16, 2),
+        .norm_w = prep.makeFakeFacts(&.{IDX_DIM}, .bfloat16, 3),
+        .angles = prep.makeFakeFacts(&.{ 2, ROPE_DIM }, .float32, 5),
+        .k_pool = prep.makeFakeFacts(&.{ 16, IDX_DIM }, .bfloat16, 4),
+    });
+    const pkav = try op_contract.validate(&POOL_K_PREP_WITH_TAIL_ANGLES_CONTRACT, .metal, &pka_ok, .{
+        .t_len = 3,
+        .k_commit = 5,
+        .ratio = 4,
+        .nb_cached = 10,
+        .rope_dims = 64,
+        .eps = 1e-6,
+    });
+    try std.testing.expectEqual(@as(u32, 2), pkav.dims.n_blocks);
+    try std.testing.expectEqual(@as(u32, 0), pkav.dims.rem);
+    // Tail-only (n_blocks == 0) accepted with >= 1 angle row.
+    const pkav0 = try op_contract.validate(&POOL_K_PREP_WITH_TAIL_ANGLES_CONTRACT, .metal, &pka_ok, .{
+        .t_len = 1,
+        .k_commit = 2,
+        .ratio = 4,
+        .nb_cached = 0,
+        .rope_dims = 64,
+        .eps = 1e-6,
+    });
+    try std.testing.expectEqual(@as(u32, 0), pkav0.dims.n_blocks);
+    try std.testing.expectEqual(@as(u32, 3), pkav0.dims.rem);
+    // Negatives: rope_dims == 128 refused, too few angle rows refused, misaligned angles refused, wrong dtype refused.
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&POOL_K_PREP_WITH_TAIL_ANGLES_CONTRACT, .metal, &pka_ok, .{
+        .t_len = 3,
+        .k_commit = 5,
+        .ratio = 4,
+        .nb_cached = 10,
+        .rope_dims = 128,
+        .eps = 1e-6,
+    }));
+    var pka_short_ang = pka_ok;
+    pka_short_ang.set(.angles, prep.makeFakeFacts(&.{ 1, ROPE_DIM }, .float32, 5));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&POOL_K_PREP_WITH_TAIL_ANGLES_CONTRACT, .metal, &pka_short_ang, .{
+        .t_len = 3,
+        .k_commit = 5,
+        .ratio = 4,
+        .nb_cached = 10,
+        .rope_dims = 64,
+        .eps = 1e-6,
+    }));
+    var pka_bad_align = pka_ok;
+    var pka_af = pka_bad_align.get(.angles).?;
+    pka_af.byte_offset = 2;
+    pka_bad_align.set(.angles, pka_af);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&POOL_K_PREP_WITH_TAIL_ANGLES_CONTRACT, .metal, &pka_bad_align, .{
+        .t_len = 3,
+        .k_commit = 5,
+        .ratio = 4,
+        .nb_cached = 10,
+        .rope_dims = 64,
+        .eps = 1e-6,
+    }));
+    var pka_bad_dt = pka_ok;
+    pka_bad_dt.set(.angles, prep.makeFakeFacts(&.{ 2, ROPE_DIM }, .bfloat16, 5));
+    try std.testing.expectError(error.InvalidDType, op_contract.validate(&POOL_K_PREP_WITH_TAIL_ANGLES_CONTRACT, .metal, &pka_bad_dt, .{
+        .t_len = 3,
+        .k_commit = 5,
+        .ratio = 4,
+        .nb_cached = 10,
+        .rope_dims = 64,
+        .eps = 1e-6,
     }));
 
     // Device-driven `POOL_K_PREP_WITH_TAIL_DYN_CONTRACT` positive + negative coverage.

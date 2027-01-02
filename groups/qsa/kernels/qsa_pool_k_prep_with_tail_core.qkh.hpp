@@ -42,6 +42,20 @@ struct QsaPoolKPrepWithTailLoader {
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool device_k_commit = false;
     QS_STATIC_CONSTEXPR bool request_table = false;
+    QS_STATIC_CONSTEXPR bool uses_angle_table = false;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        return qs_bf16_to_f32(ctx.qs__op_k_raw[(size_t)ctx.col_idx]);
+    }
+};
+
+struct QsaPoolKPrepWithTailAnglesLoader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool device_k_commit = false;
+    QS_STATIC_CONSTEXPR bool request_table = false;
+    QS_STATIC_CONSTEXPR bool uses_angle_table = true;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
@@ -54,6 +68,7 @@ struct QsaPoolKPrepWithTailDynLoader {
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool device_k_commit = true;
     QS_STATIC_CONSTEXPR bool request_table = false;
+    QS_STATIC_CONSTEXPR bool uses_angle_table = false;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
@@ -68,6 +83,7 @@ struct QsaPoolKPrepWithTailRequestsLoader {
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool device_k_commit = true;
     QS_STATIC_CONSTEXPR bool request_table = true;
+    QS_STATIC_CONSTEXPR bool uses_angle_table = false;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
@@ -276,39 +292,51 @@ struct QsaPoolKPrepWithTailCore {
             v2 = float(bfloat((v2 * inv_rms) * float(norm_w[lane + 64u])));
             v3 = float(bfloat((v3 * inv_rms) * float(norm_w[lane + 96u])));
 
-            // 3. NeoX RoPE (`pos = pos_base + (nb_cached + b_idx) * ratio`, `rope_dims in {0, 64, 128}`).
-            const float log2_base = as_type<float>(p.qs__op_log2_base_bits);
-            const float pos = float(first_position<Binding>(p) + (blocks_before<Binding>(p, req, ratio) + b_idx) * ratio);
-            if (rope_dims == 64u) {
-                const float d_f = float(lane) / 32.0f;
-                const float inv_freq = metal::exp2(-d_f * log2_base);
-                const float th = pos * inv_freq;
-                const float cs = metal::fast::cos(th);
-                const float sn = metal::fast::sin(th);
-                const float r0 = v0 * cs - v1 * sn;
-                const float r1 = v0 * sn + v1 * cs;
-                v0 = r0;
-                v1 = r1;
-            } else if (rope_dims == 128u) {
-                const float d_f0 = float(lane) / 64.0f;
-                const float inv_f0 = metal::exp2(-d_f0 * log2_base);
-                const float th0 = pos * inv_f0;
-                const float cs0 = metal::fast::cos(th0);
-                const float sn0 = metal::fast::sin(th0);
-                const float r0 = v0 * cs0 - v2 * sn0;
-                const float r2 = v0 * sn0 + v2 * cs0;
-                v0 = r0;
-                v2 = r2;
+            // 3. NeoX RoPE (precomputed per-block angle table or 1D `pos = pos_base + (nb_cached + b_idx) * ratio`).
+            if constexpr (Binding::in_t::uses_angle_table) {
+                if (rope_dims == 64u) {
+                    const device float* arow = b.qs__op_angles + size_t(b_idx) * 64ul;
+                    const float cs = arow[lane];
+                    const float sn = arow[32u + lane];
+                    const float r0 = v0 * cs - v1 * sn;
+                    const float r1 = v0 * sn + v1 * cs;
+                    v0 = r0;
+                    v1 = r1;
+                }
+            } else {
+                const float log2_base = as_type<float>(p.qs__op_log2_base_bits);
+                const float pos = float(first_position<Binding>(p) + (blocks_before<Binding>(p, req, ratio) + b_idx) * ratio);
+                if (rope_dims == 64u) {
+                    const float d_f = float(lane) / 32.0f;
+                    const float inv_freq = metal::exp2(-d_f * log2_base);
+                    const float th = pos * inv_freq;
+                    const float cs = metal::fast::cos(th);
+                    const float sn = metal::fast::sin(th);
+                    const float r0 = v0 * cs - v1 * sn;
+                    const float r1 = v0 * sn + v1 * cs;
+                    v0 = r0;
+                    v1 = r1;
+                } else if (rope_dims == 128u) {
+                    const float d_f0 = float(lane) / 64.0f;
+                    const float inv_f0 = metal::exp2(-d_f0 * log2_base);
+                    const float th0 = pos * inv_f0;
+                    const float cs0 = metal::fast::cos(th0);
+                    const float sn0 = metal::fast::sin(th0);
+                    const float r0 = v0 * cs0 - v2 * sn0;
+                    const float r2 = v0 * sn0 + v2 * cs0;
+                    v0 = r0;
+                    v2 = r2;
 
-                const float d_f1 = float(lane + 32u) / 64.0f;
-                const float inv_f1 = metal::exp2(-d_f1 * log2_base);
-                const float th1 = pos * inv_f1;
-                const float cs1 = metal::fast::cos(th1);
-                const float sn1 = metal::fast::sin(th1);
-                const float r1 = v1 * cs1 - v3 * sn1;
-                const float r3 = v1 * sn1 + v3 * cs1;
-                v1 = r1;
-                v3 = r3;
+                    const float d_f1 = float(lane + 32u) / 64.0f;
+                    const float inv_f1 = metal::exp2(-d_f1 * log2_base);
+                    const float th1 = pos * inv_f1;
+                    const float cs1 = metal::fast::cos(th1);
+                    const float sn1 = metal::fast::sin(th1);
+                    const float r1 = v1 * cs1 - v3 * sn1;
+                    const float r3 = v1 * sn1 + v3 * cs1;
+                    v1 = r1;
+                    v3 = r3;
+                }
             }
 
             // 4. Direct BF16 store into `k_pool[nb_cached + b_idx, 0..127]`.

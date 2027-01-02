@@ -2489,6 +2489,150 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_row_exact_q6_r8_f32_dir.metal",
         .file_mut = "air_row_exact_q6_r8_f32_mut.metal",
     },
+    // Proof 50: Prefill QKV Prep + Q INT8 Quant Angle-Table Variant (`QsaAttnPrefillQkvPrepQuantCore` + `AttnRmsNormRope64AnglesHook`).
+    .{
+        .name = "qsa_attn_prefill_qkv_prep_quant_angles_bf16",
+        .filename = "qsa_attn_prefill_qkv_prep_quant_angles_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__qsa_attn_prefill_qkv_prep_quant_angles_bf16(",
+        .gen_fn = "qs_fus__qsa_attn_prefill_qkv_prep_quant_angles_bf16",
+        .dir_fn = "qs_direct__qsa_attn_prefill_qkv_prep_quant_angles_bf16",
+        .direct_tail =
+        \\struct QsDirectAttnQkvPrepAnglesBinding {
+        \\    typedef ::QsChain<::QsIdentityHook, ::qs_hooks::AttnQkvStridedLoader, ::qs_hooks::AttnRmsNormRope64AnglesHook> in_t;
+        \\    typedef ::qs_hooks::AttnQkvPrepStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__qsa_attn_prefill_qkv_prep_quant_angles_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_q_proj, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_k_proj, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_v_proj, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_q_norm, 3),
+        \\    QS_BUF_IN(qs_bf16, qs__op_k_norm, 4),
+        \\    QS_BUF_IN(float, qs__op_angles, 5),
+        \\    QS_BUF_OUT(qs_i8, qs__op_q_q, 6),
+        \\    QS_BUF_OUT(float, qs__op_q_s, 7),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_ok, 8),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_ov, 9),
+        \\    QS_PARAM(::qs_gen__qsa_attn_prefill_qkv_prep_quant_angles_bf16__metal::Params, qs__params, 10)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__qsa_attn_prefill_qkv_prep_quant_angles_bf16__metal::Bindings qs__b = { qs__op_q_proj, qs__op_k_proj, qs__op_v_proj, qs__op_q_norm, qs__op_k_norm, qs__op_angles, qs__op_q_q, qs__op_q_s, qs__op_ok, qs__op_ov };
+        \\    QS_SHARED(qs_u8, qs__tg_smem, 512u) __attribute__((aligned(16)));
+        \\    ::qs_cores::QsaAttnPrefillQkvPrepQuantCore::template run<QsDirectAttnQkvPrepAnglesBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "cs_s[tid] = arow[tid];",
+        .mut_replacement = "cs_s[tid] = arow[tid] + 1.0f;",
+        .file_gen = "air_attn_qkv_prep_angles_gen.metal",
+        .file_dir = "air_attn_qkv_prep_angles_dir.metal",
+        .file_mut = "air_attn_qkv_prep_angles_mut.metal",
+    },
+    // Proof 51: Dense Prefill QKV Prep BF16 Angle-Table Variant (`QsaAttnPrefillQkvPrepQuantCore` + `AttnRmsNormRope64AnglesHook` + `AttnQkvPrepBf16Store`).
+    .{
+        .name = "qsa_attn_prefill_qkv_prep_kv_angles_bf16",
+        .filename = "qsa_attn_prefill_qkv_prep_kv_angles_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__qsa_attn_prefill_qkv_prep_kv_angles_bf16(",
+        .gen_fn = "qs_fus__qsa_attn_prefill_qkv_prep_kv_angles_bf16",
+        .dir_fn = "qs_direct__qsa_attn_prefill_qkv_prep_kv_angles_bf16",
+        .direct_tail =
+        \\struct QsDirectAttnQkvPrepBf16AnglesBinding {
+        \\    typedef ::QsChain<::QsIdentityHook, ::qs_hooks::AttnQkvStridedLoader, ::qs_hooks::AttnRmsNormRope64AnglesHook> in_t;
+        \\    typedef ::qs_hooks::AttnQkvPrepBf16Store store_t;
+        \\};
+        \\QS_KERNEL qs_direct__qsa_attn_prefill_qkv_prep_kv_angles_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_q_proj, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_k_proj, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_v_proj, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_q_norm, 3),
+        \\    QS_BUF_IN(qs_bf16, qs__op_k_norm, 4),
+        \\    QS_BUF_IN(float, qs__op_angles, 5),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_oq, 6),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_ok, 7),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_ov, 8),
+        \\    QS_PARAM(::qs_gen__qsa_attn_prefill_qkv_prep_kv_angles_bf16__metal::Params, qs__params, 9)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__qsa_attn_prefill_qkv_prep_kv_angles_bf16__metal::Bindings qs__b = { qs__op_q_proj, qs__op_k_proj, qs__op_v_proj, qs__op_q_norm, qs__op_k_norm, qs__op_angles, qs__op_oq, qs__op_ok, qs__op_ov };
+        \\    QS_SHARED(qs_u8, qs__tg_smem, 512u) __attribute__((aligned(16)));
+        \\    ::qs_cores::QsaAttnPrefillQkvPrepQuantCore::template run<QsDirectAttnQkvPrepBf16AnglesBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "cs_s[tid] = arow[tid];",
+        .mut_replacement = "cs_s[tid] = arow[tid] + 1.0f;",
+        .file_gen = "air_attn_qkv_prep_bf16_angles_gen.metal",
+        .file_dir = "air_attn_qkv_prep_bf16_angles_dir.metal",
+        .file_mut = "air_attn_qkv_prep_bf16_angles_mut.metal",
+    },
+    // Proof 52: QSA Prep Indexer Q Angle-Table Variant (`QsaPrepIdxQCore` + `QsaRmsNormRope64AnglesHook`).
+    .{
+        .name = "qsa_prep_idx_q_angles_bf16",
+        .filename = "qsa_prep_idx_q_angles_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__qsa_prep_idx_q_angles_bf16(",
+        .gen_fn = "qs_fus__qsa_prep_idx_q_angles_bf16",
+        .dir_fn = "qs_direct__qsa_prep_idx_q_angles_bf16",
+        .direct_tail =
+        \\struct QsDirectQsaPrepIdxQAnglesBinding {
+        \\    typedef ::QsChain<::QsIdentityHook, ::qs_hooks::QsaIdxQSliceLoader, ::qs_hooks::QsaRmsNormRope64AnglesHook> in_t;
+        \\    typedef ::qs_hooks::QsaIdxQTransposeStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__qsa_prep_idx_q_angles_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_qk, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_q_norm, 1),
+        \\    QS_BUF_IN(float, qs__op_angles, 2),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_out, 3),
+        \\    QS_PARAM(::qs_gen__qsa_prep_idx_q_angles_bf16__metal::Params, qs__params, 4)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__qsa_prep_idx_q_angles_bf16__metal::Bindings qs__b = { qs__op_qk, qs__op_q_norm, qs__op_angles, qs__op_out };
+        \\    const ::qs_gen__qsa_prep_idx_q_angles_bf16__metal::Params qs__p_eff = {
+        \\        qs__params.qs__op_n_q,
+        \\        qs__params.qs__op_eps,
+        \\        is_function_constant_defined(qs__fc__qsa_prep_idx_q_angles_bf16__qk_s1) ? qs__fc__qsa_prep_idx_q_angles_bf16__qk_s1 : qs__params.qs__op_qk_s1,
+        \\        is_function_constant_defined(qs__fc__qsa_prep_idx_q_angles_bf16__qk_s2) ? qs__fc__qsa_prep_idx_q_angles_bf16__qk_s2 : qs__params.qs__op_qk_s2
+        \\    };
+        \\    ::qs_cores::QsaPrepIdxQCore::template run<QsDirectQsaPrepIdxQAnglesBinding>(qs__b, qs__p_eff QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "const float cs = arow[lane];",
+        .mut_replacement = "const float cs = arow[lane] + 1.0f;",
+        .file_gen = "air_qsa_prep_idx_q_angles_gen.metal",
+        .file_dir = "air_qsa_prep_idx_q_angles_dir.metal",
+        .file_mut = "air_qsa_prep_idx_q_angles_mut.metal",
+    },
+    // Proof 53: QSA Pool-K Prep With Tail Angle-Table Variant (`QsaPoolKPrepWithTailCore` + `QsaPoolKPrepWithTailAnglesLoader`).
+    .{
+        .name = "qsa_pool_k_prep_with_tail_angles_bf16",
+        .filename = "qsa_pool_k_prep_with_tail_angles_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__qsa_pool_k_prep_with_tail_angles_bf16(",
+        .gen_fn = "qs_fus__qsa_pool_k_prep_with_tail_angles_bf16",
+        .dir_fn = "qs_direct__qsa_pool_k_prep_with_tail_angles_bf16",
+        .direct_tail =
+        \\struct QsDirectQsaPoolKPrepWithTailAnglesBinding {
+        \\    typedef ::qs_hooks::QsaPoolKPrepWithTailAnglesLoader in_t;
+        \\    typedef ::qs_hooks::QsaPoolKPrepWithTailStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__qsa_pool_k_prep_with_tail_angles_bf16(
+        \\    QS_BUF_OUT(qs_bf16, qs__op_raw_tail, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_k_raw, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_norm_w, 2),
+        \\    QS_BUF_IN(float, qs__op_angles, 3),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_k_pool, 4),
+        \\    QS_PARAM(::qs_gen__qsa_pool_k_prep_with_tail_angles_bf16__metal::Params, qs__params, 5)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__qsa_pool_k_prep_with_tail_angles_bf16__metal::Bindings qs__b = { qs__op_raw_tail, qs__op_k_raw, qs__op_norm_w, qs__op_angles, qs__op_k_pool };
+        \\    ::qs_cores::QsaPoolKPrepWithTailCore::template run<QsDirectQsaPoolKPrepWithTailAnglesBinding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "const float cs = arow[lane];",
+        .mut_replacement = "const float cs = arow[lane] + 1.0f;",
+        .file_gen = "air_qsa_pool_k_tail_angles_gen.metal",
+        .file_dir = "air_qsa_pool_k_tail_angles_dir.metal",
+        .file_mut = "air_qsa_pool_k_tail_angles_mut.metal",
+    },
 };
 
 fn isAsciiDigit(ch: u8) bool {

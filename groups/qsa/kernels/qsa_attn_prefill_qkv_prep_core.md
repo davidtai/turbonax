@@ -74,8 +74,10 @@ Joined `qkvi` is passed as all three projections with `k_col_off = 8192`, `v_col
 - Row L267 of `gpu-prefill-shared-attn-parity: L129 dense_stage1 + L215/L729 attn_gate_mul_quant + L267 attn_prefill_qkv_prep_quant 0-ULP + mutant` and `gpu-prefill-shared-attn-abba: L129 + L215/L729 + L267 0-ULP + paired A/B/B/A` in `tests/gpu_prefill_shared_attn_gate.zig` (0-ULP against the verbatim kernel, mutants `L267_q_scale_perturb` and `L267_k_norm_scale_2x`, paired timing).
 - Zero-overhead proof 37 in `tools/turbonax_air_check.zig` (`qsa_attn_prefill_qkv_prep_quant_bf16`, with a mutant).
 
+- `qsa_attn_prefill_qkv_prep_quant_angles_bf16` and `qsa_attn_prefill_qkv_prep_kv_angles_bf16` swap `AttnRmsNormRope64Hook` for `AttnRmsNormRope64AnglesHook`, replacing scalar `offset`/`rope_dims`/`rope_theta` with a precomputed `angles` F32 `[S, 64]` (`[cos(32), sin(32)]`) table (`S = 1..65536`) for 3D mRoPE positions.
+
 ## Limits
 
-- `S` must be 64..65536; `H_Q = 16`, `H_K = 2`, head dim 256, `rope_dims = 64` are fixed.
+- `S` must be 64..65536 for the 1D offset graphs and 1..65536 for the angle-table graphs; `H_Q = 16`, `H_K = 2`, head dim 256, `rope_dims = 64` are fixed.
 - Refuses NaN or non-positive `rope_theta`, NaN or negative `eps`, a non-multiple-of-8 stride or column offset, and `kv_write_off + S > kv_cap`.
 - Metal only; no fallback on other backends.
